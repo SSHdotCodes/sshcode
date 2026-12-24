@@ -1,4 +1,5 @@
 import {
+  EnvironmentId,
   IsoDateTime,
   OrchestrationV2AppThread,
   isHelperThreadId,
@@ -13,6 +14,7 @@ import {
   OrchestrationThreadSearchSource,
   type OrchestrationSearchThreadsInput,
   type OrchestrationSearchThreadsResult,
+  type OrchestrationThreadSearchMatch,
   type OrchestrationV2DomainEvent,
   type ThreadSearchStatus,
 } from "@t3tools/contracts";
@@ -66,6 +68,7 @@ const SearchActivityRow = Schema.Struct({
   activityAt: IsoDateTime,
   firstUserMessageId: Schema.NullOr(MessageId),
 });
+const MovedToChat = Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId });
 const SearchThreadContext = Schema.fromJsonString(
   Schema.Struct({
     branch: OrchestrationV2AppThread.fields.branch,
@@ -73,6 +76,7 @@ const SearchThreadContext = Schema.fromJsonString(
     pullRequests: OrchestrationV2AppThread.fields.pullRequests,
     linkedPullRequest: OrchestrationV2AppThread.fields.linkedPullRequest,
     branchPullRequest: OrchestrationV2AppThread.fields.branchPullRequest,
+    movedTo: Schema.NullOr(MovedToChat),
   }),
 );
 const ThreadRow = Schema.Struct({
@@ -98,6 +102,9 @@ const MessageRow = Schema.Struct({
   hidden: Schema.optionalKey(Schema.Number),
 });
 const decodeThreads = Schema.decodeUnknownEffect(Schema.Array(ThreadRow));
+const decodeMovedChats = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ threadId: ThreadId, movedTo: Schema.fromJsonString(MovedToChat) })),
+);
 const decodeMessages = Schema.decodeUnknownEffect(Schema.Array(MessageRow));
 const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(EmbeddingConfig));
 const encodeConfig = Schema.encodeSync(Schema.fromJsonString(EmbeddingConfig));
@@ -145,8 +152,8 @@ export class ThreadSearch extends Context.Service<
   }
 >()("t3/orchestration-v2/ThreadSearch") {}
 
-const BOT_THREAD_ID_PREFIX = "thread:bot:";
-const isExcludedSearchThreadId = (threadId: string) =>
+export const BOT_THREAD_ID_PREFIX = "thread:bot:";
+export const isExcludedSearchThreadId = (threadId: string) =>
   isHelperThreadId(threadId) ||
   threadId.startsWith(BOT_THREAD_ID_PREFIX) ||
   isKnownBotThread(threadId);
@@ -155,7 +162,7 @@ const isExcludedSearchThreadId = (threadId: string) =>
 // brief, the report) and is opened from the lead's card, so its hits were noise; leaving
 // subagents out also covers the agents inside a dedicated workflow lineage.
 // Provenance already lives in projection JSON, so old indexes repair on sync.
-const visibleSearchThread = (
+export const visibleSearchThread = (
   sql: SqlClient.SqlClient,
 ) => sql`json_extract(t.payload_json,'$.creationSource') IS NOT 'workflows'
   AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'`;
@@ -173,7 +180,9 @@ const searchActivityColumns = (sql: SqlClient.SqlClient) => sql`
     COALESCE(r.requested_at, ''), COALESCE(json_extract(r.payload_json, '$.startedAt'), ''),
     COALESCE(r.completed_at, '')
   ), ''), t.updated_at, t.created_at) AS activityAt,
+  -- Unhinted, SQLite sorts every user message of the chat: 77 ms in one with 8,000.
   (SELECT m.message_id FROM orchestration_v2_projection_messages m
+      INDEXED BY orchestration_v2_projection_messages_thread_created_idx
     WHERE m.thread_id = t.thread_id AND m.role = 'user' AND m.streaming = 0
       AND m.message_id NOT GLOB ${boardNotePattern}
       AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' AND NOT ${hiddenChatMessage(sql)}
@@ -199,6 +208,8 @@ export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number
     AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleSearchThread(sql)}
   ORDER BY m.rowid LIMIT 100
 `;
+
+const FULL_REFRESH_INTERVAL_MS = 30 * 60_000;
 
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -226,8 +237,11 @@ export const make = Effect.gen(function* () {
   let cursor = 0;
   let backfillComplete = false;
   let repairSequence: number | undefined;
+  let fullRefreshSequence: number | undefined;
+  let lastFullRefreshAt: number | undefined;
   let indexGeneration = yield* index.generation.pipe(Effect.orDie);
   let knownThreads = new Set<string>();
+  const threadProjectIds = new Map<string, string>();
   const restoredThreads = new Set<string>();
   let modelStatus: ThreadSearchStatus["modelStatus"] = "checking";
   let retryEmbeddingsAt = 0;
@@ -236,6 +250,20 @@ export const make = Effect.gen(function* () {
   const mapError = (cause: unknown) =>
     new ThreadSearchError({ operation: Schema.isSchemaError(cause) ? "decode" : "query", cause });
   const read = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(NodeSqliteClient.readOnly);
+  /**
+   * What each archived original of a moved chat became, for the app to put the live chat above it.
+   * Read once at the start (10 ms for 10,000 chats): a kept index answers before the first refresh.
+   */
+  let movedChats: Map<string, OrchestrationThreadSearchMatch["movedTo"]> = yield* read(
+    sql`SELECT thread_id AS "threadId", json_extract(payload_json, '$.movedTo') AS "movedTo"
+      FROM orchestration_v2_projection_threads
+      WHERE archived_at IS NOT NULL AND deleted_at IS NULL
+        AND json_extract(payload_json, '$.movedTo') IS NOT NULL`,
+  ).pipe(
+    Effect.flatMap(decodeMovedChats),
+    Effect.map((rows) => new Map(rows.map(({ threadId, movedTo }) => [threadId, movedTo]))),
+    Effect.orElseSucceed(() => new Map()),
+  );
   const visibleThread = visibleSearchThread(sql);
   const hiddenMessage = hiddenChatMessage(sql);
   const refreshActivity = (threadId: ThreadId) =>
@@ -245,8 +273,60 @@ export const make = Effect.gen(function* () {
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(SearchActivityRow))),
       Effect.flatMap(([row]) => (row ? index.updateActivity(row) : Effect.void)),
     );
-  const refreshThreads = Effect.gen(function* () {
-    const rows = yield* read(
+  const buildSearchThreads = (rows: ReadonlyArray<typeof ThreadRow.Type>) =>
+    Effect.gen(function* () {
+      const visible = rows.filter((t) => !isExcludedSearchThreadId(t.threadId));
+      const repositoryByRoot = new Map<string, string[]>();
+      if (Option.isSome(enrichment)) {
+        for (const root of new Set(visible.map((row) => row.workspaceRoot))) {
+          const { repositoryIdentity } = yield* enrichment.value.getAvailable(root);
+          if (repositoryIdentity) {
+            repositoryByRoot.set(
+              root,
+              [
+                repositoryIdentity.canonicalKey,
+                repositoryIdentity.origin?.canonicalKey,
+                repositoryIdentity.displayName,
+              ].filter((term): term is string => !!term),
+            );
+          }
+        }
+      }
+      const searchThreads = visible.map((t) => ({
+        threadId: t.threadId,
+        projectId: t.projectId,
+        title: t.title,
+        activityAt: t.activityAt,
+        firstUserMessageId: t.firstUserMessageId,
+        archived: !!t.archived,
+        // Project names count only for a real repository (see threadSearchContextTerms).
+        context: [
+          ...(repositoryByRoot.has(t.workspaceRoot)
+            ? [t.projectTitle, path.basename(t.workspaceRoot)]
+            : []),
+          ...(repositoryByRoot.get(t.workspaceRoot) ?? []),
+          t.context.worktreePath
+            ? threadSearchFolderName(path.basename(t.context.worktreePath))
+            : null,
+          t.context.branch,
+          ...threadPullRequestSearchTerms(t.context),
+        ].filter((term): term is string => !!term),
+        model: t.model,
+        harness: t.providerInstanceId
+          ? (defaultHarnessLabels.get(t.providerInstanceId) ??
+            t.providerInstanceId.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " "))
+          : null,
+      }));
+      return { visible, searchThreads };
+    });
+  const selectThreadRows = (
+    scope:
+      | { readonly kind: "all" }
+      | { readonly kind: "threads"; readonly threadIds: ReadonlyArray<string> }
+      | { readonly kind: "projects"; readonly projectIds: ReadonlyArray<string> }
+      | { readonly kind: "workspaceRoots"; readonly workspaceRoots: ReadonlyArray<string> },
+  ) =>
+    read(
       sql`SELECT t.thread_id AS "threadId", t.project_id AS "projectId", t.title,
         t.archived_at IS NOT NULL AS archived, ${searchActivityColumns(sql)},
         p.title AS projectTitle, p.workspace_root AS workspaceRoot,
@@ -255,7 +335,8 @@ export const make = Effect.gen(function* () {
           'worktreePath', json_extract(t.payload_json, '$.worktreePath'),
           'pullRequests', COALESCE(t.payload_json -> '$.pullRequests', '[]' -> '$'),
           'linkedPullRequest', json_extract(t.payload_json, '$.linkedPullRequest'),
-          'branchPullRequest', json_extract(t.payload_json, '$.branchPullRequest')
+          'branchPullRequest', json_extract(t.payload_json, '$.branchPullRequest'),
+          'movedTo', json_extract(t.payload_json, '$.movedTo')
         ) AS context,
         json_extract(t.payload_json, '$.modelSelection.model') AS model,
         COALESCE(t.provider_instance_id, t.default_provider) AS "providerInstanceId"
@@ -263,59 +344,90 @@ export const make = Effect.gen(function* () {
         JOIN projection_projects p ON p.project_id = t.project_id
         ${joinSearchActivityRun(sql)}
         WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleThread}
-        ORDER BY activityAt DESC`,
-    ).pipe(Effect.flatMap(decodeThreads));
-    const repositoryByRoot = new Map<string, string[]>();
-    if (Option.isSome(enrichment)) {
-      for (const root of new Set(rows.map((row) => row.workspaceRoot))) {
-        const { repositoryIdentity } = yield* enrichment.value.getAvailable(root);
-        if (repositoryIdentity) {
-          repositoryByRoot.set(
-            root,
-            [
-              repositoryIdentity.canonicalKey,
-              repositoryIdentity.origin?.canonicalKey,
-              repositoryIdentity.displayName,
-            ].filter((term): term is string => !!term),
-          );
+        ${
+          scope.kind === "threads"
+            ? sql`AND t.thread_id IN ${sql.in(scope.threadIds)}`
+            : scope.kind === "projects"
+              ? sql`AND t.project_id IN ${sql.in(scope.projectIds)}`
+              : scope.kind === "workspaceRoots"
+                ? sql`AND p.workspace_root IN ${sql.in(scope.workspaceRoots)}`
+                : sql``
         }
+        ${scope.kind === "all" ? sql`ORDER BY activityAt DESC` : sql``}`,
+    ).pipe(Effect.flatMap(decodeThreads));
+  const applyThreadPatch = (
+    visible: ReadonlyArray<typeof ThreadRow.Type>,
+    searchThreads: Parameters<typeof index.syncThreads>[0],
+    removedIds: ReadonlyArray<string>,
+  ) =>
+    Effect.gen(function* () {
+      if (searchThreads.length === 0 && removedIds.length === 0) return;
+      yield* index.patchThreads({ upsert: searchThreads, remove: removedIds });
+      for (const id of removedIds) {
+        knownThreads.delete(id);
+        threadProjectIds.delete(id);
+        movedChats.delete(id);
+        restoredThreads.delete(id);
       }
-    }
-    yield* index.syncThreads(
-      rows
-        .filter((t) => !isExcludedSearchThreadId(t.threadId))
-        .map((t) => ({
-          threadId: t.threadId,
-          projectId: t.projectId,
-          title: t.title,
-          activityAt: t.activityAt,
-          firstUserMessageId: t.firstUserMessageId,
-          archived: !!t.archived,
-          // Project names count only for a real repository (see threadSearchContextTerms).
-          context: [
-            ...(repositoryByRoot.has(t.workspaceRoot)
-              ? [t.projectTitle, path.basename(t.workspaceRoot)]
-              : []),
-            ...(repositoryByRoot.get(t.workspaceRoot) ?? []),
-            t.context.worktreePath
-              ? threadSearchFolderName(path.basename(t.context.worktreePath))
-              : null,
-            t.context.branch,
-            ...threadPullRequestSearchTerms(t.context),
-          ].filter((term): term is string => !!term),
-          model: t.model,
-          harness: t.providerInstanceId
-            ? (defaultHarnessLabels.get(t.providerInstanceId) ??
-              t.providerInstanceId.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " "))
-            : null,
-        })),
-    );
-    const nextThreads = new Set(
-      rows.filter((t) => !isExcludedSearchThreadId(t.threadId)).map((t) => String(t.threadId)),
-    );
+      for (const row of visible) {
+        const id = String(row.threadId);
+        if (repairSequence !== undefined && !knownThreads.has(id)) restoredThreads.add(id);
+        knownThreads.add(id);
+        threadProjectIds.set(id, String(row.projectId));
+        if (row.archived && row.context.movedTo !== null) movedChats.set(id, row.context.movedTo);
+        else movedChats.delete(id);
+      }
+    });
+  const refreshThreadIds = (threadIds: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const targetIds = [...new Set(threadIds)].filter((id) => !isExcludedSearchThreadId(id));
+      if (targetIds.length === 0) return;
+      const rows = yield* selectThreadRows({ kind: "threads", threadIds: targetIds });
+      const { visible, searchThreads } = yield* buildSearchThreads(rows);
+      const present = new Set(visible.map((row) => String(row.threadId)));
+      const removed = targetIds.filter((id) => !present.has(id));
+      yield* applyThreadPatch(visible, searchThreads, removed);
+    });
+  const refreshProjectIds = (projectIds: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const targets = [...new Set(projectIds)];
+      if (targets.length === 0) return;
+      const targetSet = new Set(targets);
+      const rows = yield* selectThreadRows({ kind: "projects", projectIds: targets });
+      const { visible, searchThreads } = yield* buildSearchThreads(rows);
+      const present = new Set(visible.map((row) => String(row.threadId)));
+      const removed: string[] = [];
+      for (const [threadId, projectId] of threadProjectIds) {
+        if (targetSet.has(projectId) && !present.has(threadId)) removed.push(threadId);
+      }
+      yield* applyThreadPatch(visible, searchThreads, removed);
+    });
+  const refreshWorkspaceRoots = (workspaceRoots: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const targets = [...new Set(workspaceRoots)];
+      if (targets.length === 0) return;
+      const rows = yield* selectThreadRows({ kind: "workspaceRoots", workspaceRoots: targets });
+      const { visible, searchThreads } = yield* buildSearchThreads(rows);
+      yield* applyThreadPatch(visible, searchThreads, []);
+    });
+  const refreshThreads = Effect.gen(function* () {
+    const sequence = yield* latestSequence;
+    const rows = yield* selectThreadRows({ kind: "all" });
+    const { visible, searchThreads } = yield* buildSearchThreads(rows);
+    yield* index.syncThreads(searchThreads);
+    const nextThreads = new Set(visible.map((t) => String(t.threadId)));
     if (repairSequence !== undefined)
       for (const id of nextThreads) if (!knownThreads.has(id)) restoredThreads.add(id);
     knownThreads = nextThreads;
+    threadProjectIds.clear();
+    for (const row of visible) threadProjectIds.set(String(row.threadId), String(row.projectId));
+    movedChats = new Map(
+      visible.flatMap(({ threadId, archived, context: { movedTo } }) =>
+        !archived || movedTo === null ? [] : [[String(threadId), movedTo]],
+      ),
+    );
+    fullRefreshSequence = sequence;
+    lastFullRefreshAt = yield* Clock.currentTimeMillis;
   });
   // Only the search settings screen needs the projection count.
   const [totalMessages, invalidateCount] = yield* Effect.cachedInvalidateWithTTL(
@@ -343,7 +455,11 @@ export const make = Effect.gen(function* () {
     cursor = 0;
     backfillComplete = false;
     repairSequence = undefined;
+    fullRefreshSequence = undefined;
+    lastFullRefreshAt = undefined;
     knownThreads.clear();
+    threadProjectIds.clear();
+    movedChats = new Map();
     streamingMessages.clear();
     restoredThreads.clear();
   });
@@ -355,15 +471,27 @@ export const make = Effect.gen(function* () {
         if (repairSequence === undefined) {
           // Start before the scan so edits to rows already passed by the cursor
           // are still reconciled once startup repair finishes.
-          const sequence = yield* latestSequence;
-          yield* refreshThreads;
-          yield* invalidateCount;
-          repairSequence = sequence;
+          if (fullRefreshSequence === undefined) {
+            const sequence = yield* latestSequence;
+            yield* refreshThreads;
+            yield* invalidateCount;
+            repairSequence = sequence;
+          } else {
+            yield* invalidateCount;
+            repairSequence = fullRefreshSequence;
+          }
         }
         const rows = yield* read(readSearchBackfillBatch(sql, cursor)).pipe(
           Effect.flatMap(decodeMessages),
         );
-        if (rows.some((row) => !knownThreads.has(row.threadId))) yield* refreshThreads;
+        const missingThreadIds = [
+          ...new Set(
+            rows
+              .filter((row) => !knownThreads.has(row.threadId))
+              .map((row) => String(row.threadId)),
+          ),
+        ];
+        if (missingThreadIds.length > 0) yield* refreshThreadIds(missingThreadIds);
         // Also clears hidden messages an index built before this rule still holds.
         for (const row of rows) if (row.hidden) yield* index.removeMessage(row.messageId);
         yield* index.upsert(rows.filter((row) => !row.hidden && knownThreads.has(row.threadId)));
@@ -381,17 +509,48 @@ export const make = Effect.gen(function* () {
         yield* checkIndex;
         if (!backfillComplete || repairSequence === undefined) return;
         const through = yield* latestSequence;
-        if (through === repairSequence && restoredThreads.size === 0) return;
+        const now = yield* Clock.currentTimeMillis;
+        const dueForFullRefresh =
+          lastFullRefreshAt === undefined || now - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS;
+        if (through === repairSequence && restoredThreads.size === 0 && !dueForFullRefresh) return;
         // Only identities are read from the log. Large unchanged projection bodies
         // are never revisited, and timestamps need not be monotonic.
-        const changes = yield* read(sql<{ message_id: string }>`
-      SELECT DISTINCT json_extract(payload_json, '$.id') AS message_id
-      FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
-      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-        AND sequence > ${repairSequence} AND sequence <= ${through}
-        AND event_type = 'message.updated'
-    `);
-        yield* refreshThreads;
+        const events =
+          through === repairSequence
+            ? []
+            : yield* read(sql<{
+                readonly aggregate_kind: string;
+                readonly stream_id: string;
+                readonly event_type: string;
+                readonly message_id: string | null;
+              }>`
+                SELECT aggregate_kind, stream_id, event_type,
+                  CASE WHEN event_type = 'message.updated'
+                    THEN json_extract(payload_json, '$.id') END AS message_id
+                FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
+                WHERE (aggregate_kind = 'project'
+                    OR (application_event_version = 2 AND aggregate_kind = 'thread'))
+                  AND sequence > ${repairSequence} AND sequence <= ${through}
+              `);
+        const changedProjectIds = new Set<string>();
+        const changedThreadIds = new Set<string>();
+        const changedMessageIds = new Set<string>();
+        for (const event of events) {
+          if (event.aggregate_kind === "project") {
+            changedProjectIds.add(event.stream_id);
+          } else if (event.aggregate_kind === "thread") {
+            if (event.event_type === "message.updated" && event.message_id !== null)
+              changedMessageIds.add(event.message_id);
+            if (tracksSearchEvent(event.event_type as OrchestrationV2DomainEvent["type"]))
+              changedThreadIds.add(event.stream_id);
+          }
+        }
+        if (dueForFullRefresh) {
+          yield* refreshThreads;
+        } else {
+          if (changedProjectIds.size > 0) yield* refreshProjectIds([...changedProjectIds]);
+          if (changedThreadIds.size > 0) yield* refreshThreadIds([...changedThreadIds]);
+        }
         const restored = [...restoredThreads];
         for (const threadId of restored) {
           if (!knownThreads.has(threadId)) continue;
@@ -414,8 +573,9 @@ export const make = Effect.gen(function* () {
             messageId = rows.at(-1)!.messageId;
           }
         }
+        const changes = [...changedMessageIds];
         for (let start = 0; start < changes.length; start += 100) {
-          const ids = changes.slice(start, start + 100).map((row) => row.message_id);
+          const ids = changes.slice(start, start + 100);
           const rows = yield* read(sql`
         SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
           m.role AS source, json_extract(m.payload_json, '$.text') AS text,
@@ -550,8 +710,17 @@ export const make = Effect.gen(function* () {
         ),
       };
     }).pipe(Effect.mapError(mapError));
+  const withMoves = (result: OrchestrationSearchThreadsResult) => ({
+    ...result,
+    matches: result.matches.map((match) => {
+      const movedTo = movedChats.get(match.threadId);
+      return movedTo === undefined ? match : { ...match, movedTo };
+    }),
+  });
   const search: ThreadSearch["Service"]["search"] = (input) =>
-    searchWithBudget(input, input.mode === "hybrid" ? "1500 millis" : "120 millis");
+    searchWithBudget(input, input.mode === "hybrid" ? "1500 millis" : "120 millis").pipe(
+      Effect.map(withMoves),
+    );
   const searchStream: ThreadSearch["Service"]["searchStream"] = (input) =>
     Stream.concat(
       input.cursor
@@ -584,7 +753,7 @@ export const make = Effect.gen(function* () {
           ),
         ),
       ),
-    );
+    ).pipe(Stream.map(withMoves));
   const handle: ThreadSearch["Service"]["handle"] = (event) =>
     mutex
       .withPermits(1)(
@@ -599,6 +768,8 @@ export const make = Effect.gen(function* () {
             if (m.streaming || (m.role !== "user" && m.role !== "assistant")) {
               if (!streamingMessages.has(m.id)) {
                 yield* index.removeMessage(m.id);
+                // Only saves work, so a reply that never ended may be forgotten.
+                if (streamingMessages.size >= 4_096) streamingMessages.clear();
                 streamingMessages.add(m.id);
               }
               if (m.role === "user" && knownThreads.has(m.threadId))
@@ -606,7 +777,7 @@ export const make = Effect.gen(function* () {
               return;
             }
             streamingMessages.delete(m.id);
-            if (!knownThreads.has(m.threadId)) yield* refreshThreads;
+            if (!knownThreads.has(m.threadId)) yield* refreshThreadIds([m.threadId]);
             if (!knownThreads.has(m.threadId)) return;
             yield* index.upsert([
               {
@@ -630,8 +801,8 @@ export const make = Effect.gen(function* () {
             for (const row of hidden) yield* index.removeMessage(row.messageId);
           } else if (event.type === "thread.unsettled") {
             if (knownThreads.has(event.threadId)) yield* refreshActivity(event.threadId);
-            else yield* refreshThreads;
-          } else if (event.type.startsWith("thread.")) yield* refreshThreads;
+            else yield* refreshThreadIds([event.threadId]);
+          } else if (event.type.startsWith("thread.")) yield* refreshThreadIds([event.threadId]);
         }),
       )
       .pipe(Effect.mapError(mapError));
@@ -642,7 +813,11 @@ export const make = Effect.gen(function* () {
         cursor = 0;
         backfillComplete = false;
         repairSequence = undefined;
+        fullRefreshSequence = undefined;
+        lastFullRefreshAt = 0;
         knownThreads.clear();
+        threadProjectIds.clear();
+        movedChats = new Map();
         streamingMessages.clear();
         restoredThreads.clear();
         queryVectors.clear();
@@ -655,21 +830,41 @@ export const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;
       const sequence = yield* sink.latestSequence().pipe(Effect.orElseSucceed(() => 0));
-      yield* sink.stream({ afterSequence: sequence }).pipe(
-        Stream.filter(({ event }) => tracksSearchEvent(event.type)),
-        Stream.runForEach(({ event }) => handle(event).pipe(Effect.ignore)),
-        Effect.forkScoped,
-      );
+      yield* sink
+        .stream({
+          afterSequence: sequence,
+          eventTypes: [...searchEvents],
+        })
+        .pipe(
+          // One event after the other: `handle` changes what the next one is checked against.
+          Stream.runForEach(({ event }) =>
+            !tracksSearchEvent(event.type) ||
+            (event.type === "message.updated" &&
+              event.payload.streaming &&
+              event.payload.role === "assistant" &&
+              streamingMessages.has(event.payload.id))
+              ? Effect.void
+              : handle(event).pipe(Effect.ignore),
+          ),
+          Effect.forkScoped,
+        );
       if (Option.isSome(enrichment)) {
         const changes = yield* enrichment.value.subscribeChanges;
         yield* Stream.fromSubscription(changes).pipe(
           Stream.filter((change) => change.repositoryIdentityResolved),
-          Stream.debounce("250 millis"),
-          Stream.runForEach(() => mutex.withPermits(1)(refreshThreads).pipe(Effect.ignore)),
+          Stream.groupedWithin(256, Duration.millis(250)),
+          Stream.runForEach((batch) => {
+            const roots = [...new Set(batch.map((change) => change.workspaceRoot))];
+            return roots.length === 0
+              ? Effect.void
+              : mutex.withPermits(1)(refreshWorkspaceRoots(roots)).pipe(Effect.ignore);
+          }),
           Effect.forkScoped,
         );
       }
-      yield* mutex.withPermits(1)(refreshThreads).pipe(Effect.ignore, Effect.forkScoped);
+      if (fullRefreshSequence === undefined) {
+        yield* mutex.withPermits(1)(refreshThreads).pipe(Effect.ignore, Effect.forkScoped);
+      }
       yield* Effect.forever(
         Effect.gen(function* () {
           yield* backfillBatch.pipe(Effect.ignore);

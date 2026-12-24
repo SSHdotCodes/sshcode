@@ -52,6 +52,7 @@ import {
   useState,
 } from "react";
 
+import { isChatWindow } from "~/chatWindow/chatWindowRole";
 import { isElectron } from "~/env";
 import type { DesktopPreviewOverlay } from "~/previewStateStore";
 import type { RightPanelSurface } from "~/rightPanelStore";
@@ -79,7 +80,7 @@ import { useBrowserDefaults } from "~/browser/browserDefaults";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { faviconUrlForOrigin } from "~/lib/favicon";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { useDeviceState } from "~/state/device";
 import type { PreviewPanelInlineSize } from "~/hooks/usePreviewPanelInlineSize";
 import {
@@ -170,6 +171,10 @@ export interface PullRequestTabStatus {
 
 export type PullRequestTabStatusSeed = Pick<PullRequestTabStatus, "state" | "isDraft">;
 
+/** The browser's tabs belong to the main window, so a chat's own window does not offer one. */
+const isOfferedHere = (action: { readonly label: string }) =>
+  action.label !== "Browser" || !isChatWindow();
+
 export function shouldOpenDefaultBrowserProfileFromMenuClick(
   pointerType: string | undefined,
 ): boolean {
@@ -177,13 +182,13 @@ export function shouldOpenDefaultBrowserProfileFromMenuClick(
 }
 
 const SURFACE_DISABLED_REASONS = {
-  browser: "Browser previews are only available in the SSHCode desktop app.",
-  terminal: "Terminal surfaces are only available from a project chat.",
-  files: "Files are only available when a project is open.",
-  diff: "Diff is only available for server chats in Git repositories.",
+  browser: "The browser needs the SSHCode desktop app.",
+  terminal: "The terminal needs a chat in a project.",
+  files: "Files need a chat in a project.",
+  diff: "This project has no Git repository.",
   pullRequest: "This chat's branch has no pull request yet.",
-  pullRequests: "No linked pull requests are available for this chat.",
-  device: "Devices are only available from a chat.",
+  pullRequests: "No pull requests are linked to this chat.",
+  device: "Devices need a chat.",
 } as const;
 
 /** Overlays that must win over the launcher's letter shortcuts. */
@@ -299,11 +304,15 @@ export function surfaceShortcutTargetsTypingContext(
   );
 }
 
-function DisabledReasonTooltip(props: { reason: string; trigger: ReactElement }) {
+function DisabledReasonTooltip(props: {
+  reason: string;
+  side?: "top" | "left";
+  trigger: ReactElement;
+}) {
   return (
     <Tooltip>
       <TooltipTrigger render={props.trigger} />
-      <TooltipPopup side="top">{props.reason}</TooltipPopup>
+      <TooltipPopup side={props.side ?? "top"}>{props.reason}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -329,7 +338,7 @@ function SurfaceMenuItem(props: {
     </MenuItem>
   );
   if (props.available || !props.disabledReason) return item;
-  return <DisabledReasonTooltip reason={props.disabledReason} trigger={item} />;
+  return <DisabledReasonTooltip side="left" reason={props.disabledReason} trigger={item} />;
 }
 
 /**
@@ -500,7 +509,7 @@ function RightPanelEmptyState(props: {
       ref={focusOnMount}
       tabIndex={0}
       onKeyDown={handleKeyDown}
-      aria-label="Open a surface"
+      aria-label="Open in this panel"
       data-surface-launcher-keys={availableActions.map((action) => action.shortcut).join("")}
       className={cn(
         "scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 outline-none",
@@ -510,9 +519,9 @@ function RightPanelEmptyState(props: {
       )}
     >
       <div className="w-full max-w-xs py-6">
-        <h3 className="mb-3 text-center font-medium text-foreground text-sm">Open a surface</h3>
+        <h3 className="mb-3 text-center font-medium text-foreground text-sm">Open in this panel</h3>
         <div className="flex flex-col gap-0.5">
-          {actions.map((action) =>
+          {actions.filter(isOfferedHere).map((action) =>
             action.available ? (
               // The row is itself a button, so the profile chooser sits beside
               // it in a wrapper rather than inside it. Hover lives on the
@@ -885,7 +894,7 @@ function SortableTab({
 export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const tabListRef = useRef<HTMLDivElement>(null);
   const addSurfaceTriggerRef = useRef<HTMLButtonElement>(null);
   const [renamingDevice, setRenamingDevice] = useState<string | null>(null);
@@ -1364,7 +1373,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   ref={addSurfaceTriggerRef}
                   render={
                     <Button
-                      aria-label="Add panel surface"
+                      aria-label="Open another tab"
                       className="shrink-0"
                       size="icon-xs"
                       variant="ghost-muted"
@@ -1380,7 +1389,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   className="min-w-52"
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
-                  {addSurfaceActions.map((action) => {
+                  {addSurfaceActions.filter(isOfferedHere).map((action) => {
                     const Icon = action.icon;
                     const hasBrowserSubmenu = props.browserAvailable && browserProfiles.length > 1;
                     // Browser collapses into one row: clicking the trigger opens

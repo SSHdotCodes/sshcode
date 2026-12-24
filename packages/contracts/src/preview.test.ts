@@ -56,7 +56,7 @@ describe("preview recovery guidance", () => {
     timeoutMs: 1_000,
   };
 
-  it.each(["click", "type", "evaluate", "navigate"])(
+  it.each(["click", "type", "navigate"])(
     "does not advise an unchanged retry of %s after a timeout",
     (operation) => {
       const error = decodeAutomationError({
@@ -93,6 +93,17 @@ describe("preview recovery guidance", () => {
     });
     expect(error.message).toContain("Retry unchanged: yes");
     expect(error.message).toContain("increase timeoutMs");
+  });
+
+  it("says what a wait still missed, and how to run long work after a stopped script", () => {
+    const failed = (fields: object) =>
+      decodeAutomationError({ ...context, _tag: "PreviewAutomationTimeoutError", ...fields });
+    expect(failed({ operation: "waitFor", unmet: "text not on the page" }).message).toContain(
+      "Still text not on the page.",
+    );
+    const stopped = failed({ operation: "evaluate" }).message;
+    expect(stopped).toContain("Retry unchanged: no");
+    expect(stopped).toContain("keep the result on window");
   });
 
   it("preserves fresh stale-ref observations and points at their refs", () => {

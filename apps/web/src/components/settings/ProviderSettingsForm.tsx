@@ -159,7 +159,7 @@ export function deriveProviderSettingsFields(
               ? "Executable"
               : (annotatedTitle ?? titleizeFieldKey(key)),
           ...(isLocalAcp && key === "commandPath"
-            ? { description: "Executable name or path on this environment." }
+            ? { description: "Program name or path on this computer." }
             : annotatedDescription !== undefined
               ? { description: annotatedDescription }
               : {}),

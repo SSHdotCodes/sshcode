@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import * as Deferred from "effect/Deferred";
@@ -15,6 +16,7 @@ import { make } from "./QaSandbox.ts";
 import * as Host from "./QaSandboxHost.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
+import { LAUNCHER_SOCKET_PREFIX } from "../process/SpawnLauncher.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
@@ -54,6 +56,9 @@ const fixture = Effect.gen(function* () {
   const disposed = yield* Deferred.make<void>();
   let fail = false;
   let launch: Effect.Effect<void> = Effect.void;
+  let ready: Effect.Effect<void> = Effect.void;
+  // Starting reads the real disk first, which the test clock does not wait for.
+  const waitsForReady = yield* Queue.unbounded<void>();
   const host = Host.QaSandboxHost.of({
     prepare: (id, repositoryPath) =>
       Effect.sync(() => {
@@ -82,7 +87,7 @@ const fixture = Effect.gen(function* () {
                 cause: new Error("raw multi\nline log"),
               }),
             )
-          : Effect.void,
+          : Queue.offer(waitsForReady, undefined).pipe(Effect.andThen(ready)),
       ),
     pair: () => Effect.succeed("http://127.0.0.1:31001/#token=private-credential"),
     seed: (files) =>
@@ -132,6 +137,10 @@ const fixture = Effect.gen(function* () {
     setLaunch: (effect: Effect.Effect<void>) => {
       launch = effect;
     },
+    setReady: (effect: Effect.Effect<void>) => {
+      ready = effect;
+    },
+    launched: Queue.take(waitsForReady),
     fail: () => {
       fail = true;
     },
@@ -357,6 +366,7 @@ it("blocks live ports and remote hosts with asynchronous socket errors, while al
   const source = Host.sandboxNetworkSource(31001, 31002).replace("import net from 'node:net';", "");
   NodeVM.runInNewContext(source, {
     net: { Socket },
+    process: { pid: 7 },
     queueMicrotask: (callback: () => void) => deferred.push(callback),
   });
   const socket = new Socket();
@@ -370,6 +380,123 @@ it("blocks live ports and remote hosts with asynchronous socket errors, while al
   socket.connect(31002, "localhost");
   expect(connected).toBe(2);
 });
+
+it("lets the sandbox's server reach its own process launcher and no other local socket", () => {
+  let connected = 0;
+  class Socket {
+    connect(..._args: ReadonlyArray<unknown>) {
+      connected += 1;
+      return this;
+    }
+    destroy() {
+      return this;
+    }
+  }
+  NodeVM.runInNewContext(
+    Host.sandboxNetworkSource(31001, 31002).replace("import net from 'node:net';", ""),
+    { net: { Socket }, process: { pid: 7 }, queueMicrotask: () => {} },
+  );
+  const socket = new Socket();
+  socket.connect({ path: `${LAUNCHER_SOCKET_PREFIX}7-0123456789abcdef` });
+  expect(connected).toBe(1);
+  socket.connect({ path: `${LAUNCHER_SOCKET_PREFIX}8-0123456789abcdef` });
+  socket.connect({ path: "/run/user/1000/bus" });
+  expect(connected).toBe(1);
+});
+
+const callFor = <A, E, R>(
+  call: Effect.Effect<A, E, R>,
+  wait: "1 second" | "50 seconds",
+  begun: Effect.Effect<void> = Effect.void,
+) =>
+  Effect.gen(function* () {
+    const fiber = yield* call.pipe(Effect.forkChild);
+    yield* begun;
+    yield* TestClock.adjust(wait);
+    return fiber.pollUnsafe() === undefined ? "no answer" : yield* Fiber.join(fiber);
+  });
+
+it.effect("a slow start answers within a minute, and the next start waits for the same one", () =>
+  Effect.gen(function* () {
+    const { qa, calls, files, setReady, launched } = yield* fixture;
+    const up = yield* Deferred.make<void>();
+    setReady(Deferred.await(up));
+    const start = qa.run(scope, { action: "start", repositoryPath: "/checkout" });
+    expect(yield* callFor(start, "50 seconds", launched)).toEqual({
+      id: files[0]?.id,
+      starting: "readiness",
+      note: "Still starting after 45 s; it goes on. Call start again to wait for it.",
+    });
+    const again = yield* start.pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    yield* Deferred.succeed(up, undefined);
+    expect(yield* Fiber.join(again)).toMatchObject({ id: files[0]?.id, tabId: "qa-tab" });
+    expect(calls.filter((call) => call === "prepare")).toHaveLength(1);
+    expect(calls).not.toContain("dispose");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a start that fails between two calls says so instead of starting over", () =>
+  Effect.gen(function* () {
+    const { qa, calls, fail, setReady, launched } = yield* fixture;
+    const up = yield* Deferred.make<void>();
+    setReady(
+      Deferred.await(up).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new Host.QaSandboxHostError({
+              stage: "readiness",
+              cause: "ended",
+              stopped: "its server stopped with exit code 1",
+            }),
+          ),
+        ),
+      ) as never,
+    );
+    const start = qa.run(scope, { action: "start", repositoryPath: "/checkout" });
+    yield* callFor(start, "50 seconds", launched);
+    yield* Deferred.succeed(up, undefined);
+    yield* TestClock.adjust("1 second");
+    fail();
+    const told = yield* start;
+    expect(told).toMatchObject({
+      error: "QA sandbox readiness failed: its server stopped with exit code 1.",
+    });
+    expect(calls.filter((call) => call === "prepare")).toHaveLength(1);
+    if (typeof told.logPath === "string")
+      yield* (yield* FileSystem.FileSystem).remove(told.logPath, { force: true });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("status and stop answer while a sandbox starts, and stop ends the start", () =>
+  Effect.gen(function* () {
+    const { qa, calls, files, setReady, launched } = yield* fixture;
+    yield* qa.run(scope, { action: "start", repositoryPath: "/other-checkout" });
+    yield* launched;
+    setReady(Effect.never);
+    const start = qa.run(scope, { action: "start", repositoryPath: "/checkout" });
+    const starting = yield* start.pipe(Effect.forkChild);
+    yield* launched;
+    expect(yield* callFor(qa.run(scope, { action: "status" }), "1 second")).toMatchObject({
+      sandboxes: [
+        { id: files[0]?.id, tabId: "qa-tab" },
+        { id: files[1]?.id, starting: "readiness" },
+      ],
+    });
+    // One that is up can go while the other still starts.
+    expect(yield* callFor(qa.run(scope, { action: "stop", id: files[0]!.id }), "1 second")).toEqual(
+      { stopped: [files[0]?.id] },
+    );
+    expect(yield* callFor(qa.run(scope, { action: "stop" }), "1 second")).toEqual({
+      stopped: [files[1]?.id],
+    });
+    expect(yield* Fiber.join(starting)).toEqual({ error: "Stopped before it was ready." });
+    expect(calls.filter((call) => call === "dispose")).toHaveLength(2);
+    // Asking for it anew is a new start.
+    setReady(Effect.void);
+    expect(yield* start).toMatchObject({ id: files[2]?.id, tabId: "qa-tab" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.effect("defaults to the calling thread's own worktree", () =>
   Effect.gen(function* () {

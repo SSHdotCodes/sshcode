@@ -1,4 +1,7 @@
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  turnItemUpdateCanEndBackgroundWork,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
@@ -486,6 +489,7 @@ export const make = Effect.gen(function* () {
       });
     });
 
+    const withoutRepository = new Set<string>();
     const pullRequestFor = Effect.fn("ThreadSettlementServiceV2.pullRequestFor")(function* (
       group: ReadonlyArray<(typeof lookupCandidates)[number]>,
     ) {
@@ -550,7 +554,15 @@ export const make = Effect.gen(function* () {
         if (projects.has(thread.projectId)) return null;
         return yield* Effect.die(new Error("thread project not found"));
       }
-      return yield* git.branchPullRequest({ cwd, branch: thread.branch });
+      // A checkout without its repository answers for none of its branches. The chats stay as
+      // they are: their pull requests may still exist.
+      if (withoutRepository.has(cwd)) return undefined;
+      return yield* git.branchPullRequest({ cwd, branch: thread.branch }).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "GitCommandError" && error.reason === "not_a_repository",
+          () => Effect.sync(() => void withoutRepository.add(cwd)),
+        ),
+      );
     });
 
     yield* Effect.forEach(
@@ -677,7 +689,33 @@ export const make = Effect.gen(function* () {
   )(function* () {
     const settingsChanges = yield* settingsService.subscribeChanges;
     const mergedPullRequests = yield* pullRequests.subscribeMerges;
-    const events = orchestrator.streamDomainEvents;
+    const events = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+      eventTypes: [
+        "thread.settled",
+        "thread.pull-request-link-updated",
+        "thread.pull-request-synced",
+        "provider-session.detached",
+        "provider-session.updated",
+        "run.created",
+        "run.updated",
+        // The rest only end the sweep's back-off: each can make a chat ready to settle.
+        "run.background-work-cancelled",
+        "runtime-request.updated",
+        "provider-thread.updated",
+        "subagent.updated",
+        "thread.created",
+        "thread.unarchived",
+        "thread.unsettled",
+        "thread.unsnoozed",
+        "thread.unpinned",
+        "thread.auto-settle-set",
+        "thread.visited",
+        "thread.metadata-updated",
+        "turn-item.updated",
+      ],
+      filter: (event) =>
+        event.type !== "turn-item.updated" || turnItemUpdateCanEndBackgroundWork(event.payload),
+    });
     const initialSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     let lastSettlementSettings = autoSettlementSettingsKey(initialSettings);
     let idlePeriodicSweeps = 0;

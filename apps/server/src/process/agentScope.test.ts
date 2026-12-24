@@ -20,7 +20,7 @@ import {
   agentSliceMemoryLimits,
   CHAT_ID_ENV,
   classifyScope,
-  DARWIN_TASKPOLICY,
+  DARWIN_NICE,
   darwinAgentCommand,
   hasExtraDarwinProcessesForThread,
   hasExtraProcessesInScope,
@@ -238,6 +238,20 @@ describe("AgentScope service", () => {
     ),
   );
 
+  it.effect("gives a chat a larger share of a busy processor than subagents and sandboxes", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const weightOf = (threadId?: string) =>
+          scope
+            .wrap({ command: "agent", args: [], name: "t", threadId })
+            .pipe(Effect.map(({ args }) => args.filter((arg) => arg.includes("CPUWeight="))));
+        expect(yield* weightOf("chat-1")).toEqual(["--property=CPUWeight=800"]);
+        for (const other of ["thread:delegated-task:one", undefined])
+          expect(yield* weightOf(other)).toEqual(["--property=CPUWeight=100"]);
+      }),
+    ),
+  );
+
   it.effect("labels a thread from its newest scope until its next session clears it", () =>
     withFakeSystemd(({ scope, units }) =>
       Effect.gen(function* () {
@@ -443,11 +457,10 @@ describe("AgentScope on macOS", () => {
         }),
         Effect.provideService(HostProcess.Platform, "darwin"),
         Effect.provideService(HostProcess.Environment, { PATH: bin }),
-        // The test may run on Linux, which has no taskpolicy.
+        // The test may run on Linux, whose `nice` can live elsewhere.
         Effect.provideService(FileSystem.FileSystem, {
           ...fileSystem,
-          exists: (path) =>
-            path === DARWIN_TASKPOLICY ? Effect.succeed(true) : fileSystem.exists(path),
+          exists: (path) => (path === DARWIN_NICE ? Effect.succeed(true) : fileSystem.exists(path)),
         }),
       );
       return yield* body({ scope, agent }).pipe(
@@ -462,12 +475,12 @@ describe("AgentScope on macOS", () => {
       ),
     );
 
-  it.effect("starts agents at utility priority and leaves terminals alone", () =>
+  it.effect("starts agents slightly less urgent and leaves terminals alone", () =>
     onMac(({ scope, agent }) =>
       Effect.gen(function* () {
         expect(yield* scope.wrap({ command: "agent", args: ["--x"], name: "claude" })).toEqual({
-          command: DARWIN_TASKPOLICY,
-          args: ["-c", "utility", agent, "--x"],
+          command: DARWIN_NICE,
+          args: ["-n", "5", agent, "--x"],
         });
         expect(
           yield* scope.wrap({
@@ -486,23 +499,35 @@ describe("AgentScope on macOS", () => {
     ),
   );
 
-  it.effect("lowers the priority of everything the agent starts, detached work included", () =>
-    Effect.gen(function* () {
-      // taskpolicy and these priority numbers exist only on macOS.
-      if ((yield* HostProcess.Platform) !== "darwin") return;
-      const runner = yield* ProcessRunner.ProcessRunner;
-      const priorityOf = (script: string) =>
-        runner
-          .run({ ...darwinAgentCommand("/bin/sh", ["-c", script]), timeout: "10 seconds" })
-          .pipe(Effect.map(({ stdout }) => Number(stdout.trim())));
-      const normal = yield* runner
-        .run({ command: "/bin/sh", args: ["-c", "ps -o pri= -p $$"], timeout: "10 seconds" })
-        .pipe(Effect.map(({ stdout }) => Number(stdout.trim())));
-      const detached = yield* priorityOf("nohup /bin/sh -c 'ps -o pri= -p $$' 2>/dev/null & wait");
-      // Utility work runs at priority 20 where normal work runs at 31. A test
-      // run already at background priority starts everything lower still.
-      expect(detached).toBeLessThanOrEqual(Math.min(normal, 20));
-    }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+  it.effect(
+    "everything an agent starts yields, detached work included, but keeps the fast cores",
+    () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) !== "darwin") return;
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const show = "ps -o nice=,pri= -p $$";
+        const read = (command: {
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+        }) =>
+          runner.run({ ...command, timeout: "10 seconds" }).pipe(
+            Effect.map(({ stdout }) => {
+              const [nice = Number.NaN, priority = Number.NaN] = stdout
+                .trim()
+                .split(/\s+/)
+                .map(Number);
+              return { nice, priority };
+            }),
+          );
+        const normal = yield* read({ command: "/bin/sh", args: ["-c", show] });
+        const detached = yield* read(
+          darwinAgentCommand("/bin/sh", ["-c", `nohup /bin/sh -c '${show}' 2>/dev/null & wait`]),
+        );
+        expect(detached.nice).toBe(normal.nice + 5);
+        // A QoS clamp takes normal work from priority 31 to 20, where macOS keeps it on the efficiency
+        // cores. A test run an agent started may begin lower already.
+        expect(normal.priority - detached.priority).toBeLessThan(10);
+      }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   );
 });
 
@@ -581,8 +606,7 @@ describe("agents a previous server left on macOS", () => {
         Effect.provideService(HostProcess.Environment, { PATH: bin }),
         Effect.provideService(FileSystem.FileSystem, {
           ...fileSystem,
-          exists: (path) =>
-            path === DARWIN_TASKPOLICY ? Effect.succeed(true) : fileSystem.exists(path),
+          exists: (path) => (path === DARWIN_NICE ? Effect.succeed(true) : fileSystem.exists(path)),
         }),
       );
       // Terminals belong to the user and don't wait for the check.
@@ -664,6 +688,19 @@ describe("agents a previous server left on macOS", () => {
         serverPid,
       ),
     ).toBe(false);
+    const launcherPid = 501;
+    const launched = [
+      { pid: 1001, ppid: launcherPid, argv: ["/usr/bin/agy", "acp"] },
+      { pid: 1002, ppid: 1001, argv: ["/usr/bin/node", "/app/bin.mjs", "acp-mcp-bridge"] },
+    ];
+    expect(hasExtraProcessesInScope(launched, serverPid, launcherPid)).toBe(false);
+    expect(
+      hasExtraProcessesInScope(
+        [...launched, { pid: 1009, ppid: 1, argv: ["node", "vite"] }],
+        serverPid,
+        launcherPid,
+      ),
+    ).toBe(true);
     expect(
       hasExtraProcessesInScope(
         [
@@ -827,7 +864,7 @@ describe("agents a previous server left on macOS", () => {
                 }),
             }),
             FileSystem.layerNoop({
-              exists: (filePath) => Effect.succeed(filePath === DARWIN_TASKPOLICY),
+              exists: (filePath) => Effect.succeed(filePath === DARWIN_NICE),
             }),
           ).pipe(
             Layer.provideMerge(

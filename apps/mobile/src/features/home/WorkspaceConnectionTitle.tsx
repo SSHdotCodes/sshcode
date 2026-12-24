@@ -3,7 +3,7 @@ import { useUiMode } from "../discord/useUiMode";
 import { useHomeMachine } from "../discord/useHomeMachine";
 import { useServerConfigs } from "../../state/entities";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Animated, Platform, Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
@@ -15,39 +15,27 @@ import {
   CompactBrandTitle,
   getCompactBrandHeaderOptions,
 } from "../../components/CompactBrandTitle";
+import { useConnectionGrace } from "../../lib/useConnectionGrace";
 import { useWorkspaceState } from "../../state/workspace";
 import {
   workspaceConnectionStatusPresentation,
   type WorkspaceConnectionStatusPresentation,
 } from "./workspace-connection-status";
 
-/**
- * Delay before a connection interruption surfaces in the title slot. Sub-second
- * blips (the common reconnect case) resolve without any UI at all.
- */
-const STATUS_SHOW_DELAY_MS = 800;
 const FADE_IN_MS = 250;
 
 /**
  * Connection status presentation, debounced for display: null until the
- * workspace has been in a non-connected state for STATUS_SHOW_DELAY_MS,
- * then live-updating until the workspace reconnects (null again immediately).
+ * workspace has been in a non-connected state for longer than a blip, then
+ * live-updating until the workspace reconnects (null again immediately).
  */
 function useDelayedConnectionStatus(): WorkspaceConnectionStatusPresentation | null {
   const { state, environments } = useWorkspaceState();
   const presentation = workspaceConnectionStatusPresentation(state, environments);
-  const hasStatus = presentation !== null;
-  const [visible, setVisible] = useState(false);
-
-  useEffect(() => {
-    if (!hasStatus) {
-      setVisible(false);
-      return;
-    }
-    const timer = setTimeout(() => setVisible(true), STATUS_SHOW_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [hasStatus]);
-
+  const visible = useConnectionGrace(
+    presentation !== null,
+    state.hasReadyEnvironment || state.hasConnectedEnvironment === true,
+  );
   return visible ? presentation : null;
 }
 

@@ -77,6 +77,20 @@ export function resolveSplitLayout(
   return { kind: "collapsed" };
 }
 
+/**
+ * The buttons that float over the end of a pane's header, where that pane's own buttons must
+ * leave room. An open right panel takes the window's buttons with it, and leaves the focused
+ * chat its details button.
+ */
+export function splitHeaderOverlap(pane: {
+  readonly rightPanelDocked: boolean;
+  readonly focused: boolean;
+  readonly atWindowCorner: boolean;
+}): "window" | "details" | null {
+  if (pane.rightPanelDocked) return pane.focused ? "details" : null;
+  return pane.atWindowCorner ? "window" : null;
+}
+
 const isThreadRef = Schema.is(ScopedThreadRef);
 export function restoreSplitChat(value: unknown): SplitChat | null {
   if (!value || typeof value !== "object") return null;

@@ -6,6 +6,7 @@ import {
   isHelperThreadId,
   ProviderInstanceId,
   type ServerProviderUsageLimits,
+  type ServerProviderUsageWindow,
   type ThreadId,
   usagePlanWeight,
   type UsageContributors,
@@ -44,6 +45,8 @@ export interface PlanSource {
 interface PlanQuery {
   readonly since: string | null;
   readonly sources: readonly PlanSource[];
+  /** Only turns on these models, for a limit that covers one model family. */
+  readonly modelIds?: readonly string[];
 }
 
 const MINUTE = 60_000;
@@ -62,18 +65,26 @@ function currentWeek(limits: ServerProviderUsageLimits, now: number) {
     )
       continue;
     const end = Date.parse(window.resetsAt);
-    const start = end - (window.windowDurationMins ?? 7 * 24 * 60) * MINUTE;
-    if (start <= now && end > now && now - start < 32 * DAY) return { window, start };
+    const start = windowStart(window);
+    if (start !== undefined && start <= now && end > now && now - start < 32 * DAY)
+      return { window, start };
   }
   return undefined;
 }
 
-/** Use the trailing week when the provider only exposes short or model-specific limits. */
-export function planActivityKey(
-  account: Pick<LimitAccount, "sourceKeys" | "environments" | "limits" | "asOf">,
-  now: number,
-): string | null {
-  const sources = [...new Set(account.environments.map((e) => e.environmentId))]
+/** When this counter last started from zero: its reset, or a restart since. */
+function windowStart(window: ServerProviderUsageWindow): number | undefined {
+  const start =
+    Date.parse(window.resetsAt ?? "") - (window.windowDurationMins ?? 7 * 24 * 60) * MINUTE;
+  if (!Number.isFinite(start)) return undefined;
+  const restarted = Date.parse(window.restartedAt ?? "");
+  return restarted > start ? restarted : start;
+}
+
+type PlanAccount = Pick<LimitAccount, "sourceKeys" | "environments" | "limits" | "asOf">;
+
+function planSources(account: PlanAccount): PlanSource[] {
+  return [...new Set(account.environments.map((e) => e.environmentId))]
     .sort()
     .flatMap((environmentId) => {
       const prefix = `${environmentId}:`;
@@ -84,13 +95,56 @@ export function planActivityKey(
       const instanceIds = [...new Set(ids)].sort().map((id) => ProviderInstanceId.make(id));
       return instanceIds.length ? [{ environmentId, instanceIds }] : [];
     });
+}
+
+const isoTime = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+/** Use the trailing week when the provider only exposes short or model-specific limits. */
+export function planActivityKey(account: PlanAccount, now: number): string | null {
+  const sources = planSources(account);
   if (!sources.length) return null;
   const week = account.asOf === undefined ? currentWeek(account.limits, now) : undefined;
-  const since = week ? DateTime.formatIso(DateTime.makeUnsafe(week.start)) : null;
+  const since = week ? isoTime(week.start) : null;
   return JSON.stringify({ since, sources } satisfies PlanQuery);
 }
 
-type Reading = PlanSource & {
+/** One weekly limit whose use can be split between chats. */
+export interface PlanWorkScope {
+  readonly key: string;
+  /** The model family, when the plan counts each separately. */
+  readonly label: string | null;
+  /** Absent when the provider reports no weekly limit: the last seven days stand in. */
+  readonly window: ServerProviderUsageWindow | null;
+}
+
+/**
+ * The limits to list work for: the plan's one weekly limit, or each family's own when it has no
+ * common one, most used first.
+ */
+export function planWorkScopes(account: PlanAccount, now: number): readonly PlanWorkScope[] {
+  const sources = planSources(account);
+  if (!sources.length) return [];
+  const key = (query: Omit<PlanQuery, "sources">) => JSON.stringify({ ...query, sources });
+  if (account.asOf === undefined) {
+    const week = currentWeek(account.limits, now);
+    if (week)
+      return [{ key: key({ since: isoTime(week.start) }), label: null, window: week.window }];
+    const families = account.limits.windows.flatMap((window) => {
+      const start = windowStart(window);
+      const { modelIds } = window;
+      if (window.kind !== "weekly" || window.informational || !modelIds?.length) return [];
+      if (start === undefined || start > now || Date.parse(window.resetsAt!) <= now) return [];
+      if (window.usedPercent === 0) return [];
+      const label = window.label.replace(/\s*[·•–-]\s*weekly$|^weekly\s*[·•–-]\s*/i, "");
+      return [{ key: key({ since: isoTime(start), modelIds }), label, window }];
+    });
+    if (families.length)
+      return families.sort((a, b) => b.window.usedPercent - a.window.usedPercent);
+  }
+  return [{ key: key({ since: null }), label: null, window: null }];
+}
+
+export type PlanReport = PlanSource & {
   readonly serverConfig?: Pick<ServerConfig, "settings" | "providers">;
   readonly issue?: string;
   readonly connected: boolean;
@@ -103,10 +157,10 @@ export function createPlanActivityAtom(
   sessions: Pick<ReturnType<typeof createEnvironmentSessionAtoms>, "sessionStateAtom">,
 ) {
   return Atom.family((key: string) => {
-    const { sources, since } = JSON.parse(key) as PlanQuery;
+    const { sources, since, modelIds } = JSON.parse(key) as PlanQuery;
     return Atom.make((get) => ({
       since,
-      readings: sources.map((source): Reading => {
+      readings: sources.map((source): PlanReport => {
         const { environmentId, instanceIds } = source;
         const presentation = get(presentations.presentationAtom(environmentId));
         if (presentation?.connection.phase !== "connected") {
@@ -142,7 +196,10 @@ export function createPlanActivityAtom(
             issue: "Update SSHCode for plan history",
           };
         const request = get(
-          server.usageContributors({ environmentId, input: { instanceIds, since } }),
+          server.usageContributors({
+            environmentId,
+            input: { instanceIds, since, ...(modelIds ? { modelIds } : {}) },
+          }),
         );
         if (request._tag === "Failure")
           return {
@@ -158,9 +215,9 @@ export function createPlanActivityAtom(
   });
 }
 
-type PlanReading = Pick<LimitAccount, "asOf" | "limits">;
+export type PlanReading = Pick<LimitAccount, "asOf" | "limits">;
 
-function freshPlan(account: PlanReading, now: number) {
+export function freshPlan(account: PlanReading, now: number) {
   const age = now - Date.parse(account.limits.checkedAt);
   return (
     account.asOf === undefined &&
@@ -326,7 +383,7 @@ export function planPace(account: PlanReading, now: number, showSteady = true): 
 }
 
 function switchSuggestion(
-  config: Reading["serverConfig"],
+  config: PlanReport["serverConfig"],
   environmentId: EnvironmentId,
   source: EnvironmentThreadShell["source"],
   plan?: { account: PlanReading; now: number },
@@ -404,12 +461,11 @@ const weightOf = (amount: {
   });
 
 type Report = { readonly environmentId: EnvironmentId; readonly result: UsageContributors };
-type UsageWindow = ServerProviderUsageLimits["windows"][number];
 
 /** A server counts rises on its own days. More rise on whole days after the
  * reset than the counter shows means it restarted mid-week, so the reading no
  * longer covers the period. A day 14 hours after the reset is after it in any zone. */
-function restartedMidWeek(window: UsageWindow, start: number): boolean {
+function restartedMidWeek(window: ServerProviderUsageWindow, start: number): boolean {
   let rise = 0;
   for (const entry of window.dailyRise ?? []) {
     if (Date.parse(`${entry.day}T00:00:00.000Z`) >= start + 14 * 60 * MINUTE) rise += entry.percent;
@@ -420,7 +476,7 @@ function restartedMidWeek(window: UsageWindow, start: number): boolean {
 /** Split the measured weekly usage across the reporting computers. */
 function splitWeek(
   reports: readonly Report[],
-  window: UsageWindow,
+  window: ServerProviderUsageWindow,
   start: number,
   busy: ReadonlySet<EnvironmentId>,
 ) {
@@ -499,7 +555,7 @@ function splitPace(
 /** Missing work would inflate every chat that did report, so a gap withholds every estimate. */
 function planPoints(
   since: string | null,
-  readings: readonly Reading[],
+  readings: readonly PlanReport[],
   running: readonly ActivityChat[],
   plan: { readonly account: PlanReading; readonly now: number } | undefined,
 ): { readonly points: PlanPoints | null; readonly pace: ReadonlyMap<string, number> } {
@@ -567,10 +623,28 @@ function planPoints(
   };
 }
 
+/** Whether a chat spends from the plan this computer reports on right now. */
+export function runsOnPlan(
+  reading: Pick<PlanReport, "environmentId" | "instanceIds">,
+  { environmentId, source }: Pick<EnvironmentThreadShell, "environmentId" | "source">,
+): boolean {
+  return (
+    environmentId === reading.environmentId &&
+    reading.instanceIds.includes(source.providerInstanceId) &&
+    !source.deletedAt &&
+    !source.archivedAt &&
+    !source.pendingRuntimeRequest &&
+    !source.blockedOnThreadWait &&
+    !isHelperThreadId(source.id) &&
+    (source.activityRunStatus === "running" ||
+      (source.activityRunStatus === undefined && source.status === "running"))
+  );
+}
+
 /** Chat shells tell us who is running. A saved usage reading can outlast the
  * job or lag behind it, so it contributes to volume only. */
 export function planActivity(
-  { since, readings }: { readonly since: string | null; readonly readings: readonly Reading[] },
+  { since, readings }: { readonly since: string | null; readonly readings: readonly PlanReport[] },
   threads: readonly Pick<EnvironmentThreadShell, "environmentId" | "source">[],
   plan?: {
     account: PlanReading & Pick<LimitAccount, "environments">;
@@ -582,19 +656,7 @@ export function planActivity(
   const sources = new Map(readings.filter((r) => r.connected).map((r) => [r.environmentId, r]));
   for (const { environmentId, source } of threads) {
     const reading = sources.get(environmentId);
-    if (
-      !reading?.instanceIds.includes(source.providerInstanceId) ||
-      source.deletedAt ||
-      source.archivedAt ||
-      source.pendingRuntimeRequest ||
-      source.blockedOnThreadWait ||
-      isHelperThreadId(source.id) ||
-      !(
-        source.activityRunStatus === "running" ||
-        (source.activityRunStatus === undefined && source.status === "running")
-      )
-    )
-      continue;
+    if (!reading || !runsOnPlan(reading, { environmentId, source })) continue;
     running.push({
       environmentId,
       threadId: source.id,

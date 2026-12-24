@@ -2,6 +2,7 @@ import {
   modelRankingRunEvidence,
   modelRankingUsedFamilies,
   modelRankingRunDetails,
+  modelRankingRunName,
 } from "@t3tools/client-runtime/state/subagent-rankings";
 import type { SubagentRankingsSnapshot } from "@t3tools/contracts";
 import { uuidv4 } from "../../lib/uuid";
@@ -141,9 +142,11 @@ function RankingChip({
   lastIndex,
   onPosition,
   onEditNote,
+  providers,
 }: {
   row: ModelRankingRow;
   evidence: SubagentRankingsSnapshot["models"];
+  providers: Parameters<typeof modelRankingRunName>[1];
   disabled: boolean;
   lastIndex: number;
   onPosition: (tier: ModelRankingTier | null, index?: number) => void;
@@ -223,22 +226,25 @@ function RankingChip({
       {evidence.length > 1 ? (
         <Text className="px-2 text-xs text-foreground-muted">From your runs</Text>
       ) : null}
-      {evidence.map((model) => (
-        <Pressable
-          key={`${model.instanceId}:${model.model}`}
-          accessibilityRole="button"
-          accessibilityHint="Show model results by task kind"
-          onPress={() => Alert.alert("From your runs", modelRankingRunDetails([model]))}
-          className="min-h-11 justify-center px-2"
-        >
-          <Text className="text-xs text-foreground-muted">
-            {evidence.length === 1
-              ? `From your runs · ${model.model}: `
-              : `${model.model} · ${model.instanceId}: `}
-            {model.yourRuns}
-          </Text>
-        </Pressable>
-      ))}
+      {evidence.map((model) => {
+        const name = modelRankingRunName(model, providers);
+        return (
+          <Pressable
+            key={`${model.instanceId}:${model.model}`}
+            accessibilityRole="button"
+            accessibilityHint="Show model results by task kind"
+            onPress={() =>
+              Alert.alert("From your runs", modelRankingRunDetails([model], providers))
+            }
+            className="min-h-11 justify-center px-2"
+          >
+            <Text className="text-xs text-foreground-muted">
+              {evidence.length === 1 ? "From your runs · " : ""}
+              {name.model} · {name.account} · {model.yourRuns}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
@@ -345,6 +351,7 @@ function RankingsEditor({ environment }: { environment: SettingsTarget }) {
           key={row.entry.id}
           row={row}
           evidence={modelRankingRunEvidence(row.entry, evidence?.models ?? [])}
+          providers={providers}
           disabled={
             disabled ||
             (!category.entries.some((entry) => entry.id === row.entry.id) &&

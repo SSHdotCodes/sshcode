@@ -6,7 +6,7 @@
 
 /** Ids are stored in settings: never rename one. */
 export const CHAT_ROW_DETAILS = [
-  { id: "picture", label: "Agent picture", web: true, phone: true },
+  { id: "picture", label: "Chat picture", web: true, phone: true },
   { id: "preview", label: "Chat previews", web: true, phone: true },
   { id: "waiting", label: "What it's waiting on", web: true, phone: false },
   { id: "branch", label: "Branch and worktree", web: true, phone: false },
@@ -14,7 +14,7 @@ export const CHAT_ROW_DETAILS = [
   { id: "pullRequest", label: "Pull request", web: true, phone: true },
   { id: "changes", label: "Lines changed", web: true, phone: false },
   { id: "activity", label: "Running terminals", web: true, phone: false },
-  { id: "agent", label: "Agent icon", web: true, phone: true },
+  { id: "agent", label: "Agent logo", web: true, phone: true },
 ] as const;
 
 export type ChatRowDetailId = (typeof CHAT_ROW_DETAILS)[number]["id"];

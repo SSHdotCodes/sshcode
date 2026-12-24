@@ -11,7 +11,9 @@ import {
 } from "@t3tools/client-runtime/work-log/presentation";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
+import { isElectron } from "../../env";
 import ChatMarkdown from "../ChatMarkdown";
+import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { ArrowUpIcon, ChevronRightIcon, SquareIcon, TerminalIcon } from "lucide-react";
 import { ComposerSurface } from "../chat/ComposerSurface";
@@ -35,7 +37,6 @@ import { ToolOutputText } from "../chat/ToolOutputText";
 import { cn } from "../../lib/utils";
 import { UserMessageBubble } from "../chat/UserMessageBubble";
 import { TimelineSystemDivider } from "../chat/TimelineSystemDivider";
-import { SidebarTrigger } from "../ui/sidebar";
 import { useUiMode } from "../../hooks/useTheme";
 import "../chat/discordChat.css";
 import { useEnvironmentQuery } from "../../state/query";
@@ -142,12 +143,8 @@ export function TerminalSessionChat(props: {
 
   return (
     <section aria-label={TERMINAL_SESSION_LABEL} className="flex h-full min-h-0 flex-col">
-      <header
-        data-chat-header
-        className="flex min-h-14 shrink-0 items-center border-b px-4 [-webkit-app-region:drag]"
-      >
+      <WorkspacePageHeader electron={isElectron} data-chat-header>
         <div className={discord ? "dc-chat-heading" : "flex min-w-0 flex-1 items-center gap-3"}>
-          <SidebarTrigger />
           <TerminalIcon className="size-4 shrink-0 text-muted-foreground" />
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-sm font-medium">
@@ -159,7 +156,7 @@ export function TerminalSessionChat(props: {
             {TERMINAL_SESSION_LABEL}
           </span>
         </div>
-      </header>
+      </WorkspacePageHeader>
       <div
         ref={scrollRef}
         className="messages-timeline-scroll scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto overscroll-contain"
@@ -279,7 +276,7 @@ export function TerminalSessionChat(props: {
                     <button
                       type="button"
                       aria-label="Stop"
-                      className="flex size-8 items-center justify-center rounded-full bg-destructive text-white disabled:opacity-50"
+                      className="flex size-8 items-center justify-center rounded-full bg-destructive-solid text-white disabled:opacity-50"
                       disabled={!canSend || interrupting}
                       onClick={() => void interrupt()}
                     >

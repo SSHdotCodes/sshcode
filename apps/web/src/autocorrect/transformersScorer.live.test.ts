@@ -32,7 +32,7 @@ describe.runIf(process.env.T3_AUTOCORRECT_LIVE === "1")("autocorrect real model 
         scorer: loaded.scorer,
       });
 
-      let cur = "i checked the other account. of course, nothing, i swiycjed ot nacl";
+      let cur = "i looked behind the shelf. of course, nothing, i swiycjed ot nacl";
       let offset = 0;
 
       while (offset < cur.length) {
@@ -49,7 +49,7 @@ describe.runIf(process.env.T3_AUTOCORRECT_LIVE === "1")("autocorrect real model 
         }
       }
 
-      expect(cur).toBe("i checked the other account. of course, nothing, i switched it back");
+      expect(cur).toBe("i looked behind the shelf. of course, nothing, i switched it back");
 
       const modle = await engine.correct({
         text: "the modle is slow",

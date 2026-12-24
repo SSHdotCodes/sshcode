@@ -13,6 +13,8 @@ import {
 import type {
   GitRunStackedActionResult,
   GitStackedAction,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
   SourceControlCloneProtocol,
   SourceControlProviderDiscoveryItem,
   SourceControlPublishRepositoryResult,
@@ -42,6 +44,7 @@ import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 import { cn } from "~/lib/utils";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import {
+  describeGitActionFailure,
   buildMenuItems,
   formatGitActionElapsed,
   GIT_ACTION_SUCCESS_VISIBLE_MS,
@@ -97,7 +100,7 @@ import {
   useVcsInitAction,
   useVcsPullAction,
 } from "~/lib/sourceControlActions";
-import { useThreadProjection, useThreadShell } from "~/state/entities";
+import { useThreadProjectionPart, useThreadShellPart } from "~/state/entities";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -766,7 +769,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                   }}
                   placeholder={publishPathPlaceholder}
                   disabled={publishRepositoryAction.isPending}
-                  className="w-full bg-transparent px-3 py-2 font-mono text-sm placeholder:text-muted-foreground/60 focus:outline-none"
+                  className="w-full bg-transparent px-3 py-2 font-mono text-sm placeholder:text-muted-foreground focus:outline-none"
                 />
               </div>
             </div>
@@ -991,6 +994,13 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   );
 }
 
+const threadCheckout = (thread: Pick<OrchestrationV2ThreadShell, "id" | "branch">) => ({
+  id: thread.id,
+  branch: thread.branch,
+});
+const projectionCheckout = (projection: OrchestrationV2ThreadProjection) =>
+  threadCheckout(projection.thread);
+
 export default function GitActionsControl({
   presentation = "toolbar",
   gitCwd,
@@ -1023,7 +1033,7 @@ export default function GitActionsControl({
     () => (activeThreadRef ? { threadRef: activeThreadRef } : undefined),
     [activeThreadRef],
   );
-  const activeServerThreadShell = useThreadShell(activeThreadRef);
+  const activeServerThreadShell = useThreadShellPart(activeThreadRef, threadCheckout);
   const openPrLink = useOpenPrLink(activeThreadRef ?? undefined);
   const activeDraftThread = useComposerDraftStore((store) =>
     draftId
@@ -1032,11 +1042,11 @@ export default function GitActionsControl({
         ? store.getDraftThreadByRef(activeThreadRef)
         : null,
   );
-  const activeServerThreadProjection = useThreadProjection(
+  const projectedThread = useThreadProjectionPart(
     activeDraftThread !== null && activeServerThreadShell === null ? null : activeThreadRef,
+    projectionCheckout,
   );
-  const activeServerThread =
-    activeServerThreadShell ?? activeServerThreadProjection?.projection.thread ?? null;
+  const activeServerThread = activeServerThreadShell ?? projectedThread;
   const isLocalDraftThread = activeDraftThread !== null && activeServerThread === null;
   const canChangeThreadBranch = canWriteSourceControl && (isLocalDraftThread || canOperateThread);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
@@ -1332,8 +1342,7 @@ export default function GitActionsControl({
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Action failed",
-            description: error instanceof Error ? error.message : "An error occurred.",
+            ...describeGitActionFailure(error),
             timeout: errorToastTiming.timeout,
             ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
           }),
@@ -1690,7 +1699,7 @@ export default function GitActionsControl({
         </MenuItem>
       ) : null}
       {gitStatusForActions?.refName === null && (
-        <p className="px-2 py-1.5 text-xs text-warning">
+        <p className="px-2 py-1.5 text-xs text-warning-foreground">
           Detached HEAD: create and check out a branch to enable push and pull request actions.
         </p>
       )}
@@ -1699,7 +1708,9 @@ export default function GitActionsControl({
         !gitStatusForActions.hasWorkingTreeChanges &&
         gitStatusForActions.behindCount > 0 &&
         gitStatusForActions.aheadCount === 0 && (
-          <p className="px-2 py-1.5 text-xs text-warning">Behind upstream. Pull/rebase first.</p>
+          <p className="px-2 py-1.5 text-xs text-warning-foreground">
+            Behind upstream. Pull/rebase first.
+          </p>
         )}
       {gitStatusError && <p className="px-2 py-1.5 text-xs text-destructive">{gitStatusError}</p>}
     </>
@@ -1738,7 +1749,7 @@ export default function GitActionsControl({
               <MenuItemLabel>{quickAction.label}</MenuItemLabel>
             </MenuItem>
             {quickActionDisabledReason && (
-              <p className="max-w-64 px-2 py-1.5 text-xs text-warning">
+              <p className="max-w-64 px-2 py-1.5 text-xs text-warning-foreground">
                 {quickActionDisabledReason}
               </p>
             )}
@@ -1940,9 +1951,7 @@ export default function GitActionsControl({
                     ) : null}
                   </>
                 ) : (
-                  <span className="font-sans text-xs text-muted-foreground dark:text-muted-foreground/70">
-                    None
-                  </span>
+                  <span className="font-sans text-xs text-muted-foreground">None</span>
                 )}
               </span>
             ) : null}
@@ -1975,7 +1984,9 @@ export default function GitActionsControl({
                   <span className="font-medium">
                     {gitStatusForActions?.refName ?? "(detached HEAD)"}
                   </span>
-                  {isDefaultRef && <span className="text-right text-warning">Default branch</span>}
+                  {isDefaultRef && (
+                    <span className="text-right text-warning-foreground">Default branch</span>
+                  )}
                 </span>
               </div>
               <div className="space-y-1">

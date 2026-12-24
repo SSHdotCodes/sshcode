@@ -42,7 +42,7 @@ export function BotsSettings() {
   const updateSettings = useUpdateScopedSettings();
   const canWrite = useScopedSettingsWriteAllowed();
   if (!environment?.serverConfig) {
-    return <SettingsPageContainer>Connect an environment to set up bots.</SettingsPageContainer>;
+    return <SettingsPageContainer>Connect a computer to set up bots.</SettingsPageContainer>;
   }
   if (!serverSupportsBots(environment.serverConfig)) {
     return <SettingsPageContainer>Update this server to use bots.</SettingsPageContainer>;
@@ -132,7 +132,7 @@ function BotListRow(props: {
         <p
           className={
             presence.status.kind === "needsYou"
-              ? "truncate text-xs text-warning"
+              ? "truncate text-xs text-warning-foreground"
               : "truncate text-xs text-muted-foreground"
           }
         >

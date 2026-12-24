@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import * as DateTime from "effect/DateTime";
 import { vibeSessionLaunch } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import type { HarnessTool } from "./InstalledHarness.ts";
 import { object } from "./NativePreferences.ts";
@@ -97,6 +98,24 @@ export function handshake(kind: ProbeKind) {
   };
 }
 
+const HOME_PREFIX = "sshcode-handshake-";
+/** Well past the 35 seconds a check may take. */
+const LEFTOVER_MS = 10 * 60_000;
+
+/** A helper the probe started can outlive it and write its home back after we removed it. */
+async function removeLeftoverHomes(root: string) {
+  const names = await NodeFSP.readdir(root).catch(() => []);
+  for (const name of names.filter((entry) => entry.startsWith(HOME_PREFIX))) {
+    const path = NodePath.join(root, name);
+    const stat = await NodeFSP.lstat(path).catch(() => null);
+    if (
+      stat?.isDirectory() &&
+      DateTime.toEpochMillis(DateTime.nowUnsafe()) - stat.mtimeMs > LEFTOVER_MS
+    )
+      await NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /** Never send a prompt. Ignore unrelated notifications, noise, provider output
  * and stderr. Limit bytes as well as time, including when a probe spawns helpers. */
 export async function verifyStartup(
@@ -107,11 +126,14 @@ export async function verifyStartup(
   machine?: "Mac" | "Remote",
 ) {
   const spec = handshake(kind);
-  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "sshcode-handshake-"));
+  await removeLeftoverHomes(NodeOS.tmpdir());
+  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), HOME_PREFIX));
   try {
+    let hermesTools = {};
     if (kind === "hermes" && hermesOwner) {
       // Hermes locates dependency records by checkout. A new profile has no
       // records. Link only its install metadata, never its user configuration.
+      // Today's launcher does this itself; an earlier one or Hermes's own does not.
       const installs = NodePath.join(hermesOwner, "installs");
       const dest = NodePath.join(home, ".hermes/installs");
       await NodeFSP.mkdir(dest, { recursive: true, mode: 0o700 });
@@ -122,6 +144,10 @@ export async function verifyStartup(
             NodePath.join(dest, entry.name),
           );
       }
+      // With a record in this home, Hermes would download its Python and tools into it too.
+      const tools = NodePath.join(hermesOwner, "tools");
+      if (await NodeFSP.stat(NodePath.join(tools, "facts.json")).catch(() => null))
+        hermesTools = { HERMES_RUNTIME_DIR: tools };
     }
     // Step refreshes its online catalogs even on an empty --no-session
     // probe. Keep the post-install handshake independent of those servers.
@@ -140,6 +166,7 @@ export async function verifyStartup(
         : {};
     const env = {
       ...offline,
+      ...hermesTools,
       HOME: home,
       TMPDIR: home,
       PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin",

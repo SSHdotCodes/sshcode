@@ -86,6 +86,7 @@ beforeEach(async () => {
   vi.stubGlobal("window", {
     addEventListener: events.addEventListener.bind(events),
     removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
     localStorage: { getItem: (key: string) => savedWidths.get(key) ?? null, setItem },
   });
   vi.stubGlobal("document", { body: { style } });
@@ -257,5 +258,39 @@ describe("panel width storage changes", () => {
     expect(setItem).not.toHaveBeenCalled();
     await act(() => renderer.update(<Panel />));
     expect(result.width).toBe(400);
+  });
+
+  it("syncs panels that share a storage key when one finishes resizing", async () => {
+    let sibling!: ReturnType<typeof useResizableWidth>;
+    function SiblingPanel() {
+      const resize = useResizableWidth({
+        storageKey: "shared-panel-width",
+        defaultWidth: 400,
+        minWidth: 200,
+        maxWidth: 800,
+        edge: "left",
+      });
+      useLayoutEffect(() => {
+        sibling = resize;
+      });
+      return null;
+    }
+    await act(() =>
+      renderer.update(
+        <>
+          <Panel storageKey="shared-panel-width" />
+          <SiblingPanel />
+        </>,
+      ),
+    );
+    expect(result.width).toBe(400);
+    expect(sibling.width).toBe(400);
+    await act(() => {
+      result.handlers.onPointerDown(pointer());
+      result.handlers.onPointerMove(pointer(-100));
+      result.handlers.onPointerUp(pointer(-100));
+    });
+    expect(result.width).toBe(600);
+    expect(sibling.width).toBe(600);
   });
 });

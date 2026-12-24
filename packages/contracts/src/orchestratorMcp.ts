@@ -32,6 +32,7 @@ import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   OrchestrationV2Actor,
   OrchestrationV2ProviderFailure,
+  OrchestrationV2UsageLimitPause,
   OrchestrationV2RunStatus,
   OrchestrationV2SubagentSeen,
   OrchestrationV2TurnItemStatus,
@@ -180,6 +181,7 @@ export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
   "starting",
   "running",
   "waiting",
+  "paused",
   "completed",
   "failed",
   "cancelled",
@@ -227,6 +229,13 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
+  ),
+  /** Advertised only where a router picks (withAutoTarget). */
+  modelReason: Schema.optional(
+    describeInput(
+      TrimmedNonEmptyString,
+      "With a model you name yourself: what Auto can't know, e.g. the user asked for it.",
+    ),
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(
@@ -284,7 +293,8 @@ export const OrchestratorMcpCouncilInput = Schema.Struct({
   ),
   members: Schema.Array(
     Schema.Struct({
-      providerInstanceId: ProviderInstanceId,
+      /** Left out only for `model: "auto"`. */
+      providerInstanceId: Schema.optional(ProviderInstanceId),
       model: TrimmedNonEmptyString,
     }),
   )
@@ -309,7 +319,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   /** Stable short handle. Canonical ids remain valid inputs. */
   taskId: NodeId,
   status: OrchestratorMcpDelegatedTaskStatus,
-  workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
+  workState: Schema.Literals(["working", "paused", "waiting_for_children", "result_available"]),
+  usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
   /** Present (true) only while later child runs are pending. */
   hasPendingChildRuns: Schema.optionalKey(Schema.Literal(true)),
   /** Omitted while it is the task's current run or there is none. */
@@ -418,6 +429,7 @@ export const OrchestratorMcpTaskTeamEntry = Schema.Struct({
     "queued",
     "running",
     "waiting",
+    "paused",
     "completed",
     "failed",
     "cancelled",
@@ -430,6 +442,7 @@ export const OrchestratorMcpTaskTeamEntry = Schema.Struct({
   computer: Schema.optionalKey(Schema.Literals(["Mac", "Remote", "unknown"])),
   /** Time in the current state, such as "45s", "12m", "3h" or "2d". */
   age: Schema.String,
+  usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
   /** Present (true) only while a question or approval waits for an answer. */
   needsInput: Schema.optionalKey(Schema.Literal(true)),
   /** Present (true) once a result is ready for task_status({taskId}). */
@@ -572,6 +585,8 @@ const ThreadBackgroundFields = {
         kind: Schema.Literals(["subagent", "command", "monitor", "background_task"]),
         description: Schema.optional(TrimmedNonEmptyString),
         childThreadId: Schema.optional(ThreadId),
+        status: Schema.optional(Schema.Literal("paused")),
+        usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
       }),
     ),
   ).annotate({ description: "Open background work." }),
@@ -612,6 +627,10 @@ export const OrchestratorMcpThreadListResult = Schema.Struct({
   threads: Schema.Array(OrchestratorMcpThreadListItem),
   nextCursor: Schema.NullOr(NonNegativeInt),
   total: NonNegativeInt,
+  /** Chats on other computers linked to the calling chat; `threadId` is what a send takes. */
+  linkedChats: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ threadId: Schema.String, title: Schema.String })),
+  ),
 });
 export type OrchestratorMcpThreadListResult = typeof OrchestratorMcpThreadListResult.Type;
 
@@ -630,44 +649,52 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   /** 0 leaves runs out. */
   runLimit: Schema.optional(NonNegativeInt.check(Schema.isLessThanOrEqualTo(50))),
   maxCharsPerItem: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(50_000))),
+  includeDetails: Schema.optional(Schema.Boolean).annotate({
+    description: "Add run and message ids, modes and defaults.",
+  }),
 });
 export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInput.Type;
 
+/**
+ * Services, other computers and outside MCP clients always fill every required-looking field. A
+ * chat's agent gets defaults and ids left out unless it asks for `includeDetails`, and only the
+ * chat's id, title and status past the first page.
+ */
 export const OrchestratorMcpThreadDetail = Schema.Struct({
   ...ThreadBackgroundFields,
   threadId: ThreadId,
-  projectId: ProjectId,
+  projectId: Schema.optionalKey(ProjectId),
   title: Schema.String,
-  createdBy: OrchestrationV2Actor,
-  creationSource: McpCreationSource,
+  createdBy: Schema.optionalKey(OrchestrationV2Actor),
+  creationSource: Schema.optionalKey(McpCreationSource),
   status: OrchestratorMcpThreadStatus,
   /** Omitted until the thread has a run. */
   latestRunId: Schema.optionalKey(RunId),
   /** Omitted while no run is active. */
   activeRunId: Schema.optionalKey(RunId),
-  providerInstanceId: ProviderInstanceId,
-  model: Schema.String,
-  runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode,
+  providerInstanceId: Schema.optionalKey(ProviderInstanceId),
+  model: Schema.optionalKey(Schema.String),
+  runtimeMode: Schema.optionalKey(RuntimeMode),
+  interactionMode: Schema.optionalKey(ProviderInteractionMode),
   linkedPullRequest: Schema.optionalKey(ThreadLinkedPullRequest),
   titleRegeneration: Schema.optionalKey(ThreadTitleRegeneration),
   branch: Schema.optionalKey(Schema.String),
   worktreePath: Schema.optionalKey(Schema.String),
   parentThreadId: Schema.optionalKey(ThreadId),
   relationshipToParent: Schema.optionalKey(Schema.Literals(["fork", "subagent"])),
-  runCount: NonNegativeInt,
-  itemCount: NonNegativeInt,
-  pendingRequestCount: NonNegativeInt,
-  archived: Schema.Boolean,
-  settled: Schema.Boolean,
+  runCount: Schema.optionalKey(NonNegativeInt),
+  itemCount: Schema.optionalKey(NonNegativeInt),
+  pendingRequestCount: Schema.optionalKey(NonNegativeInt),
+  archived: Schema.optionalKey(Schema.Boolean),
+  settled: Schema.optionalKey(Schema.Boolean),
   settledAt: Schema.optionalKey(IsoDateTime),
-  snoozed: Schema.Boolean,
+  snoozed: Schema.optionalKey(Schema.Boolean),
   /** When a snoozed thread wakes; omitted when it is not snoozed. */
   snoozedUntil: Schema.optionalKey(IsoDateTime),
   /** Present only for a pinned thread. */
   pinned: Schema.optional(Schema.Boolean),
-  createdAt: IsoDateTime,
-  updatedAt: IsoDateTime,
+  createdAt: Schema.optionalKey(IsoDateTime),
+  updatedAt: Schema.optionalKey(IsoDateTime),
 });
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
@@ -687,17 +714,20 @@ export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
 export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
   position: NonNegativeInt,
-  visibility: Schema.Literals(["local", "inherited", "synthetic"]),
+  /** Omitted for an agent when local. */
+  visibility: Schema.optionalKey(Schema.Literals(["local", "inherited", "synthetic"])),
   /** Omitted when the item belongs to the thread being read. */
   sourceThreadId: Schema.optionalKey(ThreadId),
-  itemId: TurnItemId,
+  /** Omitted for an agent when the item is whole. */
+  itemId: Schema.optionalKey(TurnItemId),
   subagentId: Schema.optional(NodeId),
   runId: Schema.optionalKey(RunId),
   messageId: Schema.optionalKey(MessageId),
   createdBy: Schema.optionalKey(OrchestrationV2Actor),
   creationSource: Schema.optionalKey(McpCreationSource),
   type: Schema.String,
-  status: OrchestrationV2TurnItemStatus,
+  /** Omitted for an agent when completed. */
+  status: Schema.optionalKey(OrchestrationV2TurnItemStatus),
   title: Schema.optionalKey(Schema.String),
   /** Omitted when the item has no text. */
   text: Schema.optionalKey(Schema.String),
@@ -711,7 +741,7 @@ export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTime
 
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
   thread: OrchestratorMcpThreadDetail,
-  recentRuns: Schema.Array(OrchestratorMcpThreadRun),
+  recentRuns: Schema.optionalKey(Schema.Array(OrchestratorMcpThreadRun)),
   items: Schema.Array(OrchestratorMcpThreadTimelineItem),
   nextPosition: Schema.NullOr(NonNegativeInt),
   hasMore: Schema.Boolean,
@@ -740,8 +770,10 @@ export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInp
 
 export const OrchestratorMcpThreadSendResult = Schema.Struct({
   grades: Schema.optional(OrchestratorMcpGradesResult),
-  threadId: ThreadId,
-  messageId: MessageId,
+  /** Omitted for an agent when taskId names the chat. */
+  threadId: Schema.optionalKey(ThreadId),
+  /** Omitted for an agent: no tool takes it. */
+  messageId: Schema.optionalKey(MessageId),
   /** Omitted when taskId names the run; null while `held` before the message has one. */
   runId: Schema.optionalKey(Schema.NullOr(RunId)),
   /** Short handle for a follow-up to an app-owned child; the previous task stays terminal. */
@@ -791,6 +823,8 @@ export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadI
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   /** Scope the evidence only. Keep catalog availability and the user's order intact. */
   taskKind: Schema.optional(SubagentTaskKind),
+  /** Optional short task brief for an optional local model suggestion. */
+  task: Schema.optional(Schema.String.check(Schema.isMaxLength(2000))),
   providerInstanceId: Schema.optional(ProviderInstanceId),
   modelSearch: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
   cursor: Schema.optional(NonNegativeInt),
@@ -801,7 +835,8 @@ export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitie
 
 export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
-  driverKind: ProviderDriverKind,
+  /** Omitted for an agent when providerInstanceId starts with it. */
+  driverKind: Schema.optionalKey(ProviderDriverKind),
   displayName: Schema.optionalKey(Schema.NullOr(Schema.String)),
   models: Schema.Array(
     Schema.Struct({
@@ -843,8 +878,10 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   totalModels: Schema.optionalKey(NonNegativeInt),
   /** Cursor for the next page; omitted on the last one. */
   nextCursor: Schema.optionalKey(NonNegativeInt),
-  /** Runtime modes the provider offers; omitted when it offers all of them. */
+  /** Runtime modes the provider offers; omitted when it offers all, or for an agent its own. */
   runtimeModes: Schema.optional(Schema.Array(RuntimeMode)),
+  /** With a router pick: how much of the weekly limit this model's account has used. */
+  weeklyUsedPercent: Schema.optionalKey(Schema.Number),
   /** Present (false) only when it cannot run a child task now; constraints or accountUnavailable say why. */
   canRunChildTask: Schema.optionalKey(Schema.Literal(false)),
   /** Why it cannot run a child task; omitted when nothing stops it. */
@@ -875,8 +912,13 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),
   runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode,
+  /** Omitted for an agent in the default mode. */
+  interactionMode: Schema.optionalKey(ProviderInteractionMode),
   providers: Schema.Array(OrchestratorMcpProviderCapability),
+  /** Optional compact one-line default subagent model pick when `task` is provided and a local routing hook is active. */
+  routerPick: Schema.optionalKey(Schema.String),
+  /** Present when `providers` holds only the pick and its backup. */
+  more: Schema.optionalKey(Schema.String),
   features: Schema.optionalKey(
     Schema.Struct({
       appOwnedSubagents: Schema.Boolean,
@@ -997,7 +1039,7 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
   }),
   delivery: Schema.optional(Schema.Literals(["secretRef", "file"])).annotate({
     description:
-      "secretRef (default): for a T3 tool that takes one. file: for shell commands such as sudo or a CLI token; the result is a private file path to read inside your command, e.g. sudo -S -p '' <cmd> < <file>, ssh <host> \"sudo -S -p '' <cmd>\" < <file>, or TOKEN=\"$(cat <file>)\" <cli>.",
+      "file (default): a private 24h file to read inside commands, e.g. sudo -S -p '' <cmd> < <file>, ssh <host> \"sudo -S -p '' <cmd>\" < <file>, or TOKEN=\"$(cat <file>)\" <cli>. secretRef: one use, only for a tool that takes one.",
   }),
   fields: Schema.optional(
     Schema.Array(
@@ -1010,6 +1052,9 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId).annotate({
     description:
       "Reuse to get the same card or its saved result again, including after the answer message.",
+  }),
+  askAgain: Schema.optional(Schema.Boolean).annotate({
+    description: "The saved value was wrong: new card, new clientRequestId.",
   }),
 });
 export type OrchestratorMcpRequestSecretInput = typeof OrchestratorMcpRequestSecretInput.Type;
@@ -1031,31 +1076,27 @@ const RequestSecretUnanswered = Schema.Struct({
   }),
 });
 
+/** One ref or file with its `deletedAt`, or a list of them in field order for a card with fields. */
+const RequestSecretSaved = Schema.Struct({
+  status: Schema.Literal("saved"),
+  secretRef: Schema.optional(SecretRef).annotate({
+    description: "Works once, in a tool that takes a secretRef; you never see the value.",
+  }),
+  file: Schema.optional(Schema.String).annotate({
+    description: "Owner-only file with the value; reuse it for this chat's later commands.",
+  }),
+  secretRefs: Schema.optional(Schema.Array(SecretRef)),
+  files: Schema.optional(Schema.Array(Schema.String)),
+  deletedAt: Schema.optional(Schema.String).annotate({ description: "When the file is deleted." }),
+  // Set when an earlier card for the same secret answered: which one, and how to ask anyway.
+  clientRequestId: Schema.optional(Schema.String),
+  note: Schema.optional(Schema.String),
+});
+
 export const OrchestratorMcpRequestSecretResult = Schema.Union([
   RequestSecretAsked,
   RequestSecretApiKeySaved,
-  Schema.Struct({
-    status: Schema.Literal("saved").annotate({ description: "secretRef holds the value." }),
-    secretRef: SecretRef.annotate({
-      description:
-        "Pass it to a tool that accepts a secretRef; it works once, and you never see the value.",
-    }),
-  }),
-  Schema.Struct({
-    status: Schema.Literal("saved").annotate({ description: "file holds the value." }),
-    file: Schema.String.annotate({
-      description:
-        "Owner-only file with the value. Read it inside commands and never print it; reuse it for this chat's later commands.",
-    }),
-    deletedAt: Schema.String.annotate({ description: "When the file is deleted." }),
-  }),
-  // A request with fields: one secretRef or file per field, in field order.
-  Schema.Struct({
-    status: Schema.Literal("saved"),
-    secretRefs: Schema.optional(Schema.Array(SecretRef)),
-    files: Schema.optional(Schema.Array(Schema.String)),
-    deletedAt: Schema.optional(Schema.String),
-  }),
+  RequestSecretSaved,
   RequestSecretUnanswered,
 ]);
 export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSecretResult.Type;

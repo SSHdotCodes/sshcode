@@ -7,7 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 
-import { tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
+import { claudeTaskOutputRoots, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 
 const SESSION_ID = "0c91bb28-9e89-4889-bd22-3de9880233d3";
 const TASK_ID = "bk6xreeye";
@@ -31,7 +31,7 @@ describe("tailClaudeTaskOutput", () => {
         const { root, tasks, file } = yield* makeTaskFile;
         const chunks = yield* Queue.unbounded<string>();
         yield* tailClaudeTaskOutput({
-          root,
+          roots: [root],
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop: yield* Deferred.make<void>(),
@@ -59,7 +59,7 @@ describe("tailClaudeTaskOutput", () => {
         yield* fileSystem.writeFileString(file, "start\n");
         const chunks = yield* Queue.unbounded<string>();
         yield* tailClaudeTaskOutput({
-          root,
+          roots: [root],
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop: yield* Deferred.make<void>(),
@@ -87,7 +87,7 @@ describe("tailClaudeTaskOutput", () => {
         const stop = yield* Deferred.make<void>();
         const first = yield* Deferred.make<void>();
         const fiber = yield* tailClaudeTaskOutput({
-          root,
+          roots: [root],
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop,
@@ -112,7 +112,7 @@ describe("tailClaudeTaskOutput", () => {
         const { root } = yield* makeTaskFile;
         const stop = yield* Deferred.make<void>();
         const fiber = yield* tailClaudeTaskOutput({
-          root,
+          roots: [root],
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop,
@@ -122,5 +122,34 @@ describe("tailClaudeTaskOutput", () => {
         yield* Fiber.join(fiber);
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
+  );
+
+  it.live("finds the output under the chat's own temp folder, by the chat's cwd", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const chatTemp = yield* fileSystem.makeTempDirectoryScoped({ prefix: "chat-temp-" });
+        const roots = claudeTaskOutputRoots({ TMPDIR: chatTemp }, path);
+        // macOS builds ignore TMPDIR, so the shared folder stays a candidate.
+        assert.deepEqual(roots, [
+          path.join(chatTemp, `claude-${process.getuid?.()}`),
+          `/tmp/claude-${process.getuid?.()}`,
+        ]);
+        const tasks = path.join(roots[0]!, "-home-user-my-app", SESSION_ID, "tasks");
+        yield* fileSystem.makeDirectory(tasks, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(tasks, `${TASK_ID}.output`), "live\n");
+        const chunks = yield* Queue.unbounded<string>();
+        yield* tailClaudeTaskOutput({
+          roots,
+          cwd: "/home/user/my.app",
+          sessionId: SESSION_ID,
+          taskId: TASK_ID,
+          stop: yield* Deferred.make<void>(),
+          onChunk: (chunk) => Queue.offer(chunks, chunk),
+        }).pipe(Effect.forkScoped);
+        assert.equal(yield* Queue.take(chunks), "live\n");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

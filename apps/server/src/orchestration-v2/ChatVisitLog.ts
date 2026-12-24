@@ -135,7 +135,10 @@ export const layer = Layer.effectDiscard(
             Effect.orElseSucceed(() => []),
           ),
         );
-        yield* Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+        const visitEvents = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+          eventTypes: ["thread.visited"],
+        });
+        yield* Stream.runForEach(visitEvents, (event) =>
           event.type === "thread.visited"
             ? logVisit(event.threadId, event.occurredAt)
             : Effect.void,

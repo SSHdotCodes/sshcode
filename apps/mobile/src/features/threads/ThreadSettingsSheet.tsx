@@ -91,6 +91,7 @@ import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentThreadShells } from "../../state/threads";
+import { favoriteConfigsAtom } from "../../state/presentation";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -140,7 +141,11 @@ import {
   canCommitPendingModel,
   favoriteModelOptions,
   favoriteToFirst,
+  favoriteIdentity,
+  pendingFavoritesAtom,
   planModelFavoriteToggle,
+  setModelFavorite,
+  withPendingFavorites,
   pendingModelAfterPress,
   threadSettingsListItems,
 } from "./thread-settings-sheet-state";
@@ -454,7 +459,6 @@ function ThreadSettingsSessionProvider(
     save: saveDraft,
   } = draft;
   const pendingHidden = useRef(new Set<string>());
-  const pendingFavorites = useRef(new Set<string>());
   const [pendingHiddenKeys, setPendingHiddenKeys] = useState<ReadonlySet<string>>(() => new Set());
   const modelListSelection = useModelListSelection(props.selectedModel);
   const allProviderGroups = useMemo(
@@ -504,10 +508,25 @@ function ThreadSettingsSessionProvider(
     () => allProviderGroups.flatMap((group) => group.models),
     [allProviderGroups],
   );
-  const starredOptions = useMemo(
-    () => favoriteModelOptions(modelOptions, configs, props.environmentId, legacyFavorites),
-    [modelOptions, configs, props.environmentId, legacyFavorites],
-  );
+  // A star changes on the tap, before every computer has saved it.
+  const pendingFavorites = useAtomValue(pendingFavoritesAtom);
+  const favoriteConfigs = useAtomValue(favoriteConfigsAtom(props.environmentId));
+  const starredOptions = useMemo(() => {
+    const shown = withPendingFavorites(
+      favoriteConfigs,
+      props.environmentId,
+      settings?.favorites ?? legacyFavorites,
+      pendingFavorites,
+    );
+    return favoriteModelOptions(modelOptions, shown.configs, props.environmentId, shown.favorites);
+  }, [
+    modelOptions,
+    favoriteConfigs,
+    props.environmentId,
+    settings?.favorites,
+    legacyFavorites,
+    pendingFavorites,
+  ]);
   const favoriteKeys = useMemo(
     () => new Set(starredOptions.map((option) => option.key)),
     [starredOptions],
@@ -574,38 +593,43 @@ function ThreadSettingsSessionProvider(
     if (patch) void saveSettings({ environmentId: props.environmentId, input: { patch } });
   }, [legacyFavorites, preferences, props.environmentId, saveSettings, settings]);
   const toggleFavorite = useCallback(
-    async (option: ModelOption) => {
-      if (!favoritesLoaded || !props.environmentId) return;
-      const key = JSON.stringify([option.providerDriver, option.selection.model]);
-      if (pendingFavorites.current.has(key)) return;
-      const patches = planModelFavoriteToggle({
-        option,
-        configs: registry.get(environmentServerConfigsAtom),
-        pickerEnvironmentId: props.environmentId,
-        connectedEnvironmentIds: new Set(
-          registry
-            .get(workspaceConnections.environmentsAtom)
-            .filter(
-              (environment) => environment.isEnabled && environment.connectionState === "connected",
-            )
-            .map((environment) => environment.environmentId),
-        ),
-        legacyFavorites,
-      });
-      if (patches.size === 0) return;
-      pendingFavorites.current.add(key);
+    (option: ModelOption) => {
+      const environmentId = props.environmentId;
+      if (!favoritesLoaded || !environmentId) return;
+      const { instanceId: provider, model } = option.selection;
       void Haptics.selectionAsync();
-      try {
-        await Promise.all(
-          [...patches].map(([environmentId, patch]) =>
-            saveSettings({ environmentId, input: { patch } }),
-          ),
-        );
-      } finally {
-        pendingFavorites.current.delete(key);
-      }
+      void setModelFavorite(registry, {
+        key: favoriteIdentity(option.providerDriver, model, provider),
+        ref: { provider, model },
+        favorite: !favoriteKeys.has(option.key),
+        configsAtom: favoriteConfigsAtom(environmentId),
+        save: async (favorite) => {
+          const patches = planModelFavoriteToggle({
+            option,
+            configs: registry.get(favoriteConfigsAtom(environmentId)),
+            pickerEnvironmentId: environmentId,
+            connectedEnvironmentIds: new Set(
+              registry
+                .get(workspaceConnections.environmentsAtom)
+                .filter(
+                  (environment) =>
+                    environment.isEnabled && environment.connectionState === "connected",
+                )
+                .map((environment) => environment.environmentId),
+            ),
+            legacyFavorites,
+            favorite,
+          });
+          const results = await Promise.all(
+            [...patches].map(([id, patch]) =>
+              saveSettings({ environmentId: id, input: { patch } }),
+            ),
+          );
+          return results.every(AsyncResult.isSuccess);
+        },
+      });
     },
-    [favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
+    [favoriteKeys, favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
   );
   const moveFavoriteFirst = useCallback(
     (options: readonly ModelOption[]) => {
@@ -1101,7 +1125,7 @@ function ThreadSettingsOptionsItem(props: {
           Current model
         </Text>
         {/* Here, not in the header: on a narrow column it pushed Save into the overflow menu. */}
-        {Platform.OS === "ios" ? <AutoModelToggle /> : null}
+        {Platform.OS === "ios" ? <AutoModelToggle environmentId={session.environmentId} /> : null}
       </View>
       <Animated.View
         className="mx-4 overflow-hidden rounded-2xl bg-grouped-card ios:rounded-[24px] ios:border-continuous"
@@ -1707,7 +1731,7 @@ function ThreadSettingsMainContent(props: {
                   />
                 ) : null}
               </View>
-              <AutoModelToggle />
+              <AutoModelToggle environmentId={session.environmentId} />
             </View>
           ) : searchPlacement === "content" ? (
             <ThreadSettingsListSearch />

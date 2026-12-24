@@ -19,16 +19,19 @@ const bot = {
   createdAt: "2026-11-26T12:00:00.000Z",
 };
 
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
 describe("botsSettings", () => {
   it("is off for settings files written before the field existed", () => {
-    const settings = Schema.decodeUnknownSync(ServerSettings)({});
+    const settings = decodeServerSettings({});
     assert.deepStrictEqual(settings.bots, { enabled: false, list: [] });
     assert.deepStrictEqual(botsSettings(settings), { enabled: false, list: [], active: false });
     assert.deepStrictEqual(botsSettings(undefined), { enabled: false, list: [], active: false });
   });
 
   it("fills permission defaults and is active only when on with a bot", () => {
-    const settings = Schema.decodeUnknownSync(ServerSettings)({ bots: { list: [bot] } });
+    const settings = decodeServerSettings({ bots: { list: [bot] } });
     assert.deepStrictEqual(settings.bots.list[0]?.permissions, DEFAULT_BOT_PERMISSIONS);
     const off = botsSettings(settings);
     assert.isFalse(off.active);
@@ -50,9 +53,8 @@ describe("botsSettings", () => {
   });
 
   it("accepts a switch-only patch", () => {
-    assert.deepStrictEqual(
-      Schema.decodeUnknownSync(ServerSettingsPatch)({ bots: { enabled: true } }),
-      { bots: { enabled: true } },
-    );
+    assert.deepStrictEqual(decodeServerSettingsPatch({ bots: { enabled: true } }), {
+      bots: { enabled: true },
+    });
   });
 });

@@ -7,6 +7,7 @@ import {
   collectExternalUsageLinks,
   collectLimitNotices,
   collectLimitPools,
+  limitPoolsByUse,
   recentUseBySource,
   cursorUsageWindowDetails,
   displayLimitWindows,
@@ -370,22 +371,24 @@ function PoolSegment({
             {remainingLabel} left
           </span>
           {/* Countdown and badge get their own plate: fill and hatching run under them otherwise. */}
-          <span className="ms-auto flex shrink-0 items-center gap-1.5 rounded-sm bg-background/85 px-1.5 py-0.5 text-2xs text-foreground tabular-nums">
-            <ResetsIn label={resetsIn} />
-            {credits ? (
-              <>
-                {resetsIn ? (
-                  <span aria-hidden className="text-muted-foreground">
-                    ·
+          {resetsIn || credits ? (
+            <span className="ms-auto flex shrink-0 items-center gap-1.5 rounded-sm bg-background/85 px-1.5 py-0.5 text-2xs text-foreground tabular-nums">
+              <ResetsIn label={resetsIn} />
+              {credits ? (
+                <>
+                  {resetsIn ? (
+                    <span aria-hidden className="text-muted-foreground">
+                      ·
+                    </span>
+                  ) : null}
+                  <span aria-hidden className="inline-flex items-center gap-0.5 font-semibold">
+                    <TicketIcon className="size-3" aria-hidden />
+                    {credits}
                   </span>
-                ) : null}
-                <span aria-hidden className="inline-flex items-center gap-0.5 font-semibold">
-                  <TicketIcon className="size-3" aria-hidden />
-                  {credits}
-                </span>
-              </>
-            ) : null}
-          </span>
+                </>
+              ) : null}
+            </span>
+          ) : null}
         </div>
       </PopoverTrigger>
       {showAccountName ? (
@@ -664,8 +667,6 @@ function poolSummary(pool: LimitPool, now: number) {
     pool,
     headline,
     attention: first?.attention ?? false,
-    priority: first?.priority ?? 0,
-    primary: pool.accounts.some((account) => account.primary),
   };
 }
 
@@ -989,16 +990,17 @@ export function UsageLimitsPooled({
   readonly cursorPrompt?: ReactNode;
 }) {
   // Plans that read nothing stay listed, each with its notice.
-  const accounts = collectLimitAccounts(presentations, { withNotices: true });
+  const accounts = collectLimitAccounts(presentations, { withNotices: true, now });
   // The page moves `now` on open and refresh; live readings move it too.
   const clock = limitsClock(
     accounts.filter((account) => account.notice === undefined),
     now,
   );
-  // Preserve recent-use order among accounts with the same urgency and ownership.
-  const pools = collectLimitPools(accounts, clock, recentUseBySource(presentations))
-    .map((pool) => poolSummary(pool, clock))
-    .sort((a, b) => b.priority - a.priority || Number(b.primary) - Number(a.primary));
+  // The plans in use most come first. One running out says so in its own card.
+  const use = recentUseBySource(presentations);
+  const pools = limitPoolsByUse(collectLimitPools(accounts, clock, use), use).map((pool) =>
+    poolSummary(pool, clock),
+  );
   const notices = collectLimitNotices(presentations, clock);
   const startsNewChats = newSessionAccountKeys(presentations, clock);
   const externalLinks = collectExternalUsageLinks(presentations);

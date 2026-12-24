@@ -194,8 +194,7 @@ const descriptions: Readonly<Record<string, string>> = {
   qa_sandbox: "Start/status/stop isolated app QA with fake models.",
   report_progress: "Update the user's progress card.",
   request_api_key: "Use project default or private key card; never ask in chat.",
-  request_secret:
-    "Private secret card (fields for multi-part); secretRef or delivery=file, never print.",
+  request_secret: "Private secret card; returns a file, never print it.",
   schedule_task: "Create/edit/pause schedule (scheduledTaskId patches; enabled=false pauses).",
   show_card: "Show native card (text, chats, stats, progress, chart, image, actions, inputs).",
   t3_queue:
@@ -248,6 +247,8 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     teamBoard: "On if shared except research/review.",
     target: "From orchestrator_capabilities; omit to inherit.",
     mode: "Default async; wait returns on result, question or timeout.",
+    modelReason:
+      "With a model you name yourself: what Auto can't know, e.g. the user asked for it.",
     repositoryPath: "Absolute repo path for scratch chats.",
     runtimeMode: "Inherit unless user asks.",
     timeoutMs: "Default 4m; child keeps running on timeout.",

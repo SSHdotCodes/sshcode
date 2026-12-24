@@ -15,14 +15,13 @@ import {
 } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 
+import { useSaveServerSettings } from "../../hooks/usePendingSettings";
 import {
   mergeEnvironmentSettings,
   persistClientSettingsPatch,
   useClientSettings,
   useMigrateModelPreferences,
 } from "../../hooks/useSettings";
-import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { toastManager } from "../ui/toast";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import {
@@ -31,7 +30,6 @@ import {
   planScopedSettingsClear,
   planScopedSettingsPatch,
   scopedSettingsAreMixed,
-  scopedSettingsSource,
   type ProjectOverrideEntry,
   type ScopedSettingsPatch,
 } from "./scopedSettings";
@@ -56,14 +54,8 @@ export function useScopedSettingsMixed(keys: readonly (keyof ServerSettings)[]):
   return scopedSettingsAreMixed(targets, keys);
 }
 
-/** Where the keys' effective values come from across the selected targets. */
-export function useScopedSettingSource(keys: readonly (keyof ServerSettings)[]) {
-  const { targets } = useSettingsScope();
-  return scopedSettingsSource(targets, keys);
-}
-
 function useRunScopedPlan() {
-  const persistServer = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
+  const persistServer = useSaveServerSettings();
   return useCallback(
     (plan: ReturnType<typeof planScopedSettingsPatch>) => {
       if (plan.unavailableReason) {
@@ -97,7 +89,7 @@ function useRunScopedPlan() {
         toastManager.add({
           type: "error",
           title:
-            savedEnvironmentCount > 0 ? "Setting saved on some environments" : "Setting not saved",
+            savedEnvironmentCount > 0 ? "Setting saved on some computers" : "Setting not saved",
           description: [
             ...failedEnvironments.map(
               ({ label, message }) => `Could not save on ${label}: ${message}`,

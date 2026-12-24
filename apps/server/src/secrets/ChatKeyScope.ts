@@ -10,7 +10,8 @@ import type { ThreadManagementService } from "../orchestration-v2/ThreadManageme
 import type { ProjectService } from "../project/ProjectService.ts";
 import { privateCommandChat } from "../bots/botsRuntime.ts";
 import type { ProjectCommands, ProjectCaller } from "./ProjectCommands.ts";
-import { repositoryAt } from "./ProjectWorkspace.ts";
+import { keyChat } from "./ProjectAccess.ts";
+import { repositoryAt, repoIdentity } from "./ProjectWorkspace.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 
 export const commandDenied = () =>
@@ -68,17 +69,8 @@ export function makeChatKeyScope(
       const repo = live.thread.worktreePending
         ? undefined
         : yield* Effect.promise(() => repositoryAt(shell.worktreePath ?? workspaceRoot));
-      const chat = {
-        device: commands.machine,
-        id: thread,
-        title:
-          shell.title
-            .slice(0, 256)
-            .replace(/\p{Cc}/gu, " ")
-            .trim() || "Untitled chat",
-      };
       return {
-        chat,
+        chat: keyChat(commands.machine, thread, shell.title),
         project: { id, name: title },
         repo,
         repositoryIdentity,

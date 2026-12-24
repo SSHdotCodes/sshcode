@@ -283,12 +283,16 @@ export function pathsOverlap(left: string, right: string): boolean {
   return path === pathOf(right) && (left === right || left === path || right === path);
 }
 
-export function normalizePaths(files: ReadonlyArray<string>) {
+/** `roots` are the team's checkouts: an absolute path inside one names the same file in every other. */
+export function normalizePaths(files: ReadonlyArray<string>, roots: ReadonlyArray<string> = []) {
   const result = new Set<string>();
   for (const file of files) {
-    const path = pathOf(file.trim())
-      .replaceAll("\\", "/")
-      .replace(/^(?:\.\/)+/, "");
+    const written = pathOf(file.trim()).replaceAll("\\", "/");
+    const root = roots.find((candidate) => written.startsWith(`${candidate}/`));
+    const path = (root === undefined ? written : written.slice(root.length + 1)).replace(
+      /^(?:\.\/)+/,
+      "",
+    );
     const suffix = file.trim().slice(pathOf(file.trim()).length);
     if (
       path === "" ||
@@ -322,6 +326,13 @@ export function normalizePaths(files: ReadonlyArray<string>) {
           message: `File list is ${bytes} bytes. Limit is ${MAX_PATH_LIST_BYTES} JSON bytes. Send fewer paths.`,
         }),
       );
+}
+
+/** The leading paths one list holds, so a long list is shortened instead of refused. */
+export function fitPaths(files: ReadonlyArray<string>, most: number) {
+  let kept = files.slice(0, most);
+  while (kept.length > 1 && jsonBytes(kept) > MAX_PATH_LIST_BYTES) kept = kept.slice(0, -1);
+  return kept;
 }
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));

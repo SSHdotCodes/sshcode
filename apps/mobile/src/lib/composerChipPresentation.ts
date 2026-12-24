@@ -21,6 +21,7 @@ const CONTEXT_CHIP_PRESENTATIONS = {
   skill: { accent: "#b261be", symbol: "cube" },
   model: { accent: "#94851b", symbol: "cpu" },
   workflow: { accent: "#8378ef", symbol: "arrow.triangle.branch" },
+  thread: { accent: "#009c96", symbol: "bubble.left.and.bubble.right" },
   debug: { accent: "#7f8793", symbol: "ladybug" },
   link: { accent: "#7f8793", symbol: "link" },
 } as const;

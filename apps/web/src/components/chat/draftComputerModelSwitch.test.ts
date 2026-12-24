@@ -134,6 +134,33 @@ describe("a new chat's model on a computer where its own is not set up", () => {
   } as unknown as ServerProvider;
   const defaults = { defaultHarness: muse, harnesses: {} };
 
+  it("keeps a deliberate mode across computers but never imports it from a fallback chat", () => {
+    const projected = {
+      ...effort,
+      effortSource: "harness",
+      currentValue: "xhigh",
+      options: [
+        { id: "persistent", label: "Persistent" },
+        { id: "xhigh", label: "Extra High" },
+      ],
+    };
+    const target = config(provider(work, [projected, fast]));
+    const speed = { id: "fastMode", value: true };
+    const selection = { ...original, options: [{ id: effort.id, value: "persistent" }, speed] };
+    expect(resolveDraftComputerModel(target, project, selection, "codex", defaults)).toEqual({
+      kind: "matched",
+      selection: { ...selection, instanceId: work },
+    });
+    expect(
+      resolveDraftComputerModel(target, project, wonder, "muse", defaults, [
+        { selection, driver: "codex" },
+      ]),
+    ).toEqual({
+      kind: "fallback",
+      selection: { instanceId: work, model: original.model, options: [speed] },
+    });
+  });
+
   it("never lands on the signed-out harness, even as that computer's default", () => {
     expect(
       resolveDraftComputerModel(

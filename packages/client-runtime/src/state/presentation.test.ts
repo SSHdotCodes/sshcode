@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -197,4 +197,153 @@ describe("environment summary subscriptions", () => {
       h.registry.dispose();
     }
   });
+});
+
+describe("shown connection phase", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const at = (phase: "connected" | "connecting" | "backoff") =>
+    AsyncResult.success({ ...AVAILABLE_CONNECTION_STATE, desired: true, phase });
+
+  it("hides a drop that recovers within two seconds and shows one that lasts", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const seen: Array<string | null> = [];
+    const stop = h.registry.subscribe(
+      h.shownPhaseAtom(FIRST),
+      (phase) => {
+        seen.push(phase);
+      },
+      { immediate: true },
+    );
+    try {
+      // The first connection was never up, so it is not hidden.
+      h.registry.set(h.state, at("connecting"));
+      h.registry.set(h.state, at("connected"));
+      expect(seen).toEqual(["available", "connecting", "connected"]);
+
+      h.registry.set(h.state, at("backoff"));
+      vi.advanceTimersByTime(1_200);
+      h.registry.set(h.state, at("connecting"));
+      vi.advanceTimersByTime(700);
+      // Anything that acts on the connection still sees that it is gone.
+      expect(h.registry.get(h.connectedEnvironmentIdsAtom)).toEqual([]);
+      expect(h.registry.get(h.shownPhasesAtom).get(FIRST)).toBe("connected");
+      h.registry.set(h.state, at("connected"));
+      vi.advanceTimersByTime(5_000);
+      expect(seen).toHaveLength(3);
+
+      // A new attempt does not restart the wait.
+      h.registry.set(h.state, at("backoff"));
+      vi.advanceTimersByTime(1_500);
+      h.registry.set(h.state, at("connecting"));
+      vi.advanceTimersByTime(500);
+      expect(seen.at(-1)).not.toBe("connected");
+      h.registry.set(h.state, at("connected"));
+      expect(seen.at(-1)).toBe("connected");
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
+  it("hides a drop under two seconds even when a subscriber mounts mid-drop after an earlier connection", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.registry.set(
+      h.state,
+      AsyncResult.success({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        hasConnected: true,
+        phase: "backoff",
+      }),
+    );
+    const seen: Array<string | null> = [];
+    const stop = h.registry.subscribe(
+      h.shownPhaseAtom(FIRST),
+      (phase) => {
+        seen.push(phase);
+      },
+      { immediate: true },
+    );
+    try {
+      expect(seen).toEqual(["connected"]);
+      vi.advanceTimersByTime(1_900);
+      expect(seen).toEqual(["connected"]);
+      vi.advanceTimersByTime(100);
+      expect(seen).toEqual(["connected", "reconnecting"]);
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
+  it("gives a screen the cause of a drop only once the drop is shown", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.registry.set(h.state, at("connected"));
+    const seen: Array<string | null | undefined> = [];
+    const stop = h.registry.subscribe(
+      h.shownConnectionAtom(FIRST),
+      (connection) => {
+        seen.push(connection?.phase);
+      },
+      { immediate: true },
+    );
+    try {
+      h.registry.set(h.state, at("backoff"));
+      vi.advanceTimersByTime(1_200);
+      h.registry.set(h.state, at("connecting"));
+      h.registry.set(h.state, at("connected"));
+      expect(seen).toEqual(["connected"]);
+
+      h.registry.set(h.state, at("backoff"));
+      vi.advanceTimersByTime(2_000);
+      expect(seen).toEqual(["connected", "reconnecting"]);
+      h.registry.set(h.state, at("connected"));
+      expect(seen.at(-1)).toBe("connected");
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
+  it.each(["available", "blocked"] as const)(
+    "shows a connection started again after it was %s, instead of calling it connected",
+    (stopped) => {
+      vi.useFakeTimers();
+      const h = harness();
+      const to = (phase: "available" | "blocked" | "connecting" | "connected") =>
+        h.registry.set(
+          h.state,
+          AsyncResult.success({
+            ...AVAILABLE_CONNECTION_STATE,
+            desired: phase !== "available",
+            hasConnected: true,
+            phase,
+          }),
+        );
+      const seen: Array<string | null> = [];
+      to("connected");
+      const stop = h.registry.subscribe(
+        h.shownPhaseAtom(FIRST),
+        (phase) => {
+          seen.push(phase);
+        },
+        { immediate: true },
+      );
+      try {
+        to(stopped);
+        to("connecting");
+        expect(seen).toHaveLength(3);
+        expect(seen.at(-1)).not.toBe("connected");
+      } finally {
+        stop();
+        h.registry.dispose();
+      }
+    },
+  );
 });

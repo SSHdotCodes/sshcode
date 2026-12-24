@@ -12,13 +12,26 @@ interface HeapUsage {
 }
 
 /**
- * How many hidden chat views to keep now: one once the JS heap passes a quarter
- * of its limit, which only Chromium (so desktop) reports; elsewhere always the full count.
+ * Elements in the page past which hidden chats cost more than they save: opening Settings or the
+ * command palette walks them all. The full count of ordinary chats comes to about 5,000, while a
+ * single very long answer is 18,000.
  */
+export const HEAVY_PAGE_ELEMENTS = 20_000;
+
+/**
+ * Whether the JS heap passed a quarter of its limit, which only Chromium (so desktop) reports;
+ * elsewhere never.
+ */
+export function isMemoryShort(heap = (performance as { memory?: HeapUsage }).memory): boolean {
+  return heap !== undefined && heap.usedJSHeapSize > heap.jsHeapSizeLimit / 4;
+}
+
+/** How many hidden chat views to keep now: one while memory is short or the page is heavy. */
 export function keptChatViewCapacity(
-  heap = (performance as { memory?: HeapUsage }).memory,
+  memoryShort = isMemoryShort(),
+  elements = document.getElementsByTagName("*").length,
 ): number {
-  return heap && heap.usedJSHeapSize > heap.jsHeapSizeLimit / 4 ? 1 : KEPT_CHAT_VIEWS;
+  return memoryShort || elements > HEAVY_PAGE_ELEMENTS ? 1 : KEPT_CHAT_VIEWS;
 }
 
 export interface KeptChatView {

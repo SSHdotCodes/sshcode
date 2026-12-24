@@ -7,7 +7,7 @@ import {
   AttachmentCreateUploadUrlInput,
 } from "./assets.ts";
 import {
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "./chatAttachment.ts";
 
@@ -57,7 +57,7 @@ describe("AttachmentCreateUploadUrlInput", () => {
         type: "file",
         name: "archive.zip",
         mimeType: "application/zip",
-        sizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1,
+        sizeBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES + 1,
       }),
     ).toBe(false);
   });

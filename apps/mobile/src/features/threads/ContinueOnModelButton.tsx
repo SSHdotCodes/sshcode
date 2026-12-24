@@ -120,6 +120,7 @@ export function ContinueOnModelButton(props: {
             ...(failedOptions ? { options: failedOptions } : {}),
           }
         : null,
+      projectProviders,
       config.settings.balanceAccounts ? null : failedModel,
     );
   }, [

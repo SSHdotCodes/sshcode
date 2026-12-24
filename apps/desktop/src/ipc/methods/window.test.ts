@@ -22,6 +22,7 @@ vi.mock("electron", () => ({
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
+import { addChatWindow, removeChatWindow } from "../../electron/chatWindows.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
@@ -136,6 +137,44 @@ describe("getLocalEnvironmentBootstraps", () => {
     ),
   );
 
+  it.effect("withholds the bootstrap token until the backend proves readiness", () =>
+    Effect.gen(function* () {
+      const result = yield* getLocalEnvironmentBootstraps.handler();
+
+      assert.deepEqual(result, [
+        {
+          id: "wsl:default",
+          label: "WSL (Ubuntu)",
+          runningDistro: "Ubuntu",
+          httpBaseUrl: "http://127.0.0.1:3774/",
+          wsBaseUrl: "ws://127.0.0.1:3774/",
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        bootstrapsLayer([
+          {
+            ...defaultWslInstance,
+            snapshot: Effect.succeed({
+              desiredRunning: true,
+              ready: false,
+              activePid: Option.some(123),
+              restartAttempt: 0,
+              restartScheduled: false,
+            }),
+            currentConfig: Effect.succeedSome({
+              ...readyWslConfig,
+              bootstrap: {
+                ...readyWslConfig.bootstrap,
+                desktopBootstrapSecret: "desktop-secret",
+              },
+            }),
+          },
+        ]),
+      ),
+    ),
+  );
+
   it.effect("publishes a pending bootstrap only while a transient retry is scheduled", () => {
     const retryingConfig: DesktopBackendManager.DesktopBackendStartConfig = {
       ...readyWslConfig,
@@ -199,16 +238,32 @@ describe("getLocalEnvironmentBootstraps", () => {
 });
 
 describe("getWindowFullscreenState", () => {
-  it.effect("reads the current native window state", () => {
-    const window = { isFullScreen: () => true } as Electron.BrowserWindow;
+  it.effect("reads the state of the window that asks", () => {
+    const makeWindow = (id: number, fullscreen: boolean) => {
+      const mainFrame = { url: "t3code://app/", isDestroyed: () => false };
+      const webContents = { id, mainFrame, isDestroyed: () => false };
+      const window = {
+        webContents,
+        isDestroyed: () => false,
+        isFullScreen: () => fullscreen,
+      } as unknown as Electron.BrowserWindow;
+      return { window, event: { sender: webContents, senderFrame: mainFrame } };
+    };
+    const main = makeWindow(1, true);
+    const chat = makeWindow(2, false);
 
     return Effect.gen(function* () {
-      assert.isTrue(yield* getWindowFullscreenState.handler());
+      yield* Effect.acquireRelease(
+        Effect.sync(() => addChatWindow(chat.window)),
+        () => Effect.sync(() => removeChatWindow(chat.window)),
+      );
+      assert.isTrue(yield* getWindowFullscreenState.handler(main.event));
+      assert.isFalse(yield* getWindowFullscreenState.handler(chat.event));
+      assert.isFalse(yield* getWindowFullscreenState.handler(makeWindow(1, true).event));
     }).pipe(
+      Effect.scoped,
       Effect.provide(
-        Layer.mock(ElectronWindow.ElectronWindow)({
-          currentMainOrFirst: Effect.succeedSome(window),
-        }),
+        Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main.window) }),
       ),
     );
   });

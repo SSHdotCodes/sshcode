@@ -1,6 +1,7 @@
 import { aesGcmNonce, EMPTY, REKEY_NONCE } from "./constants.ts";
 import {
   checkAeadKeyLength,
+  copyBytes,
   disposeAeadKey,
   importOwnedAeadKey,
   KEY_BYTES,
@@ -66,8 +67,8 @@ export async function createTransport(
   checkCounter(send);
   checkCounter(receive);
   const [outgoing, incoming] = await Promise.allSettled([
-    importOwnedAeadKey(primitives, Uint8Array.from(sendKey)),
-    importOwnedAeadKey(primitives, Uint8Array.from(receiveKey)),
+    importOwnedAeadKey(primitives, copyBytes(sendKey)),
+    importOwnedAeadKey(primitives, copyBytes(receiveKey)),
   ]);
   if (outgoing.status !== "fulfilled" || incoming.status !== "fulfilled") {
     if (outgoing.status === "fulfilled") disposeAeadKey(outgoing.value);
@@ -109,7 +110,7 @@ export async function createTransport(
     let importing: Promise<AeadKey>;
     try {
       if (closed || next.length !== KEY_BYTES + TAG_BYTES) throw new Error("Noise rekey failed");
-      importing = importOwnedAeadKey(primitives, Uint8Array.from(next.subarray(0, KEY_BYTES)));
+      importing = importOwnedAeadKey(primitives, copyBytes(next, 0, KEY_BYTES));
     } finally {
       next.fill(0);
     }
@@ -196,14 +197,14 @@ export async function createTransport(
   function rawSnapshot(input: Uint8Array, sending: boolean) {
     const size = input.length + (sending ? TAG_BYTES : 0);
     if (size < TAG_BYTES || size > MAX_RECORD_BYTES) throw new Error("Invalid record size");
-    return Uint8Array.from(input);
+    return copyBytes(input);
   }
   return {
     send: (bytes) => enqueue(true, () => rawSnapshot(bytes, true), identity),
     receive: (bytes) => enqueue(false, () => rawSnapshot(bytes, false), identity),
     sendRecord: (frame) => enqueue(true, () => encodeRecord(frame), identity),
     receiveRecord: (bytes) =>
-      enqueue(false, () => Uint8Array.from(checkPaddedCiphertext(bytes)), decodeRecord),
+      enqueue(false, () => copyBytes(checkPaddedCiphertext(bytes)), decodeRecord),
     close,
   };
 }

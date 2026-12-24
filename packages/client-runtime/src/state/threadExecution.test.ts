@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import { threadDetailToShell } from "./threadShell.ts";
 import {
+  antigravityCommandWaitLine,
   antigravityCommandWaitMessage,
   antigravityCommandWaitMinutes,
   notificationSubagent,
@@ -69,17 +70,18 @@ describe("thread execution presentation", () => {
   it("warns after 30 quiet minutes and clears with fresh command progress", () => {
     const since = "2026-12-08T07:11:00.000Z";
     const at = Date.parse(since);
-    expect(antigravityCommandWaitMinutes(since, at + 30 * 60_000 - 1)).toBeNull();
-    expect(antigravityCommandWaitMinutes(since, at + 30 * 60_000)).toBe(30);
+    expect(antigravityCommandWaitMinutes(since, at + 120 * 60_000 - 1)).toBeNull();
+    expect(antigravityCommandWaitMinutes(since, at + 120 * 60_000)).toBe(120);
     const late = at + 706 * 60_000;
     expect(antigravityCommandWaitMinutes(since, late)).toBe(706);
     expect(
       antigravityCommandWaitMinutes(DateTime.formatIso(DateTime.makeUnsafe(late)), late),
     ).toBeNull();
     expect(antigravityCommandWaitMinutes(undefined, late)).toBeNull();
-    expect(antigravityCommandWaitMessage(30)).toBe(
-      "A command has been running 30 min with no output. It may be waiting for input.",
+    expect(antigravityCommandWaitMessage(125)).toBe(
+      "A command has had no output for 2h 5m. It may be stuck.",
     );
+    expect(antigravityCommandWaitLine(120)).toBe("Command quiet for 2h");
   });
 
   it("derives the current root failure without inheriting errors from children or previous runs", () => {
@@ -298,6 +300,47 @@ describe("thread execution presentation", () => {
       activeRunId: null,
     });
     expect(threadRuntimeHasInterruptibleRun(runtime)).toBe(false);
+  });
+
+  it("keeps a directly opened lead waiting for a claimed result until delivery", () => {
+    const lead = run("lead", 1, "completed");
+    const wake = run("wake", 2, "completed");
+    const detail = (state: "claimed" | "acknowledged") =>
+      threadDetailToShell(EnvironmentId.make("env"), {
+        ...v2Projection,
+        runs: [lead, wake],
+        subagents: [
+          {
+            id: NodeId.make("review"),
+            threadId: v2Projection.thread.id,
+            runId: lead.id,
+            parentNodeId: NodeId.make("root"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: lead.providerInstanceId,
+            providerThreadId: null,
+            childThreadId: ThreadId.make("review"),
+            nativeTaskRef: null,
+            prompt: "Review",
+            title: null,
+            model: null,
+            status: "completed",
+            completionDelivery: { state, observedByRunId: null },
+            result: "Done",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        ],
+      });
+    const pending = detail("claimed");
+    expect(pending.latestRun?.status).toBe("completed");
+    expect(pending.runtime?.status).toBe("idle");
+    expect(presentPendingBackgroundWork(pending.pendingBackgroundTasks)?.title).toBe(
+      "Delivering subagent results",
+    );
+    expect(detail("acknowledged").runtime?.status).toBe("completed");
   });
 
   it("keeps checkpoint-wait activity visible without exposing a non-functional interrupt", () => {
@@ -1119,6 +1162,13 @@ describe("waiting chat progress", () => {
     expect(waitingChatProgress([{ ...latest, lastEventSummary: "epoch 9" }], nowMs)?.detail).toBe(
       "epoch 9 · 12m ago",
     );
+    const json = 'Train: {"time":"2026-07-28T12:10:00Z","level":"info","msg":"epoch 9 do';
+    expect(waitingChatProgress([{ ...latest, lastEventSummary: json }], nowMs)?.line).toBe(
+      "Watching Train · epoch 9 do · 12m ago",
+    );
+    expect(
+      waitingChatProgress([{ ...latest, lastEventSummary: 'Train: {"time":"2026' }], nowMs)?.line,
+    ).toBe("Watching Train");
   });
 
   it("counts finished siblings and times the longest running subagent", () => {

@@ -24,7 +24,7 @@ import {
   ConnectionTransientError,
   type ConnectionAttemptError,
 } from "../connection/model.ts";
-import { addressKeepsItsHost } from "../connection/routes.ts";
+import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import { withReceiveIdleTimeout } from "../connection/networkTiming.ts";
 import { ConnectionTimings } from "../connection/timings.ts";
@@ -155,10 +155,6 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
 
 const BEARER_DESCRIPTOR_CACHE_TTL_MS = 10_000;
 const DPOP_AUTHORIZATION_TIMEOUT_MS = 30_000;
-// Evicts a half-open OS keep-alive socket on foreground resume without aborting non-idempotent RPCs.
-// Relay links over high-RTT cellular can exceed 500 ms legitimately, so give relay descriptors more headroom.
-const FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS = 500;
-const FIRST_RELAY_DESCRIPTOR_TIMEOUT_MS = 1_500;
 
 function mapDpopSocketError(error: RemoteEnvironmentAuthError | ConnectionAttemptError) {
   return error._tag === "ConnectionTransientError" || error._tag === "ConnectionBlockedError"
@@ -171,28 +167,11 @@ const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescript
   connectionMethod: ClientConnectionMethod,
   timeoutMs: number,
 ) {
-  const firstAttemptTimeoutMs =
-    connectionMethod === "relay"
-      ? FIRST_RELAY_DESCRIPTOR_TIMEOUT_MS
-      : FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS;
-  if (timeoutMs > firstAttemptTimeoutMs) {
-    return yield* fetchRemoteEnvironmentDescriptor({
-      httpBaseUrl,
-      timeoutMs: firstAttemptTimeoutMs,
-    }).pipe(
-      Effect.catchTags({
-        RemoteEnvironmentAuthTimeoutError: () =>
-          fetchRemoteEnvironmentDescriptor({
-            httpBaseUrl,
-            timeoutMs: timeoutMs - firstAttemptTimeoutMs,
-          }),
-      }),
-      Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)),
-    );
-  }
-  return yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl, timeoutMs }).pipe(
-    Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)),
-  );
+  return yield* fetchRemoteEnvironmentDescriptor({
+    httpBaseUrl,
+    timeoutMs,
+    connecting: connectionMethod,
+  }).pipe(Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)));
 });
 
 export const make = Effect.gen(function* () {
@@ -210,11 +189,12 @@ export const make = Effect.gen(function* () {
   const headerRefusingHosts = new Set<string>();
   const sendsUpgradeHeaders = (httpBaseUrl: string, { ticket }: SocketCredentialOptions) =>
     upgradeHeaders && ticket !== true && !headerRefusingHosts.has(httpBaseUrl);
-  // TLS or loopback proves the host without a preflight HTTP descriptor read; the open WS's
-  // first ServerConfig validates environmentId and protocol compatibility directly.
-  // Plain non-loopback http: MUST always verify GET /.well-known/t3/environment first.
+  // Only TLS routes with a non-loopback DNS name authenticate host identity before
+  // reading `/.well-known/t3/environment`; loopback, IP literals, and plain `http:`
+  // MUST always verify the credential-free descriptor first.
   const opensBeforeDescriptor = (httpBaseUrl: string, credentialOptions: SocketCredentialOptions) =>
-    sendsUpgradeHeaders(httpBaseUrl, credentialOptions) && addressKeepsItsHost(httpBaseUrl);
+    sendsUpgradeHeaders(httpBaseUrl, credentialOptions) &&
+    addressAuthenticatesByTlsDnsName(httpBaseUrl);
   const tokenLock = yield* Semaphore.make(1);
   const tokenOwners = new Map<
     EnvironmentId,

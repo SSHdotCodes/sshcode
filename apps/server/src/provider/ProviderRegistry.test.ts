@@ -630,7 +630,7 @@ it.layer(
           ["compact", "side", "goal", "feedback"],
         );
         assert.include(status.message, binaryPath);
-        assert.include(status.message, "Settings → Providers → Codex → Binary path on the server");
+        assert.include(status.message, "Settings › Providers › Codex › Binary path on the server");
         assert.strictEqual(
           status.message?.includes("Installing ChatGPT or Codex desktop"),
           binaryPath === "codex",
@@ -2787,6 +2787,191 @@ it.layer(
       }),
     );
 
+    it.effect(
+      "limitsOnly refresh skips non-limit providers and uses dedicated usage-limit probes",
+      () =>
+        Effect.gen(function* () {
+          const acpDriver = ProviderDriverKind.make("acpRegistry");
+          const acpId = ProviderInstanceId.make("acp-kimi");
+          const grokDriver = ProviderDriverKind.make("grok");
+          const grokId = ProviderInstanceId.make("grok");
+          const codexDriver = ProviderDriverKind.make("codex");
+          const codexId = ProviderInstanceId.make("codex");
+          const acpProvider: ServerProvider = {
+            instanceId: acpId,
+            driver: acpDriver,
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-06-10T00:00:00.000Z",
+            version: "1.0.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          };
+          const grokProvider: ServerProvider = {
+            ...acpProvider,
+            instanceId: grokId,
+            driver: grokDriver,
+            usageLimits: { checkedAt: "2026-06-10T00:00:00.000Z", windows: [] },
+          };
+          const codexCheckedAt = DateTime.formatIso(
+            DateTime.subtract(yield* DateTime.now, { minutes: 1 }),
+          );
+          const codexProvider: ServerProvider = {
+            ...acpProvider,
+            instanceId: codexId,
+            driver: codexDriver,
+            usageLimits: {
+              checkedAt: codexCheckedAt,
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 10 }],
+            },
+          };
+          const counts = {
+            acpRefresh: 0,
+            grokRefresh: 0,
+            grokLimits: 0,
+            codexRefresh: 0,
+            codexBg: 0,
+          };
+          const instances: ReadonlyArray<ProviderInstance> = [
+            {
+              instanceId: acpId,
+              driverKind: acpDriver,
+              continuationIdentity: { driverKind: acpDriver, continuationKey: "acp:kimi" },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: acpDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Effect.succeed(acpProvider),
+                refresh: Effect.sync(() => {
+                  counts.acpRefresh += 1;
+                  return acpProvider;
+                }),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            },
+            {
+              instanceId: grokId,
+              driverKind: grokDriver,
+              continuationIdentity: { driverKind: grokDriver, continuationKey: "grok:default" },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: grokDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Effect.succeed(grokProvider),
+                refresh: Effect.sync(() => {
+                  counts.grokRefresh += 1;
+                  return grokProvider;
+                }),
+                refreshUsageLimits: Effect.sync(() => {
+                  counts.grokLimits += 1;
+                  return grokProvider;
+                }),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            },
+            {
+              instanceId: codexId,
+              driverKind: codexDriver,
+              continuationIdentity: { driverKind: codexDriver, continuationKey: "codex:default" },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: codexDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Effect.succeed(codexProvider),
+                refresh: Effect.sync(() => {
+                  counts.codexRefresh += 1;
+                  return codexProvider;
+                }),
+                refreshBackground: Effect.sync(() => {
+                  counts.codexBg += 1;
+                  return codexProvider;
+                }),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            },
+          ];
+          const instanceRegistryLayer = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (requestedId) =>
+                Effect.succeed(instances.find((instance) => instance.instanceId === requestedId)),
+              listInstances: Effect.succeed(instances),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            },
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provideMerge(instanceRegistryLayer),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-limits-only-",
+                }),
+              ),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            // Automatic limitsOnly: runs Grok's dedicated limits probe, skips non-limit ACP
+            // and skips Codex whose limits were checked 1 minute ago (fresh).
+            yield* registry.refresh(undefined, { limitsOnly: true });
+            assert.deepStrictEqual(counts, {
+              acpRefresh: 0,
+              grokRefresh: 0,
+              grokLimits: 1,
+              codexRefresh: 0,
+              codexBg: 0,
+            });
+
+            // Manual limitsOnly with freshUsage=true: still skips non-limit ACP, runs Grok
+            // limits probe and probes Codex explicitly so the user gets fresh limits immediately.
+            yield* registry.refresh(undefined, { limitsOnly: true, freshUsage: true });
+            assert.deepStrictEqual(counts, {
+              acpRefresh: 0,
+              grokRefresh: 0,
+              grokLimits: 2,
+              codexRefresh: 1,
+              codexBg: 0,
+            });
+          }).pipe(Effect.provide(runtimeServices));
+        }),
+    );
+
     it.effect("persists the merged snapshot when a live update has empty models", () =>
       Effect.gen(function* () {
         const cursorDriver = ProviderDriverKind.make("cursor");
@@ -3227,6 +3412,18 @@ it.layer(
           yield* registry.setProviderRecentUse(new Map());
           assert.isUndefined((yield* registry.getProviders)[0]?.recentUse);
 
+          // So does what runs on the account, which changes far more often.
+          const load = (running: number) => ({ running, windows: [] });
+          yield* registry.setProviderAccountLoads(new Map([[codexInstanceId, load(20)]]));
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.accountLoad, load(20));
+          const publishedAt = yield* registry.getProviders;
+          yield* registry.setProviderAccountLoads(new Map([[codexInstanceId, load(22)]]));
+          assert.strictEqual(yield* registry.getProviders, publishedAt);
+          yield* registry.refreshInstance(codexInstanceId);
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.accountLoad, load(20));
+          yield* registry.setProviderAccountLoads(new Map());
+          assert.isUndefined((yield* registry.getProviders)[0]?.accountLoad);
+
           // A limit whose reset has passed is not shown.
           yield* TestClock.setTime(Date.parse("2026-11-03T00:00:00.000Z"));
           yield* registry.setProviderRecentFailure({
@@ -3243,6 +3440,7 @@ it.layer(
           // Set before a write that persists the snapshot: the cache still leaves it out, since
           // use is read from the run history again after a restart.
           yield* registry.setProviderRecentUse(new Map([[codexInstanceId, 5]]));
+          yield* registry.setProviderAccountLoads(new Map([[codexInstanceId, load(5)]]));
           yield* registry.setProviderRecentFailure({
             instanceId: codexInstanceId,
             failure: budget,
@@ -3254,6 +3452,7 @@ it.layer(
           const cached = yield* readProviderStatusCache(cacheFile);
           assert.deepEqual(cached?.recentFailure, budget);
           assert.isUndefined(cached?.recentUse);
+          assert.isUndefined(cached?.accountLoad);
           yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure });
           yield* registry.setProviderRecentFailure({
             instanceId: codexInstanceId,
@@ -3639,7 +3838,10 @@ it.layer(
               { slug: "gpt-6.1-sol", isLegacy: true, reason },
               { slug: "gpt-6-sol", isLegacy: false, reason: undefined },
             ];
-            assert.deepEqual(models(yield* registry.getProviders), gone);
+            const listed = yield* registry.getProviders;
+            assert.deepEqual(models(listed), gone);
+            // Asked again with nothing changed, it is the same list, not one made anew.
+            assert.strictEqual(yield* registry.getProviders, listed);
             yield* Effect.gen(function* () {
               const restarted = yield* ProviderRegistry.ProviderRegistry;
               assert.deepEqual(models(yield* restarted.getProviders), gone);
@@ -3907,7 +4109,7 @@ it.layer(
           );
           assert.strictEqual(codexPersonal?.installed, false);
           assert.include(codexPersonal?.message, missingBinary);
-          assert.include(codexPersonal?.message, "Settings → Providers → Codex → Binary path");
+          assert.include(codexPersonal?.message, "Settings › Providers › Codex › Binary path");
         }).pipe(Effect.provide(runtimeServices));
       }),
     );

@@ -123,7 +123,7 @@ export function overviewAskModel(
         : "Asking is paused: Claude is at its usage limit.",
     };
   }
-  return { unavailable: "Asking needs a signed-in agent on this machine." };
+  return { unavailable: "Asking needs a signed-in agent on this computer." };
 }
 
 /**

@@ -266,6 +266,87 @@ describe("ThreadPullRequestServiceV2 reads", () => {
     ),
   );
 
+  it.effect("a finished turn looks its pull request up once", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = { ...threadShell("finished-thread"), branch: "feature" };
+        const activation = yield* Deferred.make<void>();
+        const events = yield* PubSub.unbounded<OrchestrationV2DomainEvent>();
+        const reads = yield* Queue.unbounded<ThreadId | "sweep">();
+        // Holds the first lookup of the turn open while the turn's other events arrive.
+        const release = yield* Deferred.make<void>();
+        const layerDependencies = Layer.mergeAll(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.fromPubSub(events),
+            getPullRequestSnapshot: (options) =>
+              Queue.offer(reads, options.threadId ?? "sweep").pipe(
+                Effect.andThen(
+                  options.threadId === undefined ? Effect.void : Deferred.await(release),
+                ),
+                Effect.as({
+                  schemaVersion: 2,
+                  snapshotSequence: 1,
+                  threads: [],
+                  archivedThreads: [],
+                }),
+              ),
+          }),
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+          Layer.mock(GitManager.GitManager)({}),
+          Layer.mock(PullRequestService.PullRequestService)({}),
+          Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+          Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
+          Layer.succeed(
+            Crypto.Crypto,
+            Crypto.make({
+              randomBytes: (size) => new Uint8Array(size).fill(1),
+              digest: (_algorithm, data) => Effect.succeed(data),
+            }),
+          ),
+          FileSystem.layerNoop({}),
+        );
+        const event = (type: "run.updated" | "checkpoint.captured", status: string) =>
+          ({
+            type,
+            id: EventId.make(`event:${type}:${status}`),
+            threadId: thread.id,
+            occurredAt: NOW,
+            payload: { status },
+          }) as unknown as OrchestrationV2DomainEvent;
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadPullRequestService.make;
+          yield* service.start();
+          yield* Deferred.succeed(activation, undefined);
+          expect(yield* Queue.take(reads)).toBe("sweep");
+          yield* service.drain;
+
+          // What one turn's end writes: the run, then the capture's checkpoints and run.
+          yield* PubSub.publish(events, event("run.updated", "completed"));
+          expect(yield* Queue.take(reads)).toBe(thread.id);
+          yield* PubSub.publishAll(events, [
+            event("checkpoint.captured", "ready"),
+            event("checkpoint.captured", "ready"),
+            event("run.updated", "completed"),
+            event("run.updated", "completed"),
+          ]);
+          yield* Deferred.succeed(release, undefined);
+          // The events that came during the first lookup share the next one.
+          expect(yield* Queue.take(reads)).toBe(thread.id);
+          yield* service.drain;
+          expect(yield* Queue.size(reads)).toBe(0);
+
+          yield* PubSub.publish(events, event("checkpoint.captured", "ready"));
+          // A rollback can move the branch, so it is looked up again.
+          yield* PubSub.publish(events, event("checkpoint.captured", "stale"));
+          expect(yield* Queue.take(reads)).toBe(thread.id);
+          yield* service.drain;
+          expect(yield* Queue.size(reads)).toBe(0);
+        }).pipe(Effect.provide(layerDependencies));
+      }),
+    ),
+  );
+
   it.effect("periodic sweeps read only unsettled threads once backfill is done", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -12,6 +12,7 @@ import { Popover, PopoverPopup, PopoverCreateHandle } from "../ui/popover";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { useChatCanvas } from "./ChatCanvasContext";
+import { useKeptChatPaneHidden } from "./KeptChatPane";
 import { useSplitChatPane } from "./SplitChatPaneContext";
 import {
   resolveThreadDetailsCardDensity,
@@ -37,6 +38,7 @@ export function ThreadDetailsCard({
   children: (density: "full" | "compact" | "essential") => ReactNode;
 }) {
   const canvas = useChatCanvas();
+  const paneHidden = useKeptChatPaneHidden();
   const splitPane = useSplitChatPane();
   const forcePopover = splitPane?.splitShown === true;
   const preferredPlacement =
@@ -91,13 +93,12 @@ export function ThreadDetailsCard({
     preferredPlacement && measurements.key === measurementKey && measurements.fullContentHeight > 0
       ? preferredPlacement.y + Math.min(measurements.fullContentHeight, preferredPlacement.height)
       : undefined;
+  const measures = density !== "essential";
   useLayoutEffect(() => {
-    reportDetailsCard?.(
-      inlineOpen && cardLeft !== undefined && cardRight !== undefined && cardBottom !== undefined
-        ? { left: cardLeft, right: cardRight, bottom: cardBottom }
-        : null,
-    );
-  }, [reportDetailsCard, inlineOpen, cardLeft, cardRight, cardBottom]);
+    if (!inlineOpen || cardLeft === undefined || cardRight === undefined) reportDetailsCard?.(null);
+    else if (cardBottom === undefined) reportDetailsCard?.(measures ? "measuring" : null);
+    else reportDetailsCard?.({ left: cardLeft, right: cardRight, bottom: cardBottom });
+  }, [reportDetailsCard, inlineOpen, cardLeft, cardRight, cardBottom, measures]);
   // Gives the space back on unmount only. An <Activity> hide runs layout effect
   // cleanups too, and a kept chat that dropped the card's space would re-lay out
   // its whole canvas on reveal. Insertion effects stay mounted while hidden; the
@@ -154,7 +155,8 @@ export function ThreadDetailsCard({
             };
       });
     };
-    measure();
+    // observeResize reports the first size before the paint, with everything else that
+    // measures itself, so opening a chat does not lay the page out once for each of them.
     return observeResize(element, measure);
   }, [contentElement, density, measurementKey]);
   const card = (
@@ -217,7 +219,9 @@ export function ThreadDetailsCard({
             {card}
           </aside>
         ) : null
-      ) : (
+      ) : // <Activity> hides a kept chat but not its portals: the card of the chat you left would
+      // float over the one you opened. It stays open for the way back.
+      paneHidden ? null : (
         <PopoverPopup
           anchor={anchor}
           align="end"

@@ -266,6 +266,16 @@ function listSkillDirs(library: string): string[] {
   }
 }
 
+/** Clients see a Git URL without a pasted `user:token@` or query. Updates use the stored URL. */
+function displayGitUrl(url: string): string {
+  const parsed = /^https:\/\//i.test(url) ? URL.parse(url) : null;
+  if (!parsed || (!parsed.username && !parsed.password && !parsed.search)) return url;
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  return parsed.href;
+}
+
 export function readLibrary(homeDir: string, stateDir: string): SharedSkillsList {
   const library = agentsSkillsDir(homeDir);
   const state = readState(stateDir);
@@ -290,7 +300,9 @@ export function readLibrary(homeDir: string, stateDir: string): SharedSkillsList
       source: managed?.source ?? "elsewhere",
       origin:
         managed?.source === "git"
-          ? (managed.url ?? "Git")
+          ? managed.url === undefined
+            ? "Git"
+            : displayGitUrl(managed.url)
           : managed?.source === "folder"
             ? (managed.from ?? "Added from a folder")
             : "Managed elsewhere",
@@ -300,15 +312,6 @@ export function readLibrary(homeDir: string, stateDir: string): SharedSkillsList
     });
   }
   return { libraryRoot: library, skills };
-}
-
-export function enabledSharedSkillDirs(
-  homeDir: string,
-  stateDir: string,
-): ReadonlyArray<{ readonly name: string; readonly directory: string }> {
-  return readLibrary(homeDir, stateDir)
-    .skills.filter((skill) => skill.enabled)
-    .map((skill) => ({ name: skill.name, directory: NodePath.dirname(skill.path) }));
 }
 
 /**
@@ -1381,15 +1384,17 @@ export async function applySharedSkillsCommand(input: {
       movedRepoDir = repoDir;
       swapStagedDirectory(stagedSkillDir, destination, backupDir);
       try {
+        // Another command may have written while git ran. Keep its changes.
+        const latest = readState(input.stateDir);
         const nextManaged = {
-          ...state.managed,
+          ...latest.managed,
           [skill.directoryName]: {
             ...managed,
             repo: repoDir,
             child: ".",
           },
         };
-        writeState(input.stateDir, { ...state, managed: nextManaged });
+        writeState(input.stateDir, { ...latest, managed: nextManaged });
       } catch (error) {
         try {
           NodeFS.rmSync(destination, { recursive: true, force: true });
@@ -1570,7 +1575,9 @@ export async function applySharedSkillsCommand(input: {
     NodeFS.renameSync(stagedRepo, repoDir);
     movedRepoDir = repoDir;
 
-    const managed = { ...state.managed };
+    // Another command may have written while git ran. Keep its changes.
+    const latest = readState(input.stateDir);
+    const managed = { ...latest.managed };
     for (const item of staged) {
       if (pathExistsOrSymlink(item.destination)) fail("That skill is already in the library.");
       NodeFS.renameSync(item.stagedDir, item.destination);
@@ -1582,7 +1589,7 @@ export async function applySharedSkillsCommand(input: {
         child: item.child,
       };
     }
-    writeState(input.stateDir, { ...state, managed });
+    writeState(input.stateDir, { ...latest, managed });
     movedRepoDir = undefined;
     return readLibrary(input.homeDir, input.stateDir);
   } catch (error) {

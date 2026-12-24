@@ -52,3 +52,31 @@ export function remapFileCommentAnnotations(
     },
   }));
 }
+
+/**
+ * The comments that still fit after the file changed on disk. The next edit quotes each comment's
+ * lines again, so one whose lines are different now is no longer shown here; the composer keeps
+ * it with the code it was written for. A half-written one goes only when its line is gone.
+ */
+export function fileCommentsAfterReload(
+  annotations: FileCommentLineAnnotation[],
+  before: string,
+  after: string,
+): FileCommentLineAnnotation[] {
+  if (annotations.length === 0) return annotations;
+  const linesBefore = before.split("\n");
+  const linesAfter = after.split("\n");
+  const fits = (entry: FileCommentAnnotationEntry) =>
+    entry.endLine <= linesAfter.length &&
+    (entry.kind === "draft" ||
+      linesBefore
+        .slice(entry.startLine - 1, entry.endLine)
+        .every((line, index) => line === linesAfter[entry.startLine - 1 + index]));
+  if (annotations.every((annotation) => annotation.metadata.entries.every(fits))) {
+    return annotations;
+  }
+  return annotations.flatMap((annotation) => {
+    const entries = annotation.metadata.entries.filter(fits);
+    return entries.length > 0 ? [{ ...annotation, metadata: { entries } }] : [];
+  });
+}

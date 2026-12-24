@@ -29,6 +29,7 @@ import { ReactNodeViewRenderer, NodeViewWrapper, type NodeViewProps } from "@tip
 import StarterKit from "@tiptap/starter-kit";
 import { type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
+import { undoDepth } from "@tiptap/pm/history";
 import { EditorState, NodeSelection, Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import type { NodeType, ResolvedPos } from "@tiptap/pm/model";
@@ -62,6 +63,7 @@ import {
 import { EditorContent, type Editor } from "@tiptap/react";
 import { saveComposerHistory, restoreComposerHistory } from "../composerUndoHistory";
 import { useKeptEditor } from "../hooks/useKeptEditor";
+import { markUnusedComposerUndo } from "../keybindings";
 
 import {
   clampCollapsedComposerCursor,
@@ -1360,11 +1362,35 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     editable: !disabled,
     editorProps: {
       attributes: editorAttributes,
+      handleDOMEvents: {
+        // Chromium shares one document undo stack across inputs, so undoing past another field's
+        // edits can fire historyUndo/historyRedo on an unfocused composer.
+        beforeinput: (view, event) => {
+          if (
+            (event.inputType === "historyUndo" || event.inputType === "historyRedo") &&
+            !view.hasFocus()
+          ) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        },
+      },
       handleKeyDown: (view, event) => {
         if (emojiKeyHandler.current?.(event)) {
           event.preventDefault();
           event.stopPropagation();
           return true;
+        }
+        // ProseMirror blocks the browser's undo by key code, with or without an edit to undo.
+        if (
+          event.keyCode === 90 &&
+          (event.metaKey || event.ctrlKey) &&
+          !event.shiftKey &&
+          !event.altKey &&
+          undoDepth(view.state) === 0
+        ) {
+          markUnusedComposerUndo(event);
         }
         if (
           isMacPlatform(navigator.platform) &&
@@ -2103,7 +2129,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
             {isEmpty && contextRecords.size === 0 && placeholder ? (
               <div
                 className={cn(
-                  "pointer-events-none absolute inset-0 leading-relaxed text-placeholder/75",
+                  "pointer-events-none absolute inset-0 leading-relaxed text-placeholder",
                   !literalText && "pe-8",
                   placeholderClassName,
                 )}

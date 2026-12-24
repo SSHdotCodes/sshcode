@@ -263,6 +263,7 @@ export type OrchestratorFixtureInputStep =
     }
   | {
       readonly type: "interrupt";
+      readonly endsBackgroundWork?: boolean;
       readonly targetRunIndex: number;
       readonly waitForTurnItemType?: OrchestrationV2TurnItem["type"];
     }
@@ -885,6 +886,9 @@ export function materializeFixtureInput(input: {
           }
           steps.push({ type: "advance_clock", duration: "1 millis" });
           steps.push({ type: "await_thread_idle", threadId: ids.threadId });
+          // Stop can end the run before the provider's own report clears its background work.
+          if (step.endsBackgroundWork === true)
+            steps.push({ type: "await_no_background_work", threadId: ids.threadId });
           break;
         case "stop_background_work":
           steps.push({ type: "await_thread_idle", threadId: ids.threadId });

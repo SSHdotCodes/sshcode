@@ -21,6 +21,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
@@ -80,6 +81,12 @@ export function makeTestAdapter(input: {
   readonly backgroundWork?: Ref.Ref<boolean>;
   readonly onInterrupt?: Effect.Effect<void>;
   readonly backgroundWorkForThread?: Ref.Ref<boolean>;
+  /** These runs never get past the start of their program, before or after the prompt went out. */
+  readonly hangingStarts?: {
+    readonly runOrdinals: ReadonlySet<number>;
+    readonly promptOffered: boolean;
+    readonly reached: Queue.Enqueue<number>;
+  };
   readonly holdFirstTurn?: Deferred.Deferred<void>;
   readonly releaseFirstTurn?: Deferred.Deferred<void>;
   /** Answers side questions (Claude's `/btw`) with this text, recording each question. */
@@ -216,6 +223,7 @@ export function makeTestAdapter(input: {
                     ),
                   ),
               }),
+          reportsPromptOffer: true,
           compactThread: (turnInput) =>
             Effect.gen(function* () {
               if (input.capturedCompactions !== undefined)
@@ -245,6 +253,12 @@ export function makeTestAdapter(input: {
                   runId: turnInput.runId,
                   ...input.refuseStarts.reason,
                 });
+              if (input.hangingStarts?.runOrdinals.has(turnInput.runOrdinal)) {
+                if (input.hangingStarts.promptOffered) turnInput.onPromptOffer?.();
+                yield* Queue.offer(input.hangingStarts.reached, turnInput.runOrdinal);
+                return yield* Effect.never;
+              }
+              turnInput.onPromptOffer?.();
               yield* Effect.yieldNow;
               yield* Ref.update(input.capturedTurns, (turns) => [
                 ...turns,

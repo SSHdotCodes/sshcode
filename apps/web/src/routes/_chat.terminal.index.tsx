@@ -1,5 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { SidebarInset, SidebarTrigger } from "../components/ui/sidebar";
+import { TerminalIcon } from "lucide-react";
+
+import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { SidebarInset } from "../components/ui/sidebar";
+import { isElectron } from "../env";
 
 export const Route = createFileRoute("/_chat/terminal/")({
   component: TerminalSessionsLanding,
@@ -8,10 +12,10 @@ export const Route = createFileRoute("/_chat/terminal/")({
 function TerminalSessionsLanding() {
   return (
     <SidebarInset className="h-svh min-h-0 overflow-hidden md:h-dvh">
-      <header data-chat-header className="flex min-h-14 shrink-0 items-center gap-3 border-b px-4">
-        <SidebarTrigger />
-        <h2 className="text-sm font-medium">Remote sessions</h2>
-      </header>
+      <WorkspacePageHeader electron={isElectron}>
+        <TerminalIcon className="size-4 text-muted-foreground" />
+        <h1 className="text-sm font-medium">Remote sessions</h1>
+      </WorkspacePageHeader>
       <p className="m-auto px-4 text-sm text-muted-foreground">Choose a session in the sidebar.</p>
     </SidebarInset>
   );

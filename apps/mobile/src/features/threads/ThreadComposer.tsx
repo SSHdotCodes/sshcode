@@ -39,7 +39,7 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useAtomValue } from "@effect/atom-react";
 import { optionsKeptOnAccountSwitch } from "@t3tools/client-runtime/state/thread-execution";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
+import { streamedFileUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -596,7 +596,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     [props.serverConfig, props.selectedThread.projectId],
   );
   const currentRuntimeMode = props.selectedThread.runtimeMode;
+  // The running turn has its model already, so a message to it can go through.
   const modelUnavailable =
+    !props.activeThreadBusy &&
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
       props.serverConfig,
@@ -841,7 +843,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       setComposerDraftText(composerDraftKey, "");
     Alert.alert(
       "Message scheduled",
-      `${new Date(runAt).toLocaleString()}. Edit or cancel it in Settings → Scheduled tasks.`,
+      `${new Date(runAt).toLocaleString()}. Edit or cancel it in Settings › Scheduled tasks.`,
     );
   };
 
@@ -1491,9 +1493,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                       ? capabilities.fileAttachments?.maxUploadBytes
                       : undefined;
                   const maxBytes =
-                    advertisedMax === undefined
-                      ? null
-                      : clampFileAttachmentUploadBytes(advertisedMax);
+                    advertisedMax === undefined ? null : streamedFileUploadBytes(advertisedMax);
                   const wouldExceedInputLimit =
                     paste.value.length -
                       Math.max(0, paste.selection.end - paste.selection.start) +

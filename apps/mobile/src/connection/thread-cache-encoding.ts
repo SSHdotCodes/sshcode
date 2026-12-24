@@ -1,5 +1,7 @@
 import {
-  makeThreadCacheRowEncoder,
+  makeCheckpoint,
+  makeRowsToJson,
+  stringifyWith,
   ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
   StoredOrchestrationThreadSnapshot,
 } from "@t3tools/client-runtime/platform";
@@ -10,7 +12,10 @@ import {
   type OrchestrationV2ProjectedTurnItem,
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
-import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import {
+  dedupeSnapshotBodies,
+  makeDedupedBodyMemo,
+} from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -38,70 +43,36 @@ const CompactStoredThreadSnapshot = StoredOrchestrationThreadSnapshot.mapFields(
   })),
 }));
 const MAX_JSON_LENGTH = 4 * 1024 * 1024;
-const ProjectionJson = OrchestrationV2ThreadProjection.mapFields((fields) => ({
-  thread: Schema.toCodecJson(fields.thread),
-  runs: Schema.toCodecJson(fields.runs),
-  attempts: Schema.toCodecJson(fields.attempts),
-  nodes: Schema.toCodecJson(fields.nodes),
-  subagents: Schema.toCodecJson(fields.subagents),
-  providerSessions: Schema.toCodecJson(fields.providerSessions),
-  providerThreads: Schema.toCodecJson(fields.providerThreads),
-  providerTurns: Schema.toCodecJson(fields.providerTurns),
-  runtimeRequests: Schema.toCodecJson(fields.runtimeRequests),
-  messages: Schema.toCodecJson(fields.messages),
-  plans: Schema.toCodecJson(fields.plans),
-  turnItems: Schema.toCodecJson(fields.turnItems),
-  checkpointScopes: Schema.toCodecJson(fields.checkpointScopes),
-  checkpoints: Schema.toCodecJson(fields.checkpoints),
-  contextHandoffs: Schema.toCodecJson(fields.contextHandoffs),
-  contextTransfers: Schema.toCodecJson(fields.contextTransfers),
-  visibleTurnItems: Schema.toCodecJson(fields.visibleTurnItems),
-  updatedAt: Schema.toCodecJson(fields.updatedAt),
-}));
-const EncodedRows = Schema.Array(Schema.Unknown);
-// Large message, work-log and run arrays pass through their canonical codecs in chunks.
-const encodeCompact = Schema.encodeEffect(
-  Schema.fromJsonString(
-    CompactStoredThreadSnapshot.mapFields((fields) => ({
-      ...fields,
-      snapshot: fields.snapshot.mapFields((snapshot) => ({
-        ...snapshot,
-        projection: ProjectionJson.mapFields((projection) => ({
-          ...projection,
-          runs: EncodedRows,
-          attempts: EncodedRows,
-          nodes: EncodedRows,
-          messages: EncodedRows,
-          checkpoints: EncodedRows,
-          plans: EncodedRows,
-          contextHandoffs: EncodedRows,
-          subagents: EncodedRows,
-          turnItems: EncodedRows,
-          visibleTurnItems: EncodedRows,
-        })),
-      })),
+// Every list goes through its canonical codec row by row, and its JSON text joins the rest at the end.
+const {
+  thread: ThreadJson,
+  updatedAt: UpdatedAtJson,
+  ...lists
+} = OrchestrationV2ThreadProjection.fields;
+const encodeEnvelope = Schema.encodeEffect(
+  CompactStoredThreadSnapshot.mapFields((fields) => ({
+    ...fields,
+    snapshot: fields.snapshot.mapFields((snapshot) => ({
+      ...snapshot,
+      projection: Schema.Struct({
+        thread: Schema.toCodecJson(ThreadJson),
+        updatedAt: Schema.toCodecJson(UpdatedAtJson),
+      }),
     })),
-  ),
+  })),
 );
-const rowCodecs = {
-  runs: Schema.encodeEffect(ProjectionJson.fields.runs),
-  attempts: Schema.encodeEffect(ProjectionJson.fields.attempts),
-  nodes: Schema.encodeEffect(ProjectionJson.fields.nodes),
-  messages: Schema.encodeEffect(ProjectionJson.fields.messages),
-  checkpoints: Schema.encodeEffect(ProjectionJson.fields.checkpoints),
-  plans: Schema.encodeEffect(ProjectionJson.fields.plans),
-  contextHandoffs: Schema.encodeEffect(ProjectionJson.fields.contextHandoffs),
-  subagents: Schema.encodeEffect(ProjectionJson.fields.subagents),
-  turnItems: Schema.encodeEffect(ProjectionJson.fields.turnItems),
-  visibleTurnItems: Schema.encodeEffect(ProjectionJson.fields.visibleTurnItems),
-};
+type ListKey = keyof typeof lists;
+const listCodecs = Object.entries(lists).map(([key, list]) => ({
+  key: key as ListKey,
+  encode: Schema.encodeUnknownEffect(Schema.toCodecJson(list as Schema.Codec<unknown, unknown>)),
+}));
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeLegacyRecord = Schema.decodeUnknownEffect(StoredOrchestrationThreadSnapshot);
 const decodeCompactRecord = Schema.decodeUnknownEffect(CompactStoredThreadSnapshot);
-const decodeMessagesArray = Schema.decodeUnknownEffect(ProjectionJson.fields.messages);
-const decodeTurnItemsArray = Schema.decodeUnknownEffect(ProjectionJson.fields.turnItems);
+const decodeMessagesArray = Schema.decodeUnknownEffect(Schema.toCodecJson(lists.messages));
+const decodeTurnItemsArray = Schema.decodeUnknownEffect(Schema.toCodecJson(lists.turnItems));
 const decodeVisibleTurnItemsArray = Schema.decodeUnknownEffect(
-  ProjectionJson.fields.visibleTurnItems,
+  Schema.toCodecJson(lists.visibleTurnItems),
 );
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
 
@@ -515,78 +486,58 @@ function compactLocalItems(projection: OrchestrationV2ThreadProjection) {
 }
 
 export function makeStoredThreadSnapshotEncoder() {
-  const makeRows = makeThreadCacheRowEncoder();
-  const encodeProjection = Effect.fnUntraced(function* (
-    projection: OrchestrationV2ThreadProjection,
+  const memo = makeDedupedBodyMemo();
+  const rowsToJson = makeRowsToJson();
+  const encodeSnapshot = Effect.fnUntraced(function* (
+    stored: typeof StoredOrchestrationThreadSnapshot.Type,
+    checkpoint: Effect.Effect<void>,
   ) {
-    const rows = makeRows();
-    const runs = yield* rows(projection.runs, rowCodecs.runs);
-    if (runs === undefined) return undefined;
-    const attempts = yield* rows(projection.attempts, rowCodecs.attempts);
-    if (attempts === undefined) return undefined;
-    const nodes = yield* rows(projection.nodes, rowCodecs.nodes);
-    if (nodes === undefined) return undefined;
-    const messages = yield* rows(projection.messages, rowCodecs.messages);
-    if (messages === undefined) return undefined;
-    const checkpoints = yield* rows(projection.checkpoints, rowCodecs.checkpoints);
-    if (checkpoints === undefined) return undefined;
-    const plans = yield* rows(projection.plans, rowCodecs.plans);
-    if (plans === undefined) return undefined;
-    const contextHandoffs = yield* rows(projection.contextHandoffs, rowCodecs.contextHandoffs);
-    if (contextHandoffs === undefined) return undefined;
-    const subagents = yield* rows(projection.subagents, rowCodecs.subagents);
-    if (subagents === undefined) return undefined;
-    const turnItems = yield* rows(projection.turnItems, rowCodecs.turnItems);
-    if (turnItems === undefined) return undefined;
-    const visibleTurnItems = yield* rows(projection.visibleTurnItems, rowCodecs.visibleTurnItems);
-    if (visibleTurnItems === undefined) return undefined;
-    return {
-      ...projection,
-      runs,
-      attempts,
-      nodes,
-      messages,
-      checkpoints,
-      plans,
-      contextHandoffs,
-      subagents,
-      turnItems,
-      visibleTurnItems,
-    };
-  });
-  return Effect.fnUntraced(function* (stored: typeof StoredOrchestrationThreadSnapshot.Type) {
-    const projection = dedupeSnapshotBodies(stored.snapshot.projection);
-    const compact = compactLocalItems(projection);
-    const encodedProjection = yield* encodeProjection(compact ?? projection);
-    if (encodedProjection === undefined) return undefined;
-    const full = yield* encodeCompact({
+    const deduped = dedupeSnapshotBodies(stored.snapshot.projection, memo);
+    const compact = compactLocalItems(deduped);
+    const projection: Pick<OrchestrationV2ThreadProjection, ListKey> = compact ?? deduped;
+    const texts: Record<string, string> = {};
+    let length = 0;
+    for (const { key, encode } of listCodecs) {
+      const text = yield* rowsToJson<object>(projection[key], encode, checkpoint);
+      if (text === undefined || (length += text.length) > MAX_JSON_LENGTH) return undefined;
+      texts[key] = text;
+    }
+    yield* checkpoint;
+    const envelope = yield* encodeEnvelope({
       ...stored,
       schemaVersion: MOBILE_THREAD_CACHE_SCHEMA_VERSION,
       snapshot: {
         ...stored.snapshot,
-        projection: encodedProjection,
         ...(compact === null ? {} : { turnItemsOmitLocalVisible: true }),
       },
     });
-    if (full.length > MAX_JSON_LENGTH) return undefined;
-    if (full.length <= 64 * 1024) return { payload: full, firstScreen: undefined };
-    const first = dedupeSnapshotBodies(firstScreenProjection(stored.snapshot.projection));
-    const compactFirst = compactLocalItems(first);
-    const encodedFirst = yield* encodeProjection(compactFirst ?? first);
-    if (encodedFirst === undefined) return undefined;
-    const firstScreen = yield* encodeCompact({
-      ...stored,
-      schemaVersion: MOBILE_THREAD_CACHE_SCHEMA_VERSION,
-      snapshot: {
-        // This copy is display-only. Never give it the full copy's paging cursor.
-        snapshotSequence: stored.snapshot.snapshotSequence,
-        projection: encodedFirst,
-        ...(compactFirst === null ? {} : { turnItemsOmitLocalVisible: true }),
-      },
+    return stringifyWith(envelope, {
+      snapshot: stringifyWith(envelope.snapshot, {
+        projection: stringifyWith(envelope.snapshot.projection, texts),
+      }),
     });
-    // The database saves both strings in one transaction. A preview is
-    // never serialized into or parsed out of a multi-megabyte transcript.
-    return full.length + firstScreen.length > MAX_JSON_LENGTH
+  });
+  return Effect.fnUntraced(function* (stored: typeof StoredOrchestrationThreadSnapshot.Type) {
+    const checkpoint = makeCheckpoint();
+    yield* checkpoint;
+    const full = yield* encodeSnapshot(stored, checkpoint);
+    if (full === undefined || full.length > MAX_JSON_LENGTH) return undefined;
+    if (full.length <= 64 * 1024) return { payload: full, firstScreen: undefined };
+    yield* checkpoint;
+    const firstScreen = yield* encodeSnapshot(
+      {
+        ...stored,
+        snapshot: {
+          // This copy is display-only. Never give it the full copy's paging cursor.
+          snapshotSequence: stored.snapshot.snapshotSequence,
+          projection: firstScreenProjection(stored.snapshot.projection),
+        },
+      },
+      checkpoint,
+    );
+    // The two are kept apart. A preview is never serialized into or parsed out of a
+    // multi-megabyte transcript.
+    return firstScreen === undefined || full.length + firstScreen.length > MAX_JSON_LENGTH
       ? undefined
       : { payload: full, firstScreen };
   });

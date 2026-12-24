@@ -534,7 +534,18 @@ describe("normalizeCliError", () => {
 
     expect(error).toBeInstanceOf(TextGenerationError);
     expect(error.detail).toContain("Claude CLI");
-    expect(error.detail).toContain("not available on PATH");
+    expect(error.detail).toContain("could not find");
+  });
+
+  it("detects a program that Effect's spawner could not find", () => {
+    const error = normalizeCliError(
+      "codex",
+      "generateCommitMessage",
+      new Error("NotFound: ChildProcess.spawn (/opt/codex exec)"),
+      "Something went wrong",
+    );
+
+    expect(error.detail).toContain("could not find the Codex CLI");
   });
 
   it("uses the CLI name from the first argument for codex", () => {
@@ -547,7 +558,7 @@ describe("normalizeCliError", () => {
 
     expect(error).toBeInstanceOf(TextGenerationError);
     expect(error.detail).toContain("Codex CLI");
-    expect(error.detail).toContain("not available on PATH");
+    expect(error.detail).toContain("could not find");
   });
 
   it("returns the error as-is if it is already a TextGenerationError", () => {

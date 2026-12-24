@@ -62,6 +62,8 @@ const writes = new Set<string>([
 const isRef = Schema.is(PullRequestRef);
 const hasState = Schema.is(Schema.Struct({ state: PullRequestState }));
 const isInvalidation = Schema.is(PullRequestInvalidateInput);
+const isIdentifiedPost = Schema.is(Schema.Struct({ clientRequestId: Schema.String }));
+const UNANSWERED_POSTS = 100;
 const readTimeout = (environmentId: EnvironmentId) =>
   Effect.timeoutOrElse({
     duration: "30 seconds",
@@ -69,7 +71,7 @@ const readTimeout = (environmentId: EnvironmentId) =>
       Effect.fail(
         new EnvironmentRpcUnavailableError({
           environmentId,
-          message: "The environment did not respond to the PR request.",
+          message: "The computer did not respond to the PR request.",
         }),
       ),
   });
@@ -229,6 +231,11 @@ const reportState = (
 
 /** Credentials stay on their environments. Only a verified host and account cross the wire. */
 export function createPullRequestRouter() {
+  /**
+   * Where a post with a `clientRequestId` went without an answer. Only that environment knows
+   * whether it was posted, so sending it again goes there and nowhere else.
+   */
+  const unanswered = new Map<string, EnvironmentId>();
   const routedRequest = Effect.fn("PullRequestRouting.request")(function* <
     T extends EnvironmentUnaryRpcTag,
   >(tag: T, input: EnvironmentRpcInput<T>, sourceRead?: ReturnType<typeof request<T>>) {
@@ -274,6 +281,24 @@ export function createPullRequestRouter() {
       ref.repository.toLowerCase(),
       String(ref.number),
     ]);
+    const postId = writes.has(tag) && isIdentifiedPost(input) ? input.clientRequestId : undefined;
+    const askedBefore = postId === undefined ? undefined : unanswered.get(postId);
+    const remember = <A, E, R>(id: EnvironmentId, operation: Effect.Effect<A, E, R>) =>
+      postId === undefined
+        ? operation
+        : operation.pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                if (Exit.isSuccess(exit)) return void unanswered.delete(postId);
+                const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+                if (rejectedBeforeDispatch(error)) return;
+                const oldest =
+                  unanswered.size >= UNANSWERED_POSTS ? unanswered.keys().next().value : undefined;
+                if (oldest !== undefined) unanswered.delete(oldest);
+                unanswered.set(postId, id);
+              }),
+            ),
+          );
     const finish = (operation: ReturnType<typeof request<T>>) =>
       operation.pipe(
         Effect.tap(() => {
@@ -336,7 +361,17 @@ export function createPullRequestRouter() {
       }
       alternatives.push({ id, local: isLocal(entry) });
     }
-    if (alternatives.length === 0) return yield* finish(source);
+    const toOrigin = finish(remember(origin.target.environmentId, source));
+    if (askedBefore === origin.target.environmentId) return yield* toOrigin;
+    // Any other environment would post it a second time.
+    const outOfReach = new EnvironmentRpcUnavailableError({
+      environmentId: askedBefore ?? origin.target.environmentId,
+      message:
+        "This may already be posted. The computer it went through can't be reached; try again once it is connected.",
+    });
+    if (askedBefore !== undefined && !alternatives.some(({ id }) => id === askedBefore))
+      return yield* outOfReach;
+    if (alternatives.length === 0) return yield* toOrigin;
 
     const identityProbe = request(WS_METHODS.pullRequestsRouting, ref).pipe(
       Effect.timeout("2 seconds"),
@@ -356,7 +391,8 @@ export function createPullRequestRouter() {
         )
       : identityProbe;
     // Old servers and unknown accounts retain the existing path.
-    if (identity === null || identity.provider !== "github") return yield* finish(source);
+    if (identity === null || identity.provider !== "github")
+      return yield* askedBefore === undefined ? toOrigin : outOfReach;
 
     const routedInput = {
       ...input,
@@ -367,17 +403,22 @@ export function createPullRequestRouter() {
     const local = alternatives.filter((entry) => entry.local);
     const remote = alternatives.filter((entry) => !entry.local);
     const sourceLocal = sourceEntry !== undefined && isLocal(sourceEntry);
-    const candidates = [
-      ...(sourceLocal && writes.has(tag) ? [origin.target.environmentId] : []),
-      ...local.map((entry) => entry.id),
-      ...(!sourceLocal && writes.has(tag) ? [origin.target.environmentId] : []),
-      ...remote.map((entry) => entry.id),
-      ...(reads.has(tag) ? [origin.target.environmentId] : []),
-    ];
+    const candidates =
+      askedBefore !== undefined
+        ? [askedBefore]
+        : [
+            ...(sourceLocal && writes.has(tag) ? [origin.target.environmentId] : []),
+            ...local.map((entry) => entry.id),
+            ...(!sourceLocal && writes.has(tag) ? [origin.target.environmentId] : []),
+            ...remote.map((entry) => entry.id),
+            ...(reads.has(tag) ? [origin.target.environmentId] : []),
+          ];
     const run = (id: EnvironmentId): ReturnType<typeof request<T>> =>
-      (id === origin.target.environmentId
-        ? guardedSource
-        : registry.run(id, request(tag, routedInput))
+      remember(
+        id,
+        id === origin.target.environmentId
+          ? guardedSource
+          : registry.run(id, request(tag, routedInput)),
       ).pipe(
         Effect.tap((result) =>
           id !== origin.target.environmentId && hasState(result)
@@ -403,14 +444,17 @@ export function createPullRequestRouter() {
           isUnregistered(error)
             ? new EnvironmentRpcUnavailableError({
                 environmentId: id,
-                message: "The environment was removed.",
+                message: "The computer was removed.",
               })
             : error,
         ),
       );
     const visit = (index: number): ReturnType<typeof request<T>> => {
       const id = candidates[index];
-      if (id === undefined) return guardedSource;
+      if (id === undefined)
+        return askedBefore === undefined
+          ? remember(origin.target.environmentId, guardedSource)
+          : Effect.fail(outOfReach);
       return Effect.gen(function* () {
         if (id !== origin.target.environmentId) {
           if (!(yield* routingAllowed(registry, origin.target.environmentId, id, writes.has(tag))))

@@ -244,6 +244,32 @@ describe("buildReviewParsedDiff", () => {
     ]);
   });
 
+  it("leaves the line ending out of every row of a file with Windows line endings", () => {
+    const parsed = buildReviewParsedDiff(
+      [
+        "diff --git a/a.ts b/a.ts",
+        "index 1111111..2222222 100644",
+        "--- a/a.ts",
+        "+++ b/a.ts",
+        "@@ -1,3 +1,3 @@",
+        " import a;\r",
+        " \r",
+        "-const before = 1;\r",
+        "+const after = 2;\r",
+        "",
+      ].join("\n"),
+      "windows",
+    );
+
+    const rows = parsed.kind === "files" ? (parsed.files[0]?.rows ?? []) : [];
+    expect(rows.flatMap((row) => (row.kind === "line" ? [row.content] : []))).toEqual([
+      "import a;",
+      "",
+      "const before = 1;",
+      "const after = 2;",
+    ]);
+  });
+
   it("treats truncated patches as partial diffs instead of failing", () => {
     const parsed = buildReviewParsedDiff(
       [

@@ -35,13 +35,15 @@ import {
   type UpcomingScheduledTaskEntry,
 } from "@t3tools/client-runtime/new-chat-dashboard";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { limitBarFill } from "@t3tools/client-runtime/state/limit-card";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
+import { usedPercentLabel } from "@t3tools/shared/usageLimits";
 import { HarnessMascot, HarnessMascotAgentId, HarnessMascotDriver } from "../HarnessMascot";
 import { useElapsed } from "../sessionBoxes/SessionBox";
 import { useHiddenWorkflowChatKeys } from "../workflows/WorkflowRunChatsTracker";
 import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
-import { useServerConfigs, useThreadShells } from "../../state/entities";
+import { useServerConfigs, useTopLevelThreadShells } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import styles from "./NewChatDashboard.module.css";
@@ -197,7 +199,7 @@ function UpcomingScheduledTaskRow({ entry }: { entry: DashboardUpcomingScheduled
     `scheduled-task:${environmentId}:${entry.task.id}`,
     entry.task.title,
   );
-  const starts = `· starts ${entry.startsLabel}`;
+  const starts = `starts ${entry.startsLabel}`;
   if (entry.task.threadId !== null) {
     const ref = scopeThreadRef(environmentId, entry.task.threadId);
     return (
@@ -205,7 +207,8 @@ function UpcomingScheduledTaskRow({ entry }: { entry: DashboardUpcomingScheduled
         to="/$environmentId/$threadId"
         params={buildThreadRouteParams(ref)}
         className={styles["now-row"]}
-        aria-label={`${title} ${starts}`}
+        data-tone="scheduled"
+        aria-label={`${title}, ${starts}`}
       >
         <CalendarClockIcon size={18} aria-hidden />
         <span className={styles["now-title"]}>{title}</span>
@@ -220,7 +223,8 @@ function UpcomingScheduledTaskRow({ entry }: { entry: DashboardUpcomingScheduled
       to="/settings/scheduled-tasks"
       search={{ environmentId }}
       className={styles["now-row"]}
-      aria-label={`${title} ${starts}. Open scheduled task settings`}
+      data-tone="scheduled"
+      aria-label={`${title}, ${starts}. Open scheduled task settings`}
     >
       <CalendarClockIcon size={18} aria-hidden />
       <span className={styles["now-title"]}>{title}</span>
@@ -528,7 +532,7 @@ export function NewChatDashboard({
   onPickAccount: (instanceId: string) => void;
 }) {
   const headingId = useId();
-  const threads = useThreadShells();
+  const threads = useTopLevelThreadShells();
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const activity = useMemo(
     () => buildNewChatActivity(threads, environmentId, now, "all"),
@@ -626,7 +630,7 @@ export function NewChatDashboard({
                     <em>{account.current ? "This chat" : "Use for this chat"}</em>
                     <strong>
                       {account.limit
-                        ? `${Math.round(account.limit.usedPercent)}% used`
+                        ? usedPercentLabel(account.limit)
                         : account.limitsUnknown
                           ? "Limits unknown"
                           : "No limits reported"}
@@ -636,11 +640,13 @@ export function NewChatDashboard({
                     className={styles["quota-track"]}
                     role="meter"
                     aria-label={`${account.name} ${account.limit?.label ?? "limit"} used`}
-                    aria-valuenow={account.limit?.usedPercent ?? 0}
+                    aria-valuenow={account.limit ? limitBarFill(account.limit) : 0}
                     aria-valuemin={0}
                     aria-valuemax={100}
                   >
-                    <span style={{ width: `${account.limit?.usedPercent ?? 0}%` }} />
+                    <span
+                      style={{ width: `${account.limit ? limitBarFill(account.limit) : 0}%` }}
+                    />
                   </div>
                   {/* A limit nothing has counted against yet has no reset to state. */}
                   {account.limit?.resetsAt ? (
@@ -662,17 +668,17 @@ export function NewChatDashboard({
                     <span>
                       {window.accountLabel} · {window.label}
                     </span>
-                    <strong>{Math.round(window.usedPercent)}% used</strong>
+                    <strong>{usedPercentLabel(window)}</strong>
                   </div>
                   <div
                     className={styles["quota-track"]}
                     role="meter"
                     aria-label={`${window.accountLabel} ${window.label} used`}
-                    aria-valuenow={window.usedPercent}
+                    aria-valuenow={limitBarFill(window)}
                     aria-valuemin={0}
                     aria-valuemax={100}
                   >
-                    <span style={{ width: `${window.usedPercent}%` }} />
+                    <span style={{ width: `${limitBarFill(window)}%` }} />
                   </div>
                   {window.resetsAt ? <p>{`Resets ${formatQuotaReset(window.resetsAt)}`}</p> : null}
                 </div>

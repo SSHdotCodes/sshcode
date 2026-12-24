@@ -48,6 +48,7 @@ import * as DesktopBackendConfiguration from "./backend/DesktopBackendConfigurat
 import * as DesktopBackendPool from "./backend/DesktopBackendPool.ts";
 import * as DesktopLocalEnvironmentAuth from "./backend/DesktopLocalEnvironmentAuth.ts";
 import * as DesktopControl from "./backend/DesktopControl.ts";
+import * as DesktopServerWatch from "./backend/DesktopServerWatch.ts";
 import * as DesktopNetworkInterfaces from "./backend/DesktopNetworkInterfaces.ts";
 import * as DesktopEnvironment from "./app/DesktopEnvironment.ts";
 import * as DesktopLifecycle from "./app/DesktopLifecycle.ts";
@@ -65,6 +66,7 @@ import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
 import * as DesktopSshEnvironment from "./ssh/DesktopSshEnvironment.ts";
 import * as DesktopSshPasswordPrompts from "./ssh/DesktopSshPasswordPrompts.ts";
 import * as DesktopState from "./app/DesktopState.ts";
+import { reportStartupFailure } from "./app/startupFailure.ts";
 import * as DesktopLegacyLocalStorage from "./app/DesktopLegacyLocalStorage.ts";
 import * as DesktopTelemetryPublisher from "./telemetry/DesktopTelemetryPublisher.ts";
 import * as DesktopRendererHistory from "./telemetry/DesktopRendererHistory.ts";
@@ -239,6 +241,7 @@ const layerDesktopApplication = Layer.mergeAll(
 ).pipe(
   Layer.provideMerge(layerDesktopSnapShot),
   Layer.provideMerge(DesktopUpdates.layer.pipe(Layer.provide(DesktopLocalActivity.layer))),
+  Layer.provideMerge(DesktopServerWatch.layer),
   Layer.provideMerge(layerDesktopWslBackend),
   Layer.provideMerge(layerDesktopLocalEnvironmentAuth),
   Layer.provideMerge(DesktopControl.layer.pipe(Layer.provide(layerDesktopBackend))),
@@ -269,4 +272,15 @@ const layerDesktopRuntime = layerDesktopClerk.pipe(
   Layer.provideMerge(DesktopPreReadyPlatform.layer),
 );
 
-DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
+const layerStartupFailure = Layer.mergeAll(layerDesktopEnvironment, ElectronDialog.layer).pipe(
+  Layer.provideMerge(ElectronApp.layer),
+  Layer.provideMerge(NodeServices.layer),
+);
+
+DesktopApp.program.pipe(
+  Effect.provide(layerDesktopRuntime),
+  Effect.tapCause((cause) =>
+    reportStartupFailure(cause).pipe(Effect.provide(layerStartupFailure), Effect.ignoreCause),
+  ),
+  NodeRuntime.runMain,
+);

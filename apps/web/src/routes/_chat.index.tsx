@@ -210,17 +210,17 @@ function HostedStaticOnboardingState() {
   const cloudEnabled = hasCloudPublicConfig();
   const localEnvironmentOff = isLocalEnvironmentDisabled();
   const description = localEnvironmentOff
-    ? "The local environment is turned off. Connect a remote environment, or turn the local environment back on in Connections."
+    ? "Agents are turned off on this computer. Connect another computer, or turn this one back on in Connections."
     : cloudEnabled
-      ? "Enable T3 Connect on that machine, then open Connections here to sign in with the same account. You can also add the machine using a pairing link."
-      : "Open Connections and add that machine using its pairing link. This app must be able to reach it.";
+      ? "Enable T3 Connect on that computer, then open Connections here to sign in with the same account. You can also add the computer using a pairing link."
+      : "Open Connections and add that computer using its pairing link. This app must be able to reach it.";
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
         <WorkspacePageHeader electron={isElectron} className="border-b border-border">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium text-foreground md:text-muted-foreground/60">
+            <span className="text-sm font-medium text-foreground md:text-muted-foreground">
               {APP_DISPLAY_NAME}
             </span>
           </div>
@@ -235,7 +235,7 @@ function HostedStaticOnboardingState() {
               <EmptyTitle>Connect to a computer running SSHCode</EmptyTitle>
               <EmptyDescription>
                 This app connects to SSHCode running on your computer or a server. Start the SSHCode
-                desktop app or command-line server on that machine and keep it running.
+                desktop app or command-line server on that computer and keep it running.
               </EmptyDescription>
               <EmptyDescription>{description}</EmptyDescription>
               <div className="mt-6 flex justify-center">

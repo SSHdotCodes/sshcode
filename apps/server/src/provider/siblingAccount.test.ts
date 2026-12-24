@@ -6,7 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { preferSiblingAccount } from "./siblingAccount.ts";
+import { otherPlanNote, preferSiblingAccount } from "./siblingAccount.ts";
 
 const model = "claude-fable-5-2";
 const fable = (usedPercent: number): ServerProviderUsageWindow => ({
@@ -136,6 +136,15 @@ describe("preferSiblingAccount", () => {
     ]);
   });
 
+  it("leaves a backup account alone until the one it backs up is out", () => {
+    const backup = account("claudeAgent_work", [fable(0)], {
+      backupFor: ProviderInstanceId.make("claudeAgent"),
+    });
+    expect(pick(account("claudeAgent", [fable(90)]), [backup])).toBeNull();
+    expect(pick(account("claudeAgent", [fable(100)]), [backup])?.[0]).toBe("claudeAgent_work");
+    expect(pick(account("claudeAgent", [fable(90)]), [backup], true)?.[0]).toBe("claudeAgent_work");
+  });
+
   it("stays put when the other account is out too, or is not a sibling", () => {
     const current = account("claudeAgent", [fable(100)]);
     expect(pick(current, [account("claudeAgent_work", [fable(100)])], true)).toBeNull();
@@ -186,5 +195,80 @@ describe("preferSiblingAccount", () => {
         account("claudeAgent_work", [fable(5)], { auth: { status: "unknown" } }),
       ]),
     ).toBeNull();
+  });
+});
+
+describe("otherPlanNote", () => {
+  const plan = (instanceId: string, driver: string, slugs: ReadonlyArray<string>, more = {}) =>
+    account(instanceId, null, {
+      driver: ProviderDriverKind.make(driver),
+      displayName: instanceId,
+      continuation: { groupKey: `${driver}:instance:${instanceId}` },
+      models: slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+      ...more,
+    });
+  const out = account("claudeAgent", null);
+  const note = (others: ReadonlyArray<ServerProvider>, hidden: ReadonlyArray<string> = []) =>
+    otherPlanNote({
+      provider: out,
+      model,
+      providers: [out, ...others],
+      supportsOrchestrationV2: () => true,
+      acceptsModel: (candidate) => !hidden.includes(candidate.instanceId),
+      now: NOW,
+    });
+  const cursor = plan("cursor", "cursor", [
+    "claude-fable-5.2-high-thinking",
+    "claude-fable-5.2",
+    "claude-opus-5.6",
+  ]);
+
+  it("names the plan and its id for the same model", () => {
+    expect(note([cursor])).toBe(" claude-fable-5-2 also runs on cursor (claude-fable-5.2).");
+    expect(note([plan("cursor", "cursor", ["claude-opus-5.6"])])).toBe("");
+    // The other account of the same pool was already considered, and is out as well.
+    expect(note([account("claudeAgent_work", null)])).toBe("");
+  });
+
+  it("puts overflow routes last, and leaves out what is billed per token", () => {
+    const devin = plan("acpRegistry_devin", "acpRegistry", ["claude-fable-5-2"]);
+    const google = plan("antigravity", "antigravity", ["claude-fable-5-2"]);
+    const work = plan("claude_work", "claudeAgent", ["claude-fable-5-2"]);
+    const openCode = plan("opencode", "opencode", ["openrouter/anthropic/claude-fable-5.2"]);
+    expect(note([devin])).toBe(" claude-fable-5-2 also runs on acpRegistry_devin.");
+    expect(note([openCode, devin, google, cursor, work])).toBe(
+      " claude-fable-5-2 also runs on claude_work and cursor (claude-fable-5.2).",
+    );
+    expect(note([openCode])).toBe("");
+  });
+
+  it("leaves out a plan that cannot take the work either", () => {
+    const window = { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 100 } as const;
+    for (const state of [
+      { auth: { status: "unauthenticated" } },
+      { enabled: false },
+      { usageLimits: { checkedAt: "2026-11-16T12:00:00.000Z", windows: [window] } },
+      {
+        recentFailure: {
+          kind: "usage_limit",
+          message: "No.",
+          occurredAt: "2026-11-16T11:59:00.000Z",
+        },
+      },
+    ] satisfies ReadonlyArray<Partial<ServerProvider>>)
+      expect(note([{ ...cursor, ...state }])).toBe("");
+    expect(note([cursor], ["cursor"])).toBe("");
+    // Google Pro waits for Google Ultra, whatever runs out elsewhere.
+    const ultra = plan("antigravity", "antigravity", ["gemini-4-argon"]);
+    const pro = plan("antigravity_pro", "antigravity", ["claude-fable-5-2"], {
+      backupFor: "antigravity",
+      modelsIncomplete: true,
+    });
+    expect(note([{ ...ultra, modelsIncomplete: true }, pro])).toBe("");
+  });
+
+  it("does not offer another version as the same model", () => {
+    expect(note([plan("cursor", "cursor", ["claude-fable-5.1"])])).toBe("");
+    expect(note([plan("cursor", "cursor", ["claude-fable-5.3"])])).toBe("");
   });
 });

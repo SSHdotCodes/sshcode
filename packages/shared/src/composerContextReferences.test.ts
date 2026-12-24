@@ -2,6 +2,7 @@ import type { ComposerContextId, ComposerContextRecord } from "@t3tools/contract
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  chippedAttachmentIds,
   collectComposerContextReferences,
   formatComposerContextHref,
   formatComposerContextProviderMarker,
@@ -11,6 +12,7 @@ import {
   projectComposerContextForProvider,
   removeComposerContextReferences,
   replaceComposerContextReferences,
+  sentContextReferenceLabel,
   sanitizeComposerContextLabel,
   toComposerContextId,
   toKindScopedComposerContextId,
@@ -358,5 +360,25 @@ describe("plainContextText", () => {
     expect(plainContextText("Fix [this](https://x.com)  now")).toBe(
       "Fix [this](https://x.com) now",
     );
+  });
+});
+
+describe("chips in a sent message", () => {
+  const text =
+    "See ![shot.png](t3-context://v1/image/shot) and [notes.md](t3-context://v1/file/notes)";
+  const records = [
+    { kind: "image", contextId: "shot", label: "shot.png", attachmentId: "a1" },
+    { kind: "file", contextId: "other", label: "other.md", attachmentId: "a2" },
+  ] as unknown as ReadonlyArray<ComposerContextRecord>;
+
+  it("marks a chip whose record is gone", () => {
+    expect(
+      replaceComposerContextReferences(text, (ref) => sentContextReferenceLabel(ref, records)),
+    ).toBe("See shot.png and notes.md (unavailable)");
+  });
+
+  it("names only the attachments the text refers to", () => {
+    expect([...chippedAttachmentIds(text, records)]).toEqual(["a1"]);
+    expect(chippedAttachmentIds(text, undefined).size).toBe(0);
   });
 });

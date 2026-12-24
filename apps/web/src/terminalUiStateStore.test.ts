@@ -262,6 +262,21 @@ describe("terminalUiStateStore actions", () => {
     ]);
   });
 
+  it("keeps the other tabs when one is closed after a server restart", () => {
+    const store = useTerminalUiStateStore.getState();
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "term-2", "term-3"]);
+    store.closeTerminal(THREAD_REF, "term-1");
+    // The restarted server has reopened only the tab in view, and still lists it as it exits.
+    store.reconcileTerminalIds(THREAD_REF, ["term-1"]);
+
+    expect(
+      selectThreadTerminalUiState(
+        useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+        THREAD_REF,
+      ).terminalIds,
+    ).toEqual(["term-2", "term-3"]);
+  });
+
   it("does not import a closed panel terminal from stale metadata", () => {
     const store = useTerminalUiStateStore.getState();
     store.newTerminal(THREAD_REF, "term-2");

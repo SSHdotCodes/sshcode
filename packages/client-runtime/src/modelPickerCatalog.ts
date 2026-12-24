@@ -185,16 +185,43 @@ function modelSearchMatcher(search: string): ((source: ModelRouteSource) => bool
   };
 }
 
+const PICKER_INVENTORIES_KEPT = 4;
+const pickerInventories: Array<{
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly providerInstances: ServerSettings["providerInstances"] | undefined;
+  readonly inventory: ReturnType<typeof readPickerInventory>;
+}> = [];
+
 /**
- * Shared web/mobile picker policy. Native routing and release comparisons use the whole
- * environment, so a locked chat cannot make a generic route look like the only harness.
- * Explicit customModels entries (including discovered slugs) and isCustom models
- * keep their open-model routes/releases. Closed frontier makers still use their native
- * harness. A custom instance name alone does not exempt its auto catalog.
+ * What the catalog knows before anyone searches or picks, kept for the last few environments:
+ * the same providers are asked about again on every open and every typed letter.
  */
-export function createModelPickerCatalog<T extends ModelRouteSource>(
-  sources: ReadonlyArray<T>,
-  input: ModelPickerCatalogInput,
+function pickerInventory(
+  providers: ReadonlyArray<ServerProvider>,
+  providerInstances: ServerSettings["providerInstances"] | undefined,
+) {
+  const index = pickerInventories.findIndex(
+    (kept) =>
+      kept.providerInstances === providerInstances &&
+      kept.providers.length === providers.length &&
+      kept.providers.every((provider, position) => provider === providers[position]),
+  );
+  const kept =
+    index === -1
+      ? {
+          providers,
+          providerInstances,
+          inventory: readPickerInventory(providers, providerInstances),
+        }
+      : pickerInventories.splice(index, 1)[0]!;
+  pickerInventories.unshift(kept);
+  pickerInventories.length = Math.min(pickerInventories.length, PICKER_INVENTORIES_KEPT);
+  return kept.inventory;
+}
+
+function readPickerInventory(
+  providerList: ReadonlyArray<ServerProvider>,
+  providerInstances: ServerSettings["providerInstances"] | undefined,
 ) {
   const vendorFamilyCache = new WeakMap<ModelRouteSource, string | null>();
   const vendorFamilyOf = (source: ModelRouteSource): string | null => {
@@ -205,14 +232,14 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     return family;
   };
   const providers = new Map(
-    input.providers.map((provider) => [provider.instanceId as string, provider]),
+    providerList.map((provider) => [provider.instanceId as string, provider]),
   );
   const keepsPublishedReleases = (source: ModelRouteSource) =>
     MODEL_PICKER_CURATION.publishedReleaseFamilies.has(vendorFamilyOf(source) ?? "");
   const configs = new Map(
-    input.providers.map((provider) => [
+    providerList.map((provider) => [
       provider.instanceId as string,
-      instanceConfig(input.providerInstances?.[provider.instanceId]?.config),
+      instanceConfig(providerInstances?.[provider.instanceId]?.config),
     ]),
   );
   const customSlugs = new Map(
@@ -221,7 +248,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
       new Set(readCustomModelEntries(config.customModels).map((model) => model.slug)),
     ]),
   );
-  const inventory = input.providers.flatMap((provider) =>
+  const inventory = providerList.flatMap((provider) =>
     provider.models.map((model) => ({
       instanceId: provider.instanceId,
       driver: provider.driver,
@@ -260,9 +287,9 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     ),
   );
   // This is the same cross-route release calculation used by orchestrator_capabilities.
-  const superseded = modelFamilySupersessions(input.providers);
+  const superseded = modelFamilySupersessions(providerList);
   const modelMetadata = new Map(
-    input.providers.flatMap((provider) =>
+    providerList.flatMap((provider) =>
       provider.models.map(
         (model) =>
           [
@@ -329,7 +356,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   const isOwnHarness = (source: ModelRouteSource) =>
     isNative(source) || (source.driver === "antigravity" && vendorFamilyOf(source) === "gemini");
   const nativeFamilies = new Set<string>();
-  for (const provider of input.providers) {
+  for (const provider of providerList) {
     if (
       !provider.enabled ||
       !provider.installed ||
@@ -396,6 +423,62 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
         oldPlanRoutes.add(routeKey(source));
     }
   }
+  // Curation trims a catalog's long tail by maker. A harness none of whose models has a
+  // known maker (a custom agent's own house models) has no tail: it lists them all.
+  const instancesWithKnownMakers = new Set(
+    inventory
+      .filter((source) => vendorFamilyOf(source) !== null)
+      .map((source) => source.instanceId as string),
+  );
+  return {
+    vendorFamilyOf,
+    providers,
+    keepsPublishedReleases,
+    inventory,
+    deliberateRefs,
+    isDeliberate,
+    oldGenerations,
+    aliases,
+    aliasIds,
+    modelMetadata,
+    inventoryByRef,
+    isOwnHarness,
+    nativeFamilies,
+    isPlanHarnessRoute,
+    oldPlanRoutes,
+    instancesWithKnownMakers,
+  };
+}
+
+/**
+ * Shared web/mobile picker policy. Native routing and release comparisons use the whole
+ * environment, so a locked chat cannot make a generic route look like the only harness.
+ * Explicit customModels entries (including discovered slugs) and isCustom models
+ * keep their open-model routes/releases. Closed frontier makers still use their native
+ * harness. A custom instance name alone does not exempt its auto catalog.
+ */
+export function createModelPickerCatalog<T extends ModelRouteSource>(
+  sources: ReadonlyArray<T>,
+  input: ModelPickerCatalogInput,
+) {
+  const {
+    vendorFamilyOf,
+    providers,
+    keepsPublishedReleases,
+    inventory,
+    deliberateRefs,
+    isDeliberate,
+    oldGenerations,
+    aliases,
+    aliasIds,
+    modelMetadata,
+    inventoryByRef,
+    isOwnHarness,
+    nativeFamilies,
+    isPlanHarnessRoute,
+    oldPlanRoutes,
+    instancesWithKnownMakers,
+  } = pickerInventory(input.providers, input.providerInstances);
   const nativeRoutingHides = (source: T) => {
     if (isPlanHarnessRoute(source)) return false;
     const family = vendorFamilyOf(source);
@@ -420,13 +503,6 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     }),
   );
   const isDefaultSlug = (source: ModelRouteSource) => source.slug.toLowerCase() === "default";
-  // Curation trims a catalog's long tail by maker. A harness none of whose models has a
-  // known maker (a custom agent's own house models) has no tail: it lists them all.
-  const instancesWithKnownMakers = new Set(
-    inventory
-      .filter((source) => vendorFamilyOf(source) !== null)
-      .map((source) => source.instanceId as string),
-  );
   const curatedVisible = (source: T) => {
     const family = vendorFamilyOf(source);
     if (

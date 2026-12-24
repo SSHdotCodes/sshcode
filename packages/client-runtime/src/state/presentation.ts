@@ -12,8 +12,10 @@ import {
   connectionCatalogDisplayUrl,
   presentEnvironmentConnection,
   type EnvironmentConnectionPhase,
+  type EnvironmentConnectionPresentation,
   type EnvironmentPresentation,
 } from "../connection/presentation.ts";
+import { createDelayedStatus } from "../delayedStatus.ts";
 import type { EnvironmentCatalogState } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
 
@@ -54,6 +56,7 @@ export function createEnvironmentPresentationAtoms<E>(input: {
           entry.unsupportedReason === undefined
             ? presentEnvironmentConnection(state)
             : { phase: "unsupported", error: entry.unsupportedReason, traceId: null },
+        ...(state.hasConnected === true ? { hasConnected: true as const } : {}),
         serverConfig,
       } satisfies EnvironmentPresentation;
     }).pipe(Atom.withLabel(`environment-presentation:${environmentId}`)),
@@ -87,6 +90,7 @@ export interface EnvironmentConnectionSummary {
   readonly displayUrl: string;
   readonly isRelayManaged: boolean;
   readonly isEnabled: boolean;
+  readonly hasConnected?: boolean;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
@@ -103,10 +107,57 @@ export function projectEnvironmentConnectionSummary(
     isRelayManaged: hasRelayRoute(environment.entry),
     isEnabled: environment.entry.enabled,
     connectionState: environment.connection.phase,
+    ...(environment.hasConnected ? { hasConnected: true } : {}),
     connectionError: environment.connection.error,
     connectionErrorTraceId: environment.connection.traceId,
   };
 }
+
+/** How long a dropped connection may take to return before a client says that it is gone. */
+const DROP_SHOW_DELAY_MS = 2_000;
+
+/**
+ * The connection phase to show, not to act on: a drop that recovers within two seconds stays
+ * "connected". Sends, retries and permissions read the real phase.
+ */
+function createShownPhaseAtom(
+  presentationAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentPresentation | null>,
+) {
+  return Atom.family((environmentId: EnvironmentId) =>
+    Atom.make<EnvironmentConnectionPhase | null>((get) => {
+      let phase: EnvironmentConnectionPhase | null = null;
+      // Opened during a drop: the connection was up, so the drop still gets its two seconds.
+      let wasConnected = get.once(presentationAtom(environmentId))?.hasConnected === true;
+      let lasting = false;
+      const dropped = () =>
+        wasConnected && (phase === "connecting" || phase === "reconnecting" || phase === "offline");
+      const shown = () => (dropped() && !lasting ? "connected" : phase);
+      const drop = createDelayedStatus<true>((status) => {
+        lasting = status !== null;
+        get.setSelf(shown());
+      }, DROP_SHOW_DELAY_MS);
+      get.addFinalizer(drop.dispose);
+      const read = (presentation: EnvironmentPresentation | null) => {
+        phase = presentation?.connection.phase ?? null;
+        if (phase === "connected") wasConnected = true;
+        else if (!dropped()) wasConnected = false;
+        drop.update(dropped() ? "dropped" : "steady", dropped() ? true : null);
+      };
+      get.subscribe(presentationAtom(environmentId), (presentation) => {
+        read(presentation);
+        get.setSelf(shown());
+      });
+      read(get.once(presentationAtom(environmentId)));
+      return shown();
+    }).pipe(Atom.withLabel(`environment-shown-phase:${environmentId}`)),
+  );
+}
+
+const STILL_CONNECTED: EnvironmentConnectionPresentation = {
+  phase: "connected",
+  error: null,
+  traceId: null,
+};
 
 // Keep list membership and connection chrome independent of provider/config refreshes.
 export function createEnvironmentSummaryAtoms(input: {
@@ -115,6 +166,16 @@ export function createEnvironmentSummaryAtoms(input: {
     environmentId: EnvironmentId,
   ) => Atom.Atom<EnvironmentPresentation | null>;
 }) {
+  const shownPhaseAtom = createShownPhaseAtom(input.presentationAtom);
+  /** The whole connection by the same rule, for screens that also name the cause. */
+  const shownConnectionAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const connection = get(input.presentationAtom(environmentId))?.connection ?? null;
+      return connection !== null && get(shownPhaseAtom(environmentId)) === "connected"
+        ? STILL_CONNECTED
+        : connection;
+    }).pipe(Atom.withLabel(`environment-shown-connection:${environmentId}`)),
+  );
   const environmentIdsAtom = Atom.make((get) => {
     const next = [...get(input.catalogValueAtom).entries.keys()];
     const previous = Option.getOrNull(get.self<ReadonlyArray<EnvironmentId>>());
@@ -157,6 +218,7 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.isRelayManaged === next.isRelayManaged &&
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
+        previous.hasConnected === next.hasConnected &&
         previous.connectionError === next.connectionError &&
         previous.connectionErrorTraceId === next.connectionErrorTraceId
       )
@@ -205,6 +267,17 @@ export function createEnvironmentSummaryAtoms(input: {
     );
     return previous !== null && mapsEqual(previous, next) ? previous : next;
   });
+  const shownPhasesAtom = Atom.make((get) => {
+    const next = new Map<EnvironmentId, EnvironmentConnectionPhase>();
+    for (const environmentId of get(environmentIdsAtom)) {
+      const phase = get(shownPhaseAtom(environmentId));
+      if (phase !== null) next.set(environmentId, phase);
+    }
+    const previous = Option.getOrNull(
+      get.self<ReadonlyMap<EnvironmentId, EnvironmentConnectionPhase>>(),
+    );
+    return previous !== null && mapsEqual(previous, next) ? previous : next;
+  });
   const pullRequestsSupportedAtom = Atom.make((get) =>
     get(environmentIdsAtom).some(
       (environmentId) =>
@@ -219,5 +292,8 @@ export function createEnvironmentSummaryAtoms(input: {
     environmentsAtom,
     machineByIdAtom,
     pullRequestsSupportedAtom,
+    shownPhaseAtom,
+    shownPhasesAtom,
+    shownConnectionAtom,
   };
 }

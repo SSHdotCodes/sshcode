@@ -2,6 +2,7 @@ import type { RunId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
+import * as JoinNext from "../orchestration-v2/joinNext.ts";
 import type { TeamBoardJournal, TeamBoardNotice } from "./TeamBoardJournal.ts";
 
 export const BOARD_NOTICE_PREFIX = "SSHCode team board (from sibling subagents, not the user): ";
@@ -89,14 +90,20 @@ export const make = Effect.fnUntraced(function* (
         /\(reply [a-f0-9]+\)\./u.test(notice.text));
     getBox(notice.threadId).set(notice.id, carry ? { ...notice, durable: true } : notice);
   }
-  const save = Effect.suspend(() =>
-    journal.saveNotices([...boxes.values()].flatMap((box) => [...box.values()])),
-  ).pipe(
-    Effect.as(true),
-    Effect.catch(() =>
-      Effect.logWarning("Could not checkpoint team board notices").pipe(Effect.as(false)),
+  // A save writes every notice, so one that begins after a change holds that change. Sixty
+  // subagents that start together each queue a notice before their prompt goes out: they
+  // share the next save instead of writing the whole file sixty times in a row.
+  const saveNext = yield* JoinNext.makeRead(() =>
+    Effect.suspend(() =>
+      journal.saveNotices([...boxes.values()].flatMap((box) => [...box.values()])),
+    ).pipe(
+      Effect.as(true),
+      Effect.catch(() =>
+        Effect.logWarning("Could not checkpoint team board notices").pipe(Effect.as(false)),
+      ),
     ),
   );
+  const save = saveNext("notices");
   const erase = (box: Map<string, TeamBoardNotice>, id: string) => {
     box.delete(id);
     offered.delete(id);
@@ -248,59 +255,65 @@ export const make = Effect.fnUntraced(function* (
     usedGuidance.add(runId);
   };
   const enqueue = (notice: TeamBoardNotice) =>
-    lane.withPermits(1)(
-      Effect.gen(function* () {
-        if (
-          notice.guidance &&
-          (usedGuidance.has(notice.runId) || pendingGuidance(notice.threadId, notice.runId))
-        )
-          return { immediate: false, saved: true };
-        if (notice.leadGuidance && pendingLeadGuidance(notice.threadId, notice.runId))
-          return { immediate: false, saved: true };
-        const box = getBox(notice.threadId);
-        if (box.has(notice.id)) return { immediate: false, saved: yield* save };
-        const last = notice.batchAt === undefined ? undefined : [...box.values()].at(-1);
-        const prior =
-          last !== undefined &&
-          last.batchAt === notice.batchAt &&
-          last.runId === notice.runId &&
-          last.pushId === notice.pushId &&
-          last.durable === notice.durable &&
-          !last.attachOnly &&
-          !offered.has(last.id) &&
-          !reserved.has(last.id)
-            ? last
-            : undefined;
-        if (prior === undefined) box.set(notice.id, notice);
-        else {
-          // Batched handoffs use their neutral commit-and-files form. A single
-          // handoff still gets its normal mode-limited steer.
-          const text = `${prior.fallbackText ?? prior.text}\n${notice.fallbackText ?? notice.text}`;
-          if (Buffer.byteLength(text) > BOARD_NOTICE_BYTES) {
-            box.set(notice.id, { ...notice, attachOnly: true });
-          } else {
-            const { from: _from, fallbackText: _fallback, ...batch } = prior;
-            box.set(prior.id, {
-              ...batch,
-              text,
-              postIds: [...(prior.postIds ?? []), ...(notice.postIds ?? [])],
-              batchParts: [...parts(prior), ...parts(notice)].map((part) => ({
-                text: part.text,
-                ...(part.postIds === undefined ? {} : { postIds: part.postIds }),
-              })),
-            });
+    lane
+      .withPermits(1)(
+        Effect.gen(function* () {
+          if (
+            notice.guidance &&
+            (usedGuidance.has(notice.runId) || pendingGuidance(notice.threadId, notice.runId))
+          )
+            return { immediate: false, changed: false };
+          if (notice.leadGuidance && pendingLeadGuidance(notice.threadId, notice.runId))
+            return { immediate: false, changed: false };
+          const box = getBox(notice.threadId);
+          if (box.has(notice.id)) return { immediate: false, changed: true };
+          const last = notice.batchAt === undefined ? undefined : [...box.values()].at(-1);
+          const prior =
+            last !== undefined &&
+            last.batchAt === notice.batchAt &&
+            last.runId === notice.runId &&
+            last.pushId === notice.pushId &&
+            last.durable === notice.durable &&
+            !last.attachOnly &&
+            !offered.has(last.id) &&
+            !reserved.has(last.id)
+              ? last
+              : undefined;
+          if (prior === undefined) box.set(notice.id, notice);
+          else {
+            // Batched handoffs use their neutral commit-and-files form. A single
+            // handoff still gets its normal mode-limited steer.
+            const text = `${prior.fallbackText ?? prior.text}\n${notice.fallbackText ?? notice.text}`;
+            if (Buffer.byteLength(text) > BOARD_NOTICE_BYTES) {
+              box.set(notice.id, { ...notice, attachOnly: true });
+            } else {
+              const { from: _from, fallbackText: _fallback, ...batch } = prior;
+              box.set(prior.id, {
+                ...batch,
+                text,
+                postIds: [...(prior.postIds ?? []), ...(notice.postIds ?? [])],
+                batchParts: [...parts(prior), ...parts(notice)].map((part) => ({
+                  text: part.text,
+                  ...(part.postIds === undefined ? {} : { postIds: part.postIds }),
+                })),
+              });
+            }
           }
-        }
-        cap(box, notice);
-        const dropped = capMailboxes();
-        if (dropped > 0)
-          yield* Effect.logWarning("Team board mailbox capacity reached", { dropped });
-        const immediate = notice.batchAt === undefined && box.has(notice.id);
-        if (immediate) offered.add(notice.id);
-        const saved = yield* save;
-        return { immediate, saved };
-      }),
-    );
+          cap(box, notice);
+          const dropped = capMailboxes();
+          if (dropped > 0)
+            yield* Effect.logWarning("Team board mailbox capacity reached", { dropped });
+          const immediate = notice.batchAt === undefined && box.has(notice.id);
+          if (immediate) offered.add(notice.id);
+          return { immediate, changed: true };
+        }),
+      )
+      .pipe(
+        // Outside the lane, or notices queued together could not share a save.
+        Effect.flatMap(({ immediate, changed }) =>
+          Effect.map(changed ? save : Effect.succeed(true), (saved) => ({ immediate, saved })),
+        ),
+      );
   const due = (now: number) => {
     const queued: TeamBoardNotice[] = [];
     for (const box of boxes.values())
@@ -421,21 +434,23 @@ export const make = Effect.fnUntraced(function* (
       text: lines.join("\n"),
       notices: selected,
       finish: (accepted) =>
-        lane.withPermits(1)(
-          Effect.gen(function* () {
-            if (finished) return;
-            finished = true;
-            for (const notice of selected) {
-              reserved.delete(notice.id);
-              if (!accepted) continue;
-              if (box.get(notice.id) === notice) erase(box, notice.id);
-              if (notice.guidance) markUsed(notice.runId);
-            }
-            if (!accepted) return;
-            if (box.size === 0 && boxes.get(threadId) === box) boxes.delete(threadId);
-            yield* save;
-          }),
-        ),
+        lane
+          .withPermits(1)(
+            Effect.sync(() => {
+              if (finished) return false;
+              finished = true;
+              for (const notice of selected) {
+                reserved.delete(notice.id);
+                if (!accepted) continue;
+                if (box.get(notice.id) === notice) erase(box, notice.id);
+                if (notice.guidance) markUsed(notice.runId);
+              }
+              if (!accepted) return false;
+              if (box.size === 0 && boxes.get(threadId) === box) boxes.delete(threadId);
+              return true;
+            }),
+          )
+          .pipe(Effect.flatMap((changed) => (changed ? Effect.asVoid(save) : Effect.void))),
     };
   };
   const prune = lane.withPermits(1)(

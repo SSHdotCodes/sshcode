@@ -7,12 +7,15 @@ import type { EnvironmentId, PullRequestDetailView, PullRequestRef } from "@t3to
 import { SendIcon } from "lucide-react";
 import { useState, type RefObject } from "react";
 
+import { useKeptText } from "~/hooks/useKeptText";
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { sendOnce } from "~/state/sendOnce";
 
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { PullRequestGlyph } from "./pullRequestIcons";
+import { pullRequestReviewKey } from "./pullRequestReviewStore";
 
 export function PullRequestCommentForm({
   environmentId,
@@ -36,7 +39,9 @@ export function PullRequestCommentForm({
   onCommented: () => void;
   onClose: () => void;
 }) {
-  const [body, setBody] = useState("");
+  const [body, setBody] = useKeptText(
+    `pull-request-comment:${environmentId}:${pullRequestReviewKey(reference)}`,
+  );
   const [submitting, setSubmitting] = useState<"comment" | "close" | "reopen" | null>(null);
   const postComment = useAtomCommand(pullRequestEnvironment.comment, {
     reportFailure: false,
@@ -65,13 +70,12 @@ export function PullRequestCommentForm({
       setSubmitting(null);
       return;
     }
-    const result = await postComment({
-      environmentId,
-      input: {
-        ...reference,
-        body: trimmed,
-      },
-    });
+    const result = await sendOnce([environmentId, reference, trimmed], (clientRequestId) =>
+      postComment({
+        environmentId,
+        input: { ...reference, clientRequestId, body: trimmed },
+      }),
+    );
     if (result._tag === "Failure") {
       setSubmitting(null);
       toastManager.add({ type: "error", title: "Could not post the comment" });

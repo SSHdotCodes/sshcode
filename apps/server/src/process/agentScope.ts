@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { launcherPid } from "./SpawnLauncher.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
@@ -55,6 +56,17 @@ export function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean) {
   };
 }
 
+/** Threads another agent started. */
+const isSubagentThreadId = (threadId: string) => threadId.startsWith("thread:delegated-task:");
+
+/**
+ * A scope's share of a busy processor. Naming it at all makes the kernel share
+ * by scope instead of by process, so one agent's test run cannot crowd out the
+ * rest. A chat the user talks to goes ahead of subagents.
+ */
+const scopeCpuWeight = (threadId: string | undefined) =>
+  threadId === undefined || isSubagentThreadId(threadId) ? 100 : 800;
+
 export interface ScopeState {
   readonly loadState: string;
   readonly activeState: string;
@@ -81,7 +93,8 @@ export function isAcpMcpBridgeArgv(argv: ReadonlyArray<string>): boolean {
 
 /**
  * True when a chat's scope contains any live process other than the direct agent process
- * spawned by this server (`ppid === serverPid`) and its own `acp-mcp-bridge` child, or when
+ * spawned by this server (its parent is the server or, on Linux, the server's process
+ * launcher) and its own `acp-mcp-bridge` child, or when
  * the agent itself cannot be found (fail closed for providers without a per-chat scope such
  * as OpenCode or Cursor). Detached `nohup` servers, background builds, and user stdio MCP
  * servers all return `true`.
@@ -89,10 +102,13 @@ export function isAcpMcpBridgeArgv(argv: ReadonlyArray<string>): boolean {
 export function hasExtraProcessesInScope(
   processes: ReadonlyArray<ScopedProcess>,
   serverPid: number,
+  launcherPid?: number | undefined,
 ): boolean {
   if (processes.length === 0) return true;
   const agentRoots = new Set(
-    processes.filter((proc) => proc.ppid === serverPid).map((proc) => proc.pid),
+    processes
+      .filter((proc) => proc.ppid === serverPid || proc.ppid === launcherPid)
+      .map((proc) => proc.pid),
   );
   if (agentRoots.size === 0) return true;
   for (const proc of processes) {
@@ -212,6 +228,7 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
 // A stop sends SIGTERM, then SIGKILL after this long. systemd's 90 s default
 // would outlast the wait for a previous server's agents below.
 const STOP_TIMEOUT_OPTION = "--property=TimeoutStopSec=10s";
+const OOM_POLICY_OPTION = "--property=OOMPolicy=continue";
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 // A stopping scope can wait out its TimeoutStopSec for a stuck process.
@@ -220,15 +237,15 @@ const CLEAR_FAILED_ATTEMPTS = 120;
 const MAX_TRACKED_THREADS = 500;
 
 /**
- * macOS has no cgroups to put agents in. Agents start through taskpolicy with
- * their QoS clamped to utility instead, and every process they start inherits
- * the clamp, detached ones included. A busy build or eval then waits for the
- * window and the server instead of making them stutter. Utility still runs on
- * the performance cores; a background clamp would keep agents on the
- * efficiency cores, about three times slower. Terminals belong to the user and
- * keep normal priority.
+ * macOS has no cgroups to put agents in. Agents start slightly less urgent (nice 5) instead, and
+ * every process they start inherits that, detached ones included, so the window and the server
+ * go first when all cores are busy. Terminals belong to the user and keep normal priority.
+ *
+ * Never a QoS clamp (`taskpolicy -c utility`), which this used before: macOS then keeps all agent
+ * work on the few efficiency cores while the performance cores idle. On a 12+4 core M4 Max, 48 busy
+ * loops got 2 cores with the clamp and 14.7 with nice 5, for about 1 ms more delay in the server.
  */
-export const DARWIN_TASKPOLICY = "/usr/sbin/taskpolicy";
+export const DARWIN_NICE = "/usr/bin/nice";
 
 /**
  * Carries the chat's id to the agent and everything it starts, so the server
@@ -247,7 +264,7 @@ export function darwinAgentCommand(
     threadId === undefined || command.includes("=")
       ? []
       : ["/usr/bin/env", `${CHAT_ID_ENV}=${threadId}`];
-  return { command: DARWIN_TASKPOLICY, args: ["-c", "utility", ...marker, command, ...args] };
+  return { command: DARWIN_NICE, args: ["-n", "5", ...marker, command, ...args] };
 }
 
 /** One line of `ps -E -o pid=,ppid=,pgid=,command=`: argv, then the environment. */
@@ -343,9 +360,7 @@ const makeDarwin = Effect.gen(function* () {
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
   const runner = yield* ProcessRunner.ProcessRunner;
-  const available = yield* fileSystem
-    .exists(DARWIN_TASKPOLICY)
-    .pipe(Effect.orElseSucceed(() => false));
+  const available = yield* fileSystem.exists(DARWIN_NICE).pipe(Effect.orElseSucceed(() => false));
   if (!available) return fallback;
 
   // Claude starts in its own session, so it outlives a server that quits or crashes, and
@@ -427,6 +442,12 @@ export const make = Effect.gen(function* () {
     ? "/bin/sh"
     : ((yield* resolve("sh", hostEnvironment)) ?? "/bin/sh");
 
+  const envBinary = (yield* fileSystem
+    .exists("/usr/bin/env")
+    .pipe(Effect.orElseSucceed(() => false)))
+    ? "/usr/bin/env"
+    : yield* resolve("env", hostEnvironment);
+
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
 
@@ -490,7 +511,7 @@ export const make = Effect.gen(function* () {
         ]).pipe(Effect.map((result) => result._tag === "Some" && result.value.code === 0));
       // Older managers reject OOMPolicy on scopes. Keep their supported options.
       const stopOptions = [STOP_TIMEOUT_OPTION];
-      const oomOptions = [...stopOptions, "--property=OOMPolicy=continue"];
+      const oomOptions = [...stopOptions, OOM_POLICY_OPTION];
       const scopeOptions = (yield* probe(oomOptions))
         ? oomOptions
         : (yield* probe(stopOptions))
@@ -522,7 +543,7 @@ export const make = Effect.gen(function* () {
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
         ...limits,
-        oomPolicy: scopeOptions.includes("--property=OOMPolicy=continue"),
+        oomPolicy: scopeOptions.includes(OOM_POLICY_OPTION),
       });
       return {
         systemdRun,
@@ -765,7 +786,7 @@ export const make = Effect.gen(function* () {
       for (const name of entries.success) {
         if (!/^\d+$/.test(name)) continue;
         const pid = Number(name);
-        if (pid === process.pid) continue;
+        if (pid === process.pid || pid === launcherPid()) continue;
         const environ = yield* fileSystem
           .readFileString(`/proc/${pid}/environ`)
           .pipe(Effect.orElseSucceed(() => ""));
@@ -775,7 +796,7 @@ export const make = Effect.gen(function* () {
         if (proc === "unreadable") return true;
         matched.push(proc);
       }
-      return hasExtraProcessesInScope(matched, process.pid);
+      return hasExtraProcessesInScope(matched, process.pid, launcherPid());
     });
 
   const hasExtraLiveProcesses: NonNullable<AgentScopeShape["hasExtraLiveProcesses"]> = (threadId) =>
@@ -798,7 +819,7 @@ export const make = Effect.gen(function* () {
           if (proc === "unreadable") return true;
           processes.push(proc);
         }
-        return hasExtraProcessesInScope(processes, process.pid);
+        return hasExtraProcessesInScope(processes, process.pid, launcherPid());
       }
       return yield* hasExtraLinuxProcMarkerProcesses(threadId);
     });
@@ -812,13 +833,24 @@ export const make = Effect.gen(function* () {
       env,
       survivesRestart,
     }) {
-      const resolved = yield* resolve(command, env ?? hostEnvironment);
+      const found = yield* resolve(command, env ?? hostEnvironment);
       // Leave unresolved commands alone so the spawn reports the missing binary.
-      if (resolved === null) return { command, args };
+      if (found === null) return { command, args };
+      // A chat's agent carries its chat's id, as on macOS; `env` would read "=" as a variable.
+      const marked = threadId !== undefined && envBinary !== null && !found.includes("=");
+      const resolved = marked ? envBinary : found;
+      const argv = marked ? [`${CHAT_ID_ENV}=${threadId}`, found, ...args] : args;
       const scope = yield* systemd;
-      if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
+      if (scope === undefined) return agentScopeCommand({ command: resolved, args: argv, shell });
       const unit = `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.scope`;
       if (threadId !== undefined) yield* track(scope.systemctl, threadId, unit);
+      const options = [
+        ...scope.scopeOptions,
+        // Managers that take OOMPolicy on a scope take this too.
+        ...(scope.scopeOptions.includes(OOM_POLICY_OPTION)
+          ? [`--property=CPUWeight=${scopeCpuWeight(threadId)}`]
+          : []),
+      ];
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
@@ -826,10 +858,10 @@ export const make = Effect.gen(function* () {
         unit,
         // Without a thread nothing reads the result, so let systemd unload
         // the unit even when it fails.
-        options: threadId === undefined ? [...scope.scopeOptions, "--collect"] : scope.scopeOptions,
+        options: threadId === undefined ? [...options, "--collect"] : options,
       };
       return {
-        ...agentScopeCommand({ command: resolved, args, scope: systemdScope, shell }),
+        ...agentScopeCommand({ command: resolved, args: argv, scope: systemdScope, shell }),
         unit,
       };
     }),

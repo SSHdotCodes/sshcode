@@ -51,6 +51,11 @@ export const ServerProviderUsageWindow = Schema.Struct({
   /** Display-only allowance for Usage. */
   informational: Schema.optional(Schema.Boolean),
   /**
+   * When the counter started again from zero before its reset, for example after a banked
+   * reset. What it reads now covers only the time since.
+   */
+  restartedAt: Schema.optional(IsoDateTime),
+  /**
    * How many points this reading rose on each recent day (`YYYY-MM-DD`, the
    * server's local day), counted across resets. Set against the work done on
    * those days it says what one percent buys. The window's own start cannot:
@@ -127,6 +132,41 @@ export const ServerProviderUsageLimits = Schema.Struct({
   ),
 });
 export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
+
+/**
+ * What is running on an account now and what that costs its limits, for choosing where new
+ * sessions start. The last reading alone cannot show either: it is minutes old, and thirty
+ * subagents started since then are not in it.
+ */
+export const ServerProviderAccountLoad = Schema.Struct({
+  /**
+   * Chats and subagents working on the account.
+   */
+  running: NonNegativeInt,
+  /** The limits something is known about. One that is not listed is judged by its reading alone. */
+  windows: Schema.Array(
+    Schema.Struct({
+      id: TrimmedNonEmptyString,
+      /** Points an hour the work running now is expected to use. */
+      percentPerHour: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+      /** Points an hour one more session adds, on a model of ordinary weight. */
+      sessionPercentPerHour: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    }),
+  ),
+  /**
+   * The account turned work away moments ago. New sessions go elsewhere until then, even once
+   * other work on it answers again and `recentFailure` is gone.
+   */
+  refused: Schema.optional(
+    Schema.Struct({
+      kind: Schema.Literals(["limit", "failing", "sign-in"]),
+      until: IsoDateTime,
+      /** The refused models; absent means all of them. */
+      modelIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    }),
+  ),
+});
+export type ServerProviderAccountLoad = typeof ServerProviderAccountLoad.Type;
 
 /**
  * What an adapter reports when its runtime pushes a rate-limit update during

@@ -56,6 +56,22 @@ or close panes from their headers. The split and its size are remembered on this
 device. A narrow window shows the focused chat until there is room for both;
 archiving or deleting either chat closes the split. iPhone navigation stays single-chat.
 
+## Give a chat its own window
+
+To keep a chat in view while you work in another one, right-click it in the sidebar, or right-click
+its title, and choose **Open in new window**. In a browser it opens as a pop-up, which your browser
+may ask you to allow.
+
+The window shows one chat with its files, changes and terminal. Subagent chats you open from it stay
+in that window; settings and new chats open in the main one. Links open in your default browser,
+because the built-in browser panel stays with the main window.
+
+A window icon marks the chat in the sidebar and brings its window forward. You can still open the
+chat in the main window too: an unfinished message is the same in both. In the desktop app, use the
+pin at the top left to keep the window above others, and windows you leave open come back after a
+restart. To put a chat back, choose **Move to main window** from its title's menu or close the
+window.
+
 ## Pin and reorder threads
 
 Pin a thread from its menu to keep it above your active work.
@@ -259,12 +275,35 @@ Expand a tool call in the conversation to see its full command and output.
 Summaries shorten shell wrappers and can still describe the latest call after it
 finishes; the call's own result shows its status.
 
+## Message every agent at once
+
+On web and desktop, open the command palette and choose **Broadcast a message** to
+send one message to every agent that is working or waiting, on all connected
+computers. Use it for things like "save your work, I'm restarting in 5 minutes".
+To reach only one thread's subagents, choose **Message all subagents** from that
+thread's menu.
+
+Threads that wait for your answer or approval are listed but not ticked, because a
+message does not answer them. Working agents get the message in their current turn
+when they can take one. Waiting agents start a new turn. Anyone who finishes before
+you send is skipped.
+
+If some may not have got it, the dialog stays open with those and the reason. **Try
+again** sends only to them, and never twice to the same thread.
+
 ## Snooze until later
 
 Choose **Snooze → Custom…** from a thread's menu to pick a date and time in your
 local time zone, or a duration in minutes, hours, or days. Durations start when
 you confirm; one day means 24 hours. On web and desktop, you can also snooze
 several selected threads together. Choose **Wake chat** to bring a thread back early.
+
+## Mute one chat
+
+Choose **Mute notifications** from a thread's menu to stop its alerts and sounds,
+including your phone's and those of its subagents. The thread still shows when it
+needs you. The choice applies on all your devices until you choose
+**Unmute notifications**.
 
 ## Save ideas in Notes
 

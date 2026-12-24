@@ -32,6 +32,7 @@ import { LIVE_STREAM_MAX_ITEMS } from "./orchestration-v2/LiveStreamBudget.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -67,6 +68,7 @@ import {
   layerWsRpc,
   nativeSessionRpcHandlers,
   hasCompatibleOrchestrationProtocol,
+  readCachedThreadFamily,
   resolveAvailableEditorsForConfig,
   shouldUseBoundedThreadSnapshot,
   subscribeOrchestrationV2Shell,
@@ -1211,4 +1213,267 @@ it.effect(
         { threadId: ThreadId.make("imported"), reused: true },
       );
     }),
+);
+
+it.live(
+  "readCachedThreadFamily shares concurrent cold loads, hits cache on unchanged sequence, and patches incrementally via getThreadShell",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const rootId = ThreadId.make("thread:family-cache-root");
+      const child1Id = ThreadId.make("thread:family-cache-child-1");
+      const child2Id = ThreadId.make("thread:family-cache-child-2");
+      const baseNow = "2026-12-22T01:00:00.000Z";
+
+      const makeChildShell = (
+        id: ThreadId,
+        title: string,
+        updatedAt: string,
+        archivedAt: string | null = null,
+      ): OrchestrationV2ThreadShell => ({
+        ...v2ThreadShell,
+        id,
+        title,
+        updatedAt: DateTime.makeUnsafe(updatedAt),
+        archivedAt: archivedAt === null ? null : DateTime.makeUnsafe(archivedAt),
+        lineage: {
+          rootThreadId: rootId,
+          parentThreadId: rootId,
+          relationshipToParent: "subagent",
+        },
+      });
+
+      const currentShells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [child1Id, makeChildShell(child1Id, "Child 1", baseNow)],
+      ]);
+
+      let snapshotReads = 0;
+      let shellReads = 0;
+      const snapshotGate = yield* Deferred.make<void>();
+      const snapshotStarted = yield* Deferred.make<void>();
+
+      const threadManagement = {
+        readShellSnapshot: () =>
+          Effect.gen(function* () {
+            snapshotReads++;
+            yield* Deferred.succeed(snapshotStarted, void 0);
+            yield* Deferred.await(snapshotGate);
+            return Effect.succeed({
+              threads: [...currentShells.values()],
+              omittedIdleSubagentCount: 0,
+            });
+          }),
+        getThreadShell: (id: ThreadId) =>
+          Effect.sync(() => {
+            shellReads++;
+            return currentShells.get(id) ?? null;
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"];
+
+      const readFamily = (target: ThreadId = rootId) =>
+        readCachedThreadFamily({
+          sql,
+          threadManagement,
+          applicationEvents,
+          options: { subagentFamilyOf: target },
+          message: "Failed to read family",
+        });
+
+      // Two concurrent callers share a single cold snapshot read.
+      const firstFiber = yield* Effect.forkChild(readFamily(rootId));
+      yield* Deferred.await(snapshotStarted);
+      const secondFiber = yield* Effect.forkChild(readFamily(rootId));
+      yield* Deferred.succeed(snapshotGate, void 0);
+      const [first, second] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)]);
+      assert.equal(snapshotReads, 1);
+      assert.deepEqual(
+        first.threads.map((t) => t.id),
+        [child1Id],
+      );
+      assert.deepEqual(
+        second.threads.map((t) => t.id),
+        [child1Id],
+      );
+
+      // Repeat call (even keyed by child id) at the same sequence hits cache with 0 DB reads.
+      const cachedHit = yield* readFamily(child1Id);
+      assert.equal(snapshotReads, 1);
+      assert.equal(shellReads, 0);
+      assert.equal(cachedHit.threads[0]?.title, "Child 1");
+
+      // Append one event for child2: incremental patch uses getThreadShell, 0 snapshot reads.
+      const laterNow = "2026-12-22T01:05:00.000Z";
+      currentShells.set(child2Id, makeChildShell(child2Id, "Child 2", laterNow));
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          'family-cache:ev-1', 'thread', ${child2Id}, 1, 'provider-session.detached',
+          ${laterNow}, 'server', ${JSON.stringify({ providerSessionId: "s-2", detachedAt: laterNow })}, '{}', 2
+        )
+      `;
+
+      const afterAdd = yield* readFamily(rootId);
+      assert.equal(snapshotReads, 1);
+      assert.equal(shellReads, 1);
+      assert.deepEqual(
+        afterAdd.threads.map((t) => t.id),
+        [child1Id, child2Id],
+      );
+
+      // Archiving child1 removes it incrementally without triggering a full snapshot read.
+      const archiveNow = "2026-12-22T01:06:00.000Z";
+      currentShells.set(child1Id, makeChildShell(child1Id, "Child 1", archiveNow, archiveNow));
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          'family-cache:ev-2', 'thread', ${child1Id}, 2, 'provider-session.detached',
+          ${archiveNow}, 'server', ${JSON.stringify({ providerSessionId: "s-1", detachedAt: archiveNow })}, '{}', 2
+        )
+      `;
+
+      const afterArchive = yield* readFamily(rootId);
+      assert.equal(snapshotReads, 1);
+      assert.equal(shellReads, 2);
+      assert.deepEqual(
+        afterArchive.threads.map((t) => t.id),
+        [child2Id],
+      );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.live(
+  "readCachedThreadFamily skips unrelated chats across large global event gaps without reloading the family",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const rootId = ThreadId.make("thread:family-filter-root");
+      const child1Id = ThreadId.make("thread:family-filter-child-1");
+      const child2Id = ThreadId.make("thread:family-filter-child-2");
+      const baseNow = "2026-12-22T02:00:00.000Z";
+
+      const insertThreadRow = (id: string, lineageRoot: string | null) =>
+        sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode,
+            interaction_mode, created_at, updated_at, archived_at, payload_json
+          ) VALUES (
+            ${id}, 'project:test', ${id}, 'codex', 'full-access',
+            'default', ${baseNow}, ${baseNow}, NULL,
+            ${JSON.stringify({
+              lineage: {
+                rootThreadId: lineageRoot ?? id,
+                parentThreadId: lineageRoot,
+                relationshipToParent: lineageRoot === null ? "root" : "subagent",
+              },
+            })}
+          )
+        `;
+
+      yield* insertThreadRow(rootId, null);
+      yield* insertThreadRow(child1Id, rootId);
+      yield* insertThreadRow(child2Id, rootId);
+      const unrelatedIds = Array.from({ length: 40 }, (_, i) => `thread:family-unrelated-${i}`);
+      for (const id of unrelatedIds) {
+        yield* insertThreadRow(id, null);
+      }
+
+      const makeChildShell = (
+        id: ThreadId,
+        title: string,
+        updatedAt: string,
+      ): OrchestrationV2ThreadShell => ({
+        ...v2ThreadShell,
+        id,
+        title,
+        updatedAt: DateTime.makeUnsafe(updatedAt),
+        archivedAt: null,
+        lineage: {
+          rootThreadId: rootId,
+          parentThreadId: rootId,
+          relationshipToParent: "subagent",
+        },
+      });
+
+      const currentShells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [child1Id, makeChildShell(child1Id, "Child 1", baseNow)],
+      ]);
+      let snapshotReads = 0;
+      let shellReads = 0;
+      const fetchedIds: string[] = [];
+
+      const threadManagement = {
+        readShellSnapshot: () =>
+          Effect.sync(() => {
+            snapshotReads++;
+            return Effect.succeed({
+              threads: [...currentShells.values()],
+              omittedIdleSubagentCount: 0,
+            });
+          }),
+        getThreadShell: (id: ThreadId) =>
+          Effect.sync(() => {
+            shellReads++;
+            fetchedIds.push(id);
+            return currentShells.get(id) ?? null;
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"];
+
+      const readFamily = () =>
+        readCachedThreadFamily({
+          sql,
+          threadManagement,
+          applicationEvents,
+          options: { subagentFamilyOf: rootId },
+          message: "Failed to read family",
+        });
+
+      // Prime the family cache.
+      yield* readFamily();
+      assert.equal(snapshotReads, 1);
+
+      // Emit 300 events across 40 unrelated chats (exceeds old gap=256 and changed=32 limits)
+      // plus 1 event for child2 in this family.
+      const laterNow = "2026-12-22T02:05:00.000Z";
+      currentShells.set(child2Id, makeChildShell(child2Id, "Child 2", laterNow));
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let i = 0; i < 300; i++) {
+            const tid = unrelatedIds[i % unrelatedIds.length]!;
+            yield* sql`
+              INSERT INTO orchestration_events (
+                event_id, aggregate_kind, stream_id, stream_version, event_type,
+                occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+              ) VALUES (
+                ${`family-filter:unrelated-${i}`}, 'thread', ${tid}, ${i + 1}, 'provider-session.detached',
+                ${laterNow}, 'server', ${JSON.stringify({ providerSessionId: "s", detachedAt: laterNow })}, '{}', 2
+              )
+            `;
+          }
+          yield* sql`
+            INSERT INTO orchestration_events (
+              event_id, aggregate_kind, stream_id, stream_version, event_type,
+              occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+            ) VALUES (
+              'family-filter:child2', 'thread', ${child2Id}, 1, 'provider-session.detached',
+              ${laterNow}, 'server', ${JSON.stringify({ providerSessionId: "s-2", detachedAt: laterNow })}, '{}', 2
+            )
+          `;
+        }),
+      );
+
+      const updated = yield* readFamily();
+      assert.equal(snapshotReads, 1);
+      assert.equal(shellReads, 1);
+      assert.deepEqual(fetchedIds, [child2Id]);
+      assert.deepEqual(
+        updated.threads.map((t) => t.id),
+        [child1Id, child2Id],
+      );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );

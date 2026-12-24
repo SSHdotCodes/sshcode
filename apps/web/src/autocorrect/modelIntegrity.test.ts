@@ -35,8 +35,14 @@ function chunked(bytes: Uint8Array, status = 200): Response {
   );
 }
 
+function inputUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
 function serving(files: Record<string, () => Response>): typeof fetch {
-  return async (input) => files[String(input)]?.() ?? new Response("missing", { status: 404 });
+  return async (input) => files[inputUrl(input)]?.() ?? new Response("missing", { status: 404 });
 }
 
 function memoryStore(entries: Record<string, Uint8Array>): ModelFileStore & {
@@ -136,6 +142,53 @@ describe("createVerifyingFetch", () => {
     );
     expect(await verifying(pinnedUrl)).toBe(unavailable);
     expect(await verifying(new URL(runtimeUrl))).toBe(runtime);
+  });
+
+  it("enforces the pin, SHA-256 check, and existence probe on URL and Request inputs", async () => {
+    const asked: string[] = [];
+    const runtime = chunked(tampered);
+    const runtimeUrl = "https://app.example/autocorrect/ort/ort-wasm-simd-threaded.wasm";
+    const verifying = createVerifyingFetch(model, async (input) => {
+      const url = inputUrl(input);
+      asked.push(url);
+      if (url === runtimeUrl) return runtime;
+      return chunked(weights);
+    });
+    const verifyingTampered = createVerifyingFetch(
+      model,
+      serving({ [pinnedUrl]: () => chunked(tampered) }),
+    );
+    // Unpinned branch or other file via Request or URL returns 404 without asking the hub.
+    const otherFile = hubFileUrl(model.modelId, model.revision, "onnx/model_fp16.onnx");
+    expect((await verifying(new Request(mainUrl))).status).toBe(404);
+    expect((await verifying(new Request(otherFile))).status).toBe(404);
+    expect((await verifying(new URL(mainUrl))).status).toBe(404);
+    // Range probe carried on Request.headers is answered from the pin table without asking the hub.
+    expect(
+      (await verifying(new Request(mainUrl, { headers: { Range: "bytes=0-0" } }))).status,
+    ).toBe(206);
+    expect(
+      (await verifying(new Request(otherFile, { headers: { Range: "bytes=0-0" } }))).status,
+    ).toBe(404);
+    // An explicit init.headers replaces Request.headers per Fetch spec, so Range is no longer set.
+    expect(
+      (await verifying(new Request(mainUrl, { headers: { Range: "bytes=0-0" } }), { headers: {} }))
+        .status,
+    ).toBe(404);
+    expect(asked).toEqual([]);
+
+    // Pinned Request with matching bytes passes; tampered Request or URL fails SHA-256.
+    const verifiedResponse = await verifying(new Request(pinnedUrl));
+    expect(new Uint8Array(await verifiedResponse.arrayBuffer())).toEqual(weights);
+    await expect((await verifyingTampered(new Request(pinnedUrl))).arrayBuffer()).rejects.toThrow(
+      "SHA-256",
+    );
+    await expect((await verifyingTampered(new URL(pinnedUrl))).arrayBuffer()).rejects.toThrow(
+      "SHA-256",
+    );
+
+    // Non-hub Request passes through unchanged.
+    expect(await verifying(new Request(runtimeUrl))).toBe(runtime);
   });
 });
 

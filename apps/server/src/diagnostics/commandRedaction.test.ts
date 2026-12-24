@@ -58,6 +58,21 @@ describe("commandRedaction", () => {
     expect(sanitized).toContain("--no-auth");
   });
 
+  it("redacts a sensitive name followed by a qualifier", () => {
+    const hex = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c";
+    for (const [command, expected] of [
+      [`env SECRET_KEY_BASE=${hex} rails server`, "env SECRET_KEY_BASE=[REDACTED] rails server"],
+      [`MY_TOKEN_VALUE=${hex} node app.js`, "MY_TOKEN_VALUE=[REDACTED] node app.js"],
+      [`tool --api-key-v2 ${hex} run`, "tool --api-key-v2 [REDACTED] run"],
+      [`tool --api-key-v2=${hex} run`, "tool --api-key-v2=[REDACTED] run"],
+    ] as const) {
+      expect(sanitizeProcessCommand(command)).toBe(expected);
+    }
+    expect(sanitizeProcessCommand("tool --token-count 5 --base-url x")).toBe(
+      "tool --token-count 5 --base-url x",
+    );
+  });
+
   it("redacts realistic unquoted native sampler argv headers without dropping benign headers", () => {
     const apiKey = "synthetic-unquoted-key-7711";
     const privTok = "synthetic-private-tok-8822";

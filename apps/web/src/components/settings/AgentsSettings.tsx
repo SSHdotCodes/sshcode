@@ -30,6 +30,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AgentLevelSlider } from "./AgentLevelSlider";
+import { AGENTS_SETTINGS_EXTENSIONS } from "./agentsExtensions";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -64,9 +65,7 @@ export function AgentsSettings() {
   );
   if (!environment?.serverConfig)
     return (
-      <SettingsPageContainer>
-        Connect an environment to change how agents work.
-      </SettingsPageContainer>
+      <SettingsPageContainer>Connect a computer to change how agents work.</SettingsPageContainer>
     );
   const changed = AGENT_BEHAVIOR_SLIDERS.some(
     (slider) => levels[slider.key] !== DEFAULT_AGENT_BEHAVIOR[slider.key],
@@ -98,7 +97,7 @@ export function AgentsSettings() {
               )}
             >
               {!canWrite
-                ? "Only the owner of this machine can change these."
+                ? "Only the owner of this computer can change these."
                 : locked
                   ? "Locked so a stray click can't change anything."
                   : "Unlocked. Changes save right away and lock again when you leave this page."}
@@ -151,7 +150,13 @@ export function AgentsSettings() {
               }
             />
           </SettingsGroup>
-          <div className="flex justify-end px-1">
+          {AGENTS_SETTINGS_EXTENSIONS.map((ext) => (
+            <SettingsGroup key={ext.id}>
+              <ext.SettingsRow environmentId={environment.environmentId} />
+            </SettingsGroup>
+          ))}
+          {/* The link's own padding brings its text in line with the controls above. */}
+          <div className="flex justify-end px-1.25 sm:px-2.25">
             <Button
               variant="link"
               size="xs"
@@ -230,7 +235,7 @@ function AgentLevelRow(props: {
         {slider.key === "tokens" ? (
           <TokenCostLine level={levels.tokens} />
         ) : option.hint ? (
-          <p className="text-xs text-muted-foreground/80">{option.hint}</p>
+          <p className="text-xs text-muted-foreground">{option.hint}</p>
         ) : null}
       </div>
     </SettingsRow>

@@ -6,6 +6,7 @@ import {
   detectChatMentionTrigger,
   detectComposerEmojiTrigger,
   detectComposerTrigger,
+  isForkComposerCommand,
   isTriggerAtPromptStart,
   serializeComposerFileLink,
 } from "./composerTrigger.ts";
@@ -228,5 +229,15 @@ describe("a chat described in brackets", () => {
     const chip = "\uFFFC";
     expect(detectComposerTrigger(`${chip}@[x y`, 6, (char) => char === chip)?.kind).toBe("chat");
     expect(detectComposerTrigger(`${chip}@[x y`, 6)).toBeNull();
+  });
+});
+
+describe("isForkComposerCommand", () => {
+  it("matches only a standalone /fork command", () => {
+    expect(isForkComposerCommand("/fork")).toBe(true);
+    expect(isForkComposerCommand("  /FORK\n")).toBe(true);
+    expect(isForkComposerCommand("/fork now")).toBe(false);
+    expect(isForkComposerCommand("please /fork")).toBe(false);
+    expect(isForkComposerCommand("/forking")).toBe(false);
   });
 });

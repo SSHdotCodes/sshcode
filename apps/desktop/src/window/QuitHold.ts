@@ -118,7 +118,9 @@ export function makeQuitShortcutHandler(
     if (input.type !== "keyDown") return;
 
     const modifierDown = options.platform === "darwin" ? input.meta : input.control;
-    if (input.isAutoRepeat && modifierDown && key === "q") {
+    const extraModifierDown =
+      (options.platform === "darwin" ? input.control : input.meta) || input.alt || input.shift;
+    if (input.isAutoRepeat && modifierDown && !extraModifierDown && key === "q") {
       const now = Date.now();
       repeatCadenceMs = now - (lastRepeatAt === 0 ? heldSince : lastRepeatAt);
       lastRepeatAt = now;
@@ -131,10 +133,10 @@ export function makeQuitShortcutHandler(
       return;
     }
 
-    if (!modifierDown || input.alt || input.shift || key !== "q") {
+    if (!modifierDown || extraModifierDown || key !== "q") {
       // Re-pressing the platform modifier is the first half of a second full
       // quit shortcut, so it must not cancel an active double-press window.
-      if (key === modifierKey && !input.alt && !input.shift) return;
+      if (key === modifierKey && !extraModifierDown) return;
 
       // Other keys cancel the hold and the first tap, even after release.
       // Keep this separate from release(), which also runs when a fresh Q
@@ -160,15 +162,16 @@ export function makeQuitShortcutHandler(
 
     const now = Date.now();
     const previousPressAt = lastPressAt;
+    const previousMode = mode;
+    const isDoublePress = previousPressAt !== 0 && now - previousPressAt <= QUIT_DOUBLE_PRESS_MS;
     lastPressAt = now;
     // A fresh keydown supersedes the current physical hold or the hint kept
     // alive after a detected release.
     if (holding || notified) release();
 
     generation += 1;
-    // Every mode accepts two presses. Quit before reading settings so a slow
-    // read cannot delay the second press. Repeats never reach this branch.
-    if (previousPressAt !== 0 && now - previousPressAt <= QUIT_DOUBLE_PRESS_MS) {
+    // Only double-click mode quits on two presses; hold mode requires holding.
+    if (isDoublePress && previousMode === "double-click") {
       quitNow();
       return;
     }
@@ -184,6 +187,10 @@ export function makeQuitShortcutHandler(
           return;
         }
         if (resolvedMode === "double-click") {
+          if (isDoublePress) {
+            quitNow();
+            return;
+          }
           const remainingMs = QUIT_DOUBLE_PRESS_MS - (Date.now() - now);
           if (remainingMs <= 0) {
             release();

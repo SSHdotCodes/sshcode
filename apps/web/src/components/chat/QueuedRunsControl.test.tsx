@@ -7,15 +7,20 @@ import { describe, expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   projection: null as unknown,
   workflow: null as unknown,
-  interrupt: vi.fn(async () => undefined),
-  resume: vi.fn(async () => undefined),
+  interrupt: vi.fn(async (_input: unknown): Promise<unknown> => ({ _tag: "Success" })),
+  resume: vi.fn(async (_input: unknown): Promise<unknown> => ({ _tag: "Success" })),
+  other: vi.fn(async (_input: unknown): Promise<unknown> => ({ _tag: "Success" })),
+  toast: vi.fn(),
 }));
+
+vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
 
 vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeThreadRef: () => ({}) as never,
 }));
 
-vi.mock("@t3tools/client-runtime/state/thread-workflows", () => ({
+vi.mock("@t3tools/client-runtime/state/thread-workflows", async (original) => ({
+  ...(await original<typeof import("@t3tools/client-runtime/state/thread-workflows")>()),
   deriveThreadQueueWorkflowState: () => state.workflow,
 }));
 
@@ -35,11 +40,7 @@ vi.mock("../../state/threads", () => ({
 
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) =>
-    command === "interrupt"
-      ? state.interrupt
-      : command === "resume"
-        ? state.resume
-        : async () => undefined,
+    command === "interrupt" ? state.interrupt : command === "resume" ? state.resume : state.other,
 }));
 
 vi.mock("../../assets/assetUrls", () => ({
@@ -47,7 +48,94 @@ vi.mock("../../assets/assetUrls", () => ({
     resources.map((resource) => `https://assets.test/${resource.attachmentId}`),
 }));
 
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+
 import { QueuedRunsControl } from "./QueuedRunsControl";
+
+describe("QueuedRunsControl refused actions", () => {
+  const queuedRun = {
+    run: { id: "run:queued", userMessageId: "message:queued" },
+    text: "Queued follow-up",
+    attachments: [],
+  };
+  const refused = () => AsyncResult.failure(Cause.fail(new Error("The server said no.")));
+  const clickAction = async (
+    label: string,
+    options: { readonly startsMeanwhile?: boolean } = {},
+  ) => {
+    state.toast.mockClear();
+    state.projection = { projection: { messages: [{ id: "message:queued" }] } };
+    const workflow = {
+      activeRun: { id: "run:active" },
+      canPromoteToSteer: label === "Steer",
+      canSendNow: label === "Send now",
+      isHeld: label === "Send queued messages",
+      queuedRuns: [queuedRun],
+    };
+    state.workflow = workflow;
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const render = () =>
+      root.render(
+        <QueuedRunsControl
+          environmentId={"environment:test" as never}
+          threadId={"thread:test" as never}
+          optimisticMessages={[]}
+          editingRunId={null}
+          onEditQueuedRun={() => undefined}
+          onCancelEdit={() => undefined}
+          onImageExpand={() => undefined}
+        />,
+      );
+    const answer = async () => {
+      if (options.startsMeanwhile) {
+        await act(async () => {
+          state.workflow = { ...workflow, queuedRuns: [] };
+          state.projection = { projection: { messages: [{ id: "message:queued" }] } };
+          render();
+        });
+      }
+      return refused();
+    };
+    try {
+      await act(async () => render());
+      for (const command of [state.interrupt, state.resume, state.other])
+        command.mockImplementationOnce(answer);
+      const button = Array.from(host.querySelectorAll("button")).find(
+        (candidate) =>
+          candidate.textContent?.trim() === label || candidate.getAttribute("aria-label") === label,
+      );
+      await act(async () => button!.click());
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+      for (const command of [state.interrupt, state.resume, state.other]) command.mockReset();
+      for (const command of [state.interrupt, state.resume, state.other])
+        command.mockImplementation(async () => ({ _tag: "Success" }));
+    }
+  };
+
+  it.each(["Steer", "Send now", "Send queued messages", "Remove queued message"])(
+    "says so when the server refuses %s",
+    async (label) => {
+      await clickAction(label);
+      expect(state.toast).toHaveBeenCalledTimes(1);
+      expect(state.toast.mock.calls[0]![0]).toMatchObject({
+        type: "error",
+        description: "The server said no.",
+      });
+    },
+  );
+
+  it("stays quiet when the message started on its own before the click arrived", async () => {
+    await clickAction("Steer", { startsMeanwhile: true });
+    expect(state.toast).not.toHaveBeenCalled();
+  });
+});
 
 const holds = [null, "manual", "failure", "restart", "background_work"];
 it.each(holds)("offers the correct queue action and notice for %s", async (reason) => {
@@ -57,7 +145,9 @@ it.each(holds)("offers the correct queue action and notice for %s", async (reaso
     activeRun: isHeld ? null : { id: "run:active" },
     canPromoteToSteer: false,
     canSendNow: !isHeld,
-    steeringUnavailableReason: isHeld ? null : "This turn can't accept a steer.",
+    steeringUnavailableReason: isHeld
+      ? null
+      : "The agent can't take messages during this turn. Queued messages go next.",
     isHeld,
     queuedRuns: [
       {
@@ -92,7 +182,11 @@ it.each(holds)("offers the correct queue action and notice for %s", async (reaso
     );
     const buttons = Array.from(host.querySelectorAll("button"));
     expect(buttons.some((button) => button.textContent?.trim() === "Steer")).toBe(false);
-    expect(host.textContent).toContain(isHeld ? "Queue held" : "This turn can't accept a steer.");
+    expect(host.textContent).toContain(
+      isHeld
+        ? "Queue held"
+        : "The agent can't take messages during this turn. Queued messages go next.",
+    );
     expect(host.textContent?.includes("Starts when the earlier background work finishes.")).toBe(
       reason === "background_work",
     );

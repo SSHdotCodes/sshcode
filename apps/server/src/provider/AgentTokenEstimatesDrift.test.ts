@@ -9,13 +9,8 @@ import budget from "./agentContextBudget.json" with { type: "json" };
 
 const MAX_DRIFT_RATIO = 0.05;
 
-/**
- * Total SSHCode-added bytes from `agentContextBudget.json` for each (level, harness)
- * cell that has a live measurement in `AGENT_TOKEN_ESTIMATES`.
- *
- * When a prompt or tool-catalog change moves any cell more than 5% away from the
- * bytes it was measured at, this test fails so `AGENT_TOKEN_ESTIMATES` is re-measured
- * instead of silently going stale.
+/** Recompute the fixed bytes from the live catalog and instruction measurements.
+ * The paired task percentages have their own measurement dates.
  */
 const currentBudgetBytes = (level: AgentTokenLevel, harness: AgentTokenHarness): number | null => {
   const highDelta = budget.highTokenClaudeSystemAppendBytes - budget.claudeSystemAppendBytes;
@@ -68,30 +63,6 @@ const currentBudgetBytes = (level: AgentTokenLevel, harness: AgentTokenHarness):
   return null;
 };
 
-/**
- * Exact `agentContextBudget.json` byte totals when the 2026-11-27 realistic-length
- * measurements were run (n=6 per arm across 3 multi-stage tasks).
- */
-const MEASURED_BUDGET_BYTES: Partial<
-  Record<AgentTokenLevel, Partial<Record<AgentTokenHarness, number>>>
-> = {
-  low: {
-    claudeCode: 3932,
-    codex: 3932,
-    antigravity: 4605,
-  },
-  default: {
-    claudeCode: 57627,
-    codex: 60501,
-    antigravity: 37738,
-  },
-  high: {
-    claudeCode: 57823,
-    codex: 60697,
-    antigravity: 40220,
-  },
-};
-
 describe("AGENT_TOKEN_ESTIMATES budget drift", () => {
   it("stays within 5% of the agentContextBudget.json bytes each cell was measured at", () => {
     const levels: readonly AgentTokenLevel[] = ["low", "default", "high"];
@@ -111,25 +82,25 @@ describe("AGENT_TOKEN_ESTIMATES budget drift", () => {
         expect(estimate.runs).toBeGreaterThanOrEqual(3);
         expect(estimate.measuredAt).toMatch(/^\d{4}-\d{2}-\d{2}$/);
 
-        const baseline = MEASURED_BUDGET_BYTES[level]?.[harness];
+        const baseline = estimate.budgetBytes;
         const current = currentBudgetBytes(level, harness);
-        expect(
-          baseline,
-          `Missing MEASURED_BUDGET_BYTES baseline for (${level}, ${harness})`,
-        ).toBeTypeOf("number");
+        expect(baseline, `Missing fixed context baseline for (${level}, ${harness})`).toBeTypeOf(
+          "number",
+        );
         expect(
           current,
           `Missing currentBudgetBytes calculation for (${level}, ${harness})`,
         ).toBeTypeOf("number");
 
-        const drift = Math.abs(current! - baseline!) / baseline!;
+        expect(baseline).toBeGreaterThan(0);
+        const drift = Math.abs(current! - baseline) / baseline;
         expect(
           drift,
-          `agentContextBudget.json drifted ${(drift * 100).toFixed(1)}% for (${level}, ${harness}): measured at ${baseline} B, now ${current} B. Re-measure AGENT_TOKEN_ESTIMATES and update MEASURED_BUDGET_BYTES.`,
+          `agentContextBudget.json drifted ${(drift * 100).toFixed(1)}% for (${level}, ${harness}): measured at ${baseline} B, now ${current} B. Re-measure the fixed context and update budgetBytes in AGENT_TOKEN_ESTIMATES.`,
         ).toBeLessThanOrEqual(MAX_DRIFT_RATIO);
       }
     }
 
-    expect(checked).toBeGreaterThanOrEqual(6);
+    expect(checked).toBeGreaterThanOrEqual(9);
   });
 });

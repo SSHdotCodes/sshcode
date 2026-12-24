@@ -8,6 +8,8 @@ import type {
   OrchestrationV2ThreadShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2StoredEvent,
+  OrchestrationV2SubagentRun,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -17,13 +19,22 @@ import {
   OrchestrationV2ThreadShell as ThreadShellSchema,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Pull from "effect/Pull";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 digest of resolved project identities.
 import * as NodeCrypto from "node:crypto";
+
+import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
 
 /** Build the regular navigation shell without duplicating the archive dataset. */
 export function buildActiveShellSnapshot(input: {
@@ -133,6 +144,109 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
   return threads.filter((thread) => kept.has(thread.id));
 }
 
+/** A list of finished subagents shows about nine rows at once. */
+const NEWEST_FINISHED_SUBAGENTS = 12;
+
+type FamilyRow = Pick<
+  OrchestrationV2ThreadShell,
+  | "id"
+  | "lineage"
+  | "latestRunCompletedAt"
+  | "activityRunStatus"
+  | "status"
+  | "pendingRuntimeRequest"
+  | "pendingBackgroundTasks"
+>;
+
+/**
+ * What a view of one chat needs from its family at first: itself and the parents above it, its
+ * working subagents and the newest finished ones. A lead can own thousands of finished ones, so
+ * the others go by id, which is enough to count them.
+ */
+export function newestOfThreadFamily<T extends FamilyRow>(
+  family: ReadonlyArray<T>,
+  threadId: ThreadId,
+): { readonly threads: ReadonlyArray<T>; readonly olderFinishedIds: ReadonlyArray<ThreadId> } {
+  const byId = new Map(family.map((thread) => [thread.id, thread]));
+  const kept = new Set<ThreadId>();
+  for (
+    let next = byId.get(threadId);
+    next !== undefined && !kept.has(next.id);
+    next =
+      next.lineage.parentThreadId === null || next.lineage.parentEnvironmentId !== undefined
+        ? undefined
+        : byId.get(next.lineage.parentThreadId)
+  ) {
+    kept.add(next.id);
+  }
+  const finished: T[] = [];
+  for (const thread of family) {
+    if (thread.lineage.parentThreadId !== threadId) continue;
+    if (isLiveSubagentShell(thread)) kept.add(thread.id);
+    else finished.push(thread);
+  }
+  const endedAt = (thread: T) =>
+    thread.latestRunCompletedAt ? DateTime.toEpochMillis(thread.latestRunCompletedAt) : 0;
+  finished.sort((left, right) => endedAt(right) - endedAt(left));
+  for (const thread of finished.slice(0, NEWEST_FINISHED_SUBAGENTS)) kept.add(thread.id);
+  return {
+    threads: family.filter((thread) => kept.has(thread.id)),
+    olderFinishedIds: finished.slice(NEWEST_FINISHED_SUBAGENTS).map((thread) => thread.id),
+  };
+}
+
+/** When each of these subagents last ran, for those that did since then. */
+export function subagentRunsSince(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  since: DateTime.Utc,
+): ReadonlyArray<OrchestrationV2SubagentRun> {
+  const from = DateTime.toEpochMillis(since);
+  return threads.flatMap((thread) => {
+    const startedAt = thread.latestRunStartedAt ?? thread.latestRunRequestedAt ?? null;
+    if (startedAt === null) return [];
+    const completedAt = thread.latestRunCompletedAt ?? null;
+    return DateTime.toEpochMillis(completedAt ?? startedAt) < from
+      ? []
+      : [{ id: thread.id, providerInstanceId: thread.providerInstanceId, startedAt, completedAt }];
+  });
+}
+
+/**
+ * The rows that can be a project's last work: the newest by each way the chat list sorts, and the
+ * newest in two worktrees, since a new chat can already be in the first.
+ */
+export function newestOfProjects(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const kept = new Set<ThreadId>();
+  const newestFirst = (at: (thread: OrchestrationV2ThreadShell) => DateTime.Utc) =>
+    threads.toSorted(
+      (left, right) => DateTime.toEpochMillis(at(right)) - DateTime.toEpochMillis(at(left)),
+    );
+  const byUpdate = newestFirst((thread) => thread.updatedAt);
+  for (const order of [
+    byUpdate,
+    newestFirst((thread) => thread.latestUserMessageAt ?? thread.updatedAt),
+    newestFirst((thread) => thread.createdAt),
+  ]) {
+    const seen = new Set<ProjectId>();
+    for (const thread of order) {
+      if (seen.has(thread.projectId)) continue;
+      seen.add(thread.projectId);
+      kept.add(thread.id);
+    }
+  }
+  const worktrees = new Map<ProjectId, Set<string>>();
+  for (const thread of byUpdate) {
+    if (thread.worktreePath === null) continue;
+    const paths = worktrees.get(thread.projectId) ?? new Set();
+    if (paths.size >= 2 || paths.has(thread.worktreePath)) continue;
+    worktrees.set(thread.projectId, paths.add(thread.worktreePath));
+    kept.add(thread.id);
+  }
+  return threads.filter((thread) => kept.has(thread.id));
+}
+
 export function idleSubagentOmissionMarkers(omission: IdleSubagentOmission | undefined) {
   if (omission === undefined) return {};
   return {
@@ -192,22 +306,70 @@ export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellAp
     : { sequence: stored.sequence, event: { threadId: stored.event.threadId } };
 }
 
+/** One project or chat: the newest event of each is all its row needs. */
+export const shellEventKey = (stored: ShellApplicationEvent) =>
+  "aggregateKind" in stored ? `project:${stored.aggregateId}` : `thread:${stored.event.threadId}`;
+
 /** Keep only the newest shell-relevant event per project/thread aggregate. */
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
-  events: ReadonlyArray<A>,
+  events: Iterable<A>,
 ): ReadonlyArray<A> {
   const latestByAggregate = new Map<string, A>();
-  for (const stored of events) {
-    const key =
-      "aggregateKind" in stored
-        ? `project:${stored.aggregateId}`
-        : `thread:${stored.event.threadId}`;
-    latestByAggregate.set(key, stored);
-  }
+  for (const stored of events) latestByAggregate.set(shellEventKey(stored), stored);
   return Array.from(latestByAggregate.values()).sort(
     (left, right) => left.sequence - right.sequence,
   );
 }
+
+/**
+ * Both streams as one, taking nothing from the tail before the client asks for it. Stream.merge
+ * keeps up to 16 chunks ready, so a slow client got the list as it had been, chunk by chunk,
+ * before the rows as they are now. One enrichment item waits, so a client that stopped reading
+ * does not keep the server making more of them.
+ */
+const mergeWithoutReadAhead = <A, E, R, A2, E2, R2>(
+  tail: Stream.Stream<A, E, R>,
+  enrichment: Stream.Stream<A2, E2, R2>,
+): Stream.Stream<A | A2, E | E2, R | R2> =>
+  Stream.fromPull(
+    Effect.gen(function* () {
+      const scope = yield* Effect.scope;
+      const pullTail = (yield* Stream.toPull(tail)).pipe(
+        Effect.asSome,
+        Pull.catchDone(() => Effect.succeedNone),
+      );
+      const extras = yield* Stream.toQueue(enrichment, { capacity: 1 });
+      const extrasReady = Effect.exit(Queue.peek(extras));
+      let tailOpen = true;
+      let extrasOpen = true;
+      // Kept across pulls: an extra can arrive first, and must not cancel the tail's own read.
+      let nextFromTail: Fiber.Fiber<Option.Option<Arr.NonEmptyReadonlyArray<A>>, E> | undefined;
+      const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<A | A2>, E | E2, void, R> = Effect.gen(
+        function* () {
+          while (tailOpen || extrasOpen) {
+            if (tailOpen) nextFromTail ??= yield* Effect.forkIn(pullTail, scope);
+            if (nextFromTail === undefined) yield* extrasReady;
+            else if (!extrasOpen) yield* Fiber.await(nextFromTail);
+            else yield* Effect.raceFirst(Fiber.await(nextFromTail), extrasReady);
+            // Look at what is there rather than at who won: both can be ready at once.
+            const fromTail = nextFromTail?.pollUnsafe();
+            if (fromTail !== undefined) {
+              nextFromTail = undefined;
+              const items = yield* fromTail;
+              if (Option.isSome(items)) return items.value;
+              tailOpen = false;
+              continue;
+            }
+            const items = yield* Queue.clear(extras);
+            if (Arr.isReadonlyArrayNonEmpty(items)) return items;
+            extrasOpen = false;
+          }
+          return yield* Cause.done();
+        },
+      );
+      return pull;
+    }),
+  ).pipe(Stream.scoped);
 
 /**
  * Emit the initial shell prefix strictly first, then merge the post-prefix
@@ -219,7 +381,7 @@ export function composeShellStreamWithEnrichment<A, E, R, A2, E2, R2, A3, E3, R3
   readonly tail: Stream.Stream<A2, E2, R2>;
   readonly enrichment: Stream.Stream<A3, E3, R3>;
 }): Stream.Stream<A | A2 | A3, E | E2 | E3, R | R2 | R3> {
-  return Stream.concat(input.initial, Stream.merge(input.tail, input.enrichment));
+  return Stream.concat(input.initial, mergeWithoutReadAhead(input.tail, input.enrichment));
 }
 
 const sameProjects = Schema.toEquivalence(Schema.Array(ProjectShellSchema));
@@ -357,7 +519,103 @@ export function shellStreamItemsFromResumeSnapshot(input: {
   );
 }
 
-const sameThreadShell = Schema.toEquivalence(ThreadShellSchema);
+const equalThreadShells = Schema.toEquivalence(ThreadShellSchema);
+
+// Every client gets the same two rows of a chat after each other, so they share one comparison.
+// Weak both ways: a remembered answer keeps neither row alive.
+const comparedShells = new WeakMap<
+  OrchestrationV2ThreadShell,
+  WeakMap<OrchestrationV2ThreadShell, boolean>
+>();
+
+/** True when two rows of a chat differ in nothing but `updatedAt`. */
+function sameThreadShell(
+  thread: OrchestrationV2ThreadShell,
+  previous: OrchestrationV2ThreadShell,
+): boolean {
+  let answers = comparedShells.get(thread);
+  if (answers === undefined) {
+    answers = new WeakMap();
+    comparedShells.set(thread, answers);
+  }
+  let same = answers.get(previous);
+  if (same === undefined) {
+    same = equalThreadShells({ ...thread, updatedAt: previous.updatedAt }, previous);
+    answers.set(previous, same);
+  }
+  return same;
+}
+
+let shellReads = 0;
+/**
+ * When a row or a whole list was read, in steps counted up from server start. Two reads that
+ * overlap say nothing about which of them saw the newer state.
+ */
+interface ReadSpan {
+  readonly from: number;
+  readonly to: number;
+}
+const shellReadSpans = new WeakMap<object, ReadSpan>();
+
+/** Runs a read and remembers when it was, for `rereadOlderThreadRows`. */
+const inReadOrder = <A, E, R>(
+  read: Effect.Effect<A, E, R>,
+  results: (value: A) => Iterable<object | null>,
+) =>
+  Effect.suspend(() => {
+    const from = ++shellReads;
+    return Effect.tap(read, (value) =>
+      Effect.sync(() => {
+        const span = { from, to: ++shellReads };
+        for (const result of results(value)) if (result !== null) shellReadSpans.set(result, span);
+      }),
+    );
+  });
+export const readThreadRowInOrder = <E, R>(
+  read: Effect.Effect<OrchestrationV2ThreadShell | null, E, R>,
+) => inReadOrder(read, (row) => [row]);
+/** The same for many rows from one read. */
+export const readThreadRowsInOrder = <
+  A extends { readonly threads: ReadonlyArray<OrchestrationV2ThreadShell> },
+  E,
+  R,
+>(
+  read: Effect.Effect<A, E, R>,
+) => inReadOrder(read, (loaded) => loaded.threads);
+export const readShellSnapshotInOrder = <
+  A extends { readonly snapshot: OrchestrationV2ShellSnapshot },
+  E,
+  R,
+>(
+  read: Effect.Effect<A, E, R>,
+) => inReadOrder(read, (loaded) => [loaded.snapshot]);
+
+/** The thread rows one subscription has. Its stages must agree on them. */
+export interface SentThreadRows {
+  /** The last changed row of each thread, and the newest read that still found it that way. */
+  readonly changed: Map<
+    ThreadId,
+    { readonly thread: OrchestrationV2ThreadShell; readonly sentAt: number; read?: ReadSpan }
+  >;
+  /** When each thread's row on the client was read. Oldest news first. */
+  readonly shown: Map<ThreadId, number>;
+  /** The same for threads not in `shown`. */
+  shownBefore: number;
+}
+export const makeSentThreadRows = (): SentThreadRows => ({
+  changed: new Map(),
+  shown: new Map(),
+  shownBefore: 0,
+});
+const SHOWN_ROWS_MAX = 4_096;
+const noteShown = (rows: SentThreadRows, threadId: ThreadId, readAt: number) => {
+  rows.shown.delete(threadId);
+  rows.shown.set(threadId, readAt);
+  if (rows.shown.size <= SHOWN_ROWS_MAX) return;
+  const [oldest, at] = rows.shown.entries().next().value!;
+  rows.shown.delete(oldest);
+  rows.shownBefore = Math.max(rows.shownBefore, at);
+};
 
 /** How long an unchanged thread shell may go unsent on a live subscription. */
 const UNCHANGED_THREAD_SHELL_RESEND_MS = 5_000;
@@ -375,38 +633,248 @@ const UNCHANGED_THREAD_SHELL_RESEND_MS = 5_000;
  */
 export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamItem, E, R>(
   stream: Stream.Stream<A, E, R>,
+  rows?: SentThreadRows,
 ): Stream.Stream<A, E, R> {
   return Stream.suspend(() => {
-    const lastSent = new Map<
-      OrchestrationV2ThreadShell["id"],
-      { readonly thread: OrchestrationV2ThreadShell; readonly sentAt: number }
-    >();
+    const sent = rows ?? makeSentThreadRows();
+    const { changed, shown } = sent;
+    // A new live tail follows a new snapshot, which can lack what an earlier tail sent.
+    changed.clear();
     return stream.pipe(
       Stream.filterEffect((item) =>
         Effect.map(Clock.currentTimeMillis, (now) => {
           if (item.kind === "thread.removed") {
-            lastSent.delete(item.threadId);
+            changed.delete(item.threadId);
             return true;
           }
           if (item.kind !== "thread.updated") return true;
-          const previous = lastSent.get(item.thread.id);
+          const read = shellReadSpans.get(item.thread);
+          const previous = changed.get(item.thread.id);
           if (
             previous !== undefined &&
             now - previous.sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS &&
-            sameThreadShell(
-              { ...item.thread, updatedAt: previous.thread.updatedAt },
-              previous.thread,
-            )
+            sameThreadShell(item.thread, previous.thread)
           ) {
+            // The row sent before is as good as this one.
+            if (
+              read !== undefined &&
+              previous.read !== undefined &&
+              read.from > previous.read.from
+            ) {
+              if (shown.get(item.thread.id) === previous.read.to) {
+                noteShown(sent, item.thread.id, read.to);
+              }
+              previous.read = read;
+            }
             return false;
           }
-          lastSent.set(item.thread.id, { thread: item.thread, sentAt: now });
+          // Newest last, so rows too old to compare with go from the front.
+          changed.delete(item.thread.id);
+          for (const [threadId, { sentAt }] of changed) {
+            if (now - sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS) break;
+            changed.delete(threadId);
+          }
+          changed.set(item.thread.id, {
+            thread: item.thread,
+            sentAt: now,
+            ...(read === undefined ? {} : { read }),
+          });
           return true;
         }),
       ),
     );
   });
 }
+
+/**
+ * Rows reach one subscriber from several places: the replay when it joins, the projector shared
+ * by all clients, and refreshes of names and pictures. A row read earlier can arrive after one
+ * read later and would put an old title or name back, or a removed chat. An update still carries
+ * its event's sequence, so it is read again rather than dropped.
+ */
+export function rereadOlderThreadRows<E, R, E2, R2>(
+  stream: Stream.Stream<OrchestrationV2ShellStreamItem, E, R>,
+  read: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E2, R2>,
+  rows?: SentThreadRows,
+): Stream.Stream<OrchestrationV2ShellStreamItem, E | E2, R | R2> {
+  return Stream.suspend(() => {
+    const sent = rows ?? makeSentThreadRows();
+    const { changed, shown } = sent;
+    /** Notes a row as shown. False when the client may have one that was read later. */
+    const show = (row: OrchestrationV2ThreadShell) => {
+      const last = changed.get(row.id);
+      const span = last?.thread === row ? last.read : shellReadSpans.get(row);
+      if (span === undefined) return true;
+      if (span.from < (shown.get(row.id) ?? sent.shownBefore)) return false;
+      noteShown(sent, row.id, span.to);
+      return true;
+    };
+    /** The client no longer has the row `skipUnchangedThreadShells` compares with. */
+    const showOther = (row: OrchestrationV2ThreadShell) => {
+      const newest = show(row);
+      if (newest) changed.delete(row.id);
+      return newest;
+    };
+    /** Any row read before now may be from before the removal. */
+    const showNone = (threadId: ThreadId) => {
+      changed.delete(threadId);
+      noteShown(sent, threadId, ++shellReads);
+    };
+    const readAgain = (threadId: ThreadId) =>
+      Effect.map(readThreadRowInOrder(read(threadId)), (shell) => {
+        if (shell === null) showNone(threadId);
+        else showOther(shell);
+        return shell;
+      });
+    /** The whole list, with the rows the client has a later read of read again. */
+    const newestSnapshot = (
+      item: Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }>,
+    ) =>
+      Effect.gen(function* () {
+        const { snapshot } = item;
+        const span = shellReadSpans.get(snapshot);
+        changed.clear();
+        for (const [threadId, readAt] of shown) {
+          if (span === undefined || readAt <= span.from) shown.delete(threadId);
+        }
+        sent.shownBefore = span?.to ?? 0;
+        if (shown.size === 0) return item;
+        const threads: Array<OrchestrationV2ThreadShell> = [];
+        for (const row of snapshot.threads) {
+          const newest = shown.has(row.id) ? yield* readAgain(row.id) : row;
+          if (newest !== null && newest.archivedAt === null) threads.push(newest);
+        }
+        return { ...item, snapshot: { ...snapshot, threads } };
+      });
+    const newestOnly = (
+      item: OrchestrationV2ShellStreamItem,
+    ): Effect.Effect<OrchestrationV2ShellStreamItem, E2, R2> => {
+      switch (item.kind) {
+        case "thread.removed":
+          showNone(item.threadId);
+          return Effect.succeed(item);
+        case "snapshot": {
+          if (item.resolvedRepositoryIdentityRoots === undefined) return newestSnapshot(item);
+          const { snapshot } = item;
+          // A row the client already has a later read of has nothing to add.
+          const threads = snapshot.threads.filter(showOther);
+          return Effect.succeed(
+            threads.length === snapshot.threads.length
+              ? item
+              : { ...item, snapshot: { ...snapshot, threads } },
+          );
+        }
+        case "thread.updated": {
+          if (show(item.thread)) return Effect.succeed(item);
+          const { sequence } = item;
+          const threadId = item.thread.id;
+          return Effect.map(readAgain(threadId), (shell) =>
+            shellStreamItemFromThreadShell({ stored: { sequence, event: { threadId } }, shell }),
+          );
+        }
+        default:
+          return Effect.succeed(item);
+      }
+    };
+    return stream.pipe(
+      // Whole chunks: each one costs the client a round trip.
+      Stream.mapArrayEffect((items) => Effect.forEach(items, newestOnly)),
+    );
+  });
+}
+
+export type LiveShellDelta = Exclude<
+  OrchestrationV2ShellStreamItem,
+  { readonly kind: "snapshot" | "synchronized" }
+>;
+
+const shellDeltaKey = (item: LiveShellDelta) => {
+  switch (item.kind) {
+    case "thread.updated":
+      return `thread:${item.thread.id}`;
+    case "thread.removed":
+      return `thread:${item.threadId}`;
+    case "project.updated":
+      return `project:${item.project.id}`;
+    case "project.removed":
+      return `project:${item.projectId}`;
+  }
+};
+
+export const liveShellOverflow = () =>
+  new LiveStreamBufferError({
+    message: "Too many chats changed while the client was busy. It needs a fresh list.",
+  });
+
+/**
+ * What one client still has to get from the live list. Rows are whole, so while the client is
+ * busy with the last chunk a chat's newer row takes the place of its older one, in sequence
+ * order, as within one batch. A slow client therefore gets the current list in fewer, later
+ * chunks, and never holds more than one row for each chat.
+ *
+ * Past `maxItems` chats a snapshot is the smaller answer: the pull fails with
+ * `LiveStreamBufferError`, on which `resyncLiveTailOnOverflow` sends one.
+ */
+export function makeLiveShellBacklog<E>(options: {
+  /** Runs when the client is ready for more and nothing is waiting for it. */
+  readonly onWaiting: () => void;
+  readonly maxItems?: number;
+}) {
+  const maxItems = options.maxItems ?? LIVE_STREAM_MAX_ITEMS;
+  const pending = new Map<string, LiveShellDelta>();
+  let ended: Effect.Effect<never, E | LiveStreamBufferError> | undefined;
+  let resumePull: (() => void) | undefined;
+  const wake = () => {
+    const resume = resumePull;
+    resumePull = undefined;
+    resume?.();
+  };
+  const fail = (error: E | LiveStreamBufferError) => {
+    if (ended !== undefined) return;
+    ended = Effect.fail(error);
+    pending.clear();
+    wake();
+  };
+  const pull: Effect.Effect<
+    Arr.NonEmptyReadonlyArray<LiveShellDelta>,
+    E | LiveStreamBufferError
+  > = Effect.suspend(() => {
+    if (ended !== undefined) return ended;
+    const items = [...pending.values()];
+    pending.clear();
+    if (Arr.isReadonlyArrayNonEmpty(items)) return Effect.succeed(items);
+    return Effect.flatten(
+      Effect.callback<typeof pull>((resume) => {
+        const own = () => resume(Effect.succeed(pull));
+        resumePull = own;
+        options.onWaiting();
+        return Effect.sync(() => {
+          if (resumePull === own) resumePull = undefined;
+        });
+      }),
+    );
+  });
+  return {
+    /** Takes one batch, in sequence order. False once the client needs a fresh list instead. */
+    offer: (items: ReadonlyArray<LiveShellDelta>): boolean => {
+      for (const item of items) {
+        if (ended !== undefined) break;
+        const key = shellDeltaKey(item);
+        pending.delete(key);
+        pending.set(key, item);
+        if (pending.size > maxItems) fail(liveShellOverflow());
+      }
+      if (pending.size > 0) wake();
+      return ended === undefined;
+    },
+    fail,
+    /** The client has everything offered so far and is ready for more. */
+    isWaiting: () => resumePull !== undefined,
+    stream: Stream.fromPull(Effect.succeed(pull)),
+  };
+}
+
+export type LiveShellBacklog<E> = ReturnType<typeof makeLiveShellBacklog<E>>;
 
 /** Keep only the newest stored event per thread within a coalescing window. */
 export function coalesceStoredThreadEvents(
@@ -428,7 +896,7 @@ export function coalesceStoredThreadEvents(
 export function shellStreamItemFromThreadShell(input: {
   readonly stored: Extract<ShellApplicationEvent, { readonly event: unknown }>;
   readonly shell: OrchestrationV2ThreadShell | null;
-}): Exclude<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }> {
+}): LiveShellDelta {
   if (input.shell !== null) {
     if (input.shell.archivedAt !== null) {
       return {

@@ -45,6 +45,8 @@ import {
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
@@ -119,7 +121,10 @@ import {
   type BackgroundWorkReport,
 } from "@t3tools/provider-core/server/notification";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "@t3tools/provider-core/server/failure";
 import { openCodeProviderFailure } from "../failure.ts";
 import {
   makeSubagentChildThread,
@@ -254,6 +259,21 @@ interface TurnOwner {
   readonly runtimePolicy: Pick<ProviderAdapter.ProviderAdapterV2RuntimePolicy, "cwd">;
 }
 
+/** The model answering again, after which a retry counts as recovered. */
+const MODEL_ANSWER_EVENTS: ReadonlySet<string> = new Set([
+  "session.text.started",
+  "session.reasoning.started",
+  "session.tool.input.started",
+  "session.step.ended",
+]);
+
+interface SteerInTurn {
+  readonly sent: Pick<ProviderAdapter.ProviderAdapterV2SteerInput, "threadId" | "runId"> & {
+    readonly messageId: MessageId;
+  };
+  waiting: boolean;
+}
+
 interface ActiveTurn {
   readonly input: TurnOwner;
   providerTurn: OrchestrationV2ProviderTurn;
@@ -287,10 +307,20 @@ interface ActiveTurn {
    * their own prompt's id (`nativeTurnRef`).
    */
   before: string | null | undefined;
+  /** The API retry OpenCode is on, until the model answers or the turn ends. */
+  retry:
+    | {
+        readonly failure: OrchestrationV2ProviderFailure;
+        readonly retry: OrchestrationV2ProviderRetry;
+        readonly startedAt: DateTime.Utc;
+      }
+    | undefined;
   /** The compaction running in this turn, `/compact` or OpenCode's own when the context fills. */
   compaction: { readonly nativeId: string; readonly startedAt: DateTime.Utc } | undefined;
   compactions: number;
   interrupted: boolean;
+  interruptAttempts: number;
+  interruptConfirmed: boolean;
   /**
    * Set until the turn's prompt, command or compaction is sent. A Stop before
    * then has nothing on the server to stop, so it ends the turn here and the
@@ -300,9 +330,10 @@ interface ActiveTurn {
   /**
    * Steers sent into this turn that OpenCode has not delivered yet, by inbox
    * id. Each one wakes the session, so an execution that ends before reading
-   * one is followed by another that does, and the turn spans both.
+   * one is followed by another that does, and the turn spans both. `waiting`
+   * once the chat shows it as unread.
    */
-  readonly steers: Set<string>;
+  readonly steers: Map<string, SteerInTurn>;
   /** This turn's steers OpenCode delivered or cancelled: a retried one is not sent again. */
   readonly settledInbox: Set<string>;
   readonly recoveredCodeModeWrappers: Set<string>;
@@ -1281,10 +1312,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const requestTurn = (sessionId: string) => {
       const state = ownerOf(sessionId);
       if (state === undefined) return undefined;
-      const background = callsAbove(sessionId).findLast((call) => call.background);
-      if (background !== undefined) {
-        return isOrchestrationV2WorkActive(background.status)
-          ? { state, turn: background.turn }
+      const calls = callsAbove(sessionId);
+      const background = calls.filter((call) => call.background);
+      if (background.length > 0) {
+        // A background subagent outlives the one that launched it, so the root's turn takes its requests.
+        return background.some((call) => isOrchestrationV2WorkActive(call.status))
+          ? { state, turn: calls.at(-1)!.turn }
           : undefined;
       }
       return state.active === undefined ? undefined : { state, turn: state.active };
@@ -1547,6 +1580,31 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     });
 
     /** The turn's compaction item; its summary is the text OpenCode carries forward. */
+    const emitRetry = Effect.fnUntraced(function* (
+      state: ThreadState,
+      turn: ActiveTurn,
+      status: "running" | "completed" | "interrupted" | "cancelled",
+    ) {
+      if (turn.retry === undefined) return;
+      yield* emit({
+        type: "turn_item.updated",
+        driver,
+        turnItem: makeProviderRetryTurnItem({
+          driver,
+          threadId: turn.input.threadId,
+          runId: turn.input.runId,
+          nodeId: turn.input.rootNodeId,
+          providerThreadId: state.providerThread.id,
+          providerTurnId: turn.providerTurn.id,
+          itemOrdinal: ordinalOf(turn, `terminal-failure:${turn.providerTurn.id}`),
+          ...turn.retry,
+          status,
+          updatedAt: yield* DateTime.now,
+        }),
+      });
+      if (status !== "running") turn.retry = undefined;
+    });
+
     const emitCompaction = Effect.fnUntraced(function* (
       state: ThreadState,
       turn: ActiveTurn,
@@ -1624,10 +1682,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       generation: makeOpenCodeGeneration(),
       before: undefined,
       compaction: undefined,
+      retry: undefined,
       compactions: 0,
       interrupted: false,
+      interruptAttempts: 0,
+      interruptConfirmed: false,
       unsent: false,
-      steers: new Set(),
+      steers: new Map(),
       settledInbox: new Set(),
       recoveredCodeModeWrappers: new Set(),
       heldEnd: undefined,
@@ -1914,7 +1975,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (child !== undefined) {
         // A snapshot: settling a call removes it from the map.
         for (const nested of Array.from(child.calls.values())) {
-          if (nested.background && status !== "failed") continue;
+          if (nested.background) continue;
           yield* settleCall(nested, status === "completed" ? "interrupted" : status);
         }
         if (child.active !== undefined && status !== "completed") {
@@ -2071,16 +2132,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       }
+      // Background subagents have their own sessions, so only losing OpenCode's session ends them.
+      const endsBackground = terminal.status === "failed" && threadDisposition === "broken";
       state.active = undefined;
-      for (const inboxID of turn.steers) state.strandedSteers.add(inboxID);
+      for (const inboxID of turn.steers.keys()) state.strandedSteers.add(inboxID);
       // OpenCode drops a request when the asking session's execution ends. A
       // subagent's request shown on this turn ends with it too, unless the
-      // subagent runs in the background past a turn that did not fail.
+      // subagent runs in the background.
       for (const entry of pending.values()) {
         const background = callsAbove(entry.sessionId).some((call) => call.background);
         if (
           entry.sessionId === state.sessionId ||
-          (entry.turn === turn && !(background && terminal.status !== "failed"))
+          (endsBackground ? entry.state === state : entry.turn === turn && !background)
         ) {
           yield* settleRequest(entry, "cancelled");
         }
@@ -2099,12 +2162,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         );
       }
       // A foreground subagent ends with the turn that waits on it. A background
-      // one outlives a finished or interrupted turn (a user Stop has already
-      // stopped it), and a failed turn stops it.
+      // one outlives that turn (a user Stop has already stopped it).
       // A snapshot: settling a call removes it from the map.
-      for (const call of Array.from(state.calls.values())) {
-        if (call.turn !== turn) continue;
-        if (call.background && terminal.status !== "failed") continue;
+      for (const call of endsBackground ? runningCalls(state) : Array.from(state.calls.values())) {
+        if (!endsBackground && (call.turn !== turn || call.background)) continue;
         yield* settleCall(call, terminal.status === "completed" ? "completed" : terminal.status);
       }
       if (state.subagent !== undefined) {
@@ -2186,6 +2247,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         threadDisposition,
         ...retainedRequestsOf(turn),
       };
+      const { retry } = turn;
+      if (terminal.status !== "failed") yield* emitRetry(state, turn, terminal.status);
       yield* emit(
         terminal.status === "failed"
           ? {
@@ -2193,6 +2256,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               status: "failed",
               failure: terminal.failure,
               failureItemOrdinal: ordinalOf(turn, `terminal-failure:${turn.providerTurn.id}`),
+              ...(!endsBackground && runningCalls(state).some((call) => call.background)
+                ? { childTurnsContinue: true as const }
+                : {}),
+              ...(retry === undefined
+                ? {}
+                : { retry: retry.retry, retryStartedAt: retry.startedAt }),
             }
           : { ...base, status: terminal.status, failure: null },
       );
@@ -2604,6 +2673,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* emitProviderTurn(turn, turn.providerTurn);
         }
       }
+      if (turn.retry !== undefined && MODEL_ANSWER_EVENTS.has(event.type)) {
+        yield* emitRetry(state, turn, "completed");
+      }
       switch (event.type) {
         case "session.text.started":
         case "session.reasoning.started":
@@ -2687,6 +2759,27 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         // `/compact` and OpenCode's own compaction when the context fills
         // (`reason: "auto"`) both run inside a turn's execution.
+        case "session.retry.scheduled": {
+          const { attempt, at, error } = event.data;
+          const now = yield* DateTime.now;
+          turn.retry = {
+            failure: makeProviderFailure({
+              message: error.message,
+              code: error.type,
+              class: "provider_error",
+              retryable: true,
+              statusCode: error.status,
+            }),
+            retry: {
+              // OpenCode names the try it is about to make, so its first retry is attempt 2.
+              attempt: Math.max(1, attempt - 1),
+              maxAttempts: null,
+              retryDelayMs: Math.max(0, at - DateTime.toEpochMillis(now)),
+            },
+            startedAt: turn.retry?.startedAt ?? now,
+          };
+          return yield* emitRetry(state, turn, "running");
+        }
         case "session.compaction.started":
           turn.compaction = {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
@@ -2696,7 +2789,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.compaction.ended":
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
-          return yield* emitCompaction(state, turn, "failed");
+          return yield* emitCompaction(state, turn, "failed", event.data.error.message);
         case "session.step.ended":
         case "session.step.failed": {
           const tokens = event.data.tokens;
@@ -2890,19 +2983,62 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         : undefined;
     };
 
+    const emitSteer = (
+      steer: SteerInTurn,
+      report: {
+        readonly status: "pending" | "completed" | "cancelled";
+        readonly unconfirmed?: true;
+        readonly atPromptStart?: true;
+      },
+    ) =>
+      emit({
+        type: "steer.updated",
+        driver: OPENCODE_PROVIDER,
+        ...steer.sent,
+        ...report,
+      });
+
+    /** OpenCode delivered or cancelled a steer of this turn's. False when it has no such steer. */
+    const settleSteer = Effect.fnUntraced(function* (
+      turn: ActiveTurn,
+      inboxID: string,
+      status: "completed" | "cancelled",
+    ) {
+      const steer = turn.steers.get(inboxID);
+      if (steer === undefined) return false;
+      turn.steers.delete(inboxID);
+      turn.settledInbox.add(inboxID);
+      if (steer.waiting) {
+        yield* emitSteer(steer, {
+          status,
+          ...(status === "completed" ? { atPromptStart: true } : {}),
+        });
+      }
+      return true;
+    });
+
     /**
      * Ends the turn with its execution, unless a steer sent into it is still
      * undelivered: OpenCode then starts another execution for it, which the
-     * turn owns too. A Stop leaves steers undelivered and starts nothing.
+     * turn owns too. A Stop leaves steers undelivered and starts nothing, and
+     * so does a server that died: those stay unread for the chat to handle.
      */
     const endExecution = Effect.fnUntraced(function* (
       state: ThreadState,
       turn: ActiveTurn,
       end: TurnTerminal,
+      serverDied = false,
     ) {
       if (end.status === "completed" && turn.steers.size > 0) {
         turn.heldEnd = end;
         return;
+      }
+      // OpenCode answers these in an execution of their own, after the failed one.
+      if (end.status === "failed" && !serverDied) {
+        for (const steer of turn.steers.values()) {
+          if (!steer.waiting) continue;
+          yield* emitSteer(steer, { status: "completed", unconfirmed: true });
+        }
       }
       yield* finishTurn(state, end);
     });
@@ -3100,8 +3236,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         const report = state.reports.get(event.data.inboxID);
         state.reports.delete(event.data.inboxID);
         const turn = state.active;
-        if (turn !== undefined && turn.steers.delete(event.data.inboxID)) {
-          turn.settledInbox.add(event.data.inboxID);
+        if (
+          turn !== undefined &&
+          (yield* settleSteer(
+            turn,
+            event.data.inboxID,
+            event.type === "session.inbox.delivered" ? "completed" : "cancelled",
+          ))
+        ) {
           // A cancelled steer may leave a held turn nothing to wait for.
           if (event.type === "session.inbox.cancelled") yield* endIfSettled(state, turn);
         } else if (
@@ -3209,9 +3351,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           if (!found) return undefined;
           const recent = before !== undefined && before !== null ? read.slice(0, -1) : read;
           for (const message of recent) {
-            if (message.type === "user" && turn.steers.delete(message.id)) {
-              turn.settledInbox.add(message.id);
-            }
+            if (message.type === "user") yield* settleSteer(turn, message.id, "completed");
           }
           const idle = recent.find((message) => message.type === "idle");
           for (const message of recent.toReversed()) {
@@ -3271,9 +3411,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
      * arrive on the new stream); one that stopped ends the turn with the
      * outcome of the `idle` item after the turn's start. A restarted server
      * writes no such item for the execution it lost, and `session.outcome` is
-     * still the previous execution's, so no `idle` means the turn was
-     * interrupted. A continuation turn is settled the same way, from the report
-     * its execution answers. A turn still holding for an undelivered steer only
+     * still the previous execution's, so no `idle` means the server lost the
+     * turn. A thread's own turn then fails with that reason, unless the user
+     * had stopped it, and a subagent's ends as interrupted. A continuation turn
+     * is settled the same way, from the report its execution answers. A turn still holding for an undelivered steer only
      * ends once the session is idle. Permission asks and question forms are
      * read back from every session still running, so a run that asked during
      * the gap can be answered.
@@ -3328,6 +3469,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (ended?.outcome === "missing") {
               return yield* finishTurn(state, { status: "interrupted" }, "broken");
             }
+            const serverDied =
+              ended === undefined && !turn.interrupted && state.subagent === undefined;
             const terminal: TurnTerminal =
               ended?.outcome === "succeeded"
                 ? { status: turn.interrupted ? "interrupted" : "completed" }
@@ -3340,8 +3483,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                         class: "provider_error",
                       }),
                     }
-                  : { status: "interrupted" };
-            yield* endExecution(state, turn, terminal);
+                  : serverDied
+                    ? {
+                        status: "failed",
+                        failure: makeProviderFailure({
+                          message:
+                            "OpenCode’s server stopped before it finished this turn. Send a message to continue.",
+                          class: "transport_error",
+                        }),
+                      }
+                    : { status: "interrupted" };
+            yield* endExecution(state, turn, terminal, serverDied);
           }),
         );
       }
@@ -4057,7 +4209,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           : yield* mcpSession.toolDiscoveryCatalog;
       yield* prepareUserMcp(state, turnInput.threadId, directory, mcpSession);
       const instructions = [
-        buildRuntimeInstructions({ harness: "OpenCode", model: turnInput.modelSelection.model }),
+        buildRuntimeInstructions({
+          harness: "OpenCode",
+          model: turnInput.modelSelection.model,
+          machineInstructions: host.machineInstructions?.(instanceId, driver),
+        }),
         t3OrchestrationSystemPrompt(
           mcpAvailable,
           turnInput.threadId,
@@ -4848,7 +5004,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const inboxID = steerPromptId(sessionId, steerInput.message.messageId);
           // A retried steer that already reached the model is not sent again.
           if (turn.settledInbox.has(inboxID)) return;
-          turn.steers.add(inboxID);
+          turn.steers.set(inboxID, {
+            sent: {
+              threadId: steerInput.threadId,
+              runId: steerInput.runId,
+              messageId: steerInput.message.messageId,
+            },
+            waiting: false,
+          });
           state.strandedSteers.delete(inboxID);
           const skills = yield* promptSkills(
             steerInput.message.text,
@@ -4888,6 +5051,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               delivery: "steer",
             })
             .pipe(
+              Effect.tap(() =>
+                lock.withPermit(
+                  Effect.suspend(() => {
+                    // Its delivery can be reported before this answer.
+                    const steer = turn.steers.get(inboxID);
+                    if (steer === undefined || state.active !== turn) return Effect.void;
+                    steer.waiting = true;
+                    return emitSteer(steer, { status: "pending" });
+                  }),
+                ),
+              ),
               Effect.tapError((cause) =>
                 lock.withPermit(
                   Effect.gen(function* () {
@@ -4928,17 +5102,23 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // the turn. A server that does not answer in time is stuck, so the turn
           // ends here instead of waiting on it.
           turn.interrupted = true;
+          turn.interruptAttempts += 1;
+          const releaseInterruptAttempt = () => {
+            turn.interruptAttempts -= 1;
+            if (!turn.interruptConfirmed && turn.interruptAttempts === 0) {
+              turn.interrupted = false;
+            }
+          };
           const reply = yield* client.session
             .interrupt({ sessionID: Session.ID.make(sessionId) })
             .pipe(
               Effect.timeoutOption(INTERRUPT_TIMEOUT),
               // A Stop that never reached the server stopped nothing.
-              Effect.tapError(() =>
-                Effect.sync(() => {
-                  turn.interrupted = false;
-                }),
-              ),
+              Effect.tapError(() => Effect.sync(releaseInterruptAttempt)),
             );
+          if (reply._tag === "Some" && reply.value.interrupted) {
+            turn.interruptConfirmed = true;
+          }
           const cancelSteers = yield* lock.withPermit(
             Effect.gen(function* () {
               // An execution end can arrive on the event stream before the HTTP reply.
@@ -4960,7 +5140,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 yield* finishTurn(state, { status: "interrupted" });
                 return betweenExecutions;
               }
-              turn.interrupted = false;
+              releaseInterruptAttempt();
               return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                 driver: OPENCODE_PROVIDER,
                 detail: `OpenCode session ${sessionId} had nothing running to stop`,

@@ -43,6 +43,8 @@ export function usePreviewPanelInlineSize(
   });
 }
 
+let lastContainerWidth: number | undefined;
+
 /**
  * Keep the resizable panel's upper bound in sync with the window AND the row
  * it sits in. Resize-aware so dragging the OS window narrower (or expanding
@@ -53,8 +55,13 @@ function useViewportClampedMaxWidth(
   enabled: boolean,
   container: HTMLElement | null | undefined,
 ): number {
+  // A measured row is the chat area, the same for every chat: start at the last one's width, so
+  // a new view needs no second render.
   const [maxWidth, setMaxWidth] = useState(() =>
-    getPreviewPanelMaxWidth(typeof window === "undefined" ? 1280 : window.innerWidth),
+    getPreviewPanelMaxWidth(
+      typeof window === "undefined" ? 1280 : window.innerWidth,
+      container === undefined ? undefined : lastContainerWidth,
+    ),
   );
   useLayoutEffect(() => {
     if (typeof window === "undefined") return;
@@ -65,7 +72,9 @@ function useViewportClampedMaxWidth(
     // row resizes every frame of a sidebar drag, but the cap rarely moves, and an
     // unchanged cap skips re-rendering the panel's owner.
     const measure = () => {
-      setMaxWidth(getPreviewPanelMaxWidth(window.innerWidth, row?.clientWidth));
+      const width = row?.clientWidth;
+      if (container && width) lastContainerWidth = width;
+      setMaxWidth(getPreviewPanelMaxWidth(window.innerWidth, width));
     };
     measure();
     let frame = 0;

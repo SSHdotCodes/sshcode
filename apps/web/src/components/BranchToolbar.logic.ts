@@ -228,7 +228,7 @@ export function resolveBranchTriggerLabel(input: {
     startFromOrigin,
   } = input;
   if (!resolvedActiveBranch) {
-    return "Select ref";
+    return "Select branch";
   }
   if (effectiveEnvMode === "worktree" && !activeWorktreePath) {
     const baseRef =
@@ -278,7 +278,9 @@ export function resolveBranchSelectionTarget(input: {
     return {
       checkoutCwd: refName.worktreePath,
       nextWorktreePath: refName.worktreePath === activeProjectCwd ? null : refName.worktreePath,
-      reuseExistingWorktree: true,
+      // The list can be older than the last switch in this chat's own checkout, so that one
+      // still checks out. Git does nothing when the branch is already there.
+      reuseExistingWorktree: refName.worktreePath !== (activeWorktreePath ?? activeProjectCwd),
     };
   }
 

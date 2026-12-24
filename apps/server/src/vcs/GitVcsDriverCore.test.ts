@@ -44,6 +44,7 @@ import {
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
+const decodeReviewDiffPreviewInput = Schema.decodeEffect(ReviewDiffPreviewInput);
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-git-vcs-driver-test-",
@@ -386,6 +387,70 @@ it.effect("re-reads origin remote status after cache TTL expiry and bypassed inv
     const afterExpiry = yield* driver.statusDetailsLocal(cwd);
     assert.equal(afterExpiry.hasOriginRemote, true);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("caches remote names and skips diff --numstat for clean branch change totals", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const recorded: Array<ReadonlyArray<string>> = [];
+      const recordingSpawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          recorded.push(command.args);
+        }
+        return delegate.spawn(command);
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, recordingSpawner),
+        Effect.provide(layerServerConfig),
+      );
+      const cwd = yield* makeTmpDir("git-vcs-clean-totals-");
+      const runGit = (args: ReadonlyArray<string>) =>
+        driver.execute({
+          operation: "GitVcsDriver.test.cleanTotals",
+          cwd,
+          args,
+          timeoutMs: 10_000,
+        });
+      yield* driver.initRepo({ cwd });
+      yield* runGit(["config", "user.email", "test@test.com"]);
+      yield* runGit(["config", "user.name", "Test"]);
+      yield* writeTextFile(cwd, "README.md", "# test\n");
+      yield* runGit(["add", "."]);
+      yield* runGit(["commit", "-m", "initial commit"]);
+
+      const first = yield* driver.statusDetailsLocal(cwd, {
+        includeDivergence: false,
+        includeBranchChanges: true,
+      });
+      assert.deepStrictEqual(first.branchChanges, {
+        baseRef: null,
+        insertions: 0,
+        deletions: 0,
+      });
+
+      recorded.length = 0;
+      const second = yield* driver.statusDetailsLocal(cwd, {
+        includeDivergence: false,
+        includeBranchChanges: true,
+      });
+      assert.deepStrictEqual(second.branchChanges, {
+        baseRef: null,
+        insertions: 0,
+        deletions: 0,
+      });
+      assert.equal(
+        recorded.filter((args) => args.at(-1) === "remote").length,
+        0,
+        `Expected cached git remote, got: ${JSON.stringify(recorded)}`,
+      );
+      assert.equal(
+        recorded.filter((args) => args.includes("--numstat") && args.includes("diff")).length,
+        0,
+        `Expected skipped git diff --numstat on clean repo, got: ${JSON.stringify(recorded)}`,
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
 );
 
 it.effect("coalesces concurrent ref pages into one repository snapshot", () =>
@@ -2725,7 +2790,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const branch = preview.sources.find((source) => source.kind === "branch-range")!;
         for (const path of ["renamed.md", "[literal].txt", " leading.txt", "mode-only.sh"]) {
           const stat = branch.files!.find((file) => file.path === path)!;
-          const request = yield* Schema.decodeEffect(ReviewDiffPreviewInput)({
+          const request = yield* decodeReviewDiffPreviewInput({
             cwd,
             baseRef: initialBranch,
             file: { path, previousPath: stat.previousPath, sourceKind: "branch-range" },
@@ -5061,6 +5126,64 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             );
           }
         }),
+    );
+
+    it.effect("creates a worktree while Git is still writing the files of another one", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        // `git worktree add` creates this file and fills it a moment later.
+        const unfinished = ".git/worktrees/unfinished";
+        yield* writeTextFile(cwd, `${unfinished}/gitdir`, path.join(cwd, "unfinished/.git"));
+        yield* writeTextFile(cwd, `${unfinished}/commondir`, "");
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let adds = 0;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.map(delegate.spawn(command), (handle) => {
+            const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+            if (!args.includes("add") || args.includes("-h")) return handle;
+            adds += 1;
+            return ChildProcessSpawner.makeHandle({
+              ...handle,
+              exitCode: Effect.tap(handle.exitCode, () =>
+                Effect.sync(() =>
+                  NodeFS.writeFileSync(path.join(cwd, unfinished, "commondir"), "../..\n"),
+                ),
+              ),
+            });
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const folder = yield* makeTmpDir("git-worktrees-");
+        const create = (name: string) =>
+          TestClock.withLive(
+            driver.createWorktree({
+              cwd,
+              path: path.join(folder, name),
+              refName: initialBranch,
+              newRefName: `t3/${name}`,
+            }),
+          );
+        const { worktree } = yield* create("next");
+        assert.equal(yield* git(worktree.path, ["status", "--porcelain"]), "");
+        assert.equal(adds, 2);
+
+        // A hook that prints the same error and fails must not run again.
+        const hook = path.join(cwd, ".git/hooks/post-checkout");
+        yield* writeTextFile(
+          cwd,
+          ".git/hooks/post-checkout",
+          `#!/bin/sh\necho "fatal: failed to read ${unfinished}/commondir: Success" >&2\nexit 128\n`,
+        );
+        yield* fileSystem.chmod(hook, 0o755);
+        yield* Effect.flip(create("hook"));
+        assert.equal(adds, 3);
+      }),
     );
 
     it.effect("creates a worktree from the latest fetched remote commit", () =>

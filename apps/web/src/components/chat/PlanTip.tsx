@@ -27,6 +27,7 @@ import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime"
 import { Button, InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { useComposerMenuProps } from "./composerEventScope";
+import { useKeptViewHidden } from "../../lib/keptViewHidden";
 import { observeResize } from "../../lib/observeResize";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { serverEnvironment } from "../../state/server";
@@ -67,6 +68,7 @@ export const PlanTip = memo(function PlanTip(props: {
   onSelect: (instanceId: ProviderInstanceId, model: string) => void;
 }) {
   const { thread, settings } = props;
+  const viewHidden = useKeptViewHidden();
   const [closingChat, setClosingChat] = useOptimistic<string | null>(null);
   const dismissAccountTip = useAtomCommand(threadEnvironment.updateMetadata, "dismiss account tip");
   const dismissLegacyTip = useAtomCommand(serverEnvironment.updateSettings, "dismiss account tip");
@@ -154,7 +156,7 @@ export const PlanTip = memo(function PlanTip(props: {
   };
   return (
     <PopoverPrimitive.Root open modal={false}>
-      <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Portal hidden={viewHidden}>
         <PopoverPrimitive.Positioner
           anchor={props.anchor}
           side="top"

@@ -15,6 +15,7 @@ import {
   statusRowVisibleRings,
   summarizeProviderLimits,
   tightestProviderLimits,
+  upcomingResetAt,
 } from "./limitsGlance.ts";
 
 const NOW = Date.parse("2026-10-15T12:00:00.000Z");
@@ -97,6 +98,19 @@ describe("summarizeProviderLimits", () => {
 
     expect(summary).toHaveLength(1);
     expect(summary[0]?.tightest.id).toBe("sooner");
+  });
+
+  it("prefers an active window over an expired 100% window when now is supplied", () => {
+    const summary = summarizeProviderLimits(
+      [
+        pool("claudeAgent", [
+          window("5h", 100, -10, "session"),
+          window("weekly", 30, 4_000, "weekly"),
+        ]),
+      ],
+      NOW,
+    );
+    expect(summary[0]?.tightest.id).toBe("weekly");
   });
 });
 
@@ -265,6 +279,16 @@ describe("statusRowRings", () => {
 });
 
 describe("limit presentation", () => {
+  it("names the soonest reset still ahead, or none", () => {
+    const two = {
+      ...window("weekly", 40, null),
+      resets: [...window("a", 40, -5).resets, ...window("b", 40, 90).resets],
+    };
+    expect(upcomingResetAt(two, NOW)).toBe(NOW + 90 * 60_000);
+    expect(upcomingResetAt(window("past", 40, -5), NOW)).toBeNull();
+    expect(upcomingResetAt(window("none", 40, null), NOW)).toBeNull();
+  });
+
   it("colours by headroom", () => {
     expect([10, 69, 70, 89, 90, 100].map(limitTone)).toEqual([
       "ok",

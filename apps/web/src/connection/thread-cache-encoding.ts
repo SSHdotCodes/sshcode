@@ -1,4 +1,4 @@
-import { StoredOrchestrationThreadSnapshot } from "@t3tools/client-runtime/platform";
+import { StoredOrchestrationThreadSnapshot, stringifyWith } from "@t3tools/client-runtime/platform";
 import {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
@@ -6,7 +6,10 @@ import {
   type OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
-import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import {
+  dedupeSnapshotBodies,
+  makeDedupedBodyMemo,
+} from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -62,19 +65,6 @@ function memoizeRows<Row extends object>(
   });
 }
 
-// Supply fragments only for the three arrays encoded by their canonical
-// codecs above. The rest of the envelope still passes through its own schema.
-// In particular, a message that looks like JSON cannot substitute a field.
-function stringifyWith(value: object, fragments: ReadonlyMap<string, string>): string {
-  let json = "{";
-  for (const [key, field] of Object.entries(value)) {
-    const encoded = fragments.get(key) ?? JSON.stringify(field);
-    if (encoded !== undefined)
-      json += (json.length > 1 ? "," : "") + JSON.stringify(key) + ":" + encoded;
-  }
-  return json + "}";
-}
-
 const encodeWithRows = Schema.encodeEffect(
   compactSnapshot(
     OrchestrationV2ThreadProjection.mapFields((fields) => ({
@@ -123,7 +113,8 @@ export function makeStoredThreadSnapshotEncoder(yieldToHost?: Effect.Effect<void
   const messagesFor = memoizeRows<OrchestrationV2ConversationMessage>(encodeMessages);
   const visibleFor = memoizeRows<OrchestrationV2ProjectedTurnItem>(encodeVisible);
   const itemsFor = memoizeRows<OrchestrationV2TurnItem>(encodeItems);
-  const omitted = new WeakMap<OrchestrationV2ProjectedTurnItem, OrchestrationV2ProjectedTurnItem>();
+  // Gives an unchanged row the same object at every save.
+  const memo = makeDedupedBodyMemo();
   return Effect.fnUntraced(function* (stored: typeof StoredOrchestrationThreadSnapshot.Type) {
     let since = yield* Clock.currentTimeMillis;
     const checkpoint =
@@ -135,24 +126,9 @@ export function makeStoredThreadSnapshotEncoder(yieldToHost?: Effect.Effect<void
             since = yield* Clock.currentTimeMillis;
           });
 
-    const projection = dedupeSnapshotBodies(stored.snapshot.projection);
+    const projection = dedupeSnapshotBodies(stored.snapshot.projection, memo);
     const compact = compactLocalItems(projection);
-    const source = stored.snapshot.projection.visibleTurnItems;
-    // An unchanged message has two possible forms, with text or with
-    // textOmitted. Give only the latter a stable, distinct identity.
-    const rows = projection.visibleTurnItems.map((row, index) => {
-      const original = source[index]!;
-      if (
-        row === original ||
-        (row.item.type !== "user_message" && row.item.type !== "assistant_message")
-      )
-        return row;
-      const previous = omitted.get(original);
-      if (previous) return previous;
-      omitted.set(original, row);
-      return row;
-    });
-    const visibleTurnItems = yield* visibleFor(rows, checkpoint);
+    const visibleTurnItems = yield* visibleFor(projection.visibleTurnItems, checkpoint);
     const messages = yield* messagesFor(projection.messages, checkpoint);
     const turnItems = yield* itemsFor((compact ?? projection).turnItems, checkpoint);
     yield* checkpoint;
@@ -166,16 +142,13 @@ export function makeStoredThreadSnapshotEncoder(yieldToHost?: Effect.Effect<void
       },
     });
     // toCodecJson erases the projection struct's encoded type to Json.
-    const body = stringifyWith(
-      record.snapshot.projection as object,
-      new Map([
-        ["messages", messages],
-        ["turnItems", turnItems],
-        ["visibleTurnItems", visibleTurnItems],
-      ]),
-    );
-    const snapshot = stringifyWith(record.snapshot, new Map([["projection", body]]));
-    return stringifyWith(record, new Map([["snapshot", snapshot]]));
+    const body = stringifyWith(record.snapshot.projection as object, {
+      messages,
+      turnItems,
+      visibleTurnItems,
+    });
+    const snapshot = stringifyWith(record.snapshot, { projection: body });
+    return stringifyWith(record, { snapshot });
   });
 }
 

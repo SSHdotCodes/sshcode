@@ -9,6 +9,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -202,6 +203,8 @@ const canCacheDiff = (value: PullRequestDiffResult) =>
   value.patch.length * 2 <= MAX_CACHED_DIFF_PATCH_BYTES;
 const FILES_VIEWED_CACHE_CAPACITY = 128;
 const VIEWER_CACHE_CAPACITY = 32;
+/** Posts remembered by the id their client gave them. */
+const REMEMBERED_POSTS = 1_000;
 
 export type PullRequestError = PullRequestUnavailableError | PullRequestOperationError;
 
@@ -4045,6 +4048,36 @@ export const make = Effect.gen(function* () {
         );
         yield* SubscriptionRef.set(pullRequestRefreshes, listingsEpoch);
       });
+  const posts = new Map<string, Deferred.Deferred<void, PullRequestError>>();
+  /**
+   * Posts once per `clientRequestId`. A client whose connection broke on the way sends the same
+   * post again and gets what became of the first one, so that one is finished even though nobody
+   * waits for it any more. A refused post is forgotten: the next try is a new one. Kept in
+   * memory, so a restart of the server forgets it too.
+   */
+  const postedOnce =
+    <I extends { readonly clientRequestId?: string }>(
+      operation: string,
+      post: (input: I) => Effect.Effect<void, PullRequestError>,
+    ): ((input: I) => Effect.Effect<void, PullRequestError>) =>
+    (input) =>
+      Effect.suspend(() => {
+        if (input.clientRequestId === undefined) return post(input);
+        const key = `${operation}:${input.clientRequestId}`;
+        const earlier = posts.get(key);
+        if (earlier !== undefined) return Deferred.await(earlier);
+        const answer = Deferred.makeUnsafe<void, PullRequestError>();
+        const oldest = posts.size >= REMEMBERED_POSTS ? posts.keys().next().value : undefined;
+        if (oldest !== undefined) posts.delete(oldest);
+        posts.set(key, answer);
+        return post(input).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isFailure(exit)) posts.delete(key);
+            return Deferred.done(answer, exit);
+          }),
+          Effect.uninterruptible,
+        );
+      });
   const runActionAndInvalidate: PullRequestService["Service"]["runAction"] = Effect.fn(
     "PullRequestService.runActionAndInvalidate",
   )(function* (input) {
@@ -4127,10 +4160,10 @@ export const make = Effect.gen(function* () {
     setFilesViewed,
     runAction: runActionAndInvalidate,
     update: invalidatedByMutation(update),
-    comment: invalidatedByMutation(comment),
+    comment: postedOnce("comment", invalidatedByMutation(comment)),
     updateComment: invalidatedByMutation(updateComment),
-    submitReview: invalidatedByMutation(submitReview),
-    replyToThread: invalidatedByMutation(replyToThread),
+    submitReview: postedOnce("submitReview", invalidatedByMutation(submitReview)),
+    replyToThread: postedOnce("replyToThread", invalidatedByMutation(replyToThread)),
     setThreadResolution: invalidatedByMutation(setThreadResolution),
     setReaction: invalidatedByMutation(setReaction),
     // The candidate list is deliberately read fresh per menu-open, so it stays uncached.

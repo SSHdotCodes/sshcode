@@ -1,9 +1,11 @@
-import { act, useLayoutEffect } from "react";
+import { act, memo, useLayoutEffect, useState } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  PanelAnimationSuppressionProvider,
   resolvePanelExitDurationMs,
+  usePanelAnimationSettings,
   usePanelNavigationSuppression,
   usePanelPresence,
 } from "./panelAnimations";
@@ -13,7 +15,7 @@ let pendingFrames: FrameRequestCallback[] = [];
 let observed: boolean[] = [];
 
 function SuppressionProbe({ navigationKey }: { navigationKey: string }) {
-  const suppressed = usePanelNavigationSuppression(navigationKey);
+  const { suppressed } = usePanelNavigationSuppression(navigationKey, () => navigationKey);
   useLayoutEffect(() => {
     observed.push(suppressed);
   }, [suppressed]);
@@ -53,6 +55,11 @@ beforeEach(() => {
       return pendingFrames.length;
     }),
     cancelAnimationFrame: vi.fn(),
+    matchMedia: () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
     setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
     clearTimeout: (...args: Parameters<typeof clearTimeout>) => globalThis.clearTimeout(...args),
   });
@@ -99,6 +106,61 @@ describe("usePanelNavigationSuppression", () => {
     expect(observed.at(-1)).toBe(true);
     await paintPendingFrame();
     expect(observed.at(-1)).toBe(false);
+  });
+});
+
+describe("usePanelAnimationSettings", () => {
+  let route = "/thread/one";
+  let chatRenders = 0;
+  let animates = false;
+  let renderChat = () => {};
+
+  const Chat = memo(function Chat() {
+    const [, setRevision] = useState(0);
+    const { active } = usePanelAnimationSettings();
+    useLayoutEffect(() => {
+      chatRenders += 1;
+      animates = active;
+      renderChat = () => setRevision((revision) => revision + 1);
+    });
+    return null;
+  });
+
+  function Layout({ navigationKey }: { navigationKey: string }) {
+    const { readSuppressed } = usePanelNavigationSuppression(navigationKey, () => route);
+    return (
+      <PanelAnimationSuppressionProvider value={readSuppressed}>
+        <Chat />
+      </PanelAnimationSuppressionProvider>
+    );
+  }
+
+  it("holds panels still through a navigation without rendering the chat for it", async () => {
+    await act(() => {
+      renderer = create(<Layout navigationKey={route} />);
+    });
+    expect(animates).toBe(false);
+    await paintPendingFrame();
+    await paintPendingFrame();
+    chatRenders = 0;
+
+    // Whatever the user does next renders the chat, and that render may animate.
+    await act(() => renderChat());
+    expect(animates).toBe(true);
+    expect(chatRenders).toBe(1);
+
+    route = "/thread/two";
+    await act(() => {
+      renderer?.update(<Layout navigationKey={route} />);
+    });
+    expect(chatRenders).toBe(1);
+    await act(() => renderChat());
+    expect(animates).toBe(false);
+    await paintPendingFrame();
+    await paintPendingFrame();
+    expect(chatRenders).toBe(2);
+    await act(() => renderChat());
+    expect(animates).toBe(true);
   });
 });
 

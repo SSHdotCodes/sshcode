@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- Standalone benchmark with synthetic usage only.
 // Run node scripts/performance/thread-usage.ts to time the CPU work after the corpus is loaded.
 import * as NodeAssert from "node:assert/strict";
+import * as Effect from "effect/Effect";
 import { aggregateThreadUsage } from "../../apps/server/src/usage/threadUsageAggregation.ts";
 import { ProviderInstanceId, ThreadId } from "../../packages/contracts/src/index.ts";
 import { EMPTY_TOTALS, type UsageRecord } from "../../packages/provider-core/src/server/usage.ts";
@@ -58,7 +59,7 @@ for (const [sessions, events, weekly] of [
   const ms: number[] = [];
   for (let i = -2; i < 15; i++) {
     const start = performance.now();
-    const result = aggregateThreadUsage(input);
+    const result = Effect.runSync(aggregateThreadUsage(input));
     const elapsed = performance.now() - start;
     NodeAssert.equal(result.allTime.tokens.uncachedInputTokens, 2 * events * 100);
     NodeAssert.equal(result.today.tokens.uncachedInputTokens, 2 * Math.ceil(events / 10) * 100);

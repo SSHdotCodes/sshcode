@@ -5,211 +5,19 @@ import {
   type EnvironmentId,
   type ProviderConsumeResetCreditOutcome,
   type ProviderConsumeResetCreditInput,
-  type ServerProvider,
   type ServerProviderResetCredits,
-  type ServerProviderUsageWindow,
-  type UsageProviderKind,
 } from "@t3tools/contracts";
-import {
-  displayProviderUsageWindows,
-  elapsedShare,
-  formatDuration,
-  formatResetsIn,
-  formatUsageBalance,
-  isUsageWindowLimited,
-  limitsNotice,
-  paceOf,
-  remainingPercent,
-  remainingPercentLabel,
-} from "@t3tools/shared/usageLimits";
-import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
+import { formatDuration } from "@t3tools/shared/usageLimits";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
-import { Alert, Linking, Pressable, View } from "react-native";
+import { Alert, Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
-import { ProviderIcon } from "../../components/ProviderIcon";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useProviderColors } from "./usageProviders";
 import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
-
-const PACE_LABEL = { ahead: "ahead of pace", on: "on pace", under: "under pace" } as const;
-
-type Driver = ServerProvider["driver"];
-
-export function usageBarColorKind(driver: Driver): UsageProviderKind | null {
-  return driver === "codex"
-    ? "codex"
-    : driver === "claudeAgent"
-      ? "claude"
-      : driver === "antigravity"
-        ? "antigravity"
-        : null;
-}
-
-/** The series colour the usage chart uses for this driver, so the two views read as one. */
-function useBarColor(driver: Driver): string | null {
-  const colors = useProviderColors();
-  const kind = usageBarColorKind(driver);
-  return kind ? colors[kind] : null;
-}
-
-/**
- * One window as a bar spanning its whole duration: the fill is quota left,
- * the hairline is how much of the window is left, so even spending keeps the
- * fill on the line. Pace sits under the left edge, the countdown under the
- * right, so a row reads in one glance.
- */
-function WindowRow(props: {
-  readonly window: ServerProviderUsageWindow;
-  readonly color: string | null;
-  readonly now: number;
-}) {
-  const { window, now } = props;
-  const remaining = remainingPercent(window);
-  const elapsed = elapsedShare(window, now);
-  const timeLeft = elapsed === null ? null : Math.round((1 - elapsed) * 100);
-  const pace = paceOf(window, now);
-  const resetsIn = formatResetsIn(window, now);
-  return (
-    <View className="gap-1">
-      <View className="flex-row items-baseline justify-between gap-3">
-        <Text className="text-sm text-foreground">{window.label}</Text>
-        <Text className="text-sm font-t3-medium tabular-nums text-foreground">
-          {remainingPercentLabel(window)} left
-        </Text>
-      </View>
-      <View className="h-3 justify-center">
-        <View className="h-1.5 flex-row overflow-hidden rounded-full bg-subtle">
-          <View
-            className={
-              remaining <= 10
-                ? "h-full rounded-full bg-red-500"
-                : remaining <= 30
-                  ? "h-full rounded-full bg-amber-500"
-                  : "h-full rounded-full bg-foreground"
-            }
-            style={[
-              { flex: remaining, minWidth: isUsageWindowLimited(window) ? 0 : 2 },
-              remaining > 30 && props.color ? { backgroundColor: props.color } : null,
-            ]}
-          />
-          <View style={{ flex: 100 - remaining }} />
-        </View>
-        {timeLeft !== null ? (
-          <View
-            className="absolute top-0 bottom-0 w-px bg-foreground"
-            style={{ left: `${timeLeft}%`, opacity: 0.6 }}
-          />
-        ) : null}
-      </View>
-      {pace || resetsIn ? (
-        <View className="flex-row justify-between gap-3">
-          <Text className="text-xs text-foreground-tertiary">{pace ? PACE_LABEL[pace] : ""}</Text>
-          <Text className="text-xs tabular-nums text-foreground-tertiary">{resetsIn ?? ""}</Text>
-        </View>
-      ) : null}
-    </View>
-  );
-}
-
-function AccountInstanceLabel({ value }: { readonly value: string }) {
-  const [revealed, setRevealed] = useState(false);
-  if (!value.includes("@")) {
-    return (
-      <Text className="shrink text-xs text-foreground-tertiary" numberOfLines={1}>
-        · {value}
-      </Text>
-    );
-  }
-  return (
-    <Pressable
-      className="shrink active:opacity-60"
-      accessibilityRole="button"
-      accessibilityLabel={revealed ? "Hide account label" : "Reveal account label"}
-      onPress={() => setRevealed((current) => !current)}
-    >
-      <Text className="text-xs text-foreground-tertiary" numberOfLines={1}>
-        · {revealed ? value : "••••••@••••••"}
-      </Text>
-    </Pressable>
-  );
-}
-
-/** One account: icon, name and plan on a single line, then its windows. */
-export function AccountLimits(props: {
-  readonly driver: Driver;
-  readonly label: string;
-  readonly instanceLabel: string;
-  readonly detail: string | undefined;
-  readonly limits: ServerProvider["usageLimits"];
-  readonly now: number;
-  readonly first: boolean;
-  /** Tighter padding for the composer card. */
-  readonly dense?: boolean;
-  /** Sits at the end of the heading row, such as a close control. */
-  readonly trailing?: ReactNode;
-  readonly footer?: ReactNode;
-}) {
-  const { limits, now, dense = false } = props;
-  const color = useBarColor(props.driver);
-  if (!limits) return null;
-  const notice = limitsNotice(limits);
-  const externalUsage = limits.externalUsage;
-  const padding = dense ? "px-4 py-3" : "p-4";
-  return (
-    <View
-      className={
-        props.first ? `gap-3 ${padding}` : `gap-3 border-t border-border-subtle ${padding}`
-      }
-    >
-      <View className="flex-row items-center gap-2">
-        <ProviderIcon provider={props.driver} size={16} />
-        <View className="min-w-0 flex-1 flex-row flex-wrap items-baseline gap-x-2 gap-y-1">
-          <Text className="text-base font-t3-medium text-foreground">{props.label}</Text>
-          {props.instanceLabel !== props.label ? (
-            <AccountInstanceLabel key={props.instanceLabel} value={props.instanceLabel} />
-          ) : null}
-          {props.detail ? (
-            <Text className="shrink text-sm text-foreground-muted">· {props.detail}</Text>
-          ) : null}
-        </View>
-        {props.trailing}
-      </View>
-      {notice ? (
-        <Text className="text-sm text-foreground-muted">{notice}</Text>
-      ) : (
-        <View className="gap-3">
-          {displayProviderUsageWindows(props.driver, limits.windows).map((window) => (
-            <WindowRow key={window.id} window={window} color={color} now={now} />
-          ))}
-          {limits.balance !== undefined ? (
-            <View className="flex-row items-baseline justify-between gap-3">
-              <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
-                {limits.balance.label ?? "Balance"}
-              </Text>
-              <Text className="text-sm font-t3-medium tabular-nums text-foreground">
-                {formatUsageBalance(limits.balance)}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-      )}
-      {externalUsage ? (
-        <Pressable
-          accessibilityRole="link"
-          className="min-h-11 justify-center"
-          onPress={() => void Linking.openURL(externalUsage.url).catch(() => undefined)}
-        >
-          <Text className="text-sm font-t3-medium text-primary">Manage usage</Text>
-        </Pressable>
-      ) : null}
-      {props.footer}
-    </View>
-  );
-}
 
 const OUTCOME_TEXT: Record<ProviderConsumeResetCreditOutcome, string> = {
   reset: "Reset applied. Your windows have cleared.",
@@ -354,7 +162,11 @@ export function useRefreshLimits(
             () =>
               refreshProviders({
                 environmentId,
-                input: { omitProviders: true, ...(automatic ? {} : { fresh: true }) },
+                input: {
+                  omitProviders: true,
+                  limitsOnly: true,
+                  ...(automatic ? {} : { fresh: true }),
+                },
               }),
             automatic,
             afterPending,

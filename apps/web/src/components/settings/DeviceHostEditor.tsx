@@ -68,8 +68,8 @@ export function DeviceHostEditor({
           <DialogDescription>
             {targets.length === 1
               ? `Connect from ${targets[0]?.label}.`
-              : `Connect from ${targets.length} selected environments.`}{" "}
-            Hosts on the same machine are skipped.
+              : `Connect from ${targets.length} selected computers.`}{" "}
+            Hosts on the same computer are skipped.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -133,14 +133,14 @@ export function DeviceHostEditor({
               </label>
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
-              Optional. Resolved separately on each environment.
+              Optional. Resolved separately on each computer.
             </p>
           </details>
           <div className="rounded-lg border border-border/60">
             <div className="flex items-center justify-between gap-3 px-3 py-2.5">
               <p role="status" className="text-xs text-muted-foreground">
                 {checking
-                  ? "Checking environments…"
+                  ? "Checking computers…"
                   : results
                     ? failed
                       ? `${failed} of ${targets.length} failed`

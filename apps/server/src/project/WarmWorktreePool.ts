@@ -34,6 +34,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
+import * as JoinNext from "../orchestration-v2/joinNext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { freeDiskBytes } from "./diskSpace.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -540,6 +541,10 @@ export const make = (options?: {
       }
       return { top: yield* realNative(top), gitDir: yield* realNative(common) };
     });
+    // Sixty subagents started in one step all ask which repository their one source folder is.
+    // Starts and background notes stay apart, because Git runs them with different priority.
+    const identifySourceForStart = yield* JoinNext.makeRead((cwd) => identify(cwd));
+    const identifySourceForNote = yield* JoinNext.makeRead((cwd) => identify(cwd, true));
 
     const plan = Effect.fnUntraced(function* (
       target: Pick<Target, "cwd" | "gitDir" | "projectId" | "commit">,
@@ -889,13 +894,13 @@ export const make = (options?: {
       function* (input: { projectId: ProjectId; cwd: string }) {
         if (!ownsPool || (yield* configuredCapacity) === 0) return;
         yield* loadRecent;
-        const identity = yield* identify(input.cwd, true);
+        const identity = yield* identifySourceForNote(input.cwd);
         const project = yield* projects.getById(input.projectId);
         const workspaceRoot = Option.getOrUndefined(project)?.workspaceRoot;
         const rootIdentity =
           workspaceRoot === undefined
             ? null
-            : yield* identify(workspaceRoot, true).pipe(Effect.orElseSucceed(() => null));
+            : yield* identifySourceForNote(workspaceRoot).pipe(Effect.orElseSucceed(() => null));
         const cwd = rootIdentity?.gitDir === identity.gitDir ? rootIdentity.top : identity.top;
         const usedAt = yield* Clock.currentTimeMillis;
         const previous = recent.get(identity.gitDir);
@@ -1418,7 +1423,7 @@ export const make = (options?: {
         if (blind || !ownsPool) return yield* miss("pool-unavailable");
         const configured = yield* configuredCapacity;
         if (configured === 0) return yield* miss("disabled");
-        const identity = yield* identify(input.cwd);
+        const identity = yield* identifySourceForStart(input.cwd);
         yield* loadRecent;
         const previous = recent.get(identity.gitDir);
         const usedAt = yield* Clock.currentTimeMillis;

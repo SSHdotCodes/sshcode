@@ -749,7 +749,7 @@ function toolGroupActionLabel(action: ToolGroupAction, count: number): string {
     case "command":
       return `Ran ${count} ${count === 1 ? "command" : "commands"}`;
     case "thread-create":
-      return `Created ${count} ${count === 1 ? "thread" : "threads"}`;
+      return `Created ${count} ${count === 1 ? "chat" : "chats"}`;
     case "device":
       return `Used device controls ${count} ${count === 1 ? "time" : "times"}`;
     case "computer":
@@ -977,11 +977,16 @@ export function latestThoughtParagraph(markdown: string): string {
 }
 
 function plainThoughtText(markdown: string): string {
-  return markdown
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm, "")
-    .replace(/`+|\*\*|~~/g, "")
-    .replace(/(^|[^\w*])[*_]([^*_\n]+)[*_](?![\w*])/g, "$1$2")
-    .replace(/\s+/g, " ")
-    .trim();
+  return (
+    markdown
+      // Every `[` before the same `]` fails alike, so brackets that are no link are matched and kept whole.
+      .replace(/!?\[([^\]]*)(?:$|\](\([^)]*\))?)/g, (match, label: string, destination?: string) =>
+        destination === undefined ? match : label,
+      )
+      .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm, "")
+      .replace(/`+|\*\*|~~/g, "")
+      .replace(/(^|[^\w*])[*_]([^*_\n]+)[*_](?![\w*])/g, "$1$2")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 }

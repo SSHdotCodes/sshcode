@@ -235,3 +235,60 @@ export function questionTileAspectRatio(
   const middle = ratios[Math.floor(ratios.length / 2)];
   return middle === undefined ? 16 / 10 : Math.min(2, Math.max(3 / 4, middle));
 }
+
+/** Typed answer text an option selection replaced, which belongs in the thread's draft; "" when none. */
+export function displacedCustomAnswer(
+  before: { readonly customAnswer?: string } | undefined,
+  after: { readonly customAnswer?: string },
+): string {
+  const text = before?.customAnswer?.trim() ?? "";
+  return text.length > 0 && after.customAnswer !== before?.customAnswer ? text : "";
+}
+
+/** The composer text with unsent answers after it, each in its own paragraph. */
+export function appendUnsentAnswers(draftText: string, answers: ReadonlyArray<string>): string {
+  const text = draftText.trimEnd();
+  const body = answers.map((answer) => answer.trim()).filter((answer) => answer.length > 0);
+  if (body.length === 0) return draftText;
+  return text.length > 0 ? `${text}\n\n${body.join("\n\n")}` : body.join("\n\n");
+}
+
+/**
+ * Selecting an option of a single-choice question replaces the custom answer. Text the user
+ * typed into the answer field must not vanish on that tap: it moves back into the chat's draft,
+ * after whatever was already waiting there. A multiple-choice question keeps the text as part
+ * of the answer, so nothing is displaced there.
+ */
+export function carryDisplacedCustomAnswerIntoPrompt(
+  prompt: string,
+  customAnswer: string | undefined,
+): string {
+  return prompt === customAnswer ? prompt : appendUnsentAnswers(prompt, [customAnswer ?? ""]);
+}
+
+/**
+ * Stop cancels an open question and a provider timeout expires it; neither sends
+ * the typed answers, so they go back into the thread draft after whatever is
+ * already there. A seeded suggestion the user never edited is not their text.
+ */
+export function carryUnsentAnswersIntoPrompt<Draft extends { readonly customAnswer?: string }>(
+  prompt: string,
+  questions: ReadonlyArray<Pick<OrchestrationV2UserInputQuestion, "id" | "initialAnswer">>,
+  drafts: Readonly<Record<string, Draft>>,
+): { prompt: string; carriedQuestionIds: string[] } {
+  let nextPrompt = prompt;
+  const carriedQuestionIds: string[] = [];
+  for (const question of questions) {
+    const customAnswer = drafts[question.id]?.customAnswer;
+    if (customAnswer === undefined || customAnswer === question.initialAnswer) continue;
+    if (customAnswer === prompt && customAnswer.trim().length > 0) {
+      carriedQuestionIds.push(question.id);
+      continue;
+    }
+    const carried = carryDisplacedCustomAnswerIntoPrompt(nextPrompt, customAnswer);
+    if (carried === nextPrompt) continue;
+    nextPrompt = carried;
+    carriedQuestionIds.push(question.id);
+  }
+  return { prompt: nextPrompt, carriedQuestionIds };
+}

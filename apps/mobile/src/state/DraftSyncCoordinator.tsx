@@ -23,9 +23,8 @@ const sync = createComposerSyncAtoms(connectionAtomRuntime);
 
 function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) {
   const enabled = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.composerDraftSync;
-  const allowed = useAtomValue(sync.permissionAtom(environmentId));
   useEffect(() => {
-    if (!enabled || !allowed) return;
+    if (!enabled) return;
     let cancelled = false;
     let session: ReturnType<typeof sync.connect> | undefined;
     // A server snapshot must not mask a persisted local edit on cold start.
@@ -84,7 +83,7 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
       listener.remove();
       session?.stop();
     };
-  }, [enabled, allowed, environmentId]);
+  }, [enabled, environmentId]);
   return null;
 }
 

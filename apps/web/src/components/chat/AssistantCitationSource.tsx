@@ -7,6 +7,7 @@ import {
 } from "~/lib/assistantTextSelection";
 import { toastManager } from "../ui/toast";
 import { observeResize } from "~/lib/observeResize";
+import { deleteTextHighlight, setTextHighlight } from "~/lib/textHighlights";
 
 const CITATION_PULSE_DURATION_MS = 650;
 // The second pulse settles into a held highlight so late glances still find the quote.
@@ -45,7 +46,7 @@ export function observeAssistantCitationCommentSource({
     if (!highlight) return;
     highlight.delete(range);
     if (highlight.size === 0 && registry?.get(COMMENT_HIGHLIGHT_NAME) === highlight) {
-      registry.delete(COMMENT_HIGHLIGHT_NAME);
+      deleteTextHighlight(COMMENT_HIGHLIGHT_NAME);
     }
   };
   const unavailable = () => {
@@ -80,7 +81,7 @@ export function observeAssistantCitationCommentSource({
     const existing = registry.get(COMMENT_HIGHLIGHT_NAME);
     highlight = existing ?? new Highlight();
     highlight.add(range);
-    if (!existing) registry.set(COMMENT_HIGHLIGHT_NAME, highlight);
+    if (!existing) setTextHighlight(COMMENT_HIGHLIGHT_NAME, highlight);
   }
   observer.observe(viewport, { childList: true, subtree: true, characterData: true });
   return dispose;
@@ -137,7 +138,7 @@ export function observeAssistantCitationSource({
     selected.range.endOffset === selected.snapshot.endOffset;
   const clear = () => {
     if (highlighted && CSS.highlights.get("t3-assistant-citation") === highlighted) {
-      CSS.highlights.delete("t3-assistant-citation");
+      deleteTextHighlight("t3-assistant-citation");
     }
     highlighted = null;
     ownedRange = null;
@@ -224,7 +225,7 @@ export function observeAssistantCitationSource({
     }
     if (typeof Highlight !== "undefined" && typeof CSS !== "undefined" && CSS.highlights) {
       highlighted = new Highlight(range);
-      CSS.highlights.set("t3-assistant-citation", highlighted);
+      setTextHighlight("t3-assistant-citation", highlighted);
       ownedRange = range;
       root.dataset.citationHighlighted = "true";
     } else {

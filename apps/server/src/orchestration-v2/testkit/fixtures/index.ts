@@ -26,6 +26,8 @@ import { claudeCompactAfterResumeWakeInput } from "./claude_compact_after_resume
 import { assertClaudeCompactAfterResumeWakeOutput } from "./claude_compact_after_resume_wake/output.ts";
 import { claudeIdleResumeInput } from "./claude_idle_resume/input.ts";
 import { assertClaudeIdleResumeOutput } from "./claude_idle_resume/output.ts";
+import { claudeBackgroundMcpTaskInput } from "./claude_background_mcp_task/input.ts";
+import { assertClaudeBackgroundMcpTaskOutput } from "./claude_background_mcp_task/output.ts";
 import { claudeLocalBashTaskInput } from "./claude_local_bash_task/input.ts";
 import { assertClaudeLocalBashTaskOutput } from "./claude_local_bash_task/output.ts";
 import { claudeNestedBackgroundSubagentWakeInput } from "./claude_nested_background_subagent_wake/input.ts";
@@ -392,6 +394,22 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
         modelSelection: CLAUDE_MODEL_SELECTION,
         runContinuationWorker: true,
         assertOutput: assertClaudeBackgroundTaskWakeOutput,
+      },
+    ],
+  },
+  {
+    name: "claude_background_mcp_task",
+    buildInput: claudeBackgroundMcpTaskInput,
+    providers: [
+      {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        transcriptFile: new URL(
+          "./claude_background_mcp_task/claude_transcript.ndjson",
+          import.meta.url,
+        ),
+        modelSelection: CLAUDE_MODEL_SELECTION,
+        assertOutput: assertClaudeBackgroundMcpTaskOutput,
+        runContinuationWorker: true,
       },
     ],
   },

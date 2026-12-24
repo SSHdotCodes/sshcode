@@ -194,7 +194,7 @@ describe("useSubscriptionUsage", () => {
     expect(harness.refreshProviders).toHaveBeenCalledTimes(1);
     expect(harness.refreshProviders).toHaveBeenCalledWith({
       environmentId: ENV_ID,
-      input: { omitProviders: true },
+      input: { omitProviders: true, limitsOnly: true },
     });
   });
 

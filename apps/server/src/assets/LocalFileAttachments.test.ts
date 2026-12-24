@@ -62,6 +62,22 @@ it.layer(layer)("LocalFileAttachments", (it) => {
     }),
   );
 
+  it.effect("stores TypeScript as text, not as the video its extension also stands for", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      yield* fs.writeFileString(path.join(workspaceRoot, "server.test.ts"), "export {};");
+      const result = yield* (yield* LocalFiles.LocalFileAttachments).copyToThread({
+        paths: ["server.test.ts"],
+        workspaceRoot,
+        threadId: ThreadId.make("receiver"),
+      });
+      expect(result.attachments).toMatchObject([{ type: "file", mimeType: "text/plain" }]);
+      yield* result.discard;
+    }),
+  );
+
   it.effect("passes only the receiving chat's audio copies to Codex, preserving order", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -132,19 +148,27 @@ it.layer(layer)("LocalFileAttachments", (it) => {
       yield* fs.makeDirectory(outside);
       yield* fs.writeFileString(path.join(outside, "clip.mp4"), "outside");
       yield* fs.writeFileString(path.join(workspaceRoot, "ok.wav"), "ok");
-      const badPaths = [
-        outside,
-        "../work-sibling/clip.mp4",
-        ".",
-        "missing",
-        "large.mp4",
-        "large.png",
-        "empty",
+      yield* fs.makeDirectory(path.join(workspaceRoot, "folder"));
+      const outsideReason =
+        "Attach a regular file inside your workspace or the attachments directory.";
+      const badPaths: Array<readonly [string, string]> = [
+        [outside, outsideReason],
+        ["../work-sibling/clip.mp4", outsideReason],
+        ["../work-sibling/missing", outsideReason],
+        [".", outsideReason],
+        ["missing", 'Could not attach "missing": It does not exist.'],
+        ["folder", 'Could not attach "folder": It is not a regular file.'],
+        ["large.mp4", "Local attachments allow 10 MiB per image and 50 MiB total."],
+        ["large.png", "Local attachments allow 10 MiB per image and 50 MiB total."],
+        ["empty", 'Could not attach "empty": It is empty.'],
       ];
       if ((yield* HostProcess.Platform) !== "win32") {
         yield* fs.symlink(outside, path.join(workspaceRoot, "link"));
         yield* fs.link(path.join(outside, "clip.mp4"), path.join(workspaceRoot, "hardlink"));
-        badPaths.push("link/clip.mp4", "hardlink");
+        badPaths.push(
+          ["link/clip.mp4", outsideReason],
+          ["hardlink", 'Could not attach "hardlink": It has a second hard link; attach a copy.'],
+        );
       }
       for (const [name, size] of [
         ["large.mp4", PROVIDER_SEND_TURN_MAX_FILE_BYTES],
@@ -157,7 +181,7 @@ it.layer(layer)("LocalFileAttachments", (it) => {
       }
       const before = yield* fs.readDirectory(attachmentsDir);
       const files = yield* LocalFiles.LocalFileAttachments;
-      for (const file of badPaths) {
+      for (const [file, message] of badPaths) {
         const error = yield* files
           .copyToThread({
             paths: ["ok.wav", file],
@@ -166,6 +190,7 @@ it.layer(layer)("LocalFileAttachments", (it) => {
           })
           .pipe(Effect.flip);
         expect(error._tag).toBe("AttachmentClaimError");
+        expect(error.message).toBe(message);
         expect(yield* fs.readDirectory(attachmentsDir)).toEqual(before);
       }
     }),
@@ -786,6 +811,156 @@ it.layer(layer)("LocalFileAttachments", (it) => {
       );
       yield* fs.remove(browserArtifactsDir, { recursive: true });
     }),
+  );
+
+  it.effect(
+    "lets a subagent show images from its parent chat tree while refusing unrelated chats",
+    () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const workspace = yield* fs.makeTempDirectoryScoped();
+        const outsideDir = yield* fs.makeTempDirectoryScoped();
+
+        const rootId = ThreadId.make("qtree-root");
+        const childId = ThreadId.make("qtree-child");
+        const siblingId = ThreadId.make("qtree-sibling");
+        const unrelatedId = ThreadId.make("qtree-other");
+
+        const uuid = "44444444-4444-4444-8444-444444444444";
+        const rootImg = path.join(attachmentsDir, `qtree-root-${uuid}.png`);
+        const siblingImg = path.join(attachmentsDir, `qtree-sibling-${uuid}.png`);
+        const unrelatedImg = path.join(attachmentsDir, `qtree-other-${uuid}.png`);
+        const pendingImg = path.join(attachmentsDir, `pending-${uuid}.png`);
+        const outsideImg = path.join(outsideDir, "owner-shot.png");
+        for (const file of [rootImg, siblingImg, unrelatedImg, pendingImg, outsideImg]) {
+          yield* fs.writeFile(file, png(4, 3));
+        }
+
+        const nodes: ReadonlyArray<LocalFiles.AttachmentTreeNode> = [
+          {
+            id: rootId,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+          },
+          {
+            id: childId,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: rootId,
+              relationshipToParent: "subagent",
+            },
+          },
+          {
+            id: siblingId,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: rootId,
+              relationshipToParent: "subagent",
+            },
+          },
+          {
+            id: unrelatedId,
+            lineage: {
+              rootThreadId: unrelatedId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+          },
+        ];
+        const fakeThreads = {
+          getThreadShell: (id: ThreadId) =>
+            Effect.succeed(nodes.find((node) => node.id === id) ?? null),
+          getShellSnapshot: (options?: {
+            readonly subagentFamilyOf?: ThreadId;
+            readonly excludeSubagents?: boolean;
+          }) =>
+            Effect.succeed({
+              threads: nodes.filter((node) => {
+                if (options?.excludeSubagents) {
+                  return node.lineage.relationshipToParent !== "subagent";
+                }
+                if (options?.subagentFamilyOf !== undefined) {
+                  const target = nodes.find((entry) => entry.id === options.subagentFamilyOf);
+                  return (
+                    node.lineage.relationshipToParent === "subagent" &&
+                    node.lineage.rootThreadId === target?.lineage.rootThreadId
+                  );
+                }
+                return true;
+              }),
+            }),
+        };
+
+        const before = yield* fs.readDirectory(attachmentsDir);
+        const local = yield* LocalFiles.LocalFileAttachments;
+        const allowedForChild = LocalFiles.treeAttachmentThreadIds(
+          fakeThreads,
+          nodes.find((node) => node.id === childId)!,
+        );
+
+        // Subagent can show parent and sibling attachments (unshared or shared), and owner's outside image when unshared.
+        const unsharedShown = yield* local.storeQuestionImages({
+          threadId: childId,
+          key: "tree-card",
+          paths: [rootImg, siblingImg, outsideImg],
+          workspaceRoot: workspace,
+          shared: false,
+          allowedAttachmentThreadIds: allowedForChild,
+        });
+        expect(unsharedShown.map((image) => image.name)).toEqual([
+          `qtree-root-${uuid}.png`,
+          `qtree-sibling-${uuid}.png`,
+          "owner-shot.png",
+        ]);
+        expect(unsharedShown[0]!.attachmentId).toMatch(/^qtree-child-/);
+
+        const sharedShown = yield* local.storeQuestionImages({
+          threadId: childId,
+          key: "tree-card-shared",
+          paths: [rootImg],
+          workspaceRoot: workspace,
+          shared: true,
+          allowedAttachmentThreadIds: allowedForChild,
+        });
+        expect(sharedShown.map((image) => image.name)).toEqual([`qtree-root-${uuid}.png`]);
+
+        // Unrelated chat and pending store files remain refused.
+        for (const forbidden of [unrelatedImg, pendingImg]) {
+          const error = yield* local
+            .storeQuestionImages({
+              threadId: childId,
+              key: "tree-card-bad",
+              paths: [forbidden],
+              workspaceRoot: workspace,
+              shared: false,
+              allowedAttachmentThreadIds: allowedForChild,
+            })
+            .pipe(Effect.flip);
+          expect(error.message).toBe(
+            `Image ${forbidden}: belongs to another chat or to SSHCode's private files.`,
+          );
+        }
+
+        const added = (yield* fs.readDirectory(attachmentsDir)).filter(
+          (name) => !before.includes(name),
+        );
+        yield* Effect.forEach(
+          [
+            ...added.map((name) => path.join(attachmentsDir, name)),
+            rootImg,
+            siblingImg,
+            unrelatedImg,
+            pendingImg,
+          ],
+          (file) => fs.remove(file, { force: true }),
+        );
+      }),
   );
 });
 

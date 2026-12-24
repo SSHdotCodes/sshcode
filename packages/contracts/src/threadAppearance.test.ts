@@ -13,9 +13,16 @@ import {
 import { SESSION_AURA_EFFECTS } from "../../shared/src/sessionBoxes/aura.ts";
 import { ThreadBackground } from "./threadAppearance.ts";
 
+const isThreadBackground = Schema.is(ThreadBackground);
+const decodeThreadShell = Schema.decodeUnknownSync(OrchestrationV2ThreadShell);
+const encodeThreadShell = Schema.encodeSync(OrchestrationV2ThreadShell);
+const decodeAppThread = Schema.decodeUnknownSync(OrchestrationV2AppThread);
+const encodeAppThread = Schema.encodeSync(OrchestrationV2AppThread);
+const decodeCommand = Schema.decodeUnknownSync(OrchestrationV2Command);
+
 it("accepts every effect in the session aura catalog", () => {
   for (const effect of SESSION_AURA_EFFECTS)
-    expect(Schema.is(ThreadBackground)({ effect, color: "auto" })).toBe(true);
+    expect(isThreadBackground({ effect, color: "auto" })).toBe(true);
 });
 
 const appearance = {
@@ -26,27 +33,20 @@ const detectedPicture = { assetId: "detected", mimeType: "image/svg+xml", color:
 
 it("round trips owner appearance on persisted threads and wire shells, including old rows", () => {
   const shell = { ...v2ThreadShell, appearance, detectedPicture };
-  expect(
-    Schema.decodeUnknownSync(OrchestrationV2ThreadShell)(
-      Schema.encodeSync(OrchestrationV2ThreadShell)(shell),
-    ),
-  ).toMatchObject({ appearance, detectedPicture });
+  expect(decodeThreadShell(encodeThreadShell(shell))).toMatchObject({
+    appearance,
+    detectedPicture,
+  });
   const thread = { ...v2Projection.thread, appearance };
-  expect(
-    Schema.decodeUnknownSync(OrchestrationV2AppThread)(
-      Schema.encodeSync(OrchestrationV2AppThread)(thread),
-    ),
-  ).toMatchObject({ appearance });
-  expect(Schema.encodeSync(OrchestrationV2ThreadShell)(v2ThreadShell)).not.toHaveProperty(
-    "appearance",
-  );
+  expect(decodeAppThread(encodeAppThread(thread))).toMatchObject({ appearance });
+  expect(encodeThreadShell(v2ThreadShell)).not.toHaveProperty("appearance");
   for (const background of [
     { effect: "sparkles", color: "auto" },
     { effect: "rain", color: "red" },
   ]) {
     expect(() =>
-      Schema.decodeUnknownSync(OrchestrationV2ThreadShell)({
-        ...Schema.encodeSync(OrchestrationV2ThreadShell)(shell),
+      decodeThreadShell({
+        ...encodeThreadShell(shell),
         appearance: { background },
       }),
     ).toThrow();
@@ -54,7 +54,7 @@ it("round trips owner appearance on persisted threads and wire shells, including
 });
 
 it("strips owner-only prepared image fields from ordinary metadata commands", () => {
-  const decoded = Schema.decodeUnknownSync(OrchestrationV2Command)({
+  const decoded = decodeCommand({
     type: "thread.metadata.update",
     commandId: "spoof",
     threadId: "chat",

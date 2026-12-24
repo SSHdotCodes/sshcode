@@ -237,6 +237,14 @@ export const statFilePath = Effect.fn("statFilePath")(function* (filePath: strin
   });
 });
 
+/** Lstats a path with bigint inode and timestamps without following symlinks. */
+export const lstatFilePath = Effect.fn("lstatFilePath")(function* (filePath: string) {
+  return yield* Effect.tryPromise({
+    try: () => NodeFSP.lstat(filePath, { bigint: true }),
+    catch: (cause) => new MediaFileStatError({ path: filePath, cause }),
+  });
+});
+
 export const streamMediaFile = (file: OpenMediaFile, offset: bigint, bytesToRead: bigint) => {
   const start = Number(offset);
   const end = Number(offset + bytesToRead - 1n);

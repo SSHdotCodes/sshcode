@@ -127,6 +127,66 @@ it.effect("preserves a due run when a save only pads the scheduled hour", () =>
   ),
 );
 
+it.effect("a repeating task does not wait for the old time after the clock is set back", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-09T09:00:00.000Z"));
+    const poll = yield* Ref.make(Effect.void);
+    const sent = yield* Deferred.make<void>();
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: () =>
+              Effect.succeed({ runs: [], providerThreads: [], messages: [] } as never),
+            sendToThread: () => Deferred.succeed(sent, undefined).pipe(Effect.as({} as never)),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+              name === "scheduled-tasks"
+                ? Effect.context<R>().pipe(
+                    Effect.flatMap((context) =>
+                      Ref.set(poll, work.pipe(Effect.orDie, Effect.provideContext(context))),
+                    ),
+                  )
+                : Effect.void,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const nextRunAt = Effect.map(service.list(), ({ tasks }) => tasks[0]?.nextRunAt);
+      yield* decodeUpsertInput({
+        title: "Check progress",
+        prompt: "Check progress",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId: "project:test",
+        threadId: "thread:clock-set-back",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(Effect.flatMap(service.upsert));
+      expect(yield* nextRunAt).toBe("2026-07-09T09:01:00.000Z");
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      yield* yield* Ref.get(poll);
+      expect(yield* nextRunAt).toBe("2026-07-01T09:01:00.000Z");
+      expect(yield* Deferred.isDone(sent)).toBe(false);
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:01:00.000Z"));
+      yield* yield* Ref.get(poll);
+      yield* Deferred.await(sent);
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
+  ),
+);
+
 it.effect("keeps one queued recurring occurrence, while manual and one-time runs still send", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));

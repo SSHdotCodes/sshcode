@@ -36,7 +36,13 @@ import {
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import { environmentMismatchError, mapRemoteEnvironmentError } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
-import { connectionRouteId, connectionRoutes, routeEntry, routeHttpBaseUrl } from "./routes.ts";
+import {
+  connectionRouteId,
+  connectionRoutes,
+  routeAuthenticatesByTlsDnsName,
+  routeEntry,
+  routeHttpBaseUrl,
+} from "./routes.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as RpcSession from "../rpc/session.ts";
@@ -47,7 +53,7 @@ import {
   RecentEnvironmentDescriptors,
 } from "../environment/descriptor.ts";
 import { NetworkTiming, RequestProgress, withReceiveIdleTimeout } from "./networkTiming.ts";
-import { clearPlaintextChoice, E2eClient, e2eRoute } from "../e2e/client.ts";
+import { clearPlaintextChoice, E2eClient, e2eRoute, sessionModeRoute } from "../e2e/client.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -78,9 +84,6 @@ export type RouteCheck = "answered" | "silent" | "unchecked" | "mismatch";
 
 /** How long a direct route has to answer before it is deprioritized, not discarded. */
 const ROUTE_CHECK_TIMEOUT_MS = 2_500;
-// Attempt #1 uses a short timeout so a blackholed HTTP/1.1 keep-alive socket in
-// URLSession / OkHttp is aborted and evicted before Attempt #2 dials fresh.
-const FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS = 500;
 
 /** The host answered a header-authorized upgrade with a refusal, not a network failure. */
 const isUpgradeRefusal = (prepared: PreparedConnection, error: ConnectionAttemptError) =>
@@ -426,7 +429,16 @@ export const make = Effect.gen(function* () {
   const networkTiming = yield* Effect.serviceOption(NetworkTiming);
   const cache = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
   const e2e = yield* Effect.serviceOption(E2eClient);
+  const upgradeHeaders = yield* RpcSession.WebSocketUpgradeHeaders;
   const headerSocketValidated = yield* RpcSession.HeaderSocketValidated;
+  // Only TLS routes with a non-loopback DNS name (under upgrade-header auth) or E2E
+  // session-mode direct routes (where Noise message 2 verifies the server key before
+  // message 3 sends the credential) may skip `checkRoute`. Loopback, IP literals, and
+  // plain HTTP routes always keep the credential-free descriptor check.
+  const skipsDescriptorCheck = (route: ConnectionRoute) =>
+    routeHttpBaseUrl(route) !== null &&
+    ((upgradeHeaders && routeAuthenticatesByTlsDnsName(route)) ||
+      (Option.isSome(e2e) && sessionModeRoute(e2e.value, route) === "direct"));
   // Last working route id per environment (null when checked and empty/cleared).
   const lastGoodRoutes = new Map<string, string | null>();
   // Route authorizations started ahead of a likely reconnect, scoped to their environment
@@ -521,12 +533,18 @@ export const make = Effect.gen(function* () {
     route: ConnectionRoute,
     plaintext: boolean,
   ) {
-    // The retry without session mode: the first try already took anything prepared ahead,
-    // and the login it held may be spent.
-    if (plaintext) return yield* resolver.prepare(routeEntry(entry, route), { plaintext: true });
     const routeId = prepareAheadKey(entry, route);
     const ahead = preparedAhead.get(routeId);
     preparedAhead.delete(routeId);
+    // Plaintext retries and routes that skipped `checkRoute` never reuse an authorization
+    // cached by an earlier preflight or prepare-ahead.
+    if (plaintext || skipsDescriptorCheck(route)) {
+      yield* interruptPreparedAhead(ahead);
+      return yield* resolver.prepare(
+        routeEntry(entry, route),
+        plaintext ? { plaintext: true } : undefined,
+      );
+    }
     if (ahead !== undefined) {
       if (
         ahead.pathVersion === currentPathVersion(entry.target.environmentId) &&
@@ -606,20 +624,11 @@ export const make = Effect.gen(function* () {
       }
       // The descriptor is public, so this sends no credential to whatever
       // answers at a saved LAN address on a different network.
-      // Attempt #1 uses a short timeout to evict a half-open HTTP/1.1 keep-alive socket.
-      const fetchWithEviction = fetchRemoteEnvironmentDescriptor({
+      return yield* fetchRemoteEnvironmentDescriptor({
         httpBaseUrl,
-        timeoutMs: FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS,
+        timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+        connecting: "direct",
       }).pipe(
-        Effect.catchTags({
-          RemoteEnvironmentAuthTimeoutError: () =>
-            fetchRemoteEnvironmentDescriptor({
-              httpBaseUrl,
-              timeoutMs: ROUTE_CHECK_TIMEOUT_MS - FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS,
-            }),
-        }),
-      );
-      return yield* fetchWithEviction.pipe(
         Effect.timeoutOrElse({
           duration: ROUTE_CHECK_TIMEOUT_MS,
           orElse: () =>
@@ -669,25 +678,11 @@ export const make = Effect.gen(function* () {
     const prepared = plainConnection(connection);
     if (prepared.e2e === true) return Effect.succeed<RouteCheck>("unchecked");
     const totalTimeoutMs = options?.timeoutMs ?? ROUTE_CHECK_TIMEOUT_MS;
-    const fetchDescriptor =
-      options?.timeoutMs !== undefined
-        ? fetchRemoteEnvironmentDescriptor({
-            httpBaseUrl: prepared.httpBaseUrl,
-            timeoutMs: totalTimeoutMs,
-          })
-        : fetchRemoteEnvironmentDescriptor({
-            httpBaseUrl: prepared.httpBaseUrl,
-            timeoutMs: FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS,
-          }).pipe(
-            Effect.catchTags({
-              RemoteEnvironmentAuthTimeoutError: () =>
-                fetchRemoteEnvironmentDescriptor({
-                  httpBaseUrl: prepared.httpBaseUrl,
-                  timeoutMs: ROUTE_CHECK_TIMEOUT_MS - FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS,
-                }),
-            }),
-          );
-    return fetchDescriptor.pipe(
+    return fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: prepared.httpBaseUrl,
+      timeoutMs: totalTimeoutMs,
+      ...(options?.timeoutMs === undefined ? { connecting: "direct" } : {}),
+    }).pipe(
       Effect.timeoutOrElse({
         duration: totalTimeoutMs,
         orElse: () =>
@@ -815,9 +810,11 @@ export const make = Effect.gen(function* () {
     const lease = yield* connectOverRoutes(
       entry,
       (route) =>
-        checkRoute(entry, route, (error) =>
-          reportProgress({ stage: "route-failed", target: route.target, error }),
-        ),
+        skipsDescriptorCheck(route)
+          ? Effect.succeed<RouteCheck>("unchecked")
+          : checkRoute(entry, route, (error) =>
+              reportProgress({ stage: "route-failed", target: route.target, error }),
+            ),
       Effect.fnUntraced(function* (route) {
         let { prepared, opened } = yield* openRoute(route);
         // Session mode is this route's own login inside an encrypted socket. A socket that

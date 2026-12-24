@@ -8,6 +8,7 @@ import * as DesktopIpc from "../DesktopIpc.ts";
 
 export const getConnectionCatalog = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_CONNECTION_CATALOG_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Void,
   result: Schema.NullOr(Schema.String),
   handler: Effect.fn("desktop.ipc.connectionCatalog.get")(function* () {

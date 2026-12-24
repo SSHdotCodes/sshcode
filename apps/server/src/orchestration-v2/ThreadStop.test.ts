@@ -264,10 +264,7 @@ it.effect(
       const clientMessage = stored.messages.find((m) => m.id === client);
       assert.equal(clientMessage?.createdBy, "user");
       assert.isUndefined(clientMessage?.scheduledTaskId);
-      assert.equal(
-        stored.messages.find((m) => m.id === followUp)?.senderThreadId,
-        "thread:lead",
-      );
+      assert.equal(stored.messages.find((m) => m.id === followUp)?.senderThreadId, "thread:lead");
       assert.deepEqual(
         stored.runs
           .filter((r) => r.status === "queued")
@@ -1092,6 +1089,93 @@ it.effect.each(["run.interrupt", "thread.stop"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each(["waiting", "completed"] as const)(
+  "Stop pressed as its turn turns %s still holds the queue and stops the subagents",
+  (status) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make(`thread:stop-between:${status}`);
+      yield* createWatchingThread(threadId, 1);
+      yield* send(threadId, "first", "start_immediately");
+      yield* delegate(threadId, "still working");
+      yield* send(threadId, "follow-up", "queue_after_active");
+      const now = yield* DateTime.now;
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* projections.apply({
+        id: EventId.make(`event:stop-between:${status}`),
+        type: "run.updated",
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: { ...run, status, ...(status === "completed" ? { completedAt: now } : {}) },
+      });
+
+      const stop = { type: "run.interrupt", threadId, runId: run.id } as const;
+      // Stopping only the reply has nothing left to stop.
+      const replyOnly = yield* orchestrator
+        .dispatch({
+          ...stop,
+          commandId: CommandId.make("stop-between:reply"),
+          keepHelpers: true,
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(replyOnly));
+      const commandId = CommandId.make("stop-between:all");
+      yield* orchestrator.dispatch({ ...stop, commandId, holdQueue: true });
+
+      assert.deepEqual(yield* threadState(threadId), {
+        runs: [status, "queued:held"],
+        watched: [],
+      });
+      const stopped = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(stopped.subagents[0]?.completionDelivery?.state, "disposed");
+      const effects = yield* sql<{ readonly effect_type: string }>`
+        SELECT effect_type FROM orchestration_v2_effect_outbox WHERE command_id = ${commandId}
+      `;
+      assert.include(
+        effects.map((row) => row.effect_type),
+        "delegated-tasks.stop",
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a late Stop for an ended turn leaves the turn after it running", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:stop-late");
+    yield* createWatchingThread(threadId, 1);
+    yield* send(threadId, "first", "start_immediately");
+    const now = yield* DateTime.now;
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    yield* projections.apply({
+      id: EventId.make("event:stop-late"),
+      type: "run.updated",
+      threadId,
+      runId: run.id,
+      occurredAt: now,
+      payload: { ...run, status: "completed", completedAt: now },
+    });
+    yield* send(threadId, "second", "start_immediately");
+    const late = yield* orchestrator
+      .dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("stop-late"),
+        threadId,
+        runId: run.id,
+        holdQueue: true,
+      })
+      .pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(late));
+    assert.deepEqual(yield* threadState(threadId), {
+      runs: ["completed", "starting"],
+      watched: [1],
+    });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect(
   "Stop reply preserves children, their completion wakes, watches, and queued messages",
   () =>
@@ -1753,6 +1837,18 @@ it.effect.each(["thread.stop", "run.interrupt"] as const)(
         occurredAt: now,
         payload: { ...source, status: "cancelled", startedAt: now, completedAt: now },
       });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-older-queue"),
+        threadId,
+      });
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === queued!.id,
+        )?.status,
+        "starting",
+      );
+      // Recorded only now: a queue resumed while the continuation is due waits for it.
       const at = DateTime.formatIso(now);
       yield* sql`
         INSERT INTO orchestration_v2_effect_outbox (
@@ -1765,17 +1861,6 @@ it.effect.each(["thread.stop", "run.interrupt"] as const)(
           'pending', 0, ${at}, ${at}, ${at}
         )
       `;
-      yield* orchestrator.dispatch({
-        type: "queue.resume",
-        commandId: CommandId.make("resume-older-queue"),
-        threadId,
-      });
-      assert.equal(
-        (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === queued!.id,
-        )?.status,
-        "starting",
-      );
       yield* orchestrator.dispatch(
         stopType === "thread.stop"
           ? { type: "thread.stop", commandId: CommandId.make("stop-resumed-queue"), threadId }
@@ -2826,4 +2911,99 @@ it.effect("Stop reaches the provider while a steer on the same turn is still run
       assert.isTrue(yield* Deferred.isDone(interrupted));
     }).pipe(Effect.provide(layerLive));
   }),
+);
+
+it.effect(
+  "Stop resets a provider thread marked active between planning and EventSink.commitCommand",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:stop-active-race");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:stop-active-race"),
+        threadId,
+        projectId: ProjectId.make("project:thread-stop"),
+        title: "Stop active race",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(threadId, "work", "start_immediately");
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const run = before.runs[0]!;
+      const providerThread = before.providerThreads[0]!;
+      assert.equal(providerThread.status, "not_loaded");
+
+      // Simulate ProviderTurnStartService committing status = "active" after Stop read the thread
+      // and before Stop's EventSink.commitCommand transaction begins.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("stop-active-race:start-active"),
+            type: "provider-thread.updated",
+            threadId,
+            runId: run.id,
+            driver: providerThread.driver,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              ...providerThread,
+              status: "active",
+              lastRunOrdinal: run.ordinal,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("stop-active-race:start-running"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "running", startedAt: now },
+          },
+        ],
+      });
+
+      // Commit the Stop command that planned before providerThread became active (so it did not
+      // include a provider-thread.updated event, only stoppedAttemptId).
+      yield* eventSink.commitCommand({
+        commandId: CommandId.make("stop-active-race:stop"),
+        threadId,
+        commandType: "run.interrupt",
+        acceptedAt: now,
+        events: [
+          {
+            id: EventId.make("stop-active-race:run-interrupted"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "interrupted", completedAt: now },
+          },
+        ],
+        effects: [],
+        cancelUnsettledEffects: {
+          effectTypes: ["provider-turn.start", "provider-turn.restart"],
+          reason: "Interrupted before provider start.",
+          stoppedAttemptId: run.activeAttemptId!,
+        },
+      });
+
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        after.providerThreads.find((pt) => pt.id === providerThread.id)?.status,
+        "idle",
+        "Stop must reset providerThread back to idle even when start activated it after Stop read",
+      );
+    }).pipe(Effect.provide(layerTest)),
 );

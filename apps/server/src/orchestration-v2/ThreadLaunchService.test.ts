@@ -1102,6 +1102,212 @@ it.effect("a retried launch keeps the account its chat was created on", () => {
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("starts a chat on Auto's pick, once, and keeps it when the launch is sent again", () => {
+  const picked = { instanceId: ProviderInstanceId.make("codex_work"), model: "gpt-6.3-astra" };
+  const harness = makeHarness({
+    adapters: [adapter, { ...adapter, instanceId: picked.instanceId }],
+    serverSettings: {
+      providerInstances: {
+        [picked.instanceId]: { driver: ProviderDriverKind.make("codex"), config: {} },
+      },
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const autoModel = {
+      picked: true,
+      modelSelection: { ...picked, options: [{ id: "reasoningEffort", value: "xhigh" }] },
+    };
+    let picks = 0;
+    const request = {
+      ...launchInput({ command: "command:auto", thread: "thread:auto", message: "hello" }),
+      pickModel: Effect.sync(() => {
+        picks += 1;
+        return {
+          modelSelection: picked,
+          runtimeMode: "auto-accept-edits" as const,
+          interactionMode: "plan" as const,
+          autoModel,
+        };
+      }),
+    };
+    const first = yield* launches.launch(request);
+    const again = yield* launches.launch(request);
+    assert.equal(picks, 1);
+    assert.isTrue(again.resumed);
+    for (const { projection } of [first, again]) {
+      assert.deepInclude(projection.thread, {
+        modelSelection: picked,
+        autoModel,
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "plan",
+      });
+      assert.deepEqual(
+        projection.runs.map((run) => run.modelSelection),
+        [picked],
+      );
+    }
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect(
+  "sends the first message on the model Auto had picked when a launch stopped halfway",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const picked = { ...modelSelection, model: "gpt-6.3-astra" };
+      const request = {
+        ...launchInput({ command: "command:half", thread: "thread:half", message: "hello" }),
+        pickModel: Effect.die("a chat that exists is never picked for again"),
+      };
+      // The chat exists, and its first message was never sent.
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: request.commandId,
+        threadId: request.threadId,
+        projectId,
+        title: request.title,
+        modelSelection: picked,
+        runtimeMode: request.runtimeMode,
+        interactionMode: request.interactionMode,
+        branch: null,
+        worktreePath: null,
+        createdBy: request.createdBy,
+        creationSource: request.creationSource,
+      });
+      const { projection } = yield* launches.launch(request);
+      assert.deepEqual(
+        projection.runs.map((run) => run.modelSelection),
+        [picked],
+      );
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect("picks for an empty chat when its first message starts, as a scheduled one does", () => {
+  const picked = { ...modelSelection, model: "gpt-6.3-astra" };
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const request = {
+      ...launchInput({ command: "command:later", thread: "thread:later", message: "hello" }),
+      reuseExistingThread: true,
+      pickModel: Effect.succeed({
+        modelSelection: picked,
+        runtimeMode: "auto-accept-edits" as const,
+        interactionMode: "default" as const,
+        autoModel: { picked: true, modelSelection: picked, work: "coding" },
+      }),
+    };
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("command:later:create"),
+      threadId: request.threadId,
+      projectId,
+      title: request.title,
+      modelSelection,
+      runtimeMode: request.runtimeMode,
+      interactionMode: request.interactionMode,
+      branch: null,
+      worktreePath: null,
+      createdBy: request.createdBy,
+      creationSource: request.creationSource,
+    });
+    yield* launches.launch(request);
+    // Sent again after a restart: the pick stays.
+    const { projection } = yield* launches.launch({
+      ...request,
+      pickModel: Effect.die("a chat that has started is never picked for again"),
+    });
+    assert.deepInclude(projection.thread, {
+      providerInstanceId: picked.instanceId,
+      modelSelection: picked,
+      runtimeMode: "auto-accept-edits",
+      autoModel: { picked: true, modelSelection: picked, work: "coding" },
+    });
+    assert.deepEqual(
+      projection.runs.map((run) => run.modelSelection),
+      [picked],
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("tells a chat once that it outgrew Auto's light model, and forgets a changed one", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const stronger = { instanceId: modelSelection.instanceId, model: "gpt-6.3-astra" };
+    const light = { picked: true, modelSelection, light: true };
+    const start = (name: string) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`thread:${name}`);
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`command:${name}`),
+          threadId,
+          projectId,
+          title: name,
+          modelSelection,
+          autoModel: light,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const update = (id: string, patch: object) =>
+          threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make(`command:${name}:${id}`),
+            threadId,
+            ...patch,
+          });
+        const read = Effect.map(threads.getThreadRecords(threadId, []), ({ thread }) => thread);
+        return { threadId, update, read };
+      });
+
+    const chat = yield* start("outgrown");
+    const before = yield* chat.read;
+    yield* chat.update("seen-early", { autoModelOutgrownSeen: true });
+    assert.deepEqual((yield* chat.read).autoModel, light);
+    yield* chat.update("first", { autoModelOutgrown: stronger });
+    yield* chat.update("second", { autoModelOutgrown: { ...stronger, model: "another" } });
+    assert.deepEqual((yield* chat.read).autoModel, { ...light, outgrown: stronger });
+    yield* chat.update("seen", { autoModelOutgrownSeen: true });
+    const after = yield* chat.read;
+    assert.deepEqual(after.autoModel, { ...light, outgrown: { ...stronger, seen: true } });
+    // Neither step switches the model or marks the chat unread.
+    assert.deepEqual(after.modelSelection, modelSelection);
+    assert.deepEqual(after.updatedAt, before.updatedAt);
+
+    const changed = yield* start("changed");
+    yield* threads.dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make("command:changed:model"),
+      threadId: changed.threadId,
+      modelSelection: { ...modelSelection, model: "gpt-6.2-sol" },
+    });
+    yield* changed.update("late", { autoModelOutgrown: stronger });
+    assert.deepEqual((yield* changed.read).autoModel, light);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("a chat launched without Auto records nothing about it", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const { projection } = yield* launches.launch(
+      launchInput({ command: "command:plain", thread: "thread:plain", message: "hello" }),
+    );
+    assert.deepEqual(projection.thread.modelSelection, modelSelection);
+    assert.notProperty(projection.thread, "autoModel");
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect("retains automation and sender attribution while a message waits in the queue", () => {
   const harness = makeHarness({ runSetup: () => Effect.never });
   return Effect.gen(function* () {
@@ -5220,7 +5426,10 @@ it.effect("a subagent the user starts in an idle chat joins the last turn that r
     const lead = yield* launches.launch(
       launchInput({ command: "idle-lead", thread: "idle-lead", message: "Lead work" }),
     );
-    const run = (yield* threads.getThreadProjection(lead.threadId)).runs[0]!;
+    const firstRun = Effect.map(threads.getThreadProjection(lead.threadId), ({ runs }) => runs[0]!);
+    // The launch goes on behind this and would set the status again after the end below.
+    yield* waitUntil(() => Effect.map(firstRun, ({ status }) => status === "starting"));
+    const run = yield* firstRun;
     yield* sink.write({
       events: [
         {

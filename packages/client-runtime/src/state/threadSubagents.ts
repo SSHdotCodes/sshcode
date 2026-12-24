@@ -17,6 +17,8 @@ import {
   orchestrationV2RunWorkStartedAt,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 
@@ -59,15 +61,35 @@ function statusRank(subagent: Subagent): number {
   return isTerminalSubagentStatus(subagent.status) ? 2 : 1;
 }
 
+/** A settled child missing from a settled family read was archived or deleted. */
+function isGoneChildSubagent(subagent: Subagent, shellIds: ReadonlySet<ThreadId>): boolean {
+  return (
+    subagent.childThreadId !== null &&
+    !shellIds.has(subagent.childThreadId) &&
+    !isActiveSubagentStatus(subagent.status)
+  );
+}
+
 /** null when the thread has never spawned a subagent. */
 export function deriveThreadTurnSubagents(
   projection: Pick<Projection, "runs" | "subagents">,
+  family?: {
+    readonly shells: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id">>;
+    /** True once a settled family read backs `shells`, so a missing child shell means it is gone. */
+    readonly childShellsComplete?: boolean | undefined;
+  },
 ): ThreadTurnSubagents | null {
-  if (projection.subagents.length === 0) return null;
+  const shellIds =
+    family?.childShellsComplete === true ? new Set(family.shells.map((shell) => shell.id)) : null;
+  const eligible =
+    shellIds === null
+      ? projection.subagents
+      : projection.subagents.filter((subagent) => !isGoneChildSubagent(subagent, shellIds));
+  if (eligible.length === 0) return null;
   const activeRun = resolveActiveThreadRun(projection);
   // With no live run the newest roster is still worth showing: a turn that
   // just finished leaves results the user has not read yet.
-  const latestUpdated = projection.subagents.reduce((latest, subagent) =>
+  const latestUpdated = eligible.reduce((latest, subagent) =>
     DateTime.toEpochMillis(subagent.updatedAt) > DateTime.toEpochMillis(latest.updatedAt)
       ? subagent
       : latest,
@@ -80,7 +102,7 @@ export function deriveThreadTurnSubagents(
     isTerminalSubagentStatus(subagent.status) &&
     DateTime.toEpochMillis(subagent.completedAt ?? subagent.updatedAt) >= turnStartedMs;
   const subagents = copySorted(
-    projection.subagents.filter(
+    eligible.filter(
       (subagent) =>
         subagent.runId === runId ||
         isActiveSubagentStatus(subagent.status) ||

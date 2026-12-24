@@ -1,3 +1,8 @@
+import {
+  RESTART_AGENT_DONE,
+  RESTART_AGENT_LABEL,
+  restartAgentSteps,
+} from "@t3tools/client-runtime/state/restart-agent";
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { ThreadSearchMoreButton } from "./ThreadSearchMatch";
 import { openUseInAnotherApp } from "./mcp/mcpSetupState";
@@ -38,6 +43,7 @@ import { connectionStatusText } from "@t3tools/client-runtime/connection";
 import {
   isThreadSearchMatchAbout,
   threadSearchMatchKey,
+  withLoadedMoves,
 } from "@t3tools/client-runtime/state/thread-search";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/shared/threadReference";
 import {
@@ -68,8 +74,8 @@ import {
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
-import * as Option from "effect/Option";
 import {
+  AppWindowIcon,
   ArrowLeftIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -82,13 +88,12 @@ import {
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
+  MessagesSquareIcon,
   MonitorIcon,
-  MoonIcon,
   PaletteIcon,
   RotateCcwIcon,
   SettingsIcon,
   SquarePenIcon,
-  SunIcon,
   TextSearchIcon,
   PlugIcon,
   ListChecksIcon,
@@ -104,7 +109,6 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
   type KeyboardEvent,
@@ -139,6 +143,7 @@ import { desktopLocalBackendId } from "../connection/desktopLocal";
 import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
 import { useEnvironmentQuery } from "../state/query";
+import { openBroadcast } from "../state/broadcast";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
@@ -163,14 +168,7 @@ import {
   isUnsupportedWindowsProjectPath,
   resolveProjectPathForDispatch,
 } from "../lib/projectPaths";
-import { onOpenCommandPalette } from "../commandPaletteBus";
-import { isPreviewFocused } from "../lib/previewFocus";
-import { isTerminalFocused } from "../lib/terminalFocus";
-import {
-  PULL_REQUESTS_PANEL_REF,
-  selectActiveRightPanel,
-  useRightPanelStore,
-} from "../rightPanelStore";
+import { PULL_REQUESTS_PANEL_REF, useRightPanelStore } from "../rightPanelStore";
 import { getLatestThreadForProject, sortThreads } from "../lib/threadSort";
 import {
   cn,
@@ -179,7 +177,6 @@ import {
   isWindowsPlatform,
   newProjectId,
 } from "../lib/utils";
-import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { buildThreadRouteParams, resolveThreadRouteTarget } from "../threadRoutes";
 import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
 import {
@@ -211,7 +208,7 @@ import {
   getCommandPaletteMode,
   ITEM_ICON_CLASS,
   RECENT_THREAD_LIMIT,
-  reduceCommandPaletteUiState,
+  threadsForSecondPane,
   withThreadContentSearchMatches,
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
@@ -230,7 +227,6 @@ import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { KeyboardShortcuts } from "./KeyboardShortcuts";
-import { isKeyboardShortcutsHelpEvent } from "./KeyboardShortcuts.logic";
 import {
   buildLayoutActions,
   buildSettingsSectionActions,
@@ -259,16 +255,18 @@ import {
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
+import { isChatWindow } from "../chatWindow/chatWindowRole";
+import { chatWindowMenuItems, runChatWindowMenuItem } from "../chatWindow/chatWindows";
 import { useCommandPalettePopupMount } from "../commandPaletteBus";
+import { APPEARANCE_OPTIONS, notifyThemeSaveFailure } from "./CommandPaletteHost";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
-import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
+import { CommandDialogPopup, CommandFooterAction, CommandShortcut } from "./ui/command";
 import { Button } from "./ui/button";
 import { Kbd, KbdGroup } from "./ui/kbd";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
-import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
-import type { ChatComposerHandle } from "./chat/ChatComposer";
+import { useComposerHandleContext } from "../composerHandleContext";
 import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import {
@@ -389,247 +387,12 @@ function PaletteThreadPullRequestNumber({ thread }: { readonly thread: SidebarTh
   );
 }
 
-const OVERLAY_MODE_BY_COMMAND = {
-  "commandPalette.toggle": "command",
-  "filePicker.toggle": "files",
-  "projectSearch.toggle": "content",
-} as const satisfies Partial<Record<string, SearchOverlayMode>>;
-
-function overlayModeForCommand(command: string | null): SearchOverlayMode | null {
-  if (command === null) return null;
-  return command in OVERLAY_MODE_BY_COMMAND
-    ? OVERLAY_MODE_BY_COMMAND[command as keyof typeof OVERLAY_MODE_BY_COMMAND]
-    : null;
-}
-
-const APPEARANCE_OPTIONS = [
-  { mode: "system", label: "System", icon: MonitorIcon },
-  { mode: "light", label: "Light", icon: SunIcon },
-  { mode: "dark", label: "Dark", icon: MoonIcon },
-] as const;
-
-function notifyThemeSaveFailure(): void {
-  toastManager.add(
-    stackedThreadToast({
-      type: "error",
-      title: "Couldn't save theme selection",
-      description: "Try again.",
-    }),
-  );
-}
-
-function projectFavicon(project: Project) {
-  return <ProjectFavicon project={project} className="size-4" />;
-}
-
-export function CommandPalette({ children }: { children: ReactNode }) {
-  const navigate = useNavigate();
-  const [state, dispatch] = useReducer(reduceCommandPaletteUiState, {
-    open: false,
-    mode: "command",
-    openIntent: null,
-  });
-  const setOpen = useCallback((open: boolean) => dispatch({ _tag: "SetOpen", open }), []);
-  const toggleMode = useCallback(
-    (mode: SearchOverlayMode) => dispatch({ _tag: "ToggleMode", mode }),
-    [],
-  );
-  const openAddProject = useCallback(() => dispatch({ _tag: "OpenAddProject" }), []);
-  const openNewThreadIn = useCallback(() => dispatch({ _tag: "OpenNewThreadIn" }), []);
-  const clearOpenIntent = useCallback(() => dispatch({ _tag: "ClearOpenIntent" }), []);
-  // The app goes inert while the palette is open, which drops focus before
-  // the dialog can record it. Note what had focus as the palette opens, while
-  // this render still runs ahead of the inert commit.
-  const [returnFocusTarget, setReturnFocusTarget] = useState<Element | null>(null);
-  const [wasOpen, setWasOpen] = useState(state.open);
-  if (state.open !== wasOpen) {
-    setWasOpen(state.open);
-    if (state.open) setReturnFocusTarget(document.activeElement);
-  }
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { theme, themeHalves, resolvedTheme, appearanceMode, setAppearanceMode } = useTheme();
-  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
-  const routeTarget = useParams({
-    strict: false,
-    select: (params) => resolveThreadRouteTarget(params),
-  });
-  const routeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : null;
-  const terminalOpen = useTerminalUiStateStore((state) =>
-    routeThreadRef
-      ? selectThreadTerminalUiState(state.terminalUiStateByThreadKey, routeThreadRef).terminalOpen
-      : false,
-  );
-  const previewOpen = useRightPanelStore((state) =>
-    routeThreadRef
-      ? selectActiveRightPanel(state.byThreadKey, routeThreadRef) === "preview"
-      : false,
-  );
-
-  useEffect(() => {
-    if (!state.open || state.mode === "command") return;
-    const onEscapeKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.isComposing || event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      toggleMode("command");
-    };
-    window.addEventListener("keydown", onEscapeKeyDown, true);
-    return () => window.removeEventListener("keydown", onEscapeKeyDown, true);
-  }, [state.mode, state.open, toggleMode]);
-
-  useEffect(() => {
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      // Resolve with the complete shortcut context so customized bindings
-      // using any documented `when` condition (e.g. previewFocus) work.
-      const command = resolveShortcutCommand(event, keybindings, {
-        readContext: () => ({
-          terminalFocus: isTerminalFocused(),
-          terminalOpen,
-          previewFocus: isPreviewFocused(),
-          previewOpen,
-          modelPickerOpen: composerHandleRef.current?.isModelPickerOpen() ?? false,
-        }),
-      });
-      if (
-        command === null &&
-        !event.isComposing &&
-        isKeyboardShortcutsHelpEvent(event, navigator.platform) &&
-        !isTerminalFocused()
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) toggleMode("shortcuts");
-        return;
-      }
-      if (command === "appearance.cycle") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        const nextMode =
-          appearanceMode === "system" ? "light" : appearanceMode === "light" ? "dark" : "system";
-        if (!setAppearanceMode(nextMode)) {
-          notifyThemeSaveFailure();
-        } else {
-          toastManager.add({
-            id: "appearance-cycle",
-            title: `Appearance: ${APPEARANCE_OPTIONS.find((option) => option.mode === nextMode)?.label}`,
-            timeout: 1500,
-          });
-        }
-        return;
-      }
-      if (command === "theme.select") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        dispatch({ _tag: "OpenChangeTheme" });
-        return;
-      }
-      if (command === "themeEditor.toggle") {
-        event.preventDefault();
-        event.stopPropagation();
-        toggleThemeEditorForTheme({
-          theme,
-          themeHalves,
-          initialAppearance: resolvedTheme,
-        });
-        return;
-      }
-      if (command === "notes.open") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpen(false);
-        void navigate({ to: "/notes" });
-        return;
-      }
-      if (command === "usage.open") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpen(false);
-        void navigate({ to: "/usage" });
-        return;
-      }
-      const mode = overlayModeForCommand(command);
-      if (mode === null) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      toggleMode(mode);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    appearanceMode,
-    keybindings,
-    navigate,
-    previewOpen,
-    resolvedTheme,
-    setAppearanceMode,
-    setOpen,
-    terminalOpen,
-    theme,
-    themeHalves,
-    toggleMode,
-  ]);
-
-  useEffect(
-    () =>
-      onOpenCommandPalette((detail) => {
-        if (detail.open === "new-thread-in") {
-          openNewThreadIn();
-        } else if (detail.open === "add-project") {
-          openAddProject();
-        } else if (detail.query !== undefined) {
-          dispatch({
-            _tag: "OpenSearch",
-            query: detail.query,
-            ...(detail.linkedThreads ? { linkedThreads: detail.linkedThreads } : {}),
-          });
-        } else {
-          setOpen(true);
-        }
-      }),
-    [openAddProject, openNewThreadIn, setOpen],
-  );
-
-  return (
-    <ComposerHandleContext value={composerHandleRef}>
-      <CommandDialog
-        open={state.open}
-        onOpenChange={(open, eventDetails) => {
-          if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
-            eventDetails.cancel();
-            toggleMode("command");
-            return;
-          }
-          setOpen(open);
-        }}
-      >
-        {/* Block background focus calls for the entire time the palette is open. */}
-        <div className="contents" inert={state.open}>
-          {children}
-        </div>
-        <CommandPaletteDialog
-          returnFocusTarget={returnFocusTarget}
-          mode={state.mode}
-          openIntent={state.openIntent}
-          setOpen={setOpen}
-          openOverlayMode={toggleMode}
-          clearOpenIntent={clearOpenIntent}
-        />
-      </CommandDialog>
-    </ComposerHandleContext>
-  );
-}
-
 function CommandPalettePopupMountMarker() {
   useCommandPalettePopupMount();
   return null;
 }
 
-function CommandPaletteDialog(props: {
+export function CommandPaletteDialog(props: {
   readonly returnFocusTarget: Element | null;
   readonly mode: SearchOverlayMode;
   readonly openIntent: CommandPaletteOpenIntent | null;
@@ -822,6 +585,7 @@ function OpenCommandPaletteDialog(props: {
   }, [activeThreadReferenceCopyTarget]);
   const projectOrder = useUiStateStore((store) => store.projectOrder);
   const threads = useThreadShells();
+  const secondPaneThreads = useMemo(() => threadsForSecondPane(threads), [threads]);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const {
     theme,
@@ -887,7 +651,7 @@ function OpenCommandPaletteDialog(props: {
   const threadContentMatchByKey = useMemo(
     () =>
       new Map(
-        threadSearch.matches.flatMap((match) =>
+        withLoadedMoves(threadSearch.matches, threads).flatMap((match) =>
           match.source === "user" || match.source === "assistant"
             ? [
                 [
@@ -898,7 +662,7 @@ function OpenCommandPaletteDialog(props: {
             : [],
         ),
       ),
-    [threadSearch.matches, threadSearch.query],
+    [threadSearch.matches, threadSearch.query, threads],
   );
   const [browseGeneration, setBrowseGeneration] = useState(0);
   const browseNavigationRef = useRef<ReturnType<typeof createBrowseNavigationCoordinator> | null>(
@@ -1809,8 +1573,8 @@ function OpenCommandPaletteDialog(props: {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Environment unavailable",
-            description: `${environment?.label ?? "The selected environment"} is not connected.`,
+            title: "Computer unavailable",
+            description: `${environment?.label ?? "The selected computer"} is not connected.`,
           }),
         );
         return;
@@ -1872,7 +1636,7 @@ function OpenCommandPaletteDialog(props: {
     () => [
       {
         value: "environments",
-        label: "Environments",
+        label: "Computers",
         items: addProjectEnvironmentItems,
       },
     ],
@@ -1953,7 +1717,9 @@ function OpenCommandPaletteDialog(props: {
   }, [clearOpenIntent, browseNavigation, openIntent, projectThreadItems, pushPaletteView]);
 
   const [uiMode, setUiMode] = useUiMode();
-  const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [
+  const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+  // Listed with the other appearance actions, so the list opens on starting a chat.
+  const appearanceItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [
     ...buildLayoutActions({
       settings: clientSettings,
       icon: <PaletteIcon className={ITEM_ICON_CLASS} />,
@@ -1966,7 +1732,11 @@ function OpenCommandPaletteDialog(props: {
       description: "Search your current bindings",
       searchTerms: ["keyboard shortcuts", "cheat sheet", "help", "keybindings", "hotkeys"],
       icon: <KeyboardIcon className={ITEM_ICON_CLASS} />,
-      titleTrailingContent: <Kbd>{isMacPlatform(navigator.platform) ? "⇧⌘/" : "Ctrl+Shift+/"}</Kbd>,
+      titleTrailingContent: (
+        <CommandShortcut>
+          {isMacPlatform(navigator.platform) ? "⇧⌘/" : "Ctrl+Shift+/"}
+        </CommandShortcut>
+      ),
       keepOpen: true,
       run: async () => openOverlayMode("shortcuts"),
     },
@@ -2244,7 +2014,25 @@ function OpenCommandPaletteDialog(props: {
     }
   }
 
-  if (activeThread && !activeThread.source.comparison && !activeThread.archivedAt) {
+  if (activeThread) {
+    const activeRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    for (const item of chatWindowMenuItems())
+      actionItems.push({
+        kind: "action",
+        value: `action:${item.id}`,
+        title: item.label,
+        searchTerms: ["new window", "own window", "pop out", "detach"],
+        icon: <AppWindowIcon className={ITEM_ICON_CLASS} />,
+        run: async () => runChatWindowMenuItem(activeRef),
+      });
+  }
+
+  if (
+    activeThread &&
+    !activeThread.source.comparison &&
+    !activeThread.archivedAt &&
+    !isChatWindow()
+  ) {
     const activeRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
       kind: "submenu",
@@ -2259,12 +2047,9 @@ function OpenCommandPaletteDialog(props: {
         {
           value: "open-beside",
           label: "Chats",
-          items: threads
+          items: secondPaneThreads
             .filter(
               (thread) =>
-                !thread.archivedAt &&
-                !thread.deletedAt &&
-                !thread.source.comparison &&
                 !sameSplitThread(activeRef, scopeThreadRef(thread.environmentId, thread.id)),
             )
             .map((thread) => ({
@@ -2305,42 +2090,48 @@ function OpenCommandPaletteDialog(props: {
       kind: "action",
       value: "action:restart-agent-session",
       searchTerms: ["restart", "reset", "reload", "agent", "session", "skills", "plugins", "mcp"],
-      title: "Restart agent",
+      title: RESTART_AGENT_LABEL,
       icon: <RotateCcwIcon className={ITEM_ICON_CLASS} />,
-      // Stopping the provider process keeps the conversation: the next message
-      // spawns a fresh one that resumes it and reloads skills, plugins, and MCP
-      // servers. The fresh workspace scan updates the composer's slash menu.
       // Failures throw into executeItem's error toast.
       run: async () => {
         const { environmentId } = thread;
-        if (thread.runtime !== null) {
+        const { stop, refresh } = restartAgentSteps(
+          thread,
+          projectByKey.get(`${environmentId}:${thread.projectId}`),
+        );
+        if (stop) {
           const stopped = await stopThreadSession({
             environmentId,
             input: { threadId: thread.id },
           });
           if (stopped._tag === "Failure") throw squashAtomCommandFailure(stopped);
         }
-        // The server stops the process after accepting the command. A failed
-        // stop shows in the thread.
-        toastManager.add({
-          type: "success",
-          title: "The agent will restart",
-          description: "Your next message restarts the agent and keeps this conversation.",
-        });
-        const project = projectByKey.get(`${environmentId}:${thread.projectId}`);
-        if (!project) return;
-        const refreshed = await refreshProviders({
-          environmentId,
-          input: {
-            instanceId: thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId,
-            cwd: thread.worktreePath ?? project.workspaceRoot,
-            fresh: true,
-          },
-        });
+        toastManager.add({ type: "success", ...RESTART_AGENT_DONE });
+        if (!refresh) return;
+        const refreshed = await refreshProviders({ environmentId, input: refresh });
         if (refreshed._tag === "Failure") throw squashAtomCommandFailure(refreshed);
       },
     });
   }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:broadcast",
+    searchTerms: [
+      "broadcast",
+      "message all",
+      "every agent",
+      "everyone",
+      "subagents",
+      "send to all",
+    ],
+    title: "Broadcast a message",
+    description: "To every working or waiting agent",
+    icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      openBroadcast(null);
+    },
+  });
 
   actionItems.push({
     kind: "action",
@@ -2474,7 +2265,7 @@ function OpenCommandPaletteDialog(props: {
           titleTrailingContent: (
             <span className="flex shrink-0 items-center gap-2">
               {(themeHalves?.[resolvedTheme] ?? getThemeDefinition(theme)?.id ?? null) === id ? (
-                <span className="text-xs text-muted-foreground/70">Current</span>
+                <span className="text-xs text-muted-foreground">Current</span>
               ) : null}
               <span className="flex items-center gap-1" aria-hidden>
                 {previews.map((preview) => (
@@ -2500,7 +2291,7 @@ function OpenCommandPaletteDialog(props: {
               toastManager.add({
                 id: "harness-theme-covers-theme",
                 title: `${label} saved`,
-                description: `This chat keeps its ${harnessTheme.definition.label} look. Change that under Harness themes in Settings → Appearance.`,
+                description: `This chat keeps its ${harnessTheme.definition.label} look. Change that under Harness themes in Settings › Appearance.`,
               });
             }
           },
@@ -2531,7 +2322,7 @@ function OpenCommandPaletteDialog(props: {
           icon: <Icon className={ITEM_ICON_CLASS} />,
           titleTrailingContent:
             appearanceMode === mode ? (
-              <span className="text-xs text-muted-foreground/70">Current</span>
+              <span className="text-xs text-muted-foreground">Current</span>
             ) : undefined,
           run: async () => {
             if (!setAppearanceMode(mode)) notifyThemeSaveFailure();
@@ -2540,7 +2331,7 @@ function OpenCommandPaletteDialog(props: {
       },
     ],
   };
-  actionItems.push(changeAppearanceItem);
+  actionItems.push(changeAppearanceItem, ...appearanceItems);
 
   useLayoutEffect(() => {
     if (openIntent?.kind !== "change-theme") return;
@@ -2811,8 +2602,8 @@ function OpenCommandPaletteDialog(props: {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Environment unavailable",
-            description: `${environment?.label ?? "The selected environment"} is not connected.`,
+            title: "Computer unavailable",
+            description: `${environment?.label ?? "The selected computer"} is not connected.`,
           }),
         );
         return;
@@ -3008,8 +2799,8 @@ function OpenCommandPaletteDialog(props: {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Environment unavailable",
-          description: `${browseEnvironment?.label ?? "The selected environment"} is not connected.`,
+          title: "Computer unavailable",
+          description: `${browseEnvironment?.label ?? "The selected computer"} is not connected.`,
         }),
       );
       return;
@@ -3337,7 +3128,7 @@ function OpenCommandPaletteDialog(props: {
       ? null
       : {
           value: "new-project-machines",
-          label: "Environments",
+          label: "Computers",
           items: newProjectEnvironmentOptions.map((option) => ({
             ...buildEnvironmentItem(
               option,
@@ -4033,7 +3824,7 @@ function OpenCommandPaletteDialog(props: {
               <span className="truncate text-foreground text-sm">
                 {newProjectName.length > 0 ? newProjectName : "New project"}
               </span>
-              <span className="truncate text-muted-foreground/85 text-xs">
+              <span className="truncate text-muted-foreground text-xs">
                 {newProjectName.length > 0
                   ? `Creates ${newProjectPathPreview}`
                   : `Goes in ${newProjectsRoot}`}
@@ -4050,7 +3841,7 @@ function OpenCommandPaletteDialog(props: {
             {remoteProjectContext.icon}
             <span className="flex min-w-0 flex-1 flex-col">
               <span className="truncate text-foreground text-sm">{remoteProjectContext.title}</span>
-              <span className="truncate text-muted-foreground/85 text-xs">
+              <span className="truncate text-muted-foreground text-xs">
                 {remoteProjectContext.description}
               </span>
             </span>

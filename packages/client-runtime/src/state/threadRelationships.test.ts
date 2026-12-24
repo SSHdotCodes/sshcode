@@ -7,14 +7,85 @@ import {
   immediateThreadRelationships,
   orderWebThreadLineageRows,
   reachableThreadRelationshipRows,
+  recordedRelatedThreadIds,
   relatedThreadIds,
   resolveMergeBackTargetThreadId,
   resolveRelatedThreadRef,
   walkThreadRelationships,
   threadRelationshipRowStatus,
+  threadsRelatedTo,
 } from "./threadRelationships.ts";
 
 describe("thread relationships", () => {
+  it("draws the same rows from the related chats alone as from the full list", () => {
+    const id = (name: string) => ThreadId.make(name);
+    const row = (name: string, parent: string | null, relationshipToParent = "subagent") =>
+      ({
+        id: id(name),
+        status: "completed",
+        forkedFrom: null,
+        lineage: { parentThreadId: parent === null ? null : id(parent), relationshipToParent },
+      }) as never;
+    const threads = [
+      row("lead", null),
+      row("chat", "lead"),
+      row("child", "chat"),
+      row("fork", "chat", "fork"),
+      row("adopted", "somewhere"),
+      row("source", null),
+      row("member", "adopted"),
+      row("sibling", "lead"),
+      row("grandchild", "child"),
+      row("stranger", null),
+    ];
+    const projection = {
+      thread: { id: id("chat") },
+      subagents: [
+        { childThreadId: id("child"), status: "completed" },
+        {
+          childThreadId: id("adopted"),
+          status: "completed",
+          workflow: { agents: [{ childThreadId: "member" }, { childThreadId: null }] },
+        },
+        { childThreadId: id("deleted"), status: "completed" },
+        { childThreadId: null, status: "running" },
+      ],
+      contextTransfers: [
+        { sourceThreadId: id("source"), targetThreadId: id("chat"), status: "completed" },
+      ],
+    } as never;
+    const related = threadsRelatedTo<(typeof threads)[number]>(
+      threads,
+      id("chat"),
+      recordedRelatedThreadIds(projection, id("lead")),
+      (thread) => thread,
+    );
+    expect(related.map((thread: { readonly id: ThreadId }) => thread.id)).toEqual(
+      ["lead", "chat", "child", "fork", "adopted", "source", "member"].map(id),
+    );
+    const rows = (list: typeof threads) => {
+      const graph = deriveThreadRelationshipGraph({
+        threads: list,
+        projection,
+        around: id("chat"),
+      });
+      return immediateThreadRelationships(graph, id("chat")).map((entry) => ({
+        ...entry,
+        node: graph.nodes.get(entry.threadId),
+      }));
+    };
+    expect(rows([...related])).toEqual(rows(threads));
+    // Before the chat's own records arrive, its row still names its parent.
+    expect(
+      threadsRelatedTo<(typeof threads)[number]>(
+        threads,
+        id("chat"),
+        recordedRelatedThreadIds(null, null),
+        (thread) => thread,
+      ),
+    ).toHaveLength(4);
+  });
+
   it("opens remote subagents without a local shell and keeps their own status", () => {
     const parent = ThreadId.make("parent");
     const child = ThreadId.make("child");
@@ -110,6 +181,31 @@ describe("thread relationships", () => {
     expect(
       threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, parent)[0]!),
     ).toBe(childStatus);
+  });
+
+  it("shows a parent held open by its subagents as waiting, as the sidebar does", () => {
+    const parent = ThreadId.make("parent");
+    const child = ThreadId.make("child");
+    const subagentTask = { kind: "subagent", taskId: "task-child", childThreadId: child };
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        {
+          id: parent,
+          activityRunStatus: null,
+          status: "completed",
+          pendingBackgroundTasks: [subagentTask],
+          lineage: { parentThreadId: null },
+        },
+        {
+          id: child,
+          activityRunStatus: "running",
+          lineage: { parentThreadId: parent, relationshipToParent: "subagent" },
+        },
+      ] as never,
+      projection: null,
+    });
+    const parentRow = immediateThreadRelationships(graph, child)[0]!;
+    expect(threadRelationshipRowStatus(graph, parentRow)).toBe("waiting");
   });
 
   it("does not label a missing parent with its child's running status", () => {
@@ -220,6 +316,30 @@ describe("thread relationships", () => {
     expect(immediateThreadRelationships(graph, root).map(({ threadId }) => threadId)).toEqual([
       child,
     ]);
+  });
+
+  it("finds the same neighbours when asked only for one chat's", () => {
+    const shell = (id: string, parent: string | null, relationshipToParent = "subagent") => ({
+      id: ThreadId.make(id),
+      status: "completed",
+      lineage: { parentThreadId: parent, relationshipToParent },
+    });
+    const threads = [
+      shell("root", null, "root"),
+      shell("lead", "root"),
+      shell("child", "lead"),
+      shell("fork", "lead", "fork"),
+      shell("grandchild", "child"),
+      shell("stranger", "elsewhere"),
+    ] as never;
+    const lead = ThreadId.make("lead");
+    const all = deriveThreadRelationshipGraph({ threads, projection: null });
+    const near = deriveThreadRelationshipGraph({ threads, projection: null, around: lead });
+    expect(immediateThreadRelationships(near, lead)).toEqual(
+      immediateThreadRelationships(all, lead),
+    );
+    expect(near.edges).toHaveLength(3);
+    expect(near.nodes.get(ThreadId.make("grandchild"))?.missing).toBe(false);
   });
 
   it("leaves out a fork that was deleted and keeps a subagent that has a record", () => {

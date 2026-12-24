@@ -2260,6 +2260,131 @@ describe("LinkSocket protocol & persistence negative tests (§6.6-6.9, §7, §10
   );
 
   it.effect(
+    "messages the peer has no room for yet wait their turn and all arrive, in order and once",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const hostDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-rate-host-" });
+        const dialerDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-rate-dialer-" });
+        const pair1 = makeInMemoryWirePair();
+        const pair2 = makeInMemoryWirePair();
+        const reconnectWaitEntered = yield* Deferred.make<void>();
+        const reconnectGate = yield* Deferred.make<void>();
+        const dialerActive = yield* Deferred.make<void>();
+        const delivered = yield* Queue.unbounded<string>();
+        const told = yield* Queue.unbounded<string>();
+        let refusals = 0;
+        let dialCount = 0;
+        const transport: LinkDialerTransport = {
+          redeemInvite: () => Effect.succeed({ accessToken: "rate-token", matchCode: "4321" }),
+          openSocket: () =>
+            Effect.sync(() => {
+              dialCount += 1;
+              return dialCount === 1 ? pair1.a.socket : pair2.a.socket;
+            }),
+        };
+        const hostRuntime = yield* makeLinkRuntime({
+          stateDir: hostDir,
+          transport,
+          counterFlushIntervalMs: 0,
+          messageSeam: {
+            onMessage: (_linkId, frame) =>
+              Queue.offer(delivered, frame.id).pipe(Effect.as("delivered" as const)),
+          },
+        }).pipe(
+          Effect.provideService(
+            ServerSecretStore.ServerSecretStore,
+            makeMemorySecretStore().service,
+          ),
+        );
+        const dialerRuntime = yield* makeLinkRuntime({
+          stateDir: dialerDir,
+          transport,
+          counterFlushIntervalMs: 0,
+          waitBeforeReconnect: () =>
+            Deferred.succeed(reconnectWaitEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(reconnectGate)),
+            ),
+          messageSeam: {
+            onMessage: () => Effect.succeed("delivered" as const),
+            onMessageRefused: (_linkId, _id, reason) => {
+              refusals += 1;
+              return Queue.offer(told, reason).pipe(Effect.asVoid);
+            },
+            onLinkStateChanged: (_id, snap) =>
+              snap.state === "active" && snap.offlineSince === undefined
+                ? Deferred.succeed(dialerActive, undefined)
+                : Effect.void,
+          },
+        }).pipe(
+          Effect.provideService(
+            ServerSecretStore.ServerSecretStore,
+            makeMemorySecretStore().service,
+          ),
+        );
+        const attach = (socket: typeof pair1.b.socket) =>
+          hostRuntime.attachHostSocket({
+            linkId: "link-rate",
+            socket,
+            initialState: "active",
+            localFacts: HOST_FACTS,
+          });
+        yield* attach(pair1.b.socket);
+        yield* dialerRuntime.acceptInvite({
+          linkId: "link-rate",
+          inviteUrl: `https://${TEST_HOST_NAME}/link#v=1&s=invite-secret-rate`,
+          localFacts: DIALER_FACTS,
+        });
+        yield* Deferred.await(dialerActive);
+
+        // The other computer goes away and more messages wait than it takes in ten minutes.
+        yield* pair1.b.socket.close(1006, "offline");
+        yield* Deferred.await(reconnectWaitEntered);
+        const waiting = Array.from(
+          { length: LINK_LIMITS.messagesPerWindow + 12 },
+          (_, index) => `queued-${index}`,
+        );
+        for (const id of waiting) yield* dialerRuntime.sendMessage("link-rate", id, id);
+        yield* attach(pair2.b.socket);
+        yield* Deferred.succeed(reconnectGate, undefined);
+
+        const arrived: Array<string> = [];
+        const arrive = (count: number) =>
+          Effect.gen(function* () {
+            for (let index = 0; index < count; index++) arrived.push(yield* Queue.take(delivered));
+          });
+        yield* arrive(10);
+        yield* TestClock.adjust("1050 millis");
+        yield* arrive(10);
+        yield* TestClock.adjust("1050 millis");
+        yield* arrive(10);
+        yield* TestClock.adjust("1050 millis");
+        expect(yield* Queue.take(told)).toBe("rate");
+        expect((yield* dialerRuntime.getLink("link-rate"))?.outbox.map(({ id }) => id)).toEqual(
+          waiting.slice(LINK_LIMITS.messagesPerWindow),
+        );
+
+        // One written meanwhile lines up behind them.
+        const fresh = yield* dialerRuntime.sendMessage("link-rate", "fresh", "fresh");
+        expect(fresh.delivery).toBe("queued");
+
+        // It asks again now and then, says so only once, and goes on once there is room.
+        for (let minute = 0; minute < 12; minute += 1) yield* TestClock.adjust("1 minute");
+        yield* arrive(1);
+        yield* TestClock.adjust("1050 millis");
+        yield* arrive(10);
+        yield* TestClock.adjust("1050 millis");
+        yield* arrive(2);
+        expect(arrived).toEqual([...waiting, "fresh"]);
+        expect(yield* Queue.size(delivered)).toBe(0);
+        expect(refusals).toBe(1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+      ),
+  );
+
+  it.effect(
     "paced outbox flush stays under 20 frames/s without 1008 close and preserves FIFO order for sends during flush",
     () =>
       Effect.gen(function* () {

@@ -1,11 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const read = vi.hoisted(() => vi.fn<(file: File) => Promise<string>>());
 vi.mock("../../lib/imageCompression", () => ({ readFileAsDataUrl: read }));
 
-let store: typeof import("../../composerDraftStore").useComposerDraftStore;
-let target: import("../../composerDraftStore").DraftId;
-let persistImages: typeof import("./queuedMessageEdit").persistQueuedEditImages;
+// The draft store reads these as it loads. It loads once, with the file: the composer's whole
+// module graph can take longer than a hook may on a busy machine.
+vi.hoisted(() => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  };
+  vi.stubGlobal("localStorage", storage);
+  vi.stubGlobal("window", { localStorage: storage, addEventListener: () => {} });
+});
+
+import { DraftId, useComposerDraftStore as store } from "../../composerDraftStore";
+import { persistQueuedEditImages as persistImages } from "./queuedMessageEdit";
+
+let target: DraftId;
+let tests = 0;
 const image = {
   type: "image" as const,
   id: "picture",
@@ -16,26 +31,12 @@ const image = {
   previewUrl: "blob:picture",
 };
 
-beforeEach(async () => {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-    removeItem: (key: string) => values.delete(key),
-  };
-  vi.stubGlobal("localStorage", storage);
-  vi.stubGlobal("window", { localStorage: storage, addEventListener: () => {} });
-  const drafts = await import("../../composerDraftStore");
-  store = drafts.useComposerDraftStore;
-  target = drafts.DraftId.make("queued-edit:image-test");
-  persistImages = (await import("./queuedMessageEdit")).persistQueuedEditImages;
+beforeEach(() => {
+  target = DraftId.make(`queued-edit:image-test-${++tests}`);
   read.mockReset();
-  // The first import loads the composer's whole module graph. In a full run on a busy
-  // machine that alone has outlasted the default hook timeout.
-}, 60_000);
-afterEach(() => {
+});
+afterAll(() => {
   vi.unstubAllGlobals();
-  vi.resetModules();
 });
 
 describe("queued edit image persistence", () => {

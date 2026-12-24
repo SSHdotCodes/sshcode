@@ -515,11 +515,35 @@ export function mosaicShade(value: number, column: number, row: number, levels: 
 
 /** `smokeTones` as mosaic shades: 0 is off, `SMOKE_TONES * MOSAIC_STEPS` the hot core. */
 export function smokeMosaic(columns: number, rows: number): Uint8Array {
-  const field = sampledField(columns, rows);
+  return smokeShades(sampledField(columns, rows), columns, rows, 0);
+}
+
+/**
+ * The `wide` columns that carry the `columns`×`rows` cloud on past its left edge, tile for
+ * tile. `wide` is a multiple of `SAMPLE_EVERY`, so both read the field at the same points.
+ */
+export function smokeMosaicBeyond(columns: number, rows: number, wide: number): Uint8Array {
+  const field = sampledField(wide, rows, (x, y) =>
+    smokeIntensity(x - wide / rows, y, columns / rows),
+  );
+  return smokeShades(field, wide, rows, wide);
+}
+
+function smokeShades(
+  field: (column: number, row: number) => number,
+  columns: number,
+  rows: number,
+  left: number,
+): Uint8Array {
   const shades = new Uint8Array(columns * rows);
   for (let row = 0; row < rows; row++) {
     for (let column = 0; column < columns; column++) {
-      shades[row * columns + column] = mosaicShade(field(column, row), column, row, SMOKE_TONES);
+      shades[row * columns + column] = mosaicShade(
+        field(column, row),
+        column - left,
+        row,
+        SMOKE_TONES,
+      );
     }
   }
   return shades;

@@ -45,12 +45,14 @@ import {
   agentDeviceSession,
   writeAgentDeviceConfig,
 } from "./AgentDeviceTarget.ts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -67,13 +69,27 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import * as SshDeviceHost from "./SshDeviceHost.ts";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as JoinNext from "../orchestration-v2/joinNext.ts";
 import * as LocalDeviceHost from "./LocalDeviceHost.ts";
+import * as AnswerSoon from "../utils/answerSoon.ts";
 
 /** Origin-relative prefix the hub is proxied under. See DeviceHubProxy. */
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
 const BOOT_TIMEOUT = Duration.minutes(3);
 const SCREENSHOT_TIMEOUT = Duration.seconds(20);
+/** The hub gives an emulator half a minute to save its state and stop. */
+const SHUTDOWN_TIMEOUT = Duration.seconds(45);
+/** Longer than SSH needs to give up on a computer that is off, so that is reported as such. */
+const LIST_ANSWER_WITHIN = Duration.seconds(20);
+/** While a simulator boots or installs an app, Apple's service answers nobody else for up to a minute. */
+const LIST_TIMEOUT = Duration.seconds(90);
+/** A device list that takes longer than this is said to be under way. */
+const LIST_SLOW_AFTER = Duration.seconds(5);
+const LIST_MAY_BE_OLD = "This list may be old.";
+/** More hosts than anyone configures: each start takes one permit, a change to the hosts all. */
+const LIFECYCLE_PERMITS = 1_024;
 
 const HubDevice = Schema.Struct({
   id: Schema.String,
@@ -94,6 +110,54 @@ const HubActionResult = Schema.Struct({
   serial: Schema.optional(Schema.String),
   error: Schema.optional(Schema.String),
 });
+const SimctlDevice = Schema.Struct({
+  udid: Schema.String,
+  name: Schema.optional(Schema.String),
+  state: Schema.optional(Schema.String),
+  isAvailable: Schema.optional(Schema.Boolean),
+});
+const SimctlDeviceList = Schema.Struct({
+  devices: Schema.Record(Schema.String, Schema.Array(SimctlDevice)),
+});
+const decodeSimctlDeviceList = Schema.decodeUnknownOption(Schema.fromJsonString(SimctlDeviceList));
+
+function parseAvailableIosSimulators(stdout: string, hostId: DeviceHostId): Array<DeviceSummary> {
+  const decoded = decodeSimctlDeviceList(stdout);
+  if (Option.isNone(decoded)) return [];
+  const simulators: Array<DeviceSummary> = [];
+  for (const [runtimeIdentifier, entries] of Object.entries(decoded.value.devices)) {
+    const runtimeName = runtimeIdentifier.replace("com.apple.CoreSimulator.SimRuntime.", "");
+    const separator = runtimeName.indexOf("-");
+    if (separator < 1 || runtimeName.slice(0, separator) !== "iOS") continue;
+    const osVersion = runtimeName.slice(separator + 1).replaceAll("-", ".");
+    const version = osVersion.length > 0 ? `iOS ${osVersion}` : "iOS";
+    for (const entry of entries) {
+      if (entry.isAvailable !== true || entry.udid.length === 0) continue;
+      simulators.push({
+        hostId,
+        id: entry.udid,
+        platform: "ios",
+        name: entry.name && entry.name.length > 0 ? entry.name : "Simulator",
+        version,
+        booted: entry.state?.toLowerCase() === "booted",
+        physical: false,
+      });
+    }
+  }
+  return simulators;
+}
+
+/** Why the devices shown for a host are not the current ones, if they are not. */
+export const whyListIsNotCurrent = (
+  status: DeviceServiceState["hostStatuses"][string] | undefined,
+): string | undefined =>
+  status?.detail === undefined
+    ? undefined
+    : status.status !== "ready"
+      ? status.detail
+      : status.detail.endsWith(LIST_MAY_BE_OLD)
+        ? status.detail.slice(0, -LIST_MAY_BE_OLD.length).trimEnd()
+        : undefined;
 
 export interface DeviceScreenshot {
   readonly device: DeviceSummary;
@@ -127,6 +191,13 @@ export class DeviceService extends Context.Service<
     ) => Effect.Effect<DeviceServiceState, DeviceError>;
     /** Refreshes devices only after device support has been enabled. */
     readonly list: Effect.Effect<DeviceServiceState, DeviceError>;
+    /**
+     * `list` for a caller that must not hang: answers after 20 seconds with the hosts that are
+     * done. The others carry on, and their status says so.
+     */
+    readonly listSoon: Effect.Effect<DeviceServiceState, DeviceError>;
+    /** Refreshes one host, without waiting for the others. */
+    readonly listHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly updateTool: (tool: "hub" | "agent") => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly inspect: Effect.Effect<DeviceServiceState>;
     readonly retryHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
@@ -188,7 +259,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 ) {
   const settings = yield* ServerSettings.ServerSettingsService;
   const crypto = yield* Crypto.Crypto;
-  const lifecycleLock = yield* Semaphore.make(1);
+  const serviceScope = yield* Effect.scope;
+  const lifecycleLock = yield* Semaphore.make(LIFECYCLE_PERMITS);
+  // Hosts start side by side: one that is slow to connect or install must not hold up devices
+  // elsewhere. Each host queues its own starts.
+  const withHostsKept = lifecycleLock.withPermits(1);
+  const withLifecycleLock = lifecycleLock.withPermits(LIFECYCLE_PERMITS);
   const readDeviceSettings = settings.getSettings.pipe(
     Effect.map((value) => ({
       enabled: value.enableDeviceSupport,
@@ -298,7 +374,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       }
       return { hostId: host.id, ...ready };
     },
-    lifecycleLock.withPermit,
+    withHostsKept,
   );
 
   const readinessIfSupported: DeviceService["Service"]["readinessIfSupported"] = Effect.fn(
@@ -350,7 +426,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       yield* publish((state) => ({ ...state, hosts: hostSummaries }));
       yield* setHostStatus(host.id, { status: "ready" });
       return { hostId: host.id, ...ready };
-    }, lifecycleLock.withPermit);
+    }, withHostsKept);
 
   const currentReadiness: DeviceService["Service"]["currentReadiness"] = (hostId) =>
     resolveHost(hostId).pipe(
@@ -391,6 +467,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       HttpClientRequest.get(`${ready.hub.origin}/api/devices`),
       HubDeviceList,
       "list",
+      LIST_TIMEOUT,
     );
     const toSummary = (device: typeof HubDevice.Type): DeviceSummary => ({
       hostId: ready.hostId,
@@ -403,6 +480,20 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     });
     const devices = [...list.simulators, ...list.emulators].map(toSummary);
     const host = yield* resolveHost(ready.hostId);
+    if ((yield* host.platformAvailability("ios")).available) {
+      // expo-device-hub omits simulators with no lastUsedAt/lastBootedAt in device.plist,
+      // which hides freshly created or cloned simulators until they have been booted once.
+      const simctl = yield* ready
+        .run("xcrun", ["simctl", "list", "devices", "available", "--json"])
+        .pipe(Effect.option);
+      if (Option.isSome(simctl) && simctl.value.code === 0) {
+        for (const simulator of parseAvailableIosSimulators(simctl.value.stdout, ready.hostId)) {
+          if (!devices.some((device) => device.platform === "ios" && device.id === simulator.id)) {
+            devices.push(simulator);
+          }
+        }
+      }
+    }
     if ((yield* host.platformAvailability("android")).available) {
       const avds = yield* ready.run("emulator", ["-list-avds"]);
       if (avds.code !== 0) {
@@ -433,51 +524,162 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     return { devices, detail: list.errors?.map((error) => error.message).join("\n") || undefined };
   });
 
+  const currentState = SynchronizedRef.get(stateRef).pipe(Effect.map(({ state }) => state));
+
+  /** Says why a host has no current list. The last known one stays, and stays usable. */
+  const noteStaleList = (
+    hostId: DeviceHostId,
+    host: DeviceHost.DeviceHost["Service"] | undefined,
+    withoutList: "starting" | "failed",
+    reason: string,
+  ) =>
+    withHostsKept(
+      Effect.gen(function* () {
+        if (!(yield* readDeviceSettings).enabled || !host || hosts.get(hostId) !== host) return;
+        const known = (yield* currentState).devices.some((device) => device.hostId === hostId);
+        yield* setHostStatus(
+          hostId,
+          known
+            ? { status: "ready", detail: `${reason} ${LIST_MAY_BE_OLD}` }
+            : { status: withoutList, detail: reason },
+        );
+      }),
+    ).pipe(Effect.ignore);
+
   const refresh = Effect.fn("DeviceService.refresh")(function* (ready: DeviceReadiness) {
     const host = hosts.get(ready.hostId);
-    const { devices, detail } = yield* fetchDevices(ready);
+    const busy = Effect.suspend(() => host?.platformAvailability("ios") ?? Effect.never).pipe(
+      Effect.map(({ available }) => `The ${available ? "simulator" : "emulator"} service is busy.`),
+    );
+    const { devices, detail } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* busy.pipe(
+          Effect.delay(LIST_SLOW_AFTER),
+          Effect.flatMap((reason) => noteStaleList(ready.hostId, host, "starting", reason)),
+          Effect.forkScoped,
+        );
+        return yield* fetchDevices(ready);
+      }),
+    ).pipe(
+      Effect.tapError((error) =>
+        (error._tag === "DeviceOperationError" && Cause.isTimeoutError(error.cause)
+          ? busy
+          : Effect.succeed(
+              error._tag === "DeviceOperationError" && error.reason === "request_failed"
+                ? "Could not communicate with device support."
+                : error.message,
+            )
+        ).pipe(Effect.flatMap((reason) => noteStaleList(ready.hostId, host, "failed", reason))),
+      ),
+    );
     const hostSummaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
-    return yield* lifecycleLock.withPermit(
+    return yield* withHostsKept(
       Effect.gen(function* () {
         if (!(yield* readDeviceSettings).enabled || !host || hosts.get(ready.hostId) !== host)
           return (yield* SynchronizedRef.get(stateRef)).state;
-        return yield* publish((state) => ({
-          ...state,
-          hosts: hostSummaries,
-          ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
-          devices: [
-            ...state.devices.filter((device) => device.hostId !== ready.hostId),
-            ...devices,
-          ],
-          hostStatuses: {
-            ...state.hostStatuses,
-            [ready.hostId]: { status: "ready", ...(detail ? { detail } : {}) },
-          },
-        }));
+        return yield* publish((state) => {
+          // The hub answers with an error and no devices for a platform it could not read.
+          const unread =
+            detail === undefined
+              ? []
+              : state.devices.filter(
+                  (device) =>
+                    device.hostId === ready.hostId &&
+                    !devices.some((read) => read.platform === device.platform),
+                );
+          const shown = unread.length > 0 ? `${detail} ${LIST_MAY_BE_OLD}` : detail;
+          return {
+            ...state,
+            hosts: hostSummaries,
+            ...(ready.hostId === LOCAL_DEVICE_HOST_ID
+              ? { hostStatus: "ready" as const, hostStatusDetail: shown }
+              : {}),
+            devices: [
+              ...state.devices.filter((device) => device.hostId !== ready.hostId),
+              ...unread,
+              ...devices,
+            ],
+            hostStatuses: {
+              ...state.hostStatuses,
+              [ready.hostId]: { status: "ready", ...(shown ? { detail: shown } : {}) },
+            },
+          };
+        });
       }),
     );
   });
 
-  const list: DeviceService["Service"]["list"] = Effect.gen(function* () {
-    if (!(yield* readDeviceSettings).enabled) return (yield* SynchronizedRef.get(stateRef)).state;
-    yield* Effect.forEach(
-      hosts.values(),
-      (host) =>
-        Effect.gen(function* () {
-          const ready = yield* readinessIfSupported(host.id);
-          if (ready) yield* refresh(ready);
-        }).pipe(
-          Effect.catch((error) =>
-            setHostStatus(host.id, {
-              status: "failed",
-              detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
-            }),
-          ),
-        ),
-      { concurrency: 4 },
+  /** The refresh itself says in the host's status why it failed. */
+  const refreshWhenReady = <E extends DeviceError>(
+    hostId: DeviceHostId,
+    readiness: Effect.Effect<DeviceReadiness | null, E>,
+  ) =>
+    readiness.pipe(
+      Effect.matchEffect({
+        onSuccess: (ready) => (ready ? refresh(ready).pipe(Effect.ignore) : Effect.void),
+        onFailure: (error) =>
+          setHostStatus(hostId, {
+            status: "failed",
+            detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
+          }).pipe(Effect.asVoid),
+      }),
     );
-    return (yield* SynchronizedRef.get(stateRef)).state;
+
+  /** Never fails: a host that cannot be listed says why in its status. */
+  const refreshHost = (hostId: DeviceHostId) =>
+    refreshWhenReady(hostId, readinessIfSupported(hostId));
+
+  const list: DeviceService["Service"]["list"] = Effect.gen(function* () {
+    if (!(yield* readDeviceSettings).enabled) return yield* currentState;
+    yield* Effect.forEach(hosts.keys(), refreshHost, { concurrency: 4, discard: true });
+    return yield* currentState;
   }).pipe(Effect.withSpan("DeviceService.list"));
+
+  const listHost: DeviceService["Service"]["listHost"] = Effect.fn("DeviceService.listHost")(
+    function* (hostId) {
+      if ((yield* readDeviceSettings).enabled && hosts.has(hostId)) yield* refreshHost(hostId);
+      return yield* currentState;
+    },
+  );
+
+  // Callers share a host's next refresh, so asking again about one that hangs adds no more waits.
+  const joinRefresh = yield* JoinNext.makeRead(refreshHost);
+  const listSoon: DeviceService["Service"]["listSoon"] = Effect.gen(function* () {
+    if (!(yield* readDeviceSettings).enabled) return yield* currentState;
+    const refreshes = yield* Effect.forEach([...hosts.keys()], (hostId) =>
+      joinRefresh(hostId).pipe(
+        Effect.forkIn(serviceScope),
+        Effect.map((fiber) => ({ hostId, fiber })),
+      ),
+    );
+    yield* Effect.forEach(refreshes, ({ fiber }) => Fiber.await(fiber), {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(Effect.timeoutOption(LIST_ANSWER_WITHIN));
+    const state = yield* currentState;
+    const waiting = refreshes.filter(
+      ({ hostId, fiber }) => hosts.has(hostId) && fiber.pollUnsafe() === undefined,
+    );
+    if (waiting.length === 0) return state;
+    return {
+      ...state,
+      hostStatuses: {
+        ...state.hostStatuses,
+        ...Object.fromEntries(
+          waiting.map(({ hostId }) => {
+            const known = state.hostStatuses[hostId];
+            if (known?.status === "ready" && whyListIsNotCurrent(known) !== undefined)
+              return [hostId, { ...known, detail: `${known.detail} List again in a moment.` }];
+            const status =
+              known?.status === "installing" ? ("installing" as const) : ("starting" as const);
+            const doing =
+              known?.status === status && known.detail ? known.detail : "Still connecting.";
+            return [hostId, { status, detail: `${doing} List again in a moment.` }];
+          }),
+        ),
+      },
+    };
+  }).pipe(Effect.withSpan("DeviceService.listSoon"));
 
   const inspect = Effect.gen(function* () {
     yield* Effect.forEach(
@@ -515,16 +717,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     function* (hostId) {
       yield* resolveHost(hostId);
       if (!(yield* readDeviceSettings).enabled) return (yield* SynchronizedRef.get(stateRef)).state;
-      yield* Effect.gen(function* () {
-        const ready =
-          (yield* agentReadinessIfSupported(hostId)) ?? (yield* readinessIfSupported(hostId));
-        if (ready) yield* refresh(ready);
-      }).pipe(
-        Effect.catch((error) =>
-          setHostStatus(hostId, {
-            status: "failed",
-            detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
-          }),
+      yield* refreshWhenReady(
+        hostId,
+        agentReadinessIfSupported(hostId).pipe(
+          Effect.flatMap((ready) => (ready ? Effect.succeed(ready) : readinessIfSupported(hostId))),
         ),
       );
       return (yield* SynchronizedRef.get(stateRef)).state;
@@ -536,7 +732,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       const currentSettings = yield* readDeviceSettings;
       const nextEnabled = input.enabled ?? currentSettings.enabled;
       const nextAgentAccess = input.agentAccessEnabled ?? currentSettings.agentAccessEnabled;
-      yield* lifecycleLock.withPermit(
+      yield* withLifecycleLock(
         Effect.gen(function* () {
           yield* settings
             .updateSettings({
@@ -583,12 +779,18 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     },
   );
 
+  /** An emulator goes by its name while it is off and by a serial once it runs. Both find it. */
   const findDevice = (
     state: DeviceServiceState,
     hostId: DeviceHostId,
     deviceId: DeviceId,
-  ): DeviceSummary | undefined =>
-    state.devices.find((device) => device.hostId === hostId && device.id === deviceId);
+  ): DeviceSummary | undefined => {
+    const onHost = state.devices.filter((device) => device.hostId === hostId);
+    return (
+      onHost.find((device) => device.id === deviceId) ??
+      onHost.find((device) => device.platform === "android" && device.name === deviceId)
+    );
+  };
 
   const ensurePlatform = Effect.fn("DeviceService.ensurePlatform")(function* (
     host: DeviceHost.DeviceHost["Service"],
@@ -654,41 +856,55 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     return result.serial ?? result.id ?? device.id;
   });
 
+  /** The booted device, under the id it has from then on. */
+  const bootListed = Effect.fnUntraced(function* (ready: DeviceReadiness, device: DeviceSummary) {
+    // Another chat's boot may have ended after this one read its list.
+    const known = findDevice(yield* currentState, ready.hostId, device.id);
+    if (known?.booted) return known;
+    const bootedId = yield* boot(ready, device);
+    const state = yield* refresh(ready);
+    const booted =
+      findDevice(state, ready.hostId, bootedId) ?? findDevice(state, ready.hostId, device.id);
+    return booted ?? (yield* new DeviceNotFoundError({ hostId: ready.hostId, deviceId: bootedId }));
+  });
+
+  /**
+   * Chats that open the same device at once share one boot: a second emulator of the same virtual
+   * device only fails. Every step has its own time limit, so waiting for it needs none.
+   */
+  const bootOnce = yield* AnswerSoon.make<DeviceSummary, DeviceError>({
+    within: Duration.infinity,
+    keep: () => false,
+    keepFor: 0,
+  });
+
   const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(function* (input) {
     const host = yield* resolveHost(input.hostId);
     yield* ensurePlatform(host, input.platform);
     const ready = yield* readiness(host.id);
-    let state = yield* refresh(ready);
-    let device = findDevice(state, host.id, input.deviceId);
+    let device = findDevice(yield* refresh(ready), host.id, input.deviceId);
     if (!device) {
       return yield* new DeviceNotFoundError({ hostId: host.id, deviceId: input.deviceId });
     }
     if (!device.booted && input.boot !== false) {
       const booting = { ...device, threadId: input.threadId };
-      yield* publish((current) => ({
-        ...current,
-        bootingDevices: [
-          ...(current.bootingDevices ?? []).filter(
-            (entry) => entry.hostId !== booting.hostId || entry.id !== booting.id,
-          ),
-          booting,
-        ],
-      }));
-      const bootedId = yield* boot(ready, device).pipe(
-        Effect.ensuring(
-          publish((current) => ({
-            ...current,
-            bootingDevices: (current.bootingDevices ?? []).filter(
-              (entry) => entry.hostId !== booting.hostId || entry.id !== booting.id,
-            ),
-          })),
+      const others = (current: DeviceServiceState) =>
+        (current.bootingDevices ?? []).filter(
+          (entry) =>
+            entry.hostId !== booting.hostId ||
+            entry.id !== booting.id ||
+            entry.threadId !== booting.threadId,
+        );
+      yield* publish((current) => ({ ...current, bootingDevices: [...others(current), booting] }));
+      device = yield* bootOnce({
+        key: [host.id, device.platform, device.platform === "ios" ? device.id : device.name].join(
+          "\n",
         ),
+        work: bootListed(ready, device),
+        still: () => Effect.never,
+      }).pipe(
+        Effect.ensuring(publish((current) => ({ ...current, bootingDevices: others(current) }))),
       );
-      state = yield* refresh(ready);
-      device = findDevice(state, host.id, bootedId) ?? findDevice(state, host.id, device.id);
-      if (!device) {
-        return yield* new DeviceNotFoundError({ hostId: host.id, deviceId: bootedId });
-      }
     } else if (device.platform === "ios" && device.booted) {
       // A simulator booted outside T3 has no helper attached yet.
       yield* HttpClientRequest.post(
@@ -717,7 +933,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       platform: device.platform,
       openedAt,
     };
-    yield* lifecycleLock.withPermit(
+    yield* withHostsKept(
       Effect.gen(function* () {
         if (!(yield* readDeviceSettings).enabled)
           return yield* new DeviceHostUnavailableError({
@@ -756,7 +972,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           (cause) =>
             new DeviceOperationError({ operation: "shutdown", reason: "invalid_payload", cause }),
         ),
-        Effect.flatMap((request) => hubJson(ready, request, HubActionResult, "shutdown")),
+        Effect.flatMap((request) =>
+          hubJson(ready, request, HubActionResult, "shutdown", SHUTDOWN_TIMEOUT),
+        ),
         Effect.flatMap((result) =>
           result.ok
             ? Effect.void
@@ -798,12 +1016,13 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         (session) => !(session.hostId === ready.hostId && session.deviceId === deviceId),
       ),
     }));
-    // Discovery can stall while an emulator saves its snapshot. A failed
-    // refresh must not turn an accepted shutdown into an action failure.
+    // Discovery can stall while an emulator saves its snapshot. The device is off either way, so
+    // nobody waits for it, and a failed refresh is no failed shutdown.
     yield* refresh(ready).pipe(
       Effect.catch((cause) =>
         Effect.logWarning("Device discovery unavailable after shutdown", { cause }),
       ),
+      Effect.forkIn(serviceScope),
     );
   });
 
@@ -912,7 +1131,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     ...DeviceService.of({
       testHost,
       updateTool: (tool) =>
-        lifecycleLock.withPermit(
+        withLifecycleLock(
           Effect.gen(function* () {
             if (!installTool)
               return yield* new DeviceOperationError({
@@ -942,7 +1161,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               reason:
                 "Agent device access requires enabled device support, agent access, and an available simulator platform on this host.",
             });
-          const configPath = yield* lifecycleLock.withPermit(
+          const configPath = yield* withHostsKept(
             Effect.gen(function* () {
               if (hosts.get(host.id) !== host)
                 return yield* new DeviceHostUnavailableError({
@@ -963,6 +1182,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       subscribe: PubSub.subscribe(statePubSub),
       configure,
       list,
+      listSoon,
+      listHost,
       open,
       close,
       shutdown,
@@ -976,7 +1197,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       sessionsForThread,
     }),
     setHostStatus,
-    withLifecycleLock: lifecycleLock.withPermit,
+    withLifecycleLock,
     refreshHosts: Effect.gen(function* () {
       const summaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
       const unchanged = (id: DeviceHostId) =>

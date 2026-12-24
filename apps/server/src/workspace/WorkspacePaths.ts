@@ -331,15 +331,15 @@ export const make = Effect.gen(function* () {
     ancestor: string,
     normalizedRoot: string,
     watchScope: Scope.Scope,
-  ): Effect.Effect<{ readonly watched: boolean; readonly newlyCreated: boolean }> =>
+  ): Effect.Effect<{ readonly watched: boolean }> =>
     Effect.gen(function* () {
       const existing = watchers.get(ancestor);
       if (existing && !existing.closed) {
         existing.roots.add(normalizedRoot);
-        return { watched: true, newlyCreated: false } as const;
+        return { watched: true } as const;
       }
       if (watchers.size >= MAX_MISSING_ROOT_WATCHERS) {
-        return { watched: false, newlyCreated: false } as const;
+        return { watched: false } as const;
       }
       let startupDone = false;
       let started = false;
@@ -391,9 +391,9 @@ export const make = Effect.gen(function* () {
           watchers.delete(ancestor);
         }
         watcher.roots.clear();
-        return { watched: false, newlyCreated: false } as const;
+        return { watched: false } as const;
       }
-      return { watched: true, newlyCreated: true } as const;
+      return { watched: true } as const;
     });
 
   const getValidMissingEntry = (normalizedRoot: string): Effect.Effect<MissingRootEntry | null> =>
@@ -432,7 +432,6 @@ export const make = Effect.gen(function* () {
         return null;
       }
       let watched = false;
-      let newlyCreated = false;
       let ancestor: string | null = null;
       let watchedChildPath: string | null = null;
       if (target.kind === "ancestor" && Option.isSome(serviceScope)) {
@@ -440,15 +439,15 @@ export const make = Effect.gen(function* () {
         watchedChildPath = target.watchedChildPath;
         const attached = yield* attachWatcher(ancestor, normalizedRoot, serviceScope.value);
         watched = attached.watched;
-        newlyCreated = attached.newlyCreated;
         if (!watched) {
           ancestor = null;
           watchedChildPath = null;
         }
       }
-      if (newlyCreated) {
+      if (watched) {
         // Close the race window where the directory was created between the initial
-        // ENOENT stat and the new OS watcher becoming active.
+        // ENOENT stat and the watcher covering this root: a new OS watcher may not be
+        // active yet, and an existing one ignored events for roots it did not hold.
         const verified = yield* statWorkspaceRoot(
           workspaceRoot,
           normalizedRoot,

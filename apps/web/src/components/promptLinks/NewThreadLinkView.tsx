@@ -144,7 +144,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     if (project === null) {
       setState({
         status: "failed",
-        message: "None of your machines can start a chat without a project right now.",
+        message: "None of your computers can start a chat without a project right now.",
       });
       return;
     }
@@ -167,7 +167,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
       setState({
         status: "failed",
         message:
-          "This machine cannot clone from a link. Update SSHCode on it, or clone the repository from the command palette.",
+          "This computer cannot clone from a link. Update SSHCode on it, or clone the repository from the command palette.",
       });
       return;
     }

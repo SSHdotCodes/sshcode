@@ -8,9 +8,15 @@ import {
 import { useUiMode } from "./useTheme";
 import { useTerminalHandoff } from "../state/terminalHandoff";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { teamBoardHasHistory, teamBoardPill } from "@t3tools/client-runtime/state/team-board";
+import { hasSubagentsToMessage, openBroadcast } from "../state/broadcast";
+import { teamBoardOpens } from "@t3tools/client-runtime/state/team-board";
 import { openTeamBoardHistory, teamBoardEnvironment } from "../state/teamBoard";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  CHAT_WINDOW_MENU_ID,
+  chatWindowMenuItems,
+  runChatWindowMenuItem,
+} from "../chatWindow/chatWindows";
 import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import {
   type AtomCommandResult,
@@ -42,6 +48,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentSupportsAutoSettleOptOut,
+  readEnvironmentSupportsNotificationMute,
   readEnvironmentSupportsPinning,
   readEnvironmentSupportsSettlement,
   readEnvironmentSupportsSnooze,
@@ -181,6 +188,9 @@ export function useThreadActionMenu(input: {
           settlement: readEnvironmentSupportsSettlement(threadRef.environmentId),
           autoSettleOptOut: readEnvironmentSupportsAutoSettleOptOut(threadRef.environmentId),
           snooze: readEnvironmentSupportsSnooze(threadRef.environmentId),
+          muting:
+            thread.lineage.relationshipToParent !== "subagent" &&
+            readEnvironmentSupportsNotificationMute(threadRef.environmentId),
           pinning: readEnvironmentSupportsPinning(threadRef.environmentId),
           titleRegeneration: readEnvironmentSupportsTitleRegeneration(threadRef.environmentId),
         };
@@ -204,6 +214,8 @@ export function useThreadActionMenu(input: {
           isSettled: supports.settlement && thread.settledOverride === "settled",
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
+          isMuted: thread.notificationsMuted === true,
+          canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
           supports,
@@ -222,6 +234,7 @@ export function useThreadActionMenu(input: {
         const terminalItem = {
           id: "open-terminal" as const,
           label: "Open in Terminal",
+          icon: "terminal",
           ...(!terminalHandoff.allowed
             ? { disabled: true, sublabel: "This connection cannot move chats to Terminal." }
             : terminalHandoff.unavailableReason !== null
@@ -262,7 +275,8 @@ export function useThreadActionMenu(input: {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
-              // The same first item as the sidebar row's menu.
+              // The same first items as the sidebar row's menu.
+              ...chatWindowMenuItems(),
               ...(onChangeLook !== undefined &&
               appAtomRegistry.get(
                 threadEnvironment.setAppearance.permissionAtom(threadRef.environmentId),
@@ -272,10 +286,7 @@ export function useThreadActionMenu(input: {
               ...linkItems,
               ...(terminalHandoff.showAction ? [terminalItem] : []),
               // The live board while one is open, otherwise past pushes, read-only.
-              ...(((summary) =>
-                teamBoardPill(summary, null) !== null || teamBoardHasHistory(summary))(
-                appAtomRegistry.get(teamBoardEnvironment.summaryAtom(threadRef)),
-              )
+              ...(teamBoardOpens(appAtomRegistry.get(teamBoardEnvironment.summaryAtom(threadRef)))
                 ? [{ id: "team-board", label: "Team board", icon: "messages-square" }]
                 : []),
               // Sending the chat on sits above the chat's own actions.
@@ -290,6 +301,7 @@ export function useThreadActionMenu(input: {
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        if (clicked.value === CHAT_WINDOW_MENU_ID) return runChatWindowMenuItem(threadRef);
         const linkAction = parseThreadLinkActionId(clicked.value);
         if (linkAction?.action === "open") {
           return onOpenLinkedChat?.(linkAction.linkId || undefined);
@@ -354,6 +366,9 @@ export function useThreadActionMenu(input: {
           }
         };
         switch (action) {
+          case "message-subagents":
+            openBroadcast(threadRef);
+            return;
           case "open-terminal":
             await terminalHandoff.open();
             return;
@@ -411,6 +426,19 @@ export function useThreadActionMenu(input: {
               setThreadAutoSettle(threadRef, action === "auto-settle:enabled"),
             );
             return;
+          case "mute-notifications":
+          case "unmute-notifications": {
+            const mute = action === "mute-notifications";
+            await reportFailure(
+              mute ? "Failed to mute notifications" : "Failed to unmute notifications",
+              () =>
+                updateThreadMetadata({
+                  environmentId: threadRef.environmentId,
+                  input: { threadId: threadRef.threadId, notificationsMuted: mute },
+                }),
+            );
+            return;
+          }
           case "rename":
             onStartRename();
             return;
@@ -475,8 +503,8 @@ export function useThreadActionMenu(input: {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
                   [
-                    `Delete chat "${displayThreadTitle(thread.title)}"?`,
-                    "This permanently clears conversation history for this chat.",
+                    `Delete chat “${displayThreadTitle(thread.title)}”?`,
+                    "The whole conversation is deleted. This can’t be undone.",
                   ].join("\n"),
                   { variant: "destructive" },
                 ),

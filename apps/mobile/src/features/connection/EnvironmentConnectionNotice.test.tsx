@@ -87,8 +87,8 @@ it("keeps the raw failure and trace below the cause, in amber only once stopped"
 });
 
 it("gives update guidance in place of a retry that cannot help", () => {
-  const view = render({ phase: "unsupported", error: "Update T3 Code on Mac mini to connect." });
+  const view = render({ phase: "unsupported", error: "Update SSHCode on Mac mini to connect." });
   expect(view.text).toContain("Update needed to connect to Mac mini");
-  expect(view.text).toContain("Update T3 Code on Mac mini to connect.");
+  expect(view.text).toContain("Update SSHCode on Mac mini to connect.");
   expect(view.button).toBeNull();
 });

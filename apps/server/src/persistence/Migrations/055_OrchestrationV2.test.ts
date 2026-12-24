@@ -13,7 +13,7 @@ layer("055_OrchestrationV2", (it) => {
     Effect.sync(() => {
       assert.deepStrictEqual(
         migrationEntries.map(([id]) => id),
-        Array.from({ length: 65 }, (_, index) => index + 1),
+        Array.from({ length: 71 }, (_, index) => index + 1),
       );
     }),
   );
@@ -37,6 +37,12 @@ layer("055_OrchestrationV2", (it) => {
         [63, "DelegatedCompletionIndex"],
         [64, "RecoveryLookups"],
         [65, "TurnStartLookups"],
+        [66, "ShellFamilyReadIndexes"],
+        [67, "StartupAndShellLookups"],
+        [68, "UsageReadIndexes"],
+        [69, "BigChatLookups"],
+        [70, "ScheduleQuietRuns"],
+        [71, "DropUnusedIndexes"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
 
@@ -68,6 +74,12 @@ layer("055_OrchestrationV2", (it) => {
         { migration_id: 63, name: "DelegatedCompletionIndex" },
         { migration_id: 64, name: "RecoveryLookups" },
         { migration_id: 65, name: "TurnStartLookups" },
+        { migration_id: 66, name: "ShellFamilyReadIndexes" },
+        { migration_id: 67, name: "StartupAndShellLookups" },
+        { migration_id: 68, name: "UsageReadIndexes" },
+        { migration_id: 69, name: "BigChatLookups" },
+        { migration_id: 70, name: "ScheduleQuietRuns" },
+        { migration_id: 71, name: "DropUnusedIndexes" },
       ]);
 
       const tables = yield* sql<{ readonly name: string }>`

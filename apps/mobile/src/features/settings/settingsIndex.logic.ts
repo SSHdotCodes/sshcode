@@ -1,3 +1,5 @@
+import { MAC_ONLY_SETTINGS } from "@t3tools/client-runtime/mac-only-settings";
+
 /**
  * The Settings landing, as data: its sections and rows in order, with the words
  * people search for instead of a row's label. `SettingsRouteScreen` renders each
@@ -30,10 +32,11 @@ export type SettingsIndexEntryId =
   | "workflows"
   | "notes"
   | "usage"
+  | "mac-only"
   | "about";
 
 /** When a row exists; rows without one always render. */
-export type SettingsIndexEntryCondition = "project" | "cloud" | "ios" | "iphone";
+export type SettingsIndexEntryCondition = "project" | "cloud" | "ios" | "iphone" | "mac-list";
 
 export interface SettingsIndexEntry {
   readonly id: SettingsIndexEntryId;
@@ -81,7 +84,14 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "chat backdrop",
           "website icons",
           "screen recording privacy",
-          "discord mode",
+          "Discord mode",
+          "code and diffs",
+          "word break",
+          "word wrap",
+          "terminal font",
+          "bedside screen",
+          "new chat dashboard",
+          "casual voice",
         ],
       },
       {
@@ -95,18 +105,32 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "plan mode",
           "chat list tabs",
           "boxes",
+          "steer",
+          "queue",
+          "follow-up messages",
+          "folders",
+          "group by project",
+          "settle merged chats",
         ],
       },
       {
         id: "notifications",
         label: "Notifications",
-        keywords: ["push", "alerts", "live activity", "agent activity"],
+        keywords: ["push", "alerts", "Live Activity", "agent activity", "lock screen"],
         only: "cloud",
       },
       {
         id: "keyboard",
         label: "Keyboard",
-        keywords: ["typos", "autocorrect", "send shortcut", "hardware keyboard"],
+        keywords: [
+          "typos",
+          "autocorrect",
+          "send shortcut",
+          "hardware keyboard",
+          "typing",
+          "return key",
+          "new line",
+        ],
         only: "ios",
       },
       {
@@ -118,7 +142,7 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
       {
         id: "bottom-bar",
         label: "Bottom bar",
-        keywords: ["limit rings", "status"],
+        keywords: ["usage rings", "limit rings", "combine rings", "status"],
         only: "iphone",
       },
       {
@@ -148,19 +172,31 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
       {
         id: "provider-accounts",
         label: "Provider accounts",
-        keywords: ["sign in", "login", "sign out", "claude", "codex", "cursor"],
+        keywords: [
+          "sign in",
+          "login",
+          "sign out",
+          "Claude",
+          "Codex",
+          "Cursor",
+          "add account",
+          "API keys",
+          "ChatGPT",
+          "Gemini",
+          "Grok",
+        ],
       },
       {
         id: "model-rankings",
         label: "Model family rankings",
         keywords: ["models", "grades"],
       },
-      { id: "tools", label: "Tools", keywords: ["mcp", "sshcode tools"] },
+      { id: "tools", label: "Tools", keywords: ["MCP", "SSHCode tools"] },
       { id: "skills", label: "Skills", keywords: ["library", "add skill"] },
       {
         id: "computer-use",
         label: "Computer use",
-        keywords: ["computer control", "driver", "os permissions", "blocked apps"],
+        keywords: ["computer control", "driver", "OS permissions", "blocked apps"],
       },
       {
         id: "agent-behavior",
@@ -181,7 +217,7 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
       {
         id: "account",
         label: "T3 Account",
-        keywords: ["sign in", "login", "t3 connect"],
+        keywords: ["sign in", "login", "T3 Connect"],
         only: "cloud",
       },
       {
@@ -194,8 +230,19 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "connect",
           "remote",
           "server",
-          "qr code",
-          "tailscale",
+          "QR code",
+          "Tailscale",
+          "computers",
+          "machines",
+          "link chats",
+          "linked computers",
+          "accept chat moves",
+          "guests",
+          "sharing",
+          "encryption",
+          "connection doctor",
+          "owner access",
+          "routing",
         ],
       },
       {
@@ -205,12 +252,15 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "sleep",
           "keep awake",
           "background compaction",
-          "keep idle claude chats warm",
+          "keep idle Claude chats warm",
           "pick the account for new chats",
           "provider updates",
           "provider incidents",
           "continue after restart",
           "manage environments",
+          "server updates",
+          "long chats",
+          "restart",
         ],
       },
     ],
@@ -223,8 +273,8 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
         id: "source-control",
         label: "Source control",
         keywords: [
-          "git",
-          "github",
+          "Git",
+          "GitHub",
           "branch naming",
           "pull requests",
           "agent credits",
@@ -232,6 +282,7 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "automatically pull",
           "start from origin",
           "worktrees",
+          "branch prefix",
         ],
       },
     ],
@@ -245,9 +296,25 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
       { id: "notes", label: "Notes", keywords: ["checklist"] },
       { id: "usage", label: "Usage", keywords: ["limits", "plan", "tokens", "points"] },
       {
+        id: "mac-only",
+        label: "Set on the Mac",
+        keywords: MAC_ONLY_SETTINGS.flatMap(({ page, settings }) => [page, ...settings]),
+        only: "mac-list",
+      },
+      {
         id: "about",
         label: "About SSHCode",
-        keywords: ["version", "licenses", "legal", "privacy policy", "diagnostics", "storage"],
+        keywords: [
+          "version",
+          "licenses",
+          "legal",
+          "privacy policy",
+          "diagnostics",
+          "storage",
+          "cache",
+          "clear downloads",
+          "search index",
+        ],
       },
     ],
   },
@@ -258,6 +325,8 @@ export interface SettingsIndexAvailability {
   readonly hasCloud: boolean;
   readonly isIos: boolean;
   readonly isPad: boolean;
+  /** This app has the page that says where the Mac keeps its other settings. */
+  readonly listsMacSettings?: boolean;
 }
 
 function isEntryAvailable(entry: SettingsIndexEntry, availability: SettingsIndexAvailability) {
@@ -272,6 +341,8 @@ function isEntryAvailable(entry: SettingsIndexEntry, availability: SettingsIndex
       return availability.isIos;
     case "iphone":
       return availability.isIos && !availability.isPad;
+    case "mac-list":
+      return availability.listsMacSettings === true;
   }
 }
 
@@ -319,6 +390,26 @@ export function filterSettingsIndexSections(
     .filter((section) => section.entries.length > 0);
 }
 
+/**
+ * What a search found inside a row's page, as its second line: "Link chats, linked
+ * computers". Undefined when the row's own name already says why it matched.
+ */
+export function settingsSearchMatch(query: string, entry: SettingsIndexEntry): string | undefined {
+  const normalizedQuery = normalizeSearchText(query);
+  if (normalizedQuery.length === 0) return undefined;
+  const tokens = normalizedQuery.split(" ");
+  const label = normalizeSearchText(entry.label);
+  if (tokens.every((token) => label.includes(token))) return undefined;
+  const has = (count: (hits: number) => boolean) =>
+    entry.keywords.filter((keyword) => {
+      const text = normalizeSearchText(keyword);
+      return count(tokens.filter((token) => text.includes(token)).length);
+    });
+  const whole = has((hits) => hits === tokens.length);
+  const found = (whole.length > 0 ? whole : has((hits) => hits > 0)).slice(0, 3).join(", ");
+  return found.length === 0 ? undefined : found[0]!.toUpperCase() + found.slice(1);
+}
+
 function formatList(labels: ReadonlyArray<string>): string {
   const [first, second] = labels;
   if (first === undefined) return "";
@@ -328,16 +419,16 @@ function formatList(labels: ReadonlyArray<string>): string {
 }
 
 /**
- * One line naming where environment settings are written: the connected
- * environments the scope filter selects, narrowed to a project when one is picked.
+ * One line naming the computers whose settings change here, unlike the phone's own: the
+ * connected ones the filter selects, narrowed to a project when one is picked.
  */
 export function describeSettingsReach(input: {
   readonly environmentLabels: ReadonlyArray<string>;
   readonly projectLabel: string | null;
 }): string {
-  if (input.environmentLabels.length === 0) return "No environment connected";
+  if (input.environmentLabels.length === 0) return "No computer connected";
   const machines = formatList(input.environmentLabels);
   return input.projectLabel === null
-    ? `Environment settings apply to ${machines}`
-    : `Environment settings apply to ${input.projectLabel} on ${machines}`;
+    ? `Computer settings are saved on ${machines}`
+    : `Computer settings are saved for ${input.projectLabel} on ${machines}`;
 }

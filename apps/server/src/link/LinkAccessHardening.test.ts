@@ -19,8 +19,10 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -48,6 +50,7 @@ import {
   LINK_HOST_STATE_FILE,
   makeLinkHost,
   makeLinkHostRedactor,
+  type LinkHostShape,
 } from "./LinkHost.ts";
 import { LinkRuntime, makeLinkRuntime } from "./LinkRuntime.ts";
 import { layerFixed } from "./RemoteLinksSwitch.ts";
@@ -237,6 +240,358 @@ it.effect(
       const ordinary = "Home — chart-lite v1.2.3.4 at 12:34:56:00 (GPT-5.4) user guide";
       assert.strictEqual(redact(ordinary), ordinary);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("LinkHost leaves no copy of its state behind when a save fails", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-save-fails-" });
+    const host = yield* makeLinkHost({
+      stateDir,
+      endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+    }).pipe(
+      Effect.provide(layerFixed("on")),
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        rename: (from) =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "rename",
+              pathOrDescriptor: from,
+              description: "The state folder became read-only.",
+            }),
+          ),
+      }),
+    );
+    yield* host.seam
+      .createInvite({
+        linkId: CommandId.make("link-save-fails"),
+        threadId: ThreadId.make("thread-save-fails"),
+        audience: "other",
+      })
+      .pipe(Effect.ignore);
+    assert.deepStrictEqual(
+      (yield* fs.readDirectory(stateDir)).filter((name) => name.endsWith(".tmp")),
+      [],
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+/** A state folder whose disk can be full (or slow to save), with hosts that can start again on it. */
+const fullDiskHosts = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-full-disk-" });
+  const disk = { full: false, saving: Effect.void as Effect.Effect<void> };
+  const start = makeLinkHost({
+    stateDir,
+    endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+  }).pipe(
+    Effect.provide(layerFixed("on")),
+    Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      writeFileString: (file, text, options) =>
+        disk.full
+          ? fs.writeFileString(file, "", options).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "WriteZero",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: file,
+                    description: "ENOSPC: no space left on device",
+                  }),
+                ),
+              ),
+            )
+          : fs.writeFileString(file, text, options),
+      rename: (from, to) => Effect.andThen(disk.saving, fs.rename(from, to)),
+    }),
+  );
+  const host = yield* start;
+  const invite = (name: string) =>
+    host.seam
+      .createInvite({
+        linkId: CommandId.make(name),
+        threadId: ThreadId.make(`thread-${name}`),
+        audience: "other",
+      })
+      .pipe(
+        Effect.map((created) => ({
+          id: CommandId.make(created.shareId),
+          secret: parseLinkInviteUrl(created.inviteUrl)!.secret,
+        })),
+      );
+  const link = Effect.fnUntraced(function* (name: string) {
+    const { id, secret } = yield* invite(name);
+    const { access_token: token } = yield* host.redeemInvite(secret);
+    yield* host.seam.approve({ linkId: id });
+    const device = yield* host.authorizeSocket(token);
+    if (typeof device === "string") return yield* Effect.die("The new link must be live.");
+    return { id, token, sessionId: device.sessionId };
+  });
+  /** What a peer's token is worth to this host. */
+  const access = (on: LinkHostShape, token: string) =>
+    Effect.map(on.authorizeSocket(token), (result) =>
+      typeof result === "string" ? result : result.approved ? "live" : "pending",
+    );
+  return {
+    host,
+    start,
+    disk,
+    invite,
+    link,
+    access,
+    file: path.join(stateDir, LINK_HOST_STATE_FILE),
+  };
+});
+
+it.effect("a link its owner ends on a full disk is over at once and after a restart", () =>
+  Effect.gen(function* () {
+    const { host, start, disk, link, access } = yield* fullDiskHosts;
+    const ended = yield* link("ended");
+    const kept = yield* link("kept");
+
+    disk.full = true;
+    yield* host.seam.revokeInvite({ linkId: ended.id });
+    assert.strictEqual(yield* access(host, ended.token), "ended");
+    assert.strictEqual(yield* access(host, ended.token), "ended");
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    // Nothing on the disk may bring it back if the app stops now.
+    assert.strictEqual(yield* access(yield* start, ended.token), "unknown");
+
+    // The first check after the retry pause once there is room again saves it.
+    disk.full = false;
+    yield* TestClock.adjust("5 seconds");
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    const restarted = yield* start;
+    assert.strictEqual(yield* access(restarted, ended.token), "ended");
+    assert.strictEqual(yield* access(restarted, kept.token), "live");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "a non-full-disk write error keeps link-host.json, throttles retries, clears fileOutlivesLink after removal, and restores unsaved on rollback",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-host-emfile-" });
+      let failKind: "none" | "emfile" | "enospc" = "none";
+      let writeAttempts = 0;
+      let removeAttempts = 0;
+      const stateFile = path.join(stateDir, LINK_HOST_STATE_FILE);
+
+      const start = makeLinkHost({
+        stateDir,
+        endpointOrigin: Effect.succeed("https://relay-host.example.test"),
+      }).pipe(
+        Effect.provide(layerFixed("on")),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (file, text, options) =>
+            Effect.suspend(() => {
+              writeAttempts += 1;
+              if (failKind === "emfile") {
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Unknown",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: file,
+                    description: "EMFILE: too many open files",
+                  }),
+                );
+              }
+              if (failKind === "enospc") {
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "WriteZero",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: file,
+                    description: "ENOSPC: no space left on device",
+                  }),
+                );
+              }
+              return fs.writeFileString(file, text, options);
+            }),
+          remove: (file, options) =>
+            Effect.suspend(() => {
+              if (file === stateFile) removeAttempts += 1;
+              return fs.remove(file, options);
+            }),
+        }),
+      );
+
+      const host = yield* start;
+      const makeLive = (name: string) =>
+        Effect.gen(function* () {
+          const inv = yield* host.seam.createInvite({
+            linkId: CommandId.make(name),
+            threadId: ThreadId.make(`thread-${name}`),
+            audience: "other",
+          });
+          const secret = parseLinkInviteUrl(inv.inviteUrl)!.secret;
+          const { access_token: token } = yield* host.redeemInvite(secret);
+          yield* host.seam.approve({ linkId: CommandId.make(inv.shareId) });
+          const dev = yield* host.authorizeSocket(token);
+          if (typeof dev === "string") return yield* Effect.die("expected device");
+          return { shareId: inv.shareId, sessionId: dev.sessionId, token };
+        });
+
+      const kept = yield* makeLive("kept");
+      const attacker = yield* makeLive("attacker");
+      const extra = yield* makeLive("extra");
+
+      // Rollback restores unsaved: failed createInvite does not cause read-only authorizeSocket to write.
+      failKind = "emfile";
+      const failedInv = yield* host.seam
+        .createInvite({
+          linkId: CommandId.make("fail-inv"),
+          threadId: ThreadId.make("thread-fail"),
+          audience: "other",
+        })
+        .pipe(Effect.result);
+      assert.strictEqual(failedInv._tag, "Failure");
+      failKind = "none";
+      writeAttempts = 0;
+      yield* TestClock.adjust("10 seconds");
+      const keptAuth = yield* host.authorizeSocket(kept.token);
+      assert.strictEqual(typeof keptAuth, "object");
+      assert.strictEqual(writeAttempts, 0);
+
+      // EMFILE during peer unlink keeps link-host.json intact, holds in memory, and preserves kept on restart.
+      failKind = "emfile";
+      writeAttempts = 0;
+      removeAttempts = 0;
+      yield* host.unlinkFromPeer(attacker.shareId, attacker.sessionId, "unlinked");
+      assert.strictEqual(yield* fs.exists(stateFile), true);
+      assert.strictEqual(removeAttempts, 0);
+      assert.strictEqual(yield* host.authorizeSocket(attacker.token), "ended");
+      assert.strictEqual(typeof (yield* host.authorizeSocket(kept.token)), "object");
+      // Throttled: immediate checks did not hammer disk with retries.
+      assert.strictEqual(writeAttempts, 1);
+
+      // Even if restarted before EMFILE clears, kept is not wiped.
+      failKind = "none";
+      const restartedBeforeRetry = yield* start;
+      assert.strictEqual(
+        typeof (yield* restartedBeforeRetry.authorizeSocket(kept.token)),
+        "object",
+      );
+
+      // Once EMFILE clears and the retry interval passes, the live host persists the ended state.
+      yield* TestClock.adjust("5 seconds");
+      assert.strictEqual(yield* host.authorizeSocket(attacker.token), "ended");
+      const restartedAfterRetry = yield* start;
+      assert.strictEqual(yield* restartedAfterRetry.authorizeSocket(attacker.token), "ended");
+      assert.strictEqual(typeof (yield* restartedAfterRetry.authorizeSocket(kept.token)), "object");
+
+      // ENOSPC removes link-host.json once, clears fileOutlivesLink, and throttles subsequent retries.
+      failKind = "enospc";
+      writeAttempts = 0;
+      removeAttempts = 0;
+      yield* host.unlinkFromPeer(extra.shareId, extra.sessionId, "unlinked");
+      assert.strictEqual(yield* fs.exists(stateFile), false);
+      assert.strictEqual(removeAttempts, 1);
+
+      writeAttempts = 0;
+      removeAttempts = 0;
+      assert.strictEqual(typeof (yield* host.authorizeSocket(kept.token)), "object");
+      assert.strictEqual(writeAttempts, 0);
+      assert.strictEqual(removeAttempts, 0);
+
+      // After cooldown, a single authorizeSocket tries writing at most once and never removes again.
+      yield* TestClock.adjust("5 seconds");
+      assert.strictEqual(typeof (yield* host.authorizeSocket(kept.token)), "object");
+      assert.strictEqual(writeAttempts, 1);
+      assert.strictEqual(removeAttempts, 0);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a save that only adds or renews a link on a full disk ends no other link", () =>
+  Effect.gen(function* () {
+    const { host, start, disk, invite, link, access } = yield* fullDiskHosts;
+    const kept = yield* link("kept");
+    const open = yield* invite("open");
+    const waiting = yield* invite("waiting");
+    const { access_token: waitingToken } = yield* host.redeemInvite(waiting.secret);
+
+    disk.full = true;
+    assert.strictEqual((yield* Effect.result(invite("new")))._tag, "Failure");
+    assert.strictEqual((yield* Effect.result(host.redeemInvite(open.secret)))._tag, "Failure");
+    assert.strictEqual(
+      (yield* Effect.result(host.seam.approve({ linkId: waiting.id })))._tag,
+      "Failure",
+    );
+    assert.strictEqual(yield* access(host, waitingToken), "pending");
+    yield* TestClock.adjust("11 minutes");
+    yield* host.recordContact(kept.id, kept.sessionId);
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    assert.strictEqual(yield* access(yield* start, kept.token), "live");
+
+    disk.full = false;
+    yield* host.seam.approve({ linkId: waiting.id });
+    yield* host.redeemInvite(open.secret);
+    const restarted = yield* start;
+    assert.strictEqual(yield* access(restarted, kept.token), "live");
+    assert.strictEqual(yield* access(restarted, waitingToken), "live");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("an invite that runs out on a full disk leaves the saved links alone", () =>
+  Effect.gen(function* () {
+    const { host, start, disk, invite, link, access } = yield* fullDiskHosts;
+    const kept = yield* link("kept");
+    yield* invite("runs-out");
+
+    disk.full = true;
+    yield* TestClock.adjust("25 hours");
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    assert.strictEqual(yield* access(yield* start, kept.token), "live");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a state file the owner puts back is loaded while an ended link waits to be saved", () =>
+  Effect.gen(function* () {
+    const { host, disk, link, access, file } = yield* fullDiskHosts;
+    const fs = yield* FileSystem.FileSystem;
+    const kept = yield* link("kept");
+    const backup = yield* fs.readFileString(file);
+    const ended = yield* link("ended");
+
+    disk.full = true;
+    yield* host.seam.revokeInvite({ linkId: ended.id });
+    yield* fs.writeFileString(file, backup, { mode: 0o600 });
+    disk.full = false;
+    assert.strictEqual(yield* access(host, kept.token), "live");
+    assert.strictEqual(yield* access(host, ended.token), "unknown");
+    assert.strictEqual(yield* fs.readFileString(file), backup);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("a link the other computer ends stays over when its request stops halfway", () =>
+  Effect.gen(function* () {
+    const { host, start, disk, link, access } = yield* fullDiskHosts;
+    const ended = yield* link("ended");
+    const saving = yield* Deferred.make<void>();
+    const saved = yield* Deferred.make<void>();
+    disk.saving = Deferred.succeed(saving, undefined).pipe(Effect.andThen(Deferred.await(saved)));
+
+    const request = yield* host
+      .unlinkFromPeer(ended.id, ended.sessionId, "unlinked")
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(saving);
+    const stopping = yield* Fiber.interrupt(request).pipe(Effect.forkScoped);
+    yield* Effect.yieldNow;
+    yield* Deferred.succeed(saved, undefined);
+    yield* Fiber.join(stopping);
+    assert.strictEqual(yield* access(yield* start, ended.token), "ended");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.effect(

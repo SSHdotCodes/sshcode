@@ -8,7 +8,32 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { MonitorError } from "@t3tools/contracts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 
-import { completeUtf8Length } from "./DurableJobProcess.ts";
+import {
+  completeUtf8Length,
+  darwinDurableJobStartTime,
+  parseDarwinDurableJobIdentity,
+  resolveSpawnStartTime,
+} from "./DurableJobProcess.ts";
+
+it("rejects a reused macOS group id with the same start second", () => {
+  const started = "Sat Dec  5 14:36:13 2026";
+  const gate = "/tmp/home with spaces/jobs/monitor-one/start";
+  const status = ` 174 Ss ${started}`;
+  expect(
+    darwinDurableJobStartTime(
+      `${status} /bin/sh -c ... t3-durable-job ${gate} /tmp/exit\n`,
+      174,
+      gate,
+    ),
+  ).toBe(started);
+  expect(
+    darwinDurableJobStartTime(
+      `${status} /bin/sh -c ... t3-durable-job /tmp/other/start /tmp/exit\n`,
+      174,
+      gate,
+    ),
+  ).toBeUndefined();
+});
 
 it("stops a log read before a UTF-8 character that isn't all written yet", () => {
   const text = Buffer.from("ok 🎉 ✓");
@@ -81,3 +106,110 @@ it.each([
 ] as const)("reports the %s operation in the surfaced error", (reason, message) => {
   expect(new MonitorError({ reason }).message).toBe(message);
 });
+
+it("classifies transient macOS mid-exec ps output separately from missing processes", () => {
+  const started = "Tue Dec 22 10:09:23 2026";
+  const gate = "/tmp/jobs/monitor-one/start";
+  expect(parseDarwinDurableJobIdentity(`63767 Rs   ${started}     (sh)\n`, 63767, gate)).toEqual({
+    status: "transient",
+  });
+  expect(parseDarwinDurableJobIdentity(`63767 Rs   ${started}     (bash)\n`, 63767, gate)).toEqual({
+    status: "transient",
+  });
+  expect(parseDarwinDurableJobIdentity(`63767 Zs   ${started}     (sh)\n`, 63767, gate)).toEqual({
+    status: "missing",
+  });
+  expect(
+    parseDarwinDurableJobIdentity(
+      `63767 Ss   ${started} /bin/sh -c ... t3-durable-job ${gate} /tmp/exit\n`,
+      63767,
+      gate,
+    ),
+  ).toEqual({
+    status: "matched",
+    startTime: started,
+  });
+});
+
+it.effect("retries transient spawn probes until argv appears and kills orphans on failure", () =>
+  Effect.gen(function* () {
+    let attempts = 0;
+    let killed = 0;
+    const startTime = yield* resolveSpawnStartTime(
+      Effect.sync(() => {
+        attempts += 1;
+        return attempts < 3
+          ? ({ status: "transient" } as const)
+          : ({ status: "matched", startTime: "Tue Dec 22 10:09:23 2026" } as const);
+      }),
+      Effect.sync(() => {
+        killed += 1;
+      }),
+      { maxAttempts: 5, retryDelay: "0 millis" },
+    );
+    expect(startTime).toBe("Tue Dec 22 10:09:23 2026");
+    expect(attempts).toBe(3);
+    expect(killed).toBe(0);
+
+    // Exhausting transient retries kills the spawned orphan and fails with spawn.
+    let exhaustedAttempts = 0;
+    let exhaustedKills = 0;
+    const exhaustedError = yield* resolveSpawnStartTime(
+      Effect.sync(() => {
+        exhaustedAttempts += 1;
+        return { status: "transient" } as const;
+      }),
+      Effect.sync(() => {
+        exhaustedKills += 1;
+      }),
+      { maxAttempts: 3, retryDelay: "0 millis" },
+    ).pipe(Effect.flip);
+    expect(exhaustedError.reason).toBe("spawn");
+    expect(exhaustedAttempts).toBe(3);
+    expect(exhaustedKills).toBe(1);
+
+    // A missing process stops immediately without retrying and still cleans up.
+    let missingAttempts = 0;
+    let missingKills = 0;
+    const missingError = yield* resolveSpawnStartTime(
+      Effect.sync(() => {
+        missingAttempts += 1;
+        return { status: "missing" } as const;
+      }),
+      Effect.sync(() => {
+        missingKills += 1;
+      }),
+      { maxAttempts: 5, retryDelay: "0 millis" },
+    ).pipe(Effect.flip);
+    expect(missingError.reason).toBe("spawn");
+    expect(missingAttempts).toBe(1);
+    expect(missingKills).toBe(1);
+  }),
+);
+
+it.live("starts concurrent durable jobs reliably while macOS nice execs sh", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) !== "darwin") return;
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-concurrent-start-" });
+    const jobs = yield* DurableJobProcess.DurableJobProcess;
+    const started = yield* Effect.forEach(
+      Array.from({ length: 12 }, (_, index) => index),
+      (index) =>
+        Effect.gen(function* () {
+          const directory = `${baseDir}/job-${index}`;
+          const job = yield* jobs.start({ directory, cwd: baseDir, command: "true" });
+          yield* Effect.addFinalizer(() => jobs.stop(job).pipe(Effect.ignoreCause));
+          return job;
+        }),
+      { concurrency: "unbounded" },
+    );
+    expect(started).toHaveLength(12);
+    for (const job of started) {
+      expect(yield* jobs.alive(job)).toBe(true);
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);

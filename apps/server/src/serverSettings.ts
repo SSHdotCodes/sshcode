@@ -51,6 +51,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Predicate from "effect/Predicate";
@@ -60,6 +61,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { migrateModelRankings } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -900,6 +902,18 @@ const make = Effect.gen(function* () {
   // a stray overlay file must never replace the user's own instances.
   const hostEnv = yield* HostProcess.Environment;
   const isCloudMachine = Boolean(hostEnv.T3CODE_CLOUD_MACHINE_ID);
+  const statFileStamp = (filePath: string): Effect.Effect<string | null> =>
+    fs.stat(filePath).pipe(
+      Effect.map(
+        ({ dev, ino, size, mtime }) =>
+          `E:${[dev, Option.getOrNull(ino), size, Option.getOrNull(mtime)?.getTime()].join(":")}`,
+      ),
+      Effect.catch((error) =>
+        error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound"
+          ? Effect.succeed("M")
+          : Effect.succeed(null),
+      ),
+    );
   const readCloudInstances = fs
     .readFileString(pathService.join(stateDir, "cloud-provider-instances.json"))
     .pipe(
@@ -1259,10 +1273,32 @@ const make = Effect.gen(function* () {
     Effect.map((loaded) => loaded.settings),
   );
 
+  let materializedCache:
+    | {
+        readonly settings: ServerSettings;
+        readonly secretsDirStamp: string;
+        readonly storeVersion: number | undefined;
+        readonly materialized: ServerSettings;
+      }
+    | undefined;
+
   const materializeSettingsSecrets = (
     settings: ServerSettings,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     Effect.gen(function* () {
+      const secretsDir = secretStore.directory;
+      const storeVersion = secretStore.version?.();
+      if (secretsDir !== undefined && materializedCache?.settings === settings) {
+        const dirStamp = yield* statFileStamp(secretsDir);
+        if (
+          dirStamp !== null &&
+          dirStamp === materializedCache.secretsDirStamp &&
+          storeVersion === materializedCache.storeVersion
+        ) {
+          return materializedCache.materialized;
+        }
+      }
+      const preDirStamp = secretsDir === undefined ? null : yield* statFileStamp(secretsDir);
       const storedSecrets = new Map<string, string>();
       const pending = new Map<string, SettingsSecret>();
       mapSettingsSecrets(settings, (secret) => {
@@ -1271,25 +1307,34 @@ const make = Effect.gen(function* () {
         }
         return secret;
       });
-      for (const secret of pending.values()) {
-        const value = yield* secretStore.get(secret.secretName).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ServerSettingsError({
-                settingsPath,
-                operation: "read-secret",
-                providerInstanceId: secret.providerInstanceId,
-                environmentVariable: secret.environmentVariable,
-                cause,
-              }),
+      const entries = yield* Effect.forEach(
+        [...pending.values()],
+        (secret) =>
+          secretStore.get(secret.secretName).pipe(
+            Effect.map(
+              (value) =>
+                [
+                  secret.secretName,
+                  Option.isSome(value) ? textDecoder.decode(value.value) : "",
+                ] as const,
+            ),
+            Effect.mapError(
+              (cause) =>
+                new ServerSettingsError({
+                  settingsPath,
+                  operation: "read-secret",
+                  providerInstanceId: secret.providerInstanceId,
+                  environmentVariable: secret.environmentVariable,
+                  cause,
+                }),
+            ),
           ),
-        );
-        storedSecrets.set(
-          secret.secretName,
-          Option.isSome(value) ? textDecoder.decode(value.value) : "",
-        );
+        { concurrency: 8 },
+      );
+      for (const [name, value] of entries) {
+        storedSecrets.set(name, value);
       }
-      return resolveSharedKeyLinks(
+      const materialized = resolveSharedKeyLinks(
         mapSettingsSecrets(settings, (secret) => ({
           value:
             secret.sensitive && secret.redacted
@@ -1298,6 +1343,19 @@ const make = Effect.gen(function* () {
           redacted: secret.sensitive && secret.kind === "environment" && secret.redacted,
         })),
       );
+      if (
+        secretsDir !== undefined &&
+        preDirStamp !== null &&
+        storeVersion === secretStore.version?.()
+      ) {
+        materializedCache = {
+          settings,
+          secretsDirStamp: preDirStamp,
+          storeVersion,
+          materialized,
+        };
+      }
+      return materialized;
     });
 
   const materializeChanges = (changes: Stream.Stream<ServerSettings>) =>
@@ -1471,6 +1529,8 @@ const make = Effect.gen(function* () {
     );
   };
 
+  let lastSettingsFileStamp: string | null = null;
+
   const updateAndPersistSettings = <E>(
     getPatch: (current: ServerSettings) => Effect.Effect<ServerSettingsPatch, E>,
     mutation?: ProviderInstanceMutation,
@@ -1501,6 +1561,7 @@ const make = Effect.gen(function* () {
         const next = withMcpIssues(yield* normalizeServerSettings(persisted.settings), remaining);
         const materialized = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
+            materializedCache = undefined;
             const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
             const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
             if (Exit.isFailure(materializedExit)) {
@@ -1515,6 +1576,7 @@ const make = Effect.gen(function* () {
             return materializedExit.value;
           }),
         );
+        lastSettingsFileStamp = yield* statFileStamp(settingsPath);
         yield* Cache.set(settingsCache, cacheKey, {
           settings: next,
           storedHeavySlots: slots,
@@ -1539,9 +1601,19 @@ const make = Effect.gen(function* () {
   // The watcher can catch a file mid-write (an editor saving in place). While
   // the server runs, a file that does not parse keeps the last good settings:
   // falling back to defaults and back would restart every live agent process.
-  // The next valid write is picked up as usual. Returns the settings it cached.
+  // The next valid write is picked up as usual. Returns the settings it cached
+  // only when they changed from the previous cached snapshot.
   const reloadKeepingLastGood = Effect.gen(function* () {
     const previous = yield* Cache.getSuccess(settingsCache, cacheKey);
+    const stampBeforeRead = yield* statFileStamp(settingsPath);
+    if (
+      Option.isSome(previous) &&
+      lastSettingsFileStamp !== null &&
+      stampBeforeRead !== null &&
+      stampBeforeRead === lastSettingsFileStamp
+    ) {
+      return Option.none<ServerSettings>();
+    }
     const loaded = yield* loadSettingsFromDisk();
     if (
       Option.isSome(loaded.parseFailure) &&
@@ -1554,7 +1626,17 @@ const make = Effect.gen(function* () {
       });
       return Option.none<ServerSettings>();
     }
+    lastSettingsFileStamp = stampBeforeRead;
     yield* Cache.set(settingsCache, cacheKey, loaded);
+    if (
+      Option.isSome(previous) &&
+      previous.value.fromFile === loaded.fromFile &&
+      Option.isNone(previous.value.parseFailure) &&
+      Option.isNone(loaded.parseFailure) &&
+      Equal.equals(previous.value.settings, loaded.settings)
+    ) {
+      return Option.none<ServerSettings>();
+    }
     return Option.some(loaded.settings);
   });
 
@@ -1632,6 +1714,8 @@ const make = Effect.gen(function* () {
 
     yield* Stream.runForEach(debouncedSettingsEvents, () => revalidateAndEmitSafely).pipe(
       Effect.ignoreCause({ log: true }),
+      // Background watcher reloads do not belong to the startup span.
+      Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>),
       Effect.forkIn(watcherScope),
       Effect.asVoid,
     );

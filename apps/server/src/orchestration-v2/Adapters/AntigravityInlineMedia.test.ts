@@ -87,7 +87,7 @@ const open = Effect.fn("AntigravityInlineMediaTest.open")(function* (
         sessionSetupResult: { sessionId },
         initializeResult: {
           protocolVersion: 1,
-          agentInfo: { name: "agy", version: "1.5.31" },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.31" },
           agentCapabilities: {
             sessionCapabilities: { resume: {} },
             promptCapabilities: { image: true, audio: true, embeddedContext: true },
@@ -302,5 +302,38 @@ it.layer(layer)("Antigravity inline media", (it) => {
       expect(next.prompt.some((block) => block.type === "image")).toBe(false);
       expect((yield* resumed.finish(next.reply)).acpInlineMedia).toEqual(saved.acpInlineMedia);
     }),
+  );
+
+  it.effect(
+    "charges embedded video resource blob bytes against the session media budget without saving them",
+    () =>
+      Effect.gen(function* () {
+        const video = {
+          type: "file",
+          id: "clip",
+          name: "clip.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 4,
+        } satisfies ChatAttachment;
+        const active = yield* open("video-session");
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(active.resolve(video)!, "abcd");
+        const request = yield* active.start(video);
+        const expectedBlob = Buffer.from("abcd").toString("base64");
+        expect(request.prompt).toContainEqual({
+          type: "resource",
+          resource: {
+            uri: expect.stringContaining("clip"),
+            mimeType: "video/mp4",
+            blob: expectedBlob,
+          },
+        });
+        const saved = yield* active.finish(request.reply);
+        expect(saved.acpInlineMedia).toEqual({
+          sessionId: "video-session",
+          bytes: expectedBlob.length,
+        });
+        expect(JSON.stringify(saved)).not.toContain(expectedBlob);
+      }),
   );
 });

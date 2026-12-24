@@ -216,6 +216,10 @@ export function isTriggerAtPromptStart(
   return text.slice(0, trigger.rangeStart).trim() === "";
 }
 
+export function isForkComposerCommand(text: string): boolean {
+  return text.trim().toLowerCase() === "/fork";
+}
+
 export function replaceTextRange(
   text: string,
   rangeStart: number,

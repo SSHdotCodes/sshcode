@@ -53,7 +53,7 @@ vi.mock("~/state/query", () => ({
 vi.mock("~/state/orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("~/state/vcs", () => ({ vcsEnvironment: {} }));
 vi.mock("~/rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
-vi.mock("~/hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "light" }) }));
+vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/composerHandleContext", () => ({ useComposerHandleContext: () => null }));
 vi.mock("~/fileContextMenu", () => ({ useFileContextMenu: () => ({}) }));
 vi.mock("~/components/ui/toast", () => ({ toastManager: {} }));

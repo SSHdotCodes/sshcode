@@ -69,7 +69,22 @@ async function verified(response: Response, expected: string, url: string): Prom
 }
 
 /** The loader's fetch hook: it names files by address and reads the response. */
-export type ModelFetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
+export type ModelFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+function requestUrl(input: RequestInfo | URL): string {
+  const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  try {
+    return new URL(raw).href;
+  } catch {
+    return raw;
+  }
+}
+
+function hasRangeHeader(input: RequestInfo | URL, init?: RequestInit): boolean {
+  if (init?.headers !== undefined) return new Headers(init.headers).has("range");
+  if (typeof input === "string" || input instanceof URL) return false;
+  return input.headers.has("range");
+}
 
 /**
  * A `fetch` for the model loader, which makes the pin the only source of truth about the hub:
@@ -85,14 +100,14 @@ export type ModelFetch = (input: string | URL, init?: RequestInit) => Promise<Re
  */
 export function createVerifyingFetch(model: PinnedModel, baseFetch: ModelFetch): ModelFetch {
   return async (input, init) => {
-    const url = String(input);
+    const url = requestUrl(input);
     if (!url.startsWith(`${HUB_ORIGIN}/`)) return baseFetch(input, init);
     const named = repoFile(model, url);
     const expected =
       named !== null && Object.hasOwn(model.files, named.file)
         ? model.files[named.file]
         : undefined;
-    if (new Headers(init?.headers).has("range"))
+    if (hasRangeHeader(input, init))
       return new Response(null, { status: expected === undefined ? 404 : 206 });
     if (expected === undefined || named?.revision !== model.revision)
       return new Response(null, { status: 404 });

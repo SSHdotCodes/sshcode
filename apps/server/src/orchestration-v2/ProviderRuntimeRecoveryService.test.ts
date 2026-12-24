@@ -45,6 +45,7 @@ it.effect("leaves durable effects for the worker after runtime reconciliation", 
             ),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -107,6 +108,7 @@ it.effect("reads recovery projections only for threads that need runtime recover
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           cancelUnsettled: () => Effect.succeed([]),
           signalCancellations: () => Effect.void,
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
@@ -156,6 +158,7 @@ it.effect("expires orphaned runtime requests before command readiness", () => {
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
         }),
         Layer.mock(EventSink.EventSinkV2)({ commitCommand: committed }),
         IdAllocator.layer,
@@ -163,6 +166,7 @@ it.effect("expires orphaned runtime requests before command readiness", () => {
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
       ),
@@ -208,6 +212,7 @@ it.effect("preserves async questions across startup and shutdown", () => {
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
         }),
         Layer.mock(EventSink.EventSinkV2)({ commitCommand }),
         IdAllocator.layer,
@@ -215,6 +220,7 @@ it.effect("preserves async questions across startup and shutdown", () => {
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           cancelUnsettled: () => Effect.succeed([]),
           signalCancellations: () => Effect.void,
@@ -256,6 +262,7 @@ it.effect("uses the same reconciliation path to cancel runtime requests during s
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
         }),
         Layer.mock(EventSink.EventSinkV2)({
           commitCommand: (input) => {
@@ -268,6 +275,7 @@ it.effect("uses the same reconciliation path to cancel runtime requests during s
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
       ),
@@ -339,6 +347,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -354,6 +363,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             listByCommandId: () =>
               Effect.succeed([
                 {
@@ -485,6 +495,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -497,6 +508,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -551,6 +563,7 @@ it.effect("cancels a stale waiting run when no checkpoint capture can finish it"
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
           getNextTurnItemOrdinal: () => Effect.succeed(42),
         }),
         Layer.mock(EventSink.EventSinkV2)({
@@ -564,6 +577,7 @@ it.effect("cancels a stale waiting run when no checkpoint capture can finish it"
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           listByCommandId: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
@@ -627,6 +641,7 @@ it.effect("keeps a pending secret request answerable when its run is recovered",
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
           getNextTurnItemOrdinal: () => Effect.succeed(42),
         }),
         Layer.mock(EventSink.EventSinkV2)({
@@ -640,6 +655,7 @@ it.effect("keeps a pending secret request answerable when its run is recovered",
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           listByCommandId: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
@@ -731,6 +747,7 @@ it.effect.each(["queued", "preparing"] as const)("recovers $0 work after restart
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
       ),
@@ -855,6 +872,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             signalCancellations: () => Effect.void,
             cancelUnsettled: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
@@ -957,6 +975,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed({ providerTurns: [] } as never),
             getNextTurnItemOrdinal: () => Effect.succeed(42),
           }),
           Layer.mock(EventSink.EventSinkV2)({
@@ -970,6 +989,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -1101,6 +1121,7 @@ it.effect("cancels workflow members and child roots without run ids after restar
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
       ),
@@ -1257,6 +1278,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
             getNextTurnItemOrdinal: () => Effect.succeed(42),
           }),
           Layer.mock(EventSink.EventSinkV2)({
@@ -1270,6 +1292,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             listByCommandId: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
@@ -1415,6 +1438,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -1427,6 +1451,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             listByCommandId: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
@@ -1547,6 +1572,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -1559,6 +1585,7 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             listByCommandId: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
@@ -1715,6 +1742,7 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
           getNextTurnItemOrdinal: () => Effect.succeed(42),
         }),
         Layer.mock(EventSink.EventSinkV2)({
@@ -1728,6 +1756,7 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           listByCommandId: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
@@ -1767,5 +1796,159 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
         : [],
     );
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("completes a finished run directly when its root node has no checkpoint scope", () => {
+  const threadId = ThreadId.make("thread:finished-no-checkpoint");
+  const runId = RunId.make("run:finished-no-checkpoint");
+  const rootNodeId = NodeId.make("node:finished-no-checkpoint");
+  const attemptId = RunAttemptId.make("attempt:finished-no-checkpoint");
+  const providerThreadId = ProviderThreadId.make("provider-thread:finished-no-checkpoint");
+  const providerTurnId = ProviderTurnId.make("provider-turn:finished-no-checkpoint");
+  const now = "2026-03-19T12:00:00.000Z";
+  let committedInput: Parameters<EventSink.EventSinkV2Shape["commitCommand"]>[0] | undefined;
+
+  const projection = {
+    thread: {
+      id: threadId,
+      projectId: "project:finished-no-checkpoint",
+      title: "Finished without checkpoint",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: providerThreadId,
+      lineage: { parentThreadId: null, rootThreadId: threadId, depth: 0 },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+    },
+    providerSessions: [],
+    providerThreads: [],
+    runs: [
+      {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        userMessageId: MessageId.make("message:finished-no-checkpoint"),
+        rootNodeId,
+        providerThreadId,
+        activeAttemptId: attemptId,
+        status: "running",
+        queuePosition: null,
+        checkpointId: null,
+        requestedAt: now,
+        startedAt: now,
+        completedAt: null,
+      },
+    ],
+    attempts: [
+      {
+        id: attemptId,
+        threadId,
+        runId,
+        rootNodeId,
+        ordinal: 1,
+        providerThreadId,
+        providerTurnId,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      },
+    ],
+    nodes: [
+      {
+        id: rootNodeId,
+        threadId,
+        runId,
+        parentNodeId: null,
+        rootNodeId,
+        kind: "root",
+        status: "running",
+        countsForRun: true,
+        providerThreadId,
+        providerTurnId,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    ],
+    providerTurns: [
+      {
+        id: providerTurnId,
+        threadId,
+        providerThreadId,
+        runAttemptId: attemptId,
+        nodeId: rootNodeId,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    ],
+    runtimeRequests: [],
+    subagents: [],
+    messages: [],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection),
+          getNextTurnItemOrdinal: () => Effect.succeed(1),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
+          listByCommandId: () => Effect.succeed([]),
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const runEvent = committedInput?.events.find(
+      (event) => event.type === "run.updated" && event.payload.id === runId,
+    );
+    const nodeEvent = committedInput?.events.find(
+      (event) => event.type === "node.updated" && event.payload.id === rootNodeId,
+    );
+    assert.equal(
+      runEvent?.type === "run.updated" ? runEvent.payload.status : undefined,
+      "completed",
+    );
+    assert.isNotNull(runEvent?.type === "run.updated" ? runEvent.payload.completedAt : null);
+    assert.equal(
+      nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : undefined,
+      "completed",
+    );
+    assert.isEmpty(
+      (committedInput?.effects ?? []).filter((e) => e.request.type === "checkpoint.capture"),
+    );
   }).pipe(Effect.provide(layer));
 });

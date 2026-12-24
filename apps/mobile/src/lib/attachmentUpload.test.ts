@@ -235,17 +235,80 @@ describe("prepareTurnAttachments", () => {
     mocks.upload.mockResolvedValue({ status: 204, body: "", headers: {} });
   });
 
-  it("does not fall back to the native uploader for encrypted POSTs", async () => {
+  it("continues a dropped encrypted upload with the missing bytes, never the native uploader", async () => {
     mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "https://mac.e2e.invalid" }));
     const close = vi.fn();
-    mocks.openFile.mockReturnValue({ size: BigInt(file.sizeBytes), close });
-    mocks.encryptedFetch.mockRejectedValue(new Error("Encrypted session closed"));
-    await expect(prepareTurnAttachments({ environmentId, attachments: [file] })).rejects.toThrow(
-      "Encrypted session closed",
-    );
-    expect(mocks.encryptedFetch).toHaveBeenCalledTimes(1);
+    const handle = {
+      size: BigInt(file.sizeBytes),
+      offset: 0,
+      close,
+      readBytes: async (count: number) =>
+        Uint8Array.from({ length: count }, (_, index) => handle.offset + index),
+    };
+    mocks.openFile.mockReturnValue(handle);
+    const sent: Array<[method: string, query: string, first: number, length: number]> = [];
+    mocks.encryptedFetch.mockImplementation(async (url, init) => {
+      const query = new URL(String(url)).search;
+      if (init?.method !== "POST") return Response.json({ receivedBytes: 20 });
+      const bytes = new Uint8Array(await new Response(init.body).arrayBuffer());
+      sent.push([init.method, query, bytes[0]!, bytes.length]);
+      if (sent.length === 1) throw new Error("Encrypted session closed");
+      return new Response(null, { status: 201 });
+    });
+    await expect(
+      prepareTurnAttachments({ environmentId, attachments: [file] }),
+    ).resolves.toMatchObject({ status: "ready", pendingAttachmentIds: [MINTED_ID] });
+    expect(sent).toEqual([
+      ["POST", "?offset=0", 0, 42],
+      ["POST", "?offset=20", 20, 22],
+    ]);
+    expect(removeCallsFor(MINTED_ID)).toBe(0);
     expect(mocks.upload).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("refuses to resume an encrypted upload when the file size grows mid-transfer", async () => {
+    mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "https://mac.e2e.invalid" }));
+    const close = vi.fn();
+    const handle = {
+      size: BigInt(file.sizeBytes),
+      offset: 0,
+      close,
+      readBytes: async (count: number) =>
+        Uint8Array.from({ length: count }, (_, index) => handle.offset + index),
+    };
+    mocks.openFile.mockReturnValue(handle);
+    let posts = 0;
+    mocks.encryptedFetch.mockImplementation(async (_url, init) => {
+      if (init?.method !== "POST") {
+        // File grew in place while offline before the resumed chunk is read.
+        handle.size = BigInt(file.sizeBytes + 100);
+        return Response.json({ receivedBytes: 20 });
+      }
+      posts += 1;
+      await new Response(init.body).arrayBuffer();
+      if (posts === 1) throw new Error("Encrypted session closed");
+      return new Response(null, { status: 204 });
+    });
+    await expect(prepareTurnAttachments({ environmentId, attachments: [file] })).rejects.toThrow(
+      /changed/i,
+    );
+    expect(posts).toBe(1);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("sends a plain upload again from the start after the connection breaks", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.upload.mockRejectedValueOnce(new Error("The network connection was lost."));
+      const preparing = prepareTurnAttachments({ environmentId, attachments: [file] });
+      await vi.runAllTimersAsync();
+      await expect(preparing).resolves.toMatchObject({ status: "ready" });
+      expect(mocks.upload).toHaveBeenCalledTimes(2);
+      expect(removeCallsFor(MINTED_ID)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends a 50 MiB upload in bounded chunks when Expo returns a BigInt file size", async () => {
@@ -957,7 +1020,7 @@ describe("prepareTurnAttachments", () => {
     mocks.upload.mockResolvedValue({ status: 500, body: "failed", headers: {} });
 
     await expect(prepareTurnAttachments({ environmentId, attachments: [file] })).rejects.toThrow(
-      "Upload failed for 'report.pdf' (500).",
+      "Attachment upload failed (500).",
     );
     expect(removeCallsFor(MINTED_ID)).toBe(1);
   });
@@ -973,7 +1036,7 @@ describe("prepareTurnAttachments", () => {
 
     await expect(
       prepareTurnAttachments({ environmentId, attachments: [previouslyUploaded, file] }),
-    ).rejects.toThrow("Upload failed for 'report.pdf' (500).");
+    ).rejects.toThrow("Attachment upload failed (500).");
 
     expect(removeCallsFor("pending-existing-pdf")).toBe(0);
   });

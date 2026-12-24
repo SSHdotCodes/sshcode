@@ -1,4 +1,4 @@
-import { type ApiKeyMetadata, EnvironmentId, projectProviders } from "@t3tools/contracts";
+import { type ApiKeyMetadata, EnvironmentId, projectProviders, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import {
   availableProjectKeys,
@@ -31,6 +31,27 @@ it("keeps legacy copies read-only with a missing, ambiguous, mismatched or stale
   const owner = { environmentId: EnvironmentId.make("mac"), data: [record] };
   const rows = [{ ...record, storedOn: "Remote" as const, originalMacCopy: true as const }];
   expect(projectPickerSource(rows, [owner])).toEqual({ mac: owner.environmentId, keys: [record] });
+  // Approvals stay those of the computer the page shows, where Revoke goes.
+  const grant = {
+    id: "00000000-0000-4000-8000-000000000001",
+    chat: { device: "Remote" as const, id: ThreadId.make("chat"), title: "Chat" },
+    at: 1,
+    provider: "OPENAI_API_KEY",
+    endpoint: null,
+  };
+  const approved = rows.map((row) => ({ ...row, projectPermissions: [grant] }));
+  const other = { ...grant, id: "00000000-0000-4000-8000-000000000002" };
+  const onMac = { ...owner, data: [{ ...record, projectPermissions: [other] }] };
+  expect(projectPickerSource(approved, [onMac]).keys[0]?.projectPermissions).toEqual([grant]);
+  expect(projectPickerSource(rows, [onMac]).keys[0]?.projectPermissions).toBeUndefined();
+  // A default's approvals are the Mac's, so one revoked there is gone before the next sync.
+  const asDefault = { projectKey: { provider: "OPENAI_API_KEY" } };
+  expect(
+    projectPickerSource(
+      approved.map((row) => ({ ...row, ...asDefault })),
+      [{ ...owner, data: [{ ...record, ...asDefault }] }],
+    ).keys[0]?.projectPermissions,
+  ).toBeUndefined();
   expect(
     projectPickerSource(rows, [owner, { ...owner, environmentId: EnvironmentId.make("other") }]),
   ).toEqual({ keys: rows });
@@ -46,7 +67,7 @@ it("keeps legacy copies read-only with a missing, ambiguous, mismatched or stale
   }
 });
 it("starts every provider at Choose, even when exact names and Gemini Ultra are saved", () => {
-  const saved = [...projectProviders.map((p) => make(p.provider)), make("GEMINI_API_KEY_ULTRA")];
+  const saved = [...projectProviders.map((p) => make(p.provider)), make("GEMINI_API_KEY_AUTO")];
   const { rows, other } = projectKeyRows(saved, now);
   expect(rows).toHaveLength(projectProviders.length);
   expect(other).toEqual(saved);
@@ -94,7 +115,7 @@ it("shows stable defaults, owner-selected extras and a week warning", () => {
   const key = { provider: "OPENAI_API_KEY" };
   const data = [
     make("LOCAL_CHAT", { scope: "chat" }),
-    make("GEMINI_API_KEY_ULTRA"),
+    make("GEMINI_API_KEY_AUTO"),
     make("UNASSIGNED"),
     make("SECOND", { projectKey: { ...key, account: "Personal" } }),
     make("FIRST", { projectKey: key, expiresAt: now + day * 7 }),
@@ -136,7 +157,7 @@ it("shows stable defaults, owner-selected extras and a week warning", () => {
   ]);
   expect(rows[1]?.warning).toBe(true);
   expect(projectKeyRows(data, now - 1).rows[1]?.warning).toBe(false);
-  expect(other.map((x) => x.id)).toEqual(["LOCAL_CHAT", "GEMINI_API_KEY_ULTRA", "UNASSIGNED"]);
+  expect(other.map((x) => x.id)).toEqual(["LOCAL_CHAT", "GEMINI_API_KEY_AUTO", "UNASSIGNED"]);
   const draft = projectDraft(rows[1], data, true);
   expect(draft.account).toBe("Account 2");
   expect(availableProjectKeys(data, draft).map((k) => k.id)).toEqual(["UNASSIGNED"]);
@@ -155,7 +176,7 @@ it("never preselects a lookalike or changes a keyed issuer, and supports a named
     make("CUSTOM_SEED"),
     make("JUDGE_OPENAI_KEY"),
     make("ANTHROPIC_API_KEY"),
-    make("GEMINI_API_KEY_ULTRA", { projectKey: null }),
+    make("GEMINI_API_KEY_AUTO", { projectKey: null }),
   ];
   const { rows } = projectKeyRows(keys, now);
   const draft = projectDraft(rows[1], keys);

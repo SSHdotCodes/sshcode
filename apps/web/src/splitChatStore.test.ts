@@ -9,6 +9,7 @@ import {
   createSplitChatStore,
   resolveSplitLayout,
   restoreSplitChat,
+  splitHeaderOverlap,
   splitPaneIndex,
   SPLIT_CHAT_STORAGE_KEY,
 } from "./splitChatStore";
@@ -26,6 +27,23 @@ function setup() {
 }
 
 describe("split chat layout", () => {
+  it("leaves room in each pane's header for the buttons that float over it", () => {
+    const overlaps = (rightPanelDocked: boolean, focusedIndex: number, cornerIndex: number) =>
+      [0, 1].map((index) =>
+        splitHeaderOverlap({
+          rightPanelDocked,
+          focused: index === focusedIndex,
+          atWindowCorner: index === cornerIndex,
+        }),
+      );
+    // Without the panel the window's buttons are over the pane in the corner, focused or not.
+    expect(overlaps(false, 0, 1)).toEqual([null, "window"]);
+    expect(overlaps(false, 1, 1)).toEqual([null, "window"]);
+    // With it only the focused chat has a button there, wherever its pane is.
+    expect(overlaps(true, 0, 1)).toEqual(["details", null]);
+    expect(overlaps(true, 1, 0)).toEqual([null, "details"]);
+  });
+
   it("clamps the divider to both pane minimums including its own width", () => {
     expect(clampSplitRatio(0, 1006)).toBe(0.36);
     expect(clampSplitRatio(1, 1006)).toBe(0.64);

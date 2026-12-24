@@ -6,6 +6,17 @@ const PREFIX_LENGTH = 7;
 const MAX_INDEXED_WORDS = 45_000;
 const LONG_WORD_ED3_MIN_LENGTH = 7;
 const FULL_DICTIONARY_SUPPLEMENT_MIN_SIZE = 1_000;
+/** Lines or words handled between two pauses: about a millisecond of work. */
+const PARSE_STEP = 4_000;
+const NORMALIZE_STEP = 8_000;
+const INDEX_STEP = 100;
+
+function finish<T>(steps: Generator<void, T>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
 
 export interface CandidateMatch {
   readonly word: string;
@@ -21,12 +32,18 @@ export interface CandidateMatch {
  * with finite positive frequencies so contractions with apostrophes are excluded.
  */
 export function parseAutocorrectDictionary(text: string): Map<string, number> {
+  return finish(parseSteps(text));
+}
+
+function* parseSteps(text: string): Generator<void, Map<string, number>> {
   const dict = new Map<string, number>();
   const startOffset = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   let pos = startOffset;
   const len = text.length;
+  let line = 0;
 
   while (pos < len) {
+    if (++line % PARSE_STEP === 0) yield;
     let lineEnd = text.indexOf("\n", pos);
     if (lineEnd === -1) lineEnd = len;
     let trimmedEnd = lineEnd;
@@ -109,10 +126,18 @@ const normalizedDictCache = new WeakMap<ReadonlyMap<string, number>, Map<string,
 export function getOrCreateNormalizedDictionary(
   dictionary: ReadonlyMap<string, number>,
 ): Map<string, number> {
+  return finish(normalizeSteps(dictionary));
+}
+
+function* normalizeSteps(
+  dictionary: ReadonlyMap<string, number>,
+): Generator<void, Map<string, number>> {
   const cached = normalizedDictCache.get(dictionary);
   if (cached) return cached;
   const exact = new Map<string, number>();
+  let count = 0;
   for (const [rawWord, freq] of dictionary) {
+    if (++count % NORMALIZE_STEP === 0) yield;
     if (!Number.isFinite(freq) || freq <= 0) continue;
     const lower = rawWord.toLowerCase();
     if (!isPureLowerAlpha(lower)) continue;
@@ -143,12 +168,29 @@ export function getOrCreateNormalizedDictionary(
 }
 
 export function getOrCreateSymSpellIndex(dictionary: ReadonlyMap<string, number>): SymSpellIndex {
+  return finish(indexSteps(dictionary));
+}
+
+function* indexSteps(dictionary: ReadonlyMap<string, number>): Generator<void, SymSpellIndex> {
   const cached = symSpellCache.get(dictionary);
   if (cached) return cached;
-  const normalized = getOrCreateNormalizedDictionary(dictionary);
-  const created = new SymSpellIndex(normalized);
+  const normalized = yield* normalizeSteps(dictionary);
+  const created = yield* SymSpellIndex.steps(normalized);
   symSpellCache.set(dictionary, created);
   return created;
+}
+
+/**
+ * Everything an engine needs from the dictionary text, in pieces of about a millisecond, so a
+ * page can build it while idle. Built at once it holds up the first typed letter by a quarter
+ * of a second. The engine finds the result by the returned dictionary.
+ */
+export function* prepareAutocorrectDictionary(
+  text: string,
+): Generator<void, ReadonlyMap<string, number>> {
+  const dictionary = yield* parseSteps(text);
+  yield* indexSteps(dictionary);
+  return dictionary;
 }
 
 /**
@@ -160,7 +202,21 @@ export class SymSpellIndex {
   private readonly freqs: Float64Array;
   private readonly deletes: Map<string, number | number[]>;
 
-  constructor(dictionary: ReadonlyMap<string, number>) {
+  private constructor(
+    words: readonly string[],
+    freqs: Float64Array,
+    deletes: Map<string, number | number[]>,
+  ) {
+    this.words = words;
+    this.freqs = freqs;
+    this.deletes = deletes;
+  }
+
+  static of(dictionary: ReadonlyMap<string, number>): SymSpellIndex {
+    return finish(SymSpellIndex.steps(dictionary));
+  }
+
+  static *steps(dictionary: ReadonlyMap<string, number>): Generator<void, SymSpellIndex> {
     // Filter to pure lowercase ASCII words and sort descending by frequency so the
     // indexed cap always retains the most common English words (even if input is unsorted).
     const entries: Array<[string, number]> = [];
@@ -169,7 +225,9 @@ export class SymSpellIndex {
       const word = rawWord.toLowerCase();
       if (!isPureLowerAlpha(word)) continue;
       entries.push([word, freq]);
+      if (entries.length % NORMALIZE_STEP === 0) yield;
     }
+    yield;
     entries.sort((a, b) => b[1] - a[1]);
 
     const limit = Math.min(entries.length, MAX_INDEXED_WORDS);
@@ -178,6 +236,7 @@ export class SymSpellIndex {
     const deletes = new Map<string, number | number[]>();
 
     for (let id = 0; id < limit; id++) {
+      if (id % INDEX_STEP === 0) yield;
       const [word, freq] = entries[id]!;
       words.push(word);
       freqs[id] = freq;
@@ -203,9 +262,7 @@ export class SymSpellIndex {
       }
     }
 
-    this.words = words;
-    this.freqs = freqs;
-    this.deletes = deletes;
+    return new SymSpellIndex(words, freqs, deletes);
   }
 
   private collectFromDeletes(

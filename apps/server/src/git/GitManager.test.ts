@@ -7094,6 +7094,76 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect.each([
+    { local: "ahead", stays: true },
+    { local: "behind", stays: false },
+    { local: "level with a head rewritten since", stays: false },
+  ] as const)("a PR worktree starts on the existing branch that is $local", ({ local, stays }) =>
+    Effect.gen(function* () {
+      const branch = "feature/pr-local";
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      yield* runGit(repoDir, ["remote", "add", "origin", yield* createBareRemote()]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", branch]);
+      const commit = (file: string, ...more: string[]) =>
+        Effect.gen(function* () {
+          NodeFS.writeFileSync(NodePath.join(repoDir, file), `${file}\n`);
+          yield* runGit(repoDir, ["add", file]);
+          yield* runGit(repoDir, ["commit", "-m", file, ...more]);
+          return (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+        });
+      const pushed = yield* commit("pushed.txt");
+      yield* runGit(repoDir, ["push", "-u", "origin", branch]);
+      let expected: string;
+      if (local === "ahead") {
+        expected = yield* commit("unpushed.txt");
+      } else {
+        // Someone else moved the pull request on, and this checkout has not fetched it.
+        yield* runGit(repoDir, ["checkout", "-b", "elsewhere"]);
+        expected = yield* commit("newer.txt", ...(local === "behind" ? [] : ["--amend"]));
+        yield* runGit(repoDir, ["push", "--force", "origin", `elsewhere:${branch}`]);
+        yield* runGit(repoDir, ["update-ref", `refs/remotes/origin/${branch}`, pushed]);
+      }
+      yield* runGit(repoDir, ["checkout", "main"]);
+
+      const setupCalls: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput[] = [];
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 96,
+            title: "Local branch PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/96",
+            baseRefName: "main",
+            headRefName: branch,
+            state: "open",
+          },
+        },
+        setupScriptRunner: {
+          runForThread: (setupInput) =>
+            Effect.sync(() => {
+              setupCalls.push(setupInput);
+              return { status: "no-script" as const };
+            }),
+        },
+      });
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "96",
+        mode: "worktree",
+        threadId: asThreadId("thread-pr-local"),
+      });
+
+      expect(result.branch).toBe(branch);
+      expect(result.isOnPullRequestHead).toBe(!stays);
+      expect((yield* runGit(repoDir, ["rev-parse", branch])).stdout.trim()).toBe(expected);
+      expect(
+        (yield* runGit(result.worktreePath as string, ["rev-parse", "HEAD"])).stdout.trim(),
+      ).toBe(expected);
+      expect(setupCalls).toHaveLength(1);
+    }),
+  );
+
   it.effect(
     "does not overwrite an existing local main branch when preparing a fork PR worktree",
     () =>

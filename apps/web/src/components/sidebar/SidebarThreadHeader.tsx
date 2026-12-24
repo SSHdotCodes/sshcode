@@ -60,7 +60,7 @@ export function SidebarThreadHeader({
 
   return (
     <div className="flex items-center gap-1.5">
-      <div className="flex h-7.5 min-w-0 flex-1 items-center gap-1.75 rounded-lg bg-sidebar-foreground/5 px-2.25 text-sm text-muted-foreground/75 transition-colors hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
+      <div className="flex h-7.5 min-w-0 flex-1 items-center gap-1.75 rounded-lg bg-sidebar-foreground/5 px-2.25 text-sm text-muted-foreground transition-colors hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
         <SearchIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
         <SidebarInput
           ref={searchInputRef}

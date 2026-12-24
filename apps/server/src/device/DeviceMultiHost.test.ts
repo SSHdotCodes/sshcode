@@ -4,8 +4,10 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import * as DeviceService from "./DeviceService.ts";
@@ -130,6 +132,96 @@ it.effect("keeps hosts independent when serials collide and another host fails",
         enableDeviceSupport: true,
         enableAgentDeviceAccess: true,
       }),
+    ),
+  ),
+);
+
+it.effect("an unreachable device computer does not hold up the devices of this one", () =>
+  Effect.gen(function* () {
+    const connecting = yield* Deferred.make<void>();
+    const host = (id: string, kind: "local" | "ssh"): DeviceHost.DeviceHost["Service"] => {
+      const ready = {
+        nodePath: process.execPath,
+        hub: { origin: `http://${id}`, token: Redacted.make("hub-token") },
+        agentDevice: { baseUrl: `http://${id}`, token: "test", entryPath: "/agent-device" },
+        run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
+        helpers: { serveSimAxSettings: null, serveSimCli: null },
+      };
+      return {
+        id,
+        summary: Effect.succeed({
+          id,
+          label: id,
+          kind,
+          hubInstalled: true,
+          agentDeviceInstalled: true,
+          platforms: [{ platform: "android", available: true }],
+        }),
+        platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+        // SSH to a sleeping computer only fails after its own long timeout.
+        ensureReady: () =>
+          kind === "ssh"
+            ? Deferred.succeed(connecting, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed(ready),
+        ensureAgentReady: () => Effect.succeed(ready),
+        current: Effect.succeed(kind === "ssh" ? null : ready),
+        stopAgent: Effect.void,
+        stop: Effect.void,
+      };
+    };
+    const http = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            ok: true,
+            simulators: [],
+            emulators: [
+              {
+                id: "emulator-5554",
+                name: "Pixel",
+                version: "36",
+                platform: "android",
+                booted: true,
+                physical: false,
+              },
+            ],
+          }),
+        ),
+      ),
+    );
+    const service = yield* DeviceService.makeWithHosts(
+      new Map([
+        ["asleep", host("asleep", "ssh")],
+        ["local", host("local", "local")],
+      ]),
+      undefined,
+      () => Effect.succeed("/host-config.json"),
+    ).pipe(Effect.provide(NodeCrypto.layer), Effect.provideService(HttpClient.HttpClient, http));
+    const listing = yield* service.listSoon.pipe(Effect.forkChild);
+    yield* Deferred.await(connecting);
+    const threadId = ThreadId.make("thread");
+    const target = { threadId, hostId: "local", deviceId: "emulator-5554" };
+    const worked = yield* Effect.gen(function* () {
+      yield* service.listHost("local");
+      yield* service.agentTarget(target);
+      yield* service.open({ ...target, platform: "android" });
+      yield* service.close({ ...target, shutdown: true });
+      return true;
+    }).pipe(Effect.timeoutOption("1 second"), Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(yield* Fiber.join(worked)).toEqual(Option.some(true));
+    // The list itself answers too, and says what it is still waiting for.
+    yield* TestClock.adjust("30 seconds");
+    const listed = yield* Fiber.join(listing);
+    expect(listed.devices.map((device) => device.hostId)).toEqual(["local"]);
+    expect(listed.hostStatuses.asleep).toEqual({
+      status: "starting",
+      detail: "Still connecting. List again in a moment.",
+    });
+  }).pipe(
+    Effect.provide(
+      ServerSettings.layerTest({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),
     ),
   ),
 );

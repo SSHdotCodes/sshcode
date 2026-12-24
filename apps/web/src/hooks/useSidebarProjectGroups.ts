@@ -1,17 +1,19 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import { orderItemsByPreferredIds, sortSidebarV2ProjectGroups } from "../components/Sidebar.logic";
+import { createKeeper } from "../lib/keepValue";
+import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects, useThreadShells } from "../state/entities";
+import { useProjects, useTopLevelThreadShells } from "../state/entities";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { useClientSettings } from "./useSettings";
 
 /** The sidebar's project groups, in the order the sidebar shows them. */
 export function useSidebarProjectGroups() {
   const projects = useProjects();
-  const threads = useThreadShells();
+  const threads = useTopLevelThreadShells();
   const projectOrder = useUiStateStore((store) => store.projectOrder);
   const sortOrder = useClientSettings((s) => s.sidebarProjectSortOrder);
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
@@ -42,8 +44,10 @@ export function useSidebarProjectGroups() {
       resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
     });
   }, [environments, groupingSettings, orderedProjects, primaryEnvironmentId, projects, sortOrder]);
+  // Chats sort the groups, but most of their updates leave the order as it is.
+  const [keepGroups] = useState(() => createKeeper<typeof unsortedGroups>(arrayElementsEqual));
   return useMemo(
-    () => sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder),
-    [sortOrder, threads, unsortedGroups],
+    () => keepGroups(sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder)),
+    [keepGroups, sortOrder, threads, unsortedGroups],
   );
 }

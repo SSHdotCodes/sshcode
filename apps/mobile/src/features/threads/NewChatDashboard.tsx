@@ -9,6 +9,8 @@ import {
   newChatAccounts,
   newChatUsageWindows,
 } from "@t3tools/client-runtime/new-chat-dashboard";
+import { limitBarFill } from "@t3tools/client-runtime/state/limit-card";
+import { usedPercentLabel } from "@t3tools/shared/usageLimits";
 import { AppText as Text } from "../../components/AppText";
 export { NewChatBackdrop } from "./NewChatBackdrop";
 // oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- SVG paths take their colours as props.
@@ -147,14 +149,15 @@ export const NewChatDashboard = memo(function NewChatDashboard({
                 Usage
               </Text>
               {accounts.rows.map((account) => {
-                const used = Math.round(account.limit?.usedPercent ?? 0);
+                const usedText = account.limit ? usedPercentLabel(account.limit) : null;
+                const fill = account.limit ? limitBarFill(account.limit) : 0;
                 const ink = account.current ? "text-foreground" : "text-foreground-muted";
                 return (
                   <Pressable
                     key={account.instanceId}
                     accessibilityRole="button"
                     accessibilityState={{ selected: account.current }}
-                    accessibilityLabel={`${account.name}, ${account.limit ? `${used}% used` : account.limitsUnknown ? "limits unknown" : "no limits reported"}${account.current ? ", this chat" : ""}`}
+                    accessibilityLabel={`${account.name}, ${usedText ?? (account.limitsUnknown ? "limits unknown" : "no limits reported")}${account.current ? ", this chat" : ""}`}
                     accessibilityHint={account.current ? undefined : "Starts this chat on it"}
                     hitSlop={4}
                     onPress={() => {
@@ -168,11 +171,7 @@ export const NewChatDashboard = memo(function NewChatDashboard({
                         {account.current && !compact ? " · this chat" : ""}
                       </Text>
                       <Text className={ink} style={styles.caption} numberOfLines={1}>
-                        {account.limit
-                          ? `${used}% used`
-                          : account.limitsUnknown
-                            ? "Unknown"
-                            : "No limits"}
+                        {usedText ?? (account.limitsUnknown ? "Unknown" : "No limits")}
                       </Text>
                     </View>
                     <View className="bg-border/40" style={styles.track}>
@@ -180,7 +179,7 @@ export const NewChatDashboard = memo(function NewChatDashboard({
                         className="bg-foreground"
                         style={{
                           opacity: account.current ? 0.72 : 0.38,
-                          width: `${account.limit?.usedPercent ?? 0}%`,
+                          width: `${fill}%`,
                           height: 4,
                           borderRadius: 4,
                         }}
@@ -204,44 +203,47 @@ export const NewChatDashboard = memo(function NewChatDashboard({
               >
                 Usage
               </Text>
-              {windows.slice(0, 1).map((window) => (
-                <View key={window.key} style={{ marginBottom: compact ? 5 : 8 }}>
-                  <View style={styles.heading}>
-                    <Text
-                      className="text-foreground-muted"
-                      numberOfLines={1}
-                      style={[styles.caption, { flex: 1 }]}
-                    >
-                      {window.accountLabel} · {window.label}
-                    </Text>
-                    <Text className="text-foreground" style={styles.caption}>
-                      {Math.round(window.usedPercent)}% used
-                    </Text>
-                  </View>
-                  <View
-                    accessibilityRole="progressbar"
-                    accessibilityLabel={`${window.accountLabel} ${window.label} used`}
-                    accessibilityValue={{ min: 0, max: 100, now: window.usedPercent }}
-                    className="bg-border/40"
-                    style={styles.track}
-                  >
+              {windows.slice(0, 1).map((window) => {
+                const fill = limitBarFill(window);
+                return (
+                  <View key={window.key} style={{ marginBottom: compact ? 5 : 8 }}>
+                    <View style={styles.heading}>
+                      <Text
+                        className="text-foreground-muted"
+                        numberOfLines={1}
+                        style={[styles.caption, { flex: 1 }]}
+                      >
+                        {window.accountLabel} · {window.label}
+                      </Text>
+                      <Text className="text-foreground" style={styles.caption}>
+                        {usedPercentLabel(window)}
+                      </Text>
+                    </View>
                     <View
-                      className="bg-foreground"
-                      style={{
-                        opacity: 0.72,
-                        width: `${window.usedPercent}%`,
-                        height: 4,
-                        borderRadius: 4,
-                      }}
-                    />
+                      accessibilityRole="progressbar"
+                      accessibilityLabel={`${window.accountLabel} ${window.label} used`}
+                      accessibilityValue={{ min: 0, max: 100, now: fill }}
+                      className="bg-border/40"
+                      style={styles.track}
+                    >
+                      <View
+                        className="bg-foreground"
+                        style={{
+                          opacity: 0.72,
+                          width: `${fill}%`,
+                          height: 4,
+                          borderRadius: 4,
+                        }}
+                      />
+                    </View>
+                    {window.resetsAt ? (
+                      <Text className="text-foreground-muted" style={styles.source}>
+                        {`Resets ${formatQuotaReset(window.resetsAt)}`}
+                      </Text>
+                    ) : null}
                   </View>
-                  {window.resetsAt ? (
-                    <Text className="text-foreground-muted" style={styles.source}>
-                      {`Resets ${formatQuotaReset(window.resetsAt)}`}
-                    </Text>
-                  ) : null}
-                </View>
-              ))}
+                );
+              })}
               {windows.length > 1 ? (
                 <Text className="text-foreground-muted" numberOfLines={1} style={styles.source}>
                   +{windows.length - 1} more in Usage

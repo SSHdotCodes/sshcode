@@ -7,7 +7,7 @@ import {
 } from "./threadAppearance.ts";
 import { OverviewActionOffer } from "./overview.ts";
 import { ThreadToolOverrides } from "./mcpServers.ts";
-import { MovedChatImportState, ThreadMovedFrom, ThreadMovedTo } from "./threadMove.ts";
+import { MovedChatImportState, ThreadMovedFrom, ThreadMovedTo } from "./threadMoveRecord.ts";
 import { ProviderCredentialRecovery } from "./providerCredential.ts";
 import { ApiKeyRequest } from "./apiKey.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
@@ -391,11 +391,18 @@ export function providerSteeringExecution(
     : null;
 }
 
+export const OrchestrationV2UsageLimitPause = Schema.Struct({
+  resetAt: IsoDateTime,
+  planName: TrimmedNonEmptyString,
+});
+export type OrchestrationV2UsageLimitPause = typeof OrchestrationV2UsageLimitPause.Type;
+
 export const OrchestrationV2LimitRecovery = Schema.Struct({
   requestId: Schema.optional(CommandId),
   runId: RunId,
   resetAt: IsoDateTime,
   autoResume: Schema.Boolean,
+  delegated: Schema.optional(OrchestrationV2UsageLimitPause),
   snooze: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2LimitRecovery = typeof OrchestrationV2LimitRecovery.Type;
@@ -431,6 +438,44 @@ export type ThreadPinnedMessage = typeof ThreadPinnedMessage.Type;
 /** How many messages one chat keeps pinned; pinning past it drops the oldest pin. */
 export const THREAD_PINNED_MESSAGES_LIMIT = 200;
 
+/** A model Auto could have picked instead, on an account that could start it then. */
+export const AutoModelRoute = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+});
+export type AutoModelRoute = typeof AutoModelRoute.Type;
+
+/** Why Auto picked a model. Every field is absent where the router did not say. */
+export const AutoModelWhy = Schema.Struct({
+  /** The kind of work in plain words that follow "for", such as "design work". */
+  work: Schema.optional(TrimmedNonEmptyString),
+  /** `preference`, `results`, `room` or `trial`. A client shows nothing for one it does not know. */
+  because: Schema.optional(TrimmedNonEmptyString),
+  /** The next best models, best first, at most three. */
+  runnerUps: Schema.optional(Schema.Array(AutoModelRoute)),
+  /** A quick, small model: enough for this request, but one a chat can outgrow. */
+  light: Schema.optional(Schema.Boolean),
+});
+export type AutoModelWhy = typeof AutoModelWhy.Type;
+
+/** How a chat or subagent started with "Auto" got its model. It always holds a real model. */
+export const ThreadAutoModel = Schema.Struct({
+  /** False when Auto had no answer in time and the chat started on the last model used. */
+  picked: Schema.Boolean,
+  /** What the first turn ran on, its effort included. The chat may have moved on since. */
+  modelSelection: ModelSelection,
+  ...AutoModelWhy.fields,
+  /** Set once, when a chat on a light pick was asked for work a stronger model suits better. */
+  outgrown: Schema.optional(
+    Schema.Struct({
+      ...AutoModelRoute.fields,
+      /** The user has opened the model menu since, so nothing points at it any more. */
+      seen: Schema.optional(Schema.Boolean),
+    }),
+  ),
+});
+export type ThreadAutoModel = typeof ThreadAutoModel.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   appearance: Schema.optional(ThreadAppearance),
   detectedPicture: Schema.optional(Schema.NullOr(DetectedThreadPicture)),
@@ -462,6 +507,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  /** Set once, when the chat was started with Auto. */
+  autoModel: Schema.optional(ThreadAutoModel),
   /** An agent's inline notice already shows this choice before the next run. */
   agentSelectionAfterRunId: Schema.optional(Schema.NullOr(RunId)),
   /** When an agent made this choice. A message queued earlier runs on its own pick without replacing it. */
@@ -525,7 +572,13 @@ export const OrchestrationV2AppThread = Schema.Struct({
   /** Manual wakes restart inactivity without changing the sidebar's sort position. */
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  /** The most recent automatic waits, even after their recovery is cleared. */
+  delegatedLimitWaits: Schema.optional(
+    Schema.Array(Schema.Struct({ runId: RunId, armedAtMs: Schema.Number })),
+  ),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  /** The user muted this chat: neither it nor its subagents alert on any device. */
+  notificationsMuted: Schema.optionalKey(Schema.Boolean),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   // Fractional-index slot in the user-arranged pinned order. Optional so
   // payloads from pre-reorder servers still decode.
@@ -756,6 +809,7 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   automaticProviderRetry: Schema.optional(OrchestrationV2AutomaticProviderRetry),
   providerRetryContinuationOfRunId: Schema.optional(RunId),
+  delegatedLimitContinuationOfRunId: Schema.optional(RunId),
   /** Links server-generated restart continuations to the interrupted run. */
   restartContinuationOfRunId: Schema.optional(RunId),
   /** A manual Resume that re-sends a previously dropped user prompt. */
@@ -1029,6 +1083,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
+  /** Set when Auto picked its model. */
+  autoModel: Schema.optional(ThreadAutoModel),
   /** A provider's own subagent kind, when it has one (agy's "image-generator"). */
   nativeType: Schema.optional(TrimmedNonEmptyString),
   /** Absolute paths of the pictures the subagent made, in the order it made them. */
@@ -1043,6 +1099,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   cancellationRequested: Schema.optional(Schema.Boolean),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   childActivity: Schema.optional(SubagentChildActivity),
+  usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
   status: Schema.Literals([
     "idle",
     "pending",
@@ -1186,6 +1243,7 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The subagent's own thread, when it has one. */
       childThreadId: Schema.optional(ThreadId),
       startedAt: Schema.optional(IsoDateTime),
+      usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
       /** Successfully completed siblings from this launch, counted on one waiting member only. */
       finishedSiblingCount: Schema.optional(NonNegativeInt),
       failedSiblingCount: Schema.optional(NonNegativeInt),
@@ -1649,10 +1707,24 @@ export const OrchestrationV2Notification = Schema.Struct({
 });
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
+/**
+ * The sending chat of a message in a moved chat, when that chat is not on this computer. Rows show
+ * its title; the agent reads the message as it did before the move.
+ */
+export const OrchestrationV2AwaySender = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.optional(Schema.String),
+});
+export type OrchestrationV2AwaySender = typeof OrchestrationV2AwaySender.Type;
+
 const threadSendFields = {
   /** The sending agent's thread in this environment. */
   senderThreadId: Schema.optional(ThreadId),
+  /** Label for a sending agent from another environment when no local thread exists. */
+  senderLabel: Schema.optional(Schema.String),
   linkedPeer: Schema.optional(ThreadLinkPeer),
+  /** The sending agent's thread on another environment. */
+  remoteSenderThreadId: Schema.optional(ThreadId),
   /** An independent thread's agent requested this run's result. */
   notifySenderOnCompletion: Schema.optional(Schema.Boolean),
 };
@@ -1662,6 +1734,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   ...threadSendFields,
+  awaySender: Schema.optional(OrchestrationV2AwaySender),
   id: MessageId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -2107,6 +2180,8 @@ export const ASSISTANT_TURN_FRAMING_NOTICE_PREFIX = "assistant-turn-framing:";
 export const AGENT_MODEL_NOTICE_PREFIX = "agent-model:";
 /** Notices of subagents moving between chats; they sit after the chat's latest turn. */
 export const SUBAGENTS_MOVED_NOTICE_PREFIX = "subagents-moved:";
+/** Asks whether to pause a schedule that keeps finding nothing; see `ScheduledTask.pauseQuestion`. */
+export const SCHEDULE_PAUSE_NOTICE_PREFIX = "schedule-pause:";
 
 // Stored on the existing preparation item so a week's measurements survive trace rotation.
 const LaunchDecision = Schema.String.check(Schema.isMaxLength(32));
@@ -2123,6 +2198,10 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2Notification.fields,
     /** The model or effort change this wake's run brought; see the `user_message` field. */
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
+    /** In a moved chat, whose runs stayed behind: when the run this notice started began. */
+    wokeAt: Schema.optional(Schema.DateTimeUtc),
+    /** In a moved chat: what the agent was sent, since its history is rebuilt from the items. */
+    promptText: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2131,6 +2210,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     messageId: MessageId,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     ...threadSendFields,
+    awaySender: Schema.optional(OrchestrationV2AwaySender),
     inputIntent: OrchestrationV2UserMessageInputIntent,
     /** This run read the steer natively, or carried it inside its continuation prompt. */
     steerDeliveryRunId: Schema.optional(RunId),
@@ -2241,7 +2321,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     checkpointId: CheckpointId,
     scopeId: CheckpointScopeId,
     files: Schema.Array(OrchestrationV2CheckpointFileSummary),
-    /** Same as the files of checkpoint `checkpointId`. */
+    /** Same as the files of checkpoint `checkpointId`. An older history page always marks them. */
     filesOmitted: DedupedBodyMarker,
   }),
   Schema.Struct({
@@ -2333,6 +2413,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("subagent"),
     subagentId: NodeId,
     childActivity: Schema.optional(SubagentChildActivity),
+    usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
     origin: Schema.Literals(["provider_native", "app_owned"]),
     foreground: SubagentForeground,
     driver: ProviderDriverKind,
@@ -2863,6 +2944,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   /** Omitted by servers that predate thread pinning. */
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  /** Set while the user has this chat's notifications muted. */
+  notificationsMuted: Schema.optionalKey(Schema.Boolean),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** Slot in the user-arranged pinned order; omitted by pre-reorder servers. */
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -3169,6 +3252,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2Notification.fields,
     /** The model or effort change this wake's run brought; see the `user_message` field. */
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
+    wokeAt: Schema.optional(Schema.DateTimeUtcFromString),
+    promptText: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -3177,6 +3262,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     messageId: MessageId,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     ...threadSendFields,
+    awaySender: Schema.optional(OrchestrationV2AwaySender),
     inputIntent: OrchestrationV2UserMessageInputIntent,
     /** This run read the steer natively, or carried it inside its continuation prompt. */
     steerDeliveryRunId: Schema.optional(RunId),
@@ -3365,6 +3451,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("subagent"),
     subagentId: NodeId,
     childActivity: Schema.optional(SubagentChildActivity),
+    usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
     origin: Schema.Literals(["provider_native", "app_owned"]),
     foreground: SubagentForeground,
     driver: ProviderDriverKind,
@@ -3767,6 +3854,8 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    /** Archive only an idle thread that has run nothing since this run. */
+    afterRunId: Schema.optional(RunId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unarchive"),
@@ -3879,6 +3968,10 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     accountTipDismissed: Schema.optionalKey(Schema.Literal(true)),
+    /** The user opened the model menu that shows Auto's stronger model (`autoModel.outgrown`). */
+    autoModelOutgrownSeen: Schema.optionalKey(Schema.Literal(true)),
+    /** Mutes or unmutes the chat's notifications. */
+    notificationsMuted: Schema.optionalKey(Schema.Boolean),
     title: Schema.optional(TrimmedNonEmptyString),
     /** Kick off (true) or abandon (false) an async title regeneration. */
     regenerateTitle: Schema.optional(Schema.Boolean),
@@ -4365,6 +4458,8 @@ type PreparedDelegatedTaskRequest = Omit<
   readonly workspaceStrategy?: OrchestrationV2WorkspacePreparation | undefined;
   /** Recipient-owned files prepared by server intake. Never accepted from a public delegation. */
   readonly attachments?: ReadonlyArray<ChatAttachment>;
+  /** Recorded by the intake that resolved Auto. Never accepted from a client. */
+  readonly autoModel?: ThreadAutoModel | undefined;
   /** The workflow JSON outbox can launch after its parent settles. Never decoded from a client. */
   readonly workflowAdmission?: true;
 };
@@ -4384,6 +4479,8 @@ export type OrchestrationV2ServerCommand =
     >
   | (Extract<OrchestrationV2Command, { readonly type: "thread.create" }> & {
       readonly worktreePending?: true;
+      /** Recorded by the launch that resolved Auto. Never accepted from a client. */
+      readonly autoModel?: ThreadAutoModel | undefined;
     })
   // Only authenticated MCP intake can request a next-turn-only change and supply its notice.
   | (Extract<OrchestrationV2Command, { readonly type: "thread.model-selection.set" }> & {
@@ -4404,6 +4501,13 @@ export type OrchestrationV2ServerCommand =
         readonly background?: ThreadBackground | null;
       };
       readonly detectedPicture?: DetectedThreadPicture | null;
+      /** Auto's stronger model for a chat still on its light pick. Kept once per chat. */
+      readonly autoModelOutgrown?: AutoModelRoute;
+      /** With `expectedEmpty`: what Auto starts this empty chat on, picked at its first message. */
+      readonly autoStart?: Pick<
+        OrchestrationV2AppThread,
+        "modelSelection" | "runtimeMode" | "interactionMode"
+      > & { readonly autoModel: ThreadAutoModel };
     })
   | (Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }> & {
       readonly mcpCallerThreadId?: ThreadId;
@@ -4428,6 +4532,8 @@ export type OrchestrationV2ServerCommand =
       /** Server-owned redelivery of a steer the turn refused; the turn stays steerable. */
       readonly refusedSteerTurnId?: ProviderTurnId;
       readonly linkedPeer?: ThreadLinkPeer;
+      readonly senderLabel?: string;
+      readonly remoteSenderThreadId?: ThreadId;
       readonly mcpAttachmentSend?: true;
       readonly notifySenderOnCompletion?: boolean;
       /** A completion delivered under the recipient's thread lock. */
@@ -4543,6 +4649,11 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   title: TrimmedNonEmptyString,
   generateTitle: Schema.optional(Schema.Boolean),
   modelPick: Schema.optionalKey(ModelPickerChoice),
+  /**
+   * Auto: this server picks the model from the first message when the launch creates the chat.
+   * `modelSelection` is then what it falls back to, and what older servers simply use.
+   */
+  autoModel: Schema.optionalKey(Schema.Boolean),
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -4632,11 +4743,34 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
 export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2SubscribeShellInput.Type;
 
 export const OrchestrationV2GetThreadFamilyInput = Schema.Union([
-  Schema.Struct({ threadId: ThreadId }),
+  Schema.Struct({
+    threadId: ThreadId,
+    /**
+     * Only what a view of this one chat starts with: the chat, the parents above it, its working
+     * subagents and the newest finished ones. The rest come as ids in `olderFinishedIds`.
+     * Servers that predate it answer with the whole family.
+     */
+    newest: Schema.optionalKey(Schema.Literal(true)),
+  }),
   // For pickers that can target any child, requested only when opened.
-  Schema.Struct({ all: Schema.Literal(true) }),
+  Schema.Struct({
+    all: Schema.Literal(true),
+    /** Only when each child last ran, in `runs`, for those that ran since. No rows. */
+    ranSince: Schema.optionalKey(IsoDateTime),
+    /** Only the newest rows of each project, for what follows on from its last work. */
+    newestOfProjects: Schema.optionalKey(Schema.Literal(true)),
+  }),
 ]);
 export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThreadFamilyInput.Type;
+
+/** When a subagent's latest run worked, and on which account. */
+export const OrchestrationV2SubagentRun = Schema.Struct({
+  id: ThreadId,
+  providerInstanceId: ProviderInstanceId,
+  startedAt: Schema.DateTimeUtc,
+  completedAt: Schema.NullOr(Schema.DateTimeUtc),
+});
+export type OrchestrationV2SubagentRun = typeof OrchestrationV2SubagentRun.Type;
 
 /**
  * The active subagent threads that share the requested thread's `lineage.rootThreadId`: its whole
@@ -4646,6 +4780,10 @@ export type OrchestrationV2GetThreadFamilyInput = typeof OrchestrationV2GetThrea
 export const OrchestrationV2ThreadFamily = Schema.Struct({
   snapshotSequence: NonNegativeInt,
   threads: Schema.Array(OrchestrationV2ThreadShell),
+  /** Finished subagents of the chat whose rows a `newest` answer left out. */
+  olderFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** The answer to `ranSince`. */
+  runs: Schema.optionalKey(Schema.Array(OrchestrationV2SubagentRun)),
 });
 export type OrchestrationV2ThreadFamily = typeof OrchestrationV2ThreadFamily.Type;
 
@@ -4655,7 +4793,7 @@ export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
 export type OrchestrationV2GetWorktreeThreadIdsInput =
   typeof OrchestrationV2GetWorktreeThreadIdsInput.Type;
 
-/** Active threads on a worktree path, including subagent children a shell may leave out. */
+/** Active and archived threads on a worktree path, including subagent children a shell may leave out. */
 export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
   threadIds: Schema.Array(ThreadId),
 });

@@ -46,6 +46,8 @@ import * as Statement from "effect/sql/Statement";
 import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
+import * as CheckpointService from "./CheckpointService.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -56,6 +58,7 @@ import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { boundToolOutputForStorage } from "./WireProjection.ts";
 
@@ -476,8 +479,12 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         })
         .pipe(Effect.withTracer(tracer));
 
-      // These two spans time a slow commit; the statements inside are not traced.
-      assert.deepEqual(names, ["orchestrationV2.EventSink.write", "sql.transaction"]);
+      // These two spans time a slow commit; the statements inside are not traced. Right after
+      // another chat's write, the one before this test, a third says how long it waited.
+      assert.deepEqual(
+        names.filter((name) => name !== "orchestrationV2.EventSink.waitForTurn"),
+        ["orchestrationV2.EventSink.write", "sql.transaction"],
+      );
     }),
   );
 
@@ -2080,6 +2087,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         lastError: null,
       };
       const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        unsettledSteers: () => Effect.succeed([]),
         claimNext: () => Effect.succeed(Option.some(claimedEffect)),
         awaitCancellation: () => Effect.never,
         clearCancellation: () => Effect.void,
@@ -2135,6 +2143,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       };
       const executionCount = yield* Ref.make(0);
       const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        unsettledSteers: () => Effect.succeed([]),
         claimNext: () => Effect.succeed(Option.some(claimedEffect)),
         get: () =>
           Effect.succeed(
@@ -3479,6 +3488,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           EffectWorker.OrchestrationEffectWorkerV2,
           EffectWorker.OrchestrationEffectWorkerV2.of({
             awaitWork: Effect.void,
+            reservedLanes: Effect.die("Recovery does not start daemon slots"),
             runRecoveryOnce: Effect.succeed(false),
             runOnce: Effect.succeed(false),
             nextClaimableAt: Effect.succeed(Option.none()),
@@ -3701,6 +3711,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           EffectWorker.OrchestrationEffectWorkerV2,
           EffectWorker.OrchestrationEffectWorkerV2.of({
             awaitWork: Effect.void,
+            reservedLanes: Effect.die("Recovery does not start daemon slots"),
             runRecoveryOnce: Effect.succeed(false),
             runOnce: Effect.succeed(false),
             nextClaimableAt: Effect.succeed(Option.none()),
@@ -3874,6 +3885,271 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 });
+
+it.live("completes a run and starts its follow-up while other chats are starting", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const thread = makeThread(ThreadId.make("thread:finishing"), now);
+    const threadId = thread.id;
+    const runId = RunId.make("run:finishing");
+    const rootNodeId = NodeId.make("node:finishing");
+    const providerThreadId = ProviderThreadId.make("provider-thread:finishing");
+    const scopeId = CheckpointScopeId.make("scope:finishing");
+    const checkpoint = {
+      id: CheckpointId.make("checkpoint:finishing"),
+      threadId,
+      scopeId,
+      runId,
+      nodeId: rootNodeId,
+      ordinalWithinScope: 1,
+      appRunOrdinal: 1,
+      parentCheckpointId: null,
+      ref: CheckpointRef.make("checkpoint-ref:finishing"),
+      status: "ready" as const,
+      files: [],
+      capturedAt: now,
+    };
+    const run: OrchestrationV2Run = {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId,
+      modelSelection,
+      providerThreadId,
+      userMessageId: MessageId.make("message:finishing"),
+      rootNodeId,
+      activeAttemptId: null,
+      status: "waiting",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* eventSink.write({
+      events: [
+        threadCreatedEvent({ id: "event:finishing:thread", thread, now }),
+        {
+          id: EventId.make("event:finishing:run"),
+          type: "run.created",
+          threadId,
+          occurredAt: now,
+          payload: run,
+        },
+        {
+          id: EventId.make("event:finishing:node"),
+          type: "node.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: rootNodeId,
+            threadId,
+            runId,
+            parentNodeId: null,
+            rootNodeId,
+            kind: "root_turn",
+            status: "waiting",
+            countsForRun: true,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: scopeId,
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+        {
+          id: EventId.make("event:finishing:provider-thread"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver: providerDriver,
+            providerInstanceId,
+            providerSessionId: null,
+            appThreadId: threadId,
+            ownerNodeId: rootNodeId,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make("event:finishing:scope"),
+          type: "checkpoint-scope.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: scopeId,
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            parentScopeId: null,
+            providerThreadId,
+            kind: "root_run",
+            ordinalWithinParent: 0,
+            advancesAppRunCount: true,
+            cwd: "/repo",
+            createdAt: now,
+          },
+        },
+      ],
+    });
+
+    const enqueueStart = Effect.fnUntraced(function* (
+      id: ThreadId,
+      ordinal: number,
+      createdBy: "agent" | "user",
+    ) {
+      const startRunId = RunId.make(`run:${id}:${ordinal}`);
+      const messageId = MessageId.make(`message:${startRunId}`);
+      yield* eventSink.write({
+        events: [
+          ...(ordinal === 1
+            ? [threadCreatedEvent({ id: `event:${id}:thread`, thread: makeThread(id, now), now })]
+            : []),
+          {
+            id: EventId.make(`event:${startRunId}:run`),
+            type: "run.created",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              ...run,
+              id: startRunId,
+              threadId: id,
+              ordinal,
+              userMessageId: messageId,
+              providerThreadId: null,
+              rootNodeId: null,
+              status: "starting",
+              startedAt: null,
+            },
+          },
+          {
+            id: EventId.make(`event:${startRunId}:message`),
+            type: "message.updated",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              id: messageId,
+              threadId: id,
+              runId: startRunId,
+              nodeId: null,
+              role: "user",
+              text: "Start a turn",
+              createdBy,
+              creationSource: createdBy === "agent" ? "mcp" : "web",
+              attachments: [],
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const effectId = `effect:${startRunId}`;
+      yield* outbox.enqueue([
+        {
+          id: effectId,
+          commandId: CommandId.make(`command:${startRunId}`),
+          threadId: id,
+          request: { type: "provider-turn.start", runId: startRunId },
+        },
+      ]);
+      return effectId;
+    });
+
+    const background = yield* Effect.forEach(
+      Array.from({ length: 12 }, (_, i) => i),
+      (i) => enqueueStart(ThreadId.make(`thread:background-${i}`), 1, "agent"),
+    );
+    const starts = yield* Queue.unbounded<string>();
+    const layerCapture = CheckpointCaptureService.layer.pipe(
+      Layer.provide(
+        Layer.merge(
+          ThreadCommandExecutor.layer,
+          Layer.mock(CheckpointService.CheckpointServiceV2)({
+            materializeBaselineCheckpoint: () =>
+              Effect.succeed({
+                ...checkpoint,
+                id: CheckpointId.make("checkpoint:finishing:baseline"),
+                ref: CheckpointRef.make("checkpoint-ref:finishing:baseline"),
+                runId: null,
+                appRunOrdinal: null,
+                ordinalWithinScope: 0,
+              }),
+            capture: () => Effect.succeed(checkpoint),
+          }),
+        ),
+      ),
+    );
+    const layerExecutor = Layer.effect(
+      EffectWorker.OrchestrationEffectExecutorV2,
+      Effect.gen(function* () {
+        const capture = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
+        return EffectWorker.OrchestrationEffectExecutorV2.of({
+          execute: ({ id, threadId: target, request }) => {
+            if (request.type === "checkpoint.capture") {
+              return capture
+                .execute({ threadId: target, ...request })
+                .pipe(Effect.orDie, Effect.asVoid);
+            }
+            assert.equal(request.type, "provider-turn.start");
+            return target === threadId
+              ? projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
+                  Effect.tap(({ runs }) =>
+                    Effect.sync(() => assert.equal(runs[0]?.status, "completed")),
+                  ),
+                  Effect.orDie,
+                  Effect.asVoid,
+                )
+              : Queue.offer(starts, id).pipe(Effect.andThen(Effect.never));
+          },
+        });
+      }),
+    ).pipe(Layer.provide(layerCapture));
+
+    yield* Effect.gen(function* () {
+      yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+      // Every start is out before the provider finishes: waiting for a provider holds no slot.
+      const inFlight = yield* Effect.forEach(background, () => Queue.take(starts)).pipe(
+        Effect.timeout("2 seconds"),
+      );
+      const captureId = "effect:finishing:capture";
+      yield* outbox.enqueue([
+        {
+          id: captureId,
+          commandId: CommandId.make("command:finishing:provider-ended"),
+          threadId,
+          request: { type: "checkpoint.capture", runId, scopeId },
+        },
+      ]);
+      const followUpId = yield* enqueueStart(threadId, 2, "user");
+      yield* outbox.notifyAvailable(2);
+      yield* outbox.awaitSettled(followUpId).pipe(Effect.timeout("1 second"));
+      assert.equal(Option.getOrThrow(yield* outbox.get(captureId)).status, "succeeded");
+      assert.equal(Option.getOrThrow(yield* outbox.get(followUpId)).status, "succeeded");
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
+      assert.equal(runs[0]?.status, "completed");
+      assert.equal(runs[0]?.checkpointId, checkpoint.id);
+      const backgroundRows = (yield* Effect.forEach(background, outbox.get)).map(Option.getOrThrow);
+      assert.sameMembers(inFlight, background);
+      assert.isTrue(backgroundRows.every((row) => row.status === "running"));
+    }).pipe(Effect.scoped, Effect.provide(EffectWorker.layer.pipe(Layer.provide(layerExecutor))));
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.live("keeps claiming new work after repeated idle periods", () =>
   Effect.gen(function* () {

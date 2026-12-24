@@ -268,8 +268,12 @@ describe("deriveMessageRewindPlan", () => {
     readonly itemType?: string;
     readonly laterRunStatus?: string;
     readonly rollbackStartsNewSession?: boolean;
+    readonly worktreePath?: string | null;
   }) => ({
-    thread: { activeProviderThreadId: "provider-thread" } as never,
+    thread: {
+      activeProviderThreadId: "provider-thread",
+      worktreePath: input.worktreePath === undefined ? "/worktrees/chat" : input.worktreePath,
+    } as never,
     providerThreads: [{ id: "provider-thread", providerSessionId: "session" }] as never,
     providerSessions: [
       {
@@ -306,6 +310,10 @@ describe("deriveMessageRewindPlan", () => {
       startsNewSession: false,
       skipConfirmation: false,
     });
+  });
+
+  it("rewinds only the conversation in the project's own folder", () => {
+    expect(plan({ status: "ready", worktreePath: null })?.canRestoreFiles).toBe(false);
   });
 
   it("rewinds only the conversation when checkpoints are missing", () => {

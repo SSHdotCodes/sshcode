@@ -1,6 +1,8 @@
+import { memoizeText } from "./memoizeText.ts";
+
 /** A picker row identifies a release. Its launch id is always taken from an actual route. */
 const snapshot = /[-@](?:\d{4}(?:-?\d{2}-?\d{2})?|(?:rev(?:ision)?|build|snapshot)-?\d+)$/i;
-export function pickerReleaseId(id: string): string {
+export const pickerReleaseId = memoizeText((id) => {
   const base = id.replace(snapshot, "");
   // An unnumbered name plus a year may itself be a product. A size, tier,
   // quantization, preview or nonzero minor is also a distinct choice.
@@ -8,7 +10,7 @@ export function pickerReleaseId(id: string): string {
   return versioned
     .replace(/^deepseek-v41(?=-|$)/, "deepseek-v4-1")
     .replace(/(\d)-0(?:-\d{1,3})?(?=-[a-z]|$)/, "$1");
-}
+});
 
 const brands: Readonly<Record<string, string>> = {
   glm: "GLM",
@@ -45,7 +47,9 @@ const tiers = [
 export function pickerRelease(name: string, id: string, releasedAt?: string) {
   // Skip dates and model sizes (e.g. 35B), and accept K3.1, Qwen4 and V4.1.
   const version = /(?:^|[^\d.])(\d{1,2})(?:\.(\d{1,2}))?(?![\d.]|[bkm]\b)/i;
-  const match = version.exec(name) ?? version.exec(pickerNameFromId(id));
+  // A dash-separated date would otherwise lend its month or day as a version.
+  const withoutDates = (value: string) => value.replace(/\d{4}-\d{2}(?:-\d{2})?/g, " ");
+  const match = version.exec(withoutDates(name)) ?? version.exec(pickerNameFromId(id));
   const tier = tiers.findIndex((pattern) => pattern.test(name));
   return {
     // Adaptive is a router. A Fusion pair's first version belongs to the

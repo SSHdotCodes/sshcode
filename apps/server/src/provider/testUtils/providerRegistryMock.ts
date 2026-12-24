@@ -21,6 +21,7 @@ const makeProviderRegistryMock = (
   setProviderMaintenanceActionState: () => Effect.succeed(providers),
   setProviderRecentFailure: () => Effect.void,
   setProviderRecentUse: () => Effect.void,
+  setProviderAccountLoads: () => Effect.void,
   setProviderIncidents: () => Effect.void,
   setModelUnavailable: () => Effect.void,
   recordModelHealthEvent: () => Effect.void,

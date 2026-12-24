@@ -429,4 +429,40 @@ describe("RelayEnvironmentDiscovery", () => {
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );
+
+  it.effect("asks for a missing list once, whoever waits for it, and forgets it at sign-out", () =>
+    Effect.gen(function* () {
+      // No status ever comes: the list alone is what an address needs.
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        const [one, two] = environments;
+        expect(
+          yield* Effect.all(
+            [discovery.address(one!.environmentId), discovery.address(two!.environmentId)],
+            { concurrency: "unbounded" },
+          ),
+        ).toEqual([one!.endpoint.httpBaseUrl, two!.endpoint.httpBaseUrl]);
+        expect(yield* discovery.address("not-listed")).toBeUndefined();
+        expect(yield* Ref.get(harness.listCalls)).toBe(1);
+
+        yield* Effect.yieldNow;
+        yield* Ref.set(harness.clerkToken, null);
+        yield* harness.wake("credentials-changed");
+        yield* SubscriptionRef.changes(discovery.state).pipe(
+          Stream.filter((state) => state.environments.size === 0),
+          Stream.runHead,
+        );
+        const requests = yield* Ref.get(harness.statusRequests);
+        for (const environment of environments) {
+          yield* Deferred.succeed(
+            requests.get(environment.environmentId)!,
+            status(environment, "online"),
+          );
+        }
+        expect(yield* discovery.address(one!.environmentId)).toBeUndefined();
+        expect(yield* Ref.get(harness.listCalls)).toBe(1);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
 });

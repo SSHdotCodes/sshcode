@@ -8,6 +8,8 @@ import { pipe } from "effect/Function";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import { AsyncResult, Atom } from "effect/reactivity";
+import type { EnvironmentShellState } from "./shell.ts";
+import { threadArrayIndexMap } from "./shellReducer.ts";
 
 export interface ArchivedSnapshotEntry {
   readonly environmentId: EnvironmentId;
@@ -74,12 +76,56 @@ export function parseArchivedThreadsEnvironmentKey(key: string): ReadonlyArray<E
   );
 }
 
+/**
+ * Changes when a chat leaves the chat list, archived or deleted on any device. Pass it to
+ * `createOrchestrationEnvironmentAtoms`, so an archive read from before then is read again.
+ */
+export function createArchiveChangesAtomFamily(
+  getShellStateAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>,
+) {
+  return Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): unknown => get(getShellStateAtom(environmentId)).removedAt).pipe(
+      Atom.withLabel(`archive-changes:${environmentId}`),
+    ),
+  );
+}
+
 export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
   readonly getSnapshotAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ArchivedShellSnapshot, E>>;
+  /** The chat list. A chat it shows from after the archive was read is no longer archived. */
+  readonly getShellStateAtom?: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
   readonly labelPrefix: string;
 }) {
+  const archivedAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): OrchestrationV2ArchivedShellSnapshot | null => {
+      const snapshot = Option.getOrNull(
+        AsyncResult.value(get(options.getSnapshotAtom(environmentId))),
+      );
+      if (snapshot === null) return null;
+      const shell =
+        options.getShellStateAtom === undefined
+          ? undefined
+          : Option.getOrUndefined(get(options.getShellStateAtom(environmentId)).snapshot);
+      const listed =
+        shell !== undefined && shell.snapshotSequence >= snapshot.snapshotSequence
+          ? threadArrayIndexMap(shell.threads)
+          : undefined;
+      const threads = snapshot.threads.filter(
+        (thread) => !isHelperThreadId(thread.id) && listed?.has(thread.id) !== true,
+      );
+      if (threads.length === snapshot.threads.length) return snapshot;
+      // The chat list changes all the time. Hold the last result while its chats are the same.
+      const previous = Option.getOrNull(get.self<OrchestrationV2ArchivedShellSnapshot | null>());
+      return previous !== null &&
+        previous.projects === snapshot.projects &&
+        previous.threads.length === threads.length &&
+        previous.threads.every((thread, index) => thread === threads[index])
+        ? previous
+        : { ...snapshot, threads };
+    }).pipe(Atom.withLabel(`${options.labelPrefix}:environment:${environmentId}`)),
+  );
   return Atom.family((environmentKey: string) =>
     Atom.make((get): ArchivedThreadSnapshotsState => {
       const snapshots: ArchivedSnapshotEntry[] = [];
@@ -91,15 +137,8 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
         const result = get(options.getSnapshotAtom(environmentId));
         isLoading ||= result.waiting;
 
-        const snapshot = Option.getOrNull(AsyncResult.value(result));
-        if (snapshot !== null) {
-          const threads = snapshot.threads.filter((thread) => !isHelperThreadId(thread.id));
-          snapshots.push({
-            environmentId,
-            snapshot:
-              threads.length === snapshot.threads.length ? snapshot : { ...snapshot, threads },
-          });
-        }
+        const snapshot = get(archivedAtom(environmentId));
+        if (snapshot !== null) snapshots.push({ environmentId, snapshot });
 
         if (result._tag === "Failure") {
           failedEnvironmentIds.push(environmentId);

@@ -35,7 +35,7 @@ type Loaded =
   | { readonly status: "invalid"; readonly message: string }
   | { readonly status: "ready"; readonly details: AuthMcpApprovalDetails };
 
-const UNREACHABLE = "Could not reach this environment. Try again.";
+const UNREACHABLE = "Could not reach this computer. Try again.";
 const isApprovalError = Schema.is(AuthMcpApprovalError);
 
 type Answer<A> =
@@ -180,7 +180,7 @@ export function ConnectAgentSurface() {
       <AuthSurfaceShell>
         <ConnectAgentHeading
           title="Checking the sign-in request"
-          description="One moment while this environment verifies the agent's request."
+          description="One moment while this computer verifies the agent's request."
         />
         <Spinner className="mt-6" size="lg" tone="muted" />
       </AuthSurfaceShell>
@@ -191,9 +191,7 @@ export function ConnectAgentSurface() {
     return (
       <AuthSurfaceShell>
         <ConnectAgentHeading title="This sign-in cannot continue" description={loaded.message} />
-        <p className="mt-4 text-sm text-muted-foreground">
-          Close this page and start the sign-in again from your agent.
-        </p>
+        <p className="mt-4 text-sm text-muted-foreground">You can close this page.</p>
       </AuthSurfaceShell>
     );
   }
@@ -275,7 +273,7 @@ export function ConnectAgentSurface() {
           if (canApprove) void decide("approve");
         }}
       >
-        <div className="space-y-2">
+        <div className="flex flex-col gap-2">
           <span id="connect-agent-access-label" className="text-sm font-medium">
             What it may do
           </span>
@@ -291,7 +289,7 @@ export function ConnectAgentSurface() {
         </div>
 
         {oneClick ? null : (
-          <div className="space-y-2">
+          <div className="flex flex-col gap-2">
             <label className="text-sm font-medium" htmlFor="connect-agent-pairing-code">
               Pairing code
             </label>
@@ -308,8 +306,8 @@ export function ConnectAgentSurface() {
               value={pairingCode}
             />
             <p className="text-xs text-muted-foreground">
-              Create one in Settings → Connections, or run <code>sshcode auth pairing create</code>{" "}
-              on this machine.
+              Create one in Settings › Connections, or run <code>sshcode auth pairing create</code>{" "}
+              on this computer.
             </p>
           </div>
         )}

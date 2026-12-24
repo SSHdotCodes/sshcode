@@ -106,12 +106,12 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
   if (provider.auth.status === "unauthenticated") {
     const authLabel = provider.auth.label ?? provider.auth.type;
     return {
-      headline: authLabel ? `Not authenticated · ${authLabel}` : "Not authenticated",
+      headline: authLabel ? `Not signed in · ${authLabel}` : "Not signed in",
       detail: provider.message ?? null,
     };
   }
   // The provider's own check passed, yet its last run ended signed out or out
-  // of credit and nothing has worked since: say that instead of "Authenticated".
+  // of credit and nothing has worked since: say that instead of "Signed in".
   const accountFailure = rememberedAccountFailure(provider)
     ? providerHealthNotice(provider, now)
     : null;
@@ -137,7 +137,9 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
   if (provider.auth.status === "authenticated") {
     const authLabel = provider.auth.label ?? provider.auth.type;
     return {
-      headline: authLabel ? `Authenticated · ${authLabel}` : "Authenticated",
+      headline: authLabel ? `Signed in · ${authLabel}` : "Signed in",
+      // A list of signed-in providers needs the plan, not the same word on every row.
+      plan: authLabel?.replace(/ subscription$/i, "") ?? "Signed in",
       detail: provider.message ?? null,
     };
   }

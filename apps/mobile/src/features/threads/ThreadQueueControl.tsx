@@ -1,5 +1,6 @@
 import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
+import { queueHoldExplanation } from "@t3tools/client-runtime/state/thread-workflows";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { Image } from "expo-image";
@@ -233,7 +234,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     >
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
-          <Text className="text-sm text-foreground-muted">Queue held</Text>
+          <Text className="text-sm text-foreground-muted">
+            {["Queue held", queueHoldExplanation(workflow)].filter(Boolean).join(" · ")}
+          </Text>
           <MaterialButton
             label="Send queued messages"
             disabled={resuming || busyRunId !== null}

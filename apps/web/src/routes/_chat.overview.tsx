@@ -27,6 +27,7 @@ import { HarnessMascot } from "../components/HarnessMascot";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { OverviewActionCard } from "../components/overview/OverviewActionCard";
 import { NeedsYouList } from "../components/overview/NeedsYouList";
+import { AGENTS_SETTINGS_EXTENSIONS } from "../components/settings/agentsExtensions";
 import {
   OVERVIEW_LIST_CLASS,
   OverviewDigestSection,
@@ -36,6 +37,7 @@ import { overviewNamesComputers } from "../components/overview/overviewRows.logi
 import { Button } from "../components/ui/button";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
+import { cn } from "../lib/utils";
 import { useNowMinuteMs } from "../hooks/useNowMinute";
 import { useOverview, useOverviewEnabled } from "../hooks/useOverview";
 import { useOverviewBriefing, useOverviewLook } from "../hooks/useOverviewBriefing";
@@ -96,6 +98,9 @@ function OverviewMessage({
   );
 }
 
+/** How long the list waits for what needs the owner. */
+const LIST_WAIT_MS = 250;
+
 function OverviewConversation({
   briefingAvailable,
   environmentId,
@@ -129,6 +134,16 @@ function OverviewConversation({
   const onRowsChange = useCallback((rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => {
     setAttention({ rows, ready });
   }, []);
+  const connected = useConnectedEnvironmentIds();
+  // What needs the owner loads a moment after the chats and leads them. The list waits for it, so
+  // rows never jump down as one is about to be clicked; a slow computer holds it back no longer.
+  const [listShown, setListShown] = useState(false);
+  if (!listShown && shellsReady && attention.ready) setListShown(true);
+  useEffect(() => {
+    if (listShown || !shellsReady) return;
+    const timer = setTimeout(() => setListShown(true), LIST_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [listShown, shellsReady]);
   const digest = useMemo(
     () =>
       overviewDigestByEnvironment(
@@ -140,7 +155,6 @@ function OverviewConversation({
     [attention.rows, now, shells, since],
   );
   const { current } = overviewAttention(attention.rows, now);
-  const connected = useConnectedEnvironmentIds();
   // One answer for every section, so a computer is named on all its rows or none.
   const namesComputers = overviewNamesComputers(connected, [
     ...attention.rows,
@@ -173,10 +187,15 @@ function OverviewConversation({
           followAnswer.current = false;
         }}
       >
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 pb-8 pt-2">
+        <div
+          className={cn(
+            "mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 pb-8 pt-2",
+            !listShown && "invisible",
+          )}
+        >
           {since !== null &&
           shellsReady &&
-          attention.ready &&
+          (attention.ready || connected.length === 0) &&
           !current.length &&
           !digest.stuck.some((row) => row.kind !== "failed") &&
           !digest.working.length &&
@@ -224,6 +243,9 @@ function OverviewConversation({
               namesComputers={namesComputers}
             />
           </NeedsYouList>
+          {AGENTS_SETTINGS_EXTENSIONS.map((ext) =>
+            ext.OverviewRow ? <ext.OverviewRow key={ext.id} environmentId={environmentId} /> : null,
+          )}
           {canBrief ? (
             // The briefing's state and its refresh share one line, so a failed or first
             // read never leaves the button alone on a row of its own.
@@ -283,24 +305,27 @@ function OverviewConversation({
         </div>
       </div>
       {!hidden ? (
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-5 pt-3">
-          {/* Keep the draft mounted through a sign-in change. */}
-          {unavailable === null ? null : (
-            <p role="status" className="text-xs text-muted-foreground">
-              {unavailable}
-            </p>
-          )}
-          <div hidden={unavailable !== null} inert={unavailable !== null}>
-            <OverviewComposer
-              key={environmentId}
-              environmentId={environmentId}
-              onSend={(text, context) => {
-                followAnswer.current = true;
-                void send(text, context);
-              }}
-              autoFocus={false}
-              busy={working || !canAsk}
-            />
+        // The list above keeps a scrollbar's width free on both sides; so does this.
+        <div className="px-(--app-scrollbar-width)">
+          <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-5 pt-3">
+            {/* Keep the draft mounted through a sign-in change. */}
+            {unavailable === null ? null : (
+              <p role="status" className="text-xs text-muted-foreground">
+                {unavailable}
+              </p>
+            )}
+            <div hidden={unavailable !== null} inert={unavailable !== null}>
+              <OverviewComposer
+                key={environmentId}
+                environmentId={environmentId}
+                onSend={(text, context) => {
+                  followAnswer.current = true;
+                  void send(text, context);
+                }}
+                autoFocus={false}
+                busy={working || !canAsk}
+              />
+            </div>
           </div>
         </div>
       ) : null}

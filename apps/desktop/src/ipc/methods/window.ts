@@ -33,6 +33,7 @@ import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import * as DesktopWslBackend from "../../wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
+import { trustedSenderWindow } from "../../electron/chatWindows.ts";
 import * as ElectronApp from "../../electron/ElectronApp.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../../electron/ElectronMenu.ts";
@@ -44,7 +45,6 @@ import * as MacPermissions from "../../permissions/MacPermissions.ts";
 import { safariPermissionCheck } from "../../preview/BrowserImport/SafariPermission.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
-import { isTrustedMainFrameSender } from "../trustedOrigin.ts";
 import {
   extractDistroFromUncPath,
   resolveWslPickFolderDefaultPath,
@@ -61,6 +61,13 @@ const ContextMenuInput = Schema.Struct({
   position: Schema.optionalKey(ContextMenuPosition),
 });
 
+/** The app window whose page sent this event, or null for anything else. */
+const senderWindow = (event: DesktopIpc.DesktopIpcInvokeEvent | undefined) =>
+  Effect.gen(function* () {
+    const main = yield* (yield* ElectronWindow.ElectronWindow).main;
+    return trustedSenderWindow(event, Option.getOrNull(main));
+  });
+
 function toWebSocketBaseUrl(httpBaseUrl: URL): string {
   const url = new URL(httpBaseUrl.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -69,6 +76,7 @@ function toWebSocketBaseUrl(httpBaseUrl: URL): string {
 
 export const getAppBranding = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_APP_BRANDING_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   result: Schema.NullOr(DesktopAppBrandingSchema),
   handler: Effect.fn("desktop.ipc.window.getAppBranding")(function* () {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -78,6 +86,7 @@ export const getAppBranding = DesktopIpc.makeSyncIpcMethod({
 
 export const getSystemLocale = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_SYSTEM_LOCALE_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   result: Schema.String,
   handler: Effect.fn("desktop.ipc.window.getSystemLocale")(function* () {
     const electronApp = yield* ElectronApp.ElectronApp;
@@ -87,16 +96,16 @@ export const getSystemLocale = DesktopIpc.makeSyncIpcMethod({
 
 export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   result: Schema.Boolean,
-  handler: Effect.fn("desktop.ipc.window.getWindowFullscreenState")(function* () {
-    const electronWindow = yield* ElectronWindow.ElectronWindow;
-    const window = yield* electronWindow.currentMainOrFirst;
-    return Option.isSome(window) && window.value.isFullScreen();
+  handler: Effect.fn("desktop.ipc.window.getWindowFullscreenState")(function* (event) {
+    return (yield* senderWindow(event))?.isFullScreen() ?? false;
   }),
 });
 
 export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   result: Schema.Array(DesktopEnvironmentBootstrapSchema),
   handler: Effect.fn("desktop.ipc.window.getLocalEnvironmentBootstraps")(function* () {
     const pool = yield* DesktopBackendPool.DesktopBackendPool;
@@ -148,16 +157,15 @@ export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
         runningDistro,
         httpBaseUrl: httpBaseUrl.href,
         wsBaseUrl: toWebSocketBaseUrl(httpBaseUrl),
-        // A backend launched with the desktop secret accepts whichever token
-        // the secret derives for the current window, so hand out that one
-        // rather than the token frozen into its launch config. Every backend
-        // the desktop launches (primary, staged or mounted WSL runtime) is the
-        // server build bundled with this desktop, so it understands the secret.
-        ...(bootstrap.desktopBootstrapSecret
-          ? { bootstrapToken: yield* configuration.currentBootstrapToken }
-          : bootstrap.desktopBootstrapToken
-            ? { bootstrapToken: bootstrap.desktopBootstrapToken }
-            : {}),
+        // Only expose the bootstrap token after the spawned backend has proven
+        // it is the process listening on httpBaseUrl.
+        ...(snapshot.ready
+          ? bootstrap.desktopBootstrapSecret
+            ? { bootstrapToken: yield* configuration.currentBootstrapToken }
+            : bootstrap.desktopBootstrapToken
+              ? { bootstrapToken: bootstrap.desktopBootstrapToken }
+              : {}
+          : {}),
       });
     }
     return bootstraps;
@@ -178,6 +186,7 @@ function extractWslDistroFromEnvironmentId(envId: string): string | null {
 
 export const getLocalEnvironmentBearerToken = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Void,
   result: Schema.String,
   handler: Effect.fn("desktop.ipc.window.getLocalEnvironmentBearerToken")(function* () {
@@ -188,6 +197,7 @@ export const getLocalEnvironmentBearerToken = DesktopIpc.makeIpcMethod({
 
 export const pickFolder = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PICK_FOLDER_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.UndefinedOr(PickFolderOptionsSchema),
   result: Schema.NullOr(Schema.String),
   handler: Effect.fn("desktop.ipc.window.pickFolder")(function* (options) {
@@ -295,18 +305,21 @@ export const setTheme = DesktopIpc.makeIpcMethod({
 
 export const showContextMenu = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.CONTEXT_MENU_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: ContextMenuInput,
   result: Schema.NullOr(Schema.String),
-  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input) {
+  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input, event) {
     const electronMenu = yield* ElectronMenu.ElectronMenu;
     const electronWindow = yield* ElectronWindow.ElectronWindow;
-    const window = yield* electronWindow.focusedMainOrFirst;
-    if (Option.isNone(window)) {
+    // A right click does not focus the window it lands in, so the sender decides.
+    const window =
+      (yield* senderWindow(event)) ?? Option.getOrNull(yield* electronWindow.focusedMainOrFirst);
+    if (window === null) {
       return null;
     }
 
     const selectedItemId = yield* electronMenu.showContextMenu({
-      window: window.value,
+      window,
       items: input.items,
       position: Option.fromNullishOr(input.position),
     });
@@ -316,6 +329,7 @@ export const showContextMenu = DesktopIpc.makeIpcMethod({
 
 export const openExternal = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.OPEN_EXTERNAL_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.String,
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.window.openExternal")(function* (url) {
@@ -326,6 +340,7 @@ export const openExternal = DesktopIpc.makeIpcMethod({
 
 export const openSystemSettings = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.OPEN_SYSTEM_SETTINGS_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: SystemSettingsPaneSchema,
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.window.openSystemSettings")(function* (pane) {
@@ -345,6 +360,7 @@ export const openSystemSettings = DesktopIpc.makeIpcMethod({
 
 export const probeRemoteEditors = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PROBE_REMOTE_EDITORS_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Undefined,
   result: Schema.Array(EditorId),
   handler: Effect.fn("desktop.ipc.window.probeRemoteEditors")(function* () {
@@ -362,19 +378,17 @@ export const probeRemoteEditors = DesktopIpc.makeIpcMethod({
 
 export const pasteAsText = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PASTE_AS_TEXT_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Undefined,
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (_input, event) {
-    const electronWindow = yield* ElectronWindow.ElectronWindow;
-    const window = yield* electronWindow.main;
-    if (Option.isNone(window) || !isTrustedMainFrameSender({ event, window: window.value })) {
-      return;
-    }
+    const window = yield* senderWindow(event);
+    if (window === null) return;
     const focused = Electron.webContents.getFocusedWebContents();
     if (
       focused &&
       !focused.isDestroyed() &&
-      Electron.BrowserWindow.fromWebContents(focused) === window.value
+      Electron.BrowserWindow.fromWebContents(focused) === window
     ) {
       focused.paste();
     }
@@ -454,17 +468,13 @@ export function parseClipboardFilePaths(output: string): string[] {
 
 export const readClipboardFiles = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.READ_CLIPBOARD_FILES_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Undefined,
   result: Schema.Array(ClipboardFileSchema),
   handler: Effect.fn("desktop.ipc.window.readClipboardFiles")(function* (_, event) {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const main = yield* (yield* ElectronWindow.ElectronWindow).main;
     // Only the app's own main frame at a trusted origin may read files off the clipboard.
-    if (
-      environment.platform !== "darwin" ||
-      Option.isNone(main) ||
-      !isTrustedMainFrameSender({ event, window: main.value })
-    ) {
+    if (environment.platform !== "darwin" || (yield* senderWindow(event)) === null) {
       return [];
     }
     const fileSystem = yield* FileSystem.FileSystem;
@@ -505,6 +515,7 @@ export const readClipboardFiles = DesktopIpc.makeIpcMethod({
 
 export const checkSystemPermission = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: SystemSettingsPaneSchema,
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.window.checkSystemPermission")(function* () {

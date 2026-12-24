@@ -129,6 +129,32 @@ describe("durable monitors", () => {
     ),
   );
 
+  it.live(
+    "starts new monitors after a journal that cannot be decoded, and keeps that journal",
+    () =>
+      provide(
+        Effect.gen(function* () {
+          const { base, fs } = yield* fixture;
+          const userdata = `${base}/userdata`;
+          yield* fs.makeDirectory(userdata, { recursive: true });
+          yield* fs.writeFileString(`${userdata}/monitors.json`, "unreadable journal");
+          yield* serverRun(base, (service) =>
+            Effect.gen(function* () {
+              yield* service.start({ ...input, command: "echo works" });
+              const event = yield* nextEvent(service);
+              expect(event.notification.outcome).toBe("completed");
+              yield* service.acknowledge(event);
+            }),
+          );
+          const kept = (yield* fs.readDirectory(userdata)).filter((name) =>
+            name.startsWith("monitors.json.unreadable-"),
+          );
+          expect(kept).toHaveLength(1);
+          expect(yield* fs.readFileString(`${userdata}/${kept[0]}`)).toBe("unreadable journal");
+        }),
+      ),
+  );
+
   it.live("expires a delivered completed job after seven days when the server next opens", () =>
     provide(
       Effect.gen(function* () {

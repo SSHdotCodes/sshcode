@@ -531,5 +531,68 @@ describe("readOpenCodeUsage", () => {
       assert.strictEqual(result.files.flatMap((file) => file.records).length, 600);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "returns cached OpenCode records with refreshing:true when a database changes and refreshes on awaitRefresh",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-refresh-" });
+        const dbPath = path.join(dir, "opencode.db");
+        const db = yield* openDatabase(dbPath);
+        yield* db.unsafe(
+          "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)",
+        );
+        const sinceMs = 1780000000000;
+        const insertRow = (id: string, output: number, ts: number) =>
+          db.unsafe("INSERT INTO session_message VALUES (?, 's1', 'assistant', ?, ?)", [
+            id,
+            ts,
+            JSON.stringify({ role: "assistant", modelID: "m1", tokens: { input: 10, output } }),
+          ]);
+        yield* insertRow("m1", 20, sinceMs + 1_000);
+        if (openCodeUsageReader.kind !== "scan") return yield* Effect.die("expected scan reader");
+        const instance = {
+          instanceId: ProviderInstanceId.make("opencode"),
+          displayName: "OpenCode",
+          configured: true,
+          config: undefined,
+          environment: { OPENCODE_DATA_DIR: dir },
+        };
+        const first = yield* openCodeUsageReader.scan({
+          instances: [instance],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: sinceMs,
+          retentionCutoffMs: sinceMs,
+          awaitRefresh: true,
+        });
+        assert.strictEqual(first[0]?.refreshing, undefined);
+        assert.strictEqual(first[0]?.files?.[0]?.records.length, 1);
+
+        // Mutate DB: non-awaiting scan returns cached snapshot with refreshing:true
+        yield* insertRow("m2", 30, sinceMs + 2_000);
+        const stale = yield* openCodeUsageReader.scan({
+          instances: [instance],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: sinceMs,
+          retentionCutoffMs: sinceMs,
+          awaitRefresh: false,
+        });
+        assert.strictEqual(stale[0]?.refreshing, true);
+        assert.strictEqual(stale[0]?.files?.[0]?.records.length, 1);
+
+        // Awaiting scan returns fresh records without refreshing
+        const fresh = yield* openCodeUsageReader.scan({
+          instances: [instance],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: sinceMs,
+          retentionCutoffMs: sinceMs,
+          awaitRefresh: true,
+        });
+        assert.strictEqual(fresh[0]?.refreshing, undefined);
+        assert.strictEqual(fresh[0]?.files?.[0]?.records.length, 2);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
 import * as NodeSqlite from "node:sqlite";

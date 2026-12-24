@@ -887,7 +887,7 @@ function CardInputField({
             onChange={(event) => onChange(event.target.value)}
             placeholder={field.label}
             className={cn(
-              "h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground/70 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              "h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               disabled && "opacity-65",
             )}
           />

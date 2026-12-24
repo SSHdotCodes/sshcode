@@ -250,7 +250,7 @@ function finalizeRunProcess<R>(
       const exit = yield* restore(
         effect.pipe(Scope.provide(scope), Effect.timeoutOption(timeout)),
       ).pipe(Effect.exit);
-      if (Exit.isSuccess(exit) && Option.isNone(exit.value)) {
+      if (Exit.hasInterrupts(exit) || (Exit.isSuccess(exit) && Option.isNone(exit.value))) {
         // An uninterruptible OS wait can survive SIGKILL. Allow the requested
         // grace, the spawner's one-second exit wait and a second of slack.
         const grace = Duration.fromInputUnsafe(input.forceKillAfter ?? DEFAULT_FORCE_KILL_AFTER);

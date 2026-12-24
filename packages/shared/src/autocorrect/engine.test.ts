@@ -120,18 +120,18 @@ describe("createAutocorrectEngine", () => {
     });
     const engine = createAutocorrectEngine({ dictionary, scorer });
 
-    const text1 = "i checked the other account. of course, nothing, i swiycjed ot nacl";
+    const text1 = "i looked behind the shelf. of course, nothing, i swiycjed ot nacl";
     const fix1 = await engine.correct(findWord(text1, "swiycjed"));
     expect(fix1).not.toBeNull();
     expect(fix1?.replacement).toBe("switched");
     expect(fix1?.confidence).toBeGreaterThan(0.5);
 
-    const text2 = "i checked the other account. of course, nothing, i switched ot nacl";
+    const text2 = "i looked behind the shelf. of course, nothing, i switched ot nacl";
     const fix2 = await engine.correct(findWord(text2, "ot"));
     expect(fix2).not.toBeNull();
     expect(fix2?.replacement).toBe("it");
 
-    const text3 = "i checked the other account. of course, nothing, i switched it nacl";
+    const text3 = "i looked behind the shelf. of course, nothing, i switched it nacl";
     const fix3 = await engine.correct(findWord(text3, "nacl"));
     expect(fix3).not.toBeNull();
     expect(fix3?.replacement).toBe("back");

@@ -162,7 +162,7 @@ describe("KeybindingsSettings write notice", () => {
   // locked for a missing connection, not a missing permission.
   it("asks for a connected environment when none is connected", () => {
     state.connected = false;
-    expect(noticeText(renderPanel())).toBe("Connect an environment to change keybindings.");
+    expect(noticeText(renderPanel())).toBe("Connect a computer to change keybindings.");
   });
 
   it("names the permission when the connection cannot write settings", () => {

@@ -1,3 +1,5 @@
+import { E2E_PHONE_ORIGIN } from "@t3tools/shared/e2e/enrollment";
+import type { E2eWireSocket } from "@t3tools/shared/e2e/client/socket";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Layer from "effect/Layer";
@@ -673,6 +675,73 @@ export function forgetLaunchHint(environmentId: string): void {
 export function earlyConnectionStatus(): EarlyConnectionStatus | undefined {
   return native?.earlyConnectionStatus?.();
 }
+
+type E2eSocketHandlers = Parameters<E2eWireSocket["listen"]>[0];
+
+/**
+ * Direct binary E2E wire socket over iOS `URLSessionWebSocketTask`, bypassing React Native's
+ * legacy SocketRocket bridge and per-frame JS base64 encode/decode.
+ */
+export function makeE2eWireSocketOpener(
+  nativeModule: NativeModule,
+): ((url: string) => E2eWireSocket) | undefined {
+  const connectWithHeaders = nativeModule.connectWithHeaders;
+  if (connectWithHeaders === undefined) return undefined;
+  const handlers = new Map<number, E2eSocketHandlers>();
+  let subscribed = false;
+  const ensureSubscribed = () => {
+    if (subscribed) return;
+    subscribed = true;
+    nativeModule.addListener("open", (event) => {
+      handlers.get(event.id)?.open();
+    });
+    nativeModule.addListener("message", (event) => {
+      const target = handlers.get(event.id);
+      if (target === undefined) return;
+      if (event.data instanceof Uint8Array) {
+        target.message(event.data);
+      } else if (typeof event.text === "string") {
+        target.message(event.text);
+      } else {
+        target.error();
+      }
+    });
+    nativeModule.addListener("error", (event) => {
+      handlers.get(event.id)?.error();
+    });
+    nativeModule.addListener("close", (event) => {
+      const target = handlers.get(event.id);
+      handlers.delete(event.id);
+      target?.close();
+    });
+  };
+
+  return (url: string): E2eWireSocket => {
+    ensureSubscribed();
+    const id = connectWithHeaders(url, [], { origin: E2E_PHONE_ORIGIN });
+    let closed = false;
+    return {
+      listen(events) {
+        if (!closed) handlers.set(id, events);
+        return () => {
+          if (handlers.get(id) === events) handlers.delete(id);
+        };
+      },
+      send(bytes) {
+        if (!closed) nativeModule.sendBinary(id, bytes);
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        handlers.delete(id);
+        nativeModule.close(id, 1000, "");
+      },
+    };
+  };
+}
+
+export const openE2eWireSocket: ((url: string) => E2eWireSocket) | undefined =
+  native === null ? undefined : makeE2eWireSocketOpener(native);
 
 // A dev client built before ws* methods shipped still has SocketRocket.
 export const layer: Layer.Layer<Socket.WebSocketConstructor> =

@@ -79,6 +79,12 @@ import Migration0062 from "./Migrations/062_ThreadFailureLookupIndex.ts";
 import Migration0063 from "./Migrations/063_DelegatedCompletionIndex.ts";
 import Migration0064 from "./Migrations/064_RecoveryLookups.ts";
 import Migration0065 from "./Migrations/065_TurnStartLookups.ts";
+import Migration0066 from "./Migrations/066_ShellFamilyReadIndexes.ts";
+import Migration0067 from "./Migrations/067_StartupAndShellLookups.ts";
+import Migration0068 from "./Migrations/068_UsageReadIndexes.ts";
+import Migration0069 from "./Migrations/069_BigChatLookups.ts";
+import Migration0070 from "./Migrations/070_ScheduleQuietRuns.ts";
+import Migration0071 from "./Migrations/071_DropUnusedIndexes.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -158,6 +164,12 @@ export const migrationEntries = [
   [63, "DelegatedCompletionIndex", Migration0063],
   [64, "RecoveryLookups", Migration0064],
   [65, "TurnStartLookups", Migration0065],
+  [66, "ShellFamilyReadIndexes", Migration0066],
+  [67, "StartupAndShellLookups", Migration0067],
+  [68, "UsageReadIndexes", Migration0068],
+  [69, "BigChatLookups", Migration0069],
+  [70, "ScheduleQuietRuns", Migration0070],
+  [71, "DropUnusedIndexes", Migration0071],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

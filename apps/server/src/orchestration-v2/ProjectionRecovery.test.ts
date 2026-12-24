@@ -1109,6 +1109,82 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("finds the chats whose last run was cut after a steer without reading every steer", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const later = DateTime.add(now, { minutes: 1 });
+    /** A steer kept in the outbox, sent into a turn of the given run. */
+    const steer = Effect.fnUntraced(function* (threadId: ThreadId, runId: RunId) {
+      const providerTurnId = ProviderTurnId.make(`provider-turn:${runId}`);
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${runId}`);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+        VALUES (${providerTurnId}, ${threadId}, ${providerThreadId}, 'node', ${`attempt:${runId}`}, 1, 'cancelled', '{}')
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id, status, payload_json)
+        VALUES (${`attempt:${runId}`}, ${threadId}, ${runId}, 1, 'node', 'codex', ${providerInstanceId}, ${providerThreadId}, 'cancelled', '{}')
+      `;
+      yield* outbox.enqueue([
+        {
+          id: `effect:steer:${runId}`,
+          commandId: CommandId.make(`command:steer:${runId}`),
+          threadId,
+          request: {
+            type: "provider-turn.steer",
+            providerSessionId: ProviderSessionId.make("provider-session:steer"),
+            providerThreadId,
+            providerTurnId,
+            messageId: MessageId.make(`message:steer:${runId}`),
+          },
+        },
+      ]);
+    });
+    const cut = yield* createThread("wake-cut");
+    yield* createRun(cut, "completed");
+    yield* steer(cut, yield* createRun(cut, "cancelled", { ordinal: 2, completedAt: later }));
+    // A run cancelled before it started did not run, so the one before it is still the last.
+    const withdrawn = yield* createThread("wake-cut-then-withdrawn");
+    yield* steer(withdrawn, yield* createRun(withdrawn, "cancelled", { completedAt: now }));
+    yield* createRun(withdrawn, "cancelled", { ordinal: 2, startedAt: null, completedAt: later });
+    yield* createRun(yield* createThread("wake-cut-unsteered"), "cancelled", { completedAt: now });
+    const resumed = yield* createThread("wake-resumed");
+    yield* steer(resumed, yield* createRun(resumed, "cancelled", { completedAt: now }));
+    yield* createRun(resumed, "completed", { ordinal: 2, completedAt: later });
+    const finished = yield* createThread("wake-finished");
+    yield* steer(finished, yield* createRun(finished, "completed"));
+    const deleted = yield* createThread("wake-deleted", { deletedAt: now });
+    yield* steer(deleted, yield* createRun(deleted, "cancelled", { completedAt: now }));
+
+    const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const observe: Statement.Transformer = (statement) => {
+      const compiled = statement.compile();
+      if (compiled[0].includes("candidates")) statements.push(compiled);
+      return Effect.succeed(statement);
+    };
+    assert.deepEqual(
+      new Set(
+        yield* projections
+          .getRecoveryThreadIds("unread-wakes")
+          .pipe(Effect.provideService(Statement.CurrentTransformer, observe)),
+      ),
+      new Set([cut, withdrawn]),
+    );
+    const [query, params] = statements[0]!;
+    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+    // The outbox keeps every steer for a week, thousands of them in a busy one.
+    assert.isFalse(
+      plan.some((row) => row.detail.startsWith("SCAN steer")),
+      JSON.stringify(plan),
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("reads the run that owns a background roster, not a queued or resumed one", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

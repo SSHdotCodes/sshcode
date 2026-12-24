@@ -136,7 +136,7 @@ export const ageTurnItems = <E, R>(input: {
           AND type IN ('command_execution', 'dynamic_tool', 'file_change')
         ORDER BY rowid
         LIMIT ${AGING_SLICE}
-      `.pipe(NodeSqliteClient.readOnly);
+      `.pipe(NodeSqliteClient.backgroundRead);
       const batches: number[][] = [];
       let batch: number[] = [];
       let batchBytes = 0;
@@ -172,7 +172,7 @@ export const ageTurnItems = <E, R>(input: {
           SELECT rowid AS row_id, updated_at, payload_json, length(payload_json) AS chars
           FROM orchestration_v2_projection_turn_items
           WHERE rowid IN ${sql.in(rowIds)}
-        `.pipe(NodeSqliteClient.readOnly);
+        `.pipe(NodeSqliteClient.backgroundRead);
         for (const row of stored) {
           // An item updated since the scan is recent again; leave it.
           if (row.chars <= AGED_OUTPUT_CHARS || row.updated_at >= input.cutoffIso) continue;

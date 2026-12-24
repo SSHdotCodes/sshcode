@@ -14,11 +14,13 @@ import {
   orderMakersByUse,
   ownHarnessRouteForRememberedModel,
   parseModelRouteMemory,
+  registryIconMakerLogo,
   rememberChosenModelRoute,
   stickyModelRerouter,
   type MakerModel,
   type ModelRouteSource,
 } from "./modelMakers.ts";
+import { officialAcpRegistryIconUrlForAgentId } from "@t3tools/contracts";
 
 describe("resolveModelIcon", () => {
   it.each([
@@ -35,13 +37,12 @@ describe("resolveModelIcon", () => {
     });
   });
 
-  it.each([
-    "muse-glimmer-1.5-30b-nvfp4",
-    "meta-llama/muse-glimmer",
-    "meta-llama/llama-4-scout",
-  ])("uses Meta's mark for %s", (slug) => {
-    expect(resolveModelIcon(slug)?.driver).toBe("muse");
-  });
+  it.each(["muse-glimmer-1.5-30b-nvfp4", "meta-llama/muse-glimmer", "meta-llama/llama-4-scout"])(
+    "uses Meta's mark for %s",
+    (slug) => {
+      expect(resolveModelIcon(slug)?.driver).toBe("muse");
+    },
+  );
 
   it("resolves a catalog family, target or name when the route hides the model", () => {
     expect(resolveModelIcon({ slug: "opus", family: "qwen" })).toEqual(resolveModelIcon("qwen4"));
@@ -353,21 +354,19 @@ describe("Muse models with a Muse Code plan", () => {
     expect(ember.routes).toHaveLength(1);
   });
 
-  it("holds a pick only while the default it was made over stands", () => {
+  it("prefers Muse Code over a remembered route on another harness, and falls back when Muse Code can't run", () => {
     const wonder = muse.models.find((entry) => entry.name === "Muse Wonder")!;
     const viaOpenCode = { instanceId: "opencode", slug: "opencode/muse-wonder-1.0" };
     const viaMuse = { instanceId: "muse", slug: "muse-wonder-1.0" };
     const opensOn = (lastUsed: Parameters<typeof defaultModelRoute>[1]) =>
       defaultModelRoute(wonder, lastUsed)?.source.instanceId;
-    // Picked over Muse Code, which is still the default: the pick stands.
-    expect(opensOn({ lastUsed: { ...viaOpenCode, over: viaMuse } })).toBe("opencode");
-    // Picked when something else was the default: Muse Code was not on offer then.
+    // A remembered route on another harness (with or without `over`) never overrides the native harness.
+    expect(opensOn({ lastUsed: { ...viaOpenCode, over: viaMuse } })).toBe("muse");
     expect(
       opensOn({
         lastUsed: { ...viaOpenCode, over: { instanceId: "opencode", slug: "meta/muse-wonder" } },
       }),
     ).toBe("muse");
-    // A pick saved before picks recorded their default loses to the maker's own harness.
     expect(opensOn({ lastUsed: viaOpenCode })).toBe("muse");
     // While Muse Code can't run the model opens elsewhere, and returns when it can.
     expect(
@@ -411,7 +410,7 @@ describe("defaultModelRoute", () => {
         lastUsed: { instanceId: "acpRegistry_mistral_vibe", slug: "zai-glm-5-3-flash" },
       })?.label,
     ).toBe("Mistral Vibe");
-    // An effort variant of the route still counts as that route.
+    // Multi-harness families (no single native harness) still hold a remembered pick while its `over` default stands.
     expect(
       defaultModelRoute(glm, {
         lastUsed: { instanceId: "home_opencode", slug: "blackwell-glm/glm-5.3-flash-max" },
@@ -724,7 +723,7 @@ describe("a model remembered on a gateway", () => {
     ).toBeNull();
   });
 
-  it("stays on a gateway picked over the maker's harness on this device", () => {
+  it("moves back to the maker's harness even when another harness was previously picked over it", () => {
     const ember = findMakerModel(
       groupModelsByMaker([
         source("opencode", "openrouter/meta/muse-ember", "Muse Ember"),
@@ -733,7 +732,7 @@ describe("a model remembered on a gateway", () => {
       viaPlan,
     )!;
     const memory = { [ember.key]: { ...viaGateway, over: viaPlan } };
-    expect(ownHarnessRouteForRememberedModel(providers, viaGateway, { memory })).toBeNull();
+    expect(ownHarnessRouteForRememberedModel(providers, viaGateway, { memory })).toEqual(viaPlan);
   });
 
   it("leaves a choice between harnesses alone when no maker's harness is involved", () => {
@@ -746,7 +745,7 @@ describe("a model remembered on a gateway", () => {
     ).toBeNull();
   });
 
-  it("leaves a second harness set up for the same maker's model alone", () => {
+  it("prefers Qwen Code over another harness running Qwen", () => {
     const qwen = [
       provider("claudeAgent_qwen4", [["qwen-latest-series-invite-1102", "Qwen4 (early access)"]]),
       provider("acpRegistry_qwen_code", [
@@ -757,8 +756,11 @@ describe("a model remembered on a gateway", () => {
       instanceId: "claudeAgent_qwen4",
       slug: "qwen-latest-series-invite-1102",
     };
-    expect(ownHarnessRouteForRememberedModel(qwen, viaClaudeCode)).toBeNull();
-    // And a pick of it saved before picks recorded their default still opens the model there.
+    const viaQwenCode = {
+      instanceId: "acpRegistry_qwen_code",
+      slug: "qwen-latest-series-invite-1102(openai)",
+    };
+    expect(ownHarnessRouteForRememberedModel(qwen, viaClaudeCode)).toEqual(viaQwenCode);
     const model = findMakerModel(
       groupModelsByMaker([
         source("claudeAgent_qwen4", "qwen-latest-series-invite-1102", "Qwen4 (early access)"),
@@ -772,7 +774,7 @@ describe("a model remembered on a gateway", () => {
     )!;
     expect(defaultModelRoute(model)?.source.instanceId).toBe("acpRegistry_qwen_code");
     expect(defaultModelRoute(model, { lastUsed: viaClaudeCode })?.source.instanceId).toBe(
-      "claudeAgent_qwen4",
+      "acpRegistry_qwen_code",
     );
   });
 
@@ -918,5 +920,20 @@ describe("Devin's catalog, as it lists it live (Nov 2026)", () => {
     expect(second).toBe(first);
     expect(first).toHaveLength(1);
     expect(makerUsesOf([...chats])).not.toBe(first);
+  });
+});
+
+describe("registryIconMakerLogo", () => {
+  it("draws MiniMax's logo instead of MiniMax Code's letter glyph", () => {
+    const minimaxCode = officialAcpRegistryIconUrlForAgentId("minimax-code");
+    expect(registryIconMakerLogo(minimaxCode)).toBe(resolveModelIcon("MiniMax-M4")?.logo);
+    expect(registryIconMakerLogo(minimaxCode)).toBeDefined();
+  });
+
+  it("keeps every other registry glyph", () => {
+    expect(registryIconMakerLogo(officialAcpRegistryIconUrlForAgentId("mistral-vibe"))).toBe(
+      undefined,
+    );
+    expect(registryIconMakerLogo(null)).toBe(undefined);
   });
 });

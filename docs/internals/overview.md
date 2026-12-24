@@ -18,6 +18,17 @@ versioned clients and servers. Subscriptions send the state a client needs, so a
 thread does not pay for every thread's history. Authentication of a socket does not authorize every
 method on it. See [environment auth](./environment-auth.md).
 
+### Starting processes on Linux
+
+A start forks the caller, and the kernel copies the caller's page tables while its JS thread waits:
+tens of milliseconds for a server holding 1 to 2 GB. The server therefore starts processes from a
+small [launcher process](../../apps/server/src/process/SpawnLauncher.ts). Commands run through
+Effect's `ChildProcessSpawner` get this by themselves. A direct `node:child_process` call still
+freezes every client for that long, so use `SpawnLauncher.spawn` where Effect's spawner does not
+fit. The parent of a launched process is the launcher, not the server: code that recognizes the
+server's own children must accept both. Terminals (node-pty) and commands with extra file
+descriptors still fork the server.
+
 ### Pull request linking compatibility
 
 Web, desktop, mobile, and environments upgrade independently. Negotiate linking through the

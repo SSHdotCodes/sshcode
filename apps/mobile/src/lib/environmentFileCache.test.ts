@@ -224,6 +224,15 @@ describe("encrypted phone file cache", () => {
     expect(first).toMatch(/\/e2e-files\/[a-f0-9]{64}\//);
     expect(first).not.toContain("token");
     expect(request).toHaveBeenCalledTimes(2);
+    // Synchronous peek hits across refreshed signed tokens, preserves hash, and clears cleanly.
+    expect(cache.peek(`${origin}/api/assets/token-d/report.png#page=2`, identity)).toBe(
+      `${first}#page=2`,
+    );
+    // iOS emptied the cache folder: nothing points at the missing file.
+    NodeFS.rmSync(NodeURL.fileURLToPath(first), { force: true });
+    expect(cache.peek(`${origin}/api/assets/token-d/report.png`, identity)).toBeNull();
+    await cache.clear();
+    expect(cache.peek(`${origin}/api/assets/token-d/report.png`, identity)).toBeNull();
   });
 
   // PHONE_FILE_CACHE_BENCH=1 pnpm exec vp test run src/lib/environmentFileCache.test.ts
@@ -390,6 +399,26 @@ describe("encrypted phone file cache", () => {
       expect(buffer).not.toHaveBeenCalled();
     },
   );
+
+  it("preserves the download abort failure when clear() removes the cache root mid-flight", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const started = Promise.withResolvers<void>();
+    const request = vi.fn<typeof fetch>((_input, init) => {
+      started.resolve();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Download aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+    const cache = createEnvironmentFileCache(request);
+    const loading = cache.load(video, videoIdentity);
+    await started.promise;
+    await cache.clear();
+    await expect(loading).rejects.toMatchObject({ name: "AbortError" });
+  });
 });
 
 describe("encrypted native presenters", () => {

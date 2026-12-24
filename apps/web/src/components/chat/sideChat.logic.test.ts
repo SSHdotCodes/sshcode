@@ -23,7 +23,7 @@ const state = (overrides: Partial<SideChatState> = {}): SideChatState => ({
 describe("sideChatErrorMessage", () => {
   it("uses the side chat error's own copy", () => {
     expect(sideChatErrorMessage(new SideChatError({ reason: "no-provider-session" }))).toBe(
-      "Send a message in this thread first, then open a side chat.",
+      "Send a message in this chat first, then open a side chat.",
     );
   });
 

@@ -1,0 +1,26 @@
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
+
+const add = vi.hoisted(() => vi.fn());
+vi.mock("../components/ui/toast", () => ({ toastManager: { add } }));
+
+import { toastCommandFailure } from "./commandFailureToast";
+
+beforeEach(() => add.mockClear());
+
+it("shows the title with the server's reason", () => {
+  toastCommandFailure(AsyncResult.failure(Cause.fail(new Error("Plan is out."))), "Could not X");
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(add.mock.calls[0]![0]).toMatchObject({
+    type: "error",
+    title: "Could not X",
+    description: "Plan is out.",
+  });
+});
+
+it("says nothing for a success or an action its own caller cancelled", () => {
+  toastCommandFailure(AsyncResult.success(undefined), "Could not X");
+  toastCommandFailure(AsyncResult.failure(Cause.interrupt()), "Could not X");
+  expect(add).not.toHaveBeenCalled();
+});

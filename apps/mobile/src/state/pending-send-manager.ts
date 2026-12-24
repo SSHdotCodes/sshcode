@@ -107,6 +107,7 @@ export function createPendingSendManager(
       if (
         existing?.kind === "side-question" &&
         send.kind === "side-question" &&
+        (!existing.error || existing.id === send.id) &&
         existing.prompt !== send.prompt
       ) {
         throw new Error(

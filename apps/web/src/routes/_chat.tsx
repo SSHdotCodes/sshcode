@@ -5,7 +5,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useMemo } from "react";
 
 import { isCommandPaletteOpen } from "../commandPaletteBus";
-import { SplitChatSurface } from "../components/chat/SplitChatSurface";
 import { splitPaneIndex, useSplitChatStore } from "../splitChatStore";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
@@ -27,7 +26,7 @@ import { isTerminalFocused } from "../lib/terminalFocus";
 import { isEditableFocused } from "../lib/editableFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { undoLatestThreadAction } from "../hooks/showThreadUndoNotice";
-import { resolveShortcutCommand } from "../keybindings";
+import { isShortcutTaken, resolveWindowShortcutCommand } from "../keybindings";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
@@ -79,8 +78,8 @@ function ChatRouteGlobalShortcuts() {
   );
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      const command = resolveShortcutCommand(event, keybindings, {
+      if (isShortcutTaken(event)) return;
+      const command = resolveWindowShortcutCommand(event, keybindings, {
         readContext: () => ({
           terminalFocus: isTerminalFocused(),
           terminalOpen,
@@ -259,8 +258,8 @@ function ChatRouteGlobalShortcuts() {
 }
 
 function ChatRouteLayout() {
-  // Both thread routes render here, not in their own leaf components, so the
-  // draft-to-thread promotion keeps one ChatView mounted across the swap.
+  // ChatSurfaceHost in the app shell renders both thread routes: the draft-to-thread
+  // promotion and visits to other pages keep one ChatView mounted.
   const threadTarget = useParams({
     strict: false,
     select: (params) => resolveThreadRouteTarget(params),
@@ -271,7 +270,7 @@ function ChatRouteLayout() {
       {threadTarget?.kind === "server" ? (
         <ThreadLinkPrompt threadRef={threadTarget.threadRef} />
       ) : null}
-      {threadTarget ? <SplitChatSurface target={threadTarget} /> : <Outlet />}
+      {threadTarget ? null : <Outlet />}
     </>
   );
 }

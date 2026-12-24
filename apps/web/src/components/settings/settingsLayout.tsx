@@ -259,7 +259,7 @@ export function SettingsSection({
       ) : (
         <div
           data-settings-scroll-target
-          className="flex min-h-7 items-start justify-between gap-4 px-3 sm:px-4"
+          className="flex min-h-7 flex-wrap items-start justify-between gap-x-4 px-3 sm:px-4"
         >
           <div className="flex min-w-0 items-center gap-1">
             <h2 className="flex min-h-7 items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -268,7 +268,9 @@ export function SettingsSection({
             </h2>
             {titleAction}
           </div>
-          <div className="flex min-h-7 min-w-7 items-center justify-end">{headerAction}</div>
+          <div className="ml-auto flex min-h-7 min-w-7 items-center justify-end">
+            {headerAction}
+          </div>
         </div>
       )}
       <SettingsGroup data-settings-scroll-target={hideTitle ? "" : undefined} variant={variant}>
@@ -460,15 +462,15 @@ export function SettingsRow({
                   ? context.connectedEnvironments
                       .filter((target) => !writableIds.has(target.environmentId))
                       .map((target) => target.label)
-                      .join(", ") || "the selected environment"
-                  : (primaryEnvironment?.label ?? "the primary environment")
+                      .join(", ") || "the selected computer"
+                  : (primaryEnvironment?.label ?? "the main computer")
               }.`
             : context
-              ? "Reconnect the selected environment to change this setting."
+              ? "Reconnect the selected computer to change this setting."
               : PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
         )
       : environmentWide && control
-        ? inertControl("Environment-wide setting. Select an environment to change it.")
+        ? inertControl("Set for a whole computer. Choose one to change it.")
         : control;
   // Server rows get an indicator beside the title that opens the resolution
   // chain per target at every scope; client rows keep a plain status only.
@@ -484,7 +486,7 @@ export function SettingsRow({
       }),
     );
   const inheritance: { state: SettingInheritanceState; summary: string } = mixed
-    ? { state: "mixed", summary: "Mixed across selected environments" }
+    ? { state: "mixed", summary: "Mixed across selected computers" }
     : source === "project"
       ? { state: "overridden", summary: "Overridden for this project" }
       : source === "t3.json"
@@ -492,7 +494,7 @@ export function SettingsRow({
         : source === "environment" && scopedKeys.length > 0
           ? { state: "inherited", summary: `Inherited from ${inheritedFrom}` }
           : customized
-            ? { state: "environment", summary: "Set on the environment" }
+            ? { state: "environment", summary: "Set on this computer" }
             : { state: "default", summary: "Built-in default" };
   const renderedInheritance =
     context && serverScoped && settingKeys.length > 0 ? (
@@ -557,7 +559,9 @@ export function SettingsRow({
             ) : null}
           </div>
           {description ? (
-            <p className="max-w-xl text-xs leading-normal text-muted-foreground">{description}</p>
+            <p className="max-w-xl text-pretty text-xs leading-normal text-muted-foreground">
+              {description}
+            </p>
           ) : null}
           {renderedStatus ? (
             <div className="pt-0.5 text-xs text-muted-foreground">{renderedStatus}</div>

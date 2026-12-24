@@ -18,10 +18,6 @@ type SubagentModelRecord = Pick<
   "origin" | "providerInstanceId" | "model" | "modelSelection" | "startedAt" | "updatedAt"
 >;
 
-export const newSubagentCandidateKey = (
-  candidate: Pick<ContinueCandidate, "instanceId" | "model">,
-) => `${candidate.instanceId}\0${candidate.model}`;
-
 /**
  * The models offered for a subagent the user starts in a chat: what that chat's subagents
  * run on, then what the user starts chats with. With no history at all, each ready

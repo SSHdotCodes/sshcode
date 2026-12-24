@@ -31,7 +31,6 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 
 const LIFETIME = Duration.minutes(10);
-const BURST = 20;
 const QR_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const DESKTOP_ORIGINS = new Set(E2E_DESKTOP_ORIGINS);
 
@@ -179,7 +178,6 @@ export class EnrollmentError extends Schema.TaggedError<EnrollmentError>()("Enro
     "invalid",
     "forbidden",
     "not-found",
-    "limited",
     "origin",
     "handshake",
   ]),
@@ -263,10 +261,6 @@ const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
   const mutex = yield* Semaphore.make(1);
   let current: PendingEnrollment | undefined;
-  const limiter = {
-    loopback: { tokens: BURST, last: 0n },
-    remote: { tokens: BURST, last: 0n },
-  };
 
   const end = Effect.fnUntraced(function* (entry: PendingEnrollment, terminal: TerminalEvent) {
     if (entry.ended) return;
@@ -600,15 +594,9 @@ const make = Effect.gen(function* () {
             ) {
               return yield* new EnrollmentError({ reason: "origin" });
             }
-            const now = yield* clock.monotonicTimeNanos;
-            const bucket = limiter[input.peer];
-            bucket.tokens = Math.min(
-              BURST,
-              bucket.tokens + (Number(now - bucket.last) * BURST) / 1e9,
-            );
-            bucket.last = now;
-            if (bucket.tokens < 1) return yield* new EnrollmentError({ reason: "limited" });
-            bucket.tokens--;
+            // No shared M1 token bucket: HalfOpenTables (64 per peer table, newest never
+            // refused) bounds concurrent work, wrong M3s sleep 1 s each, and an 80-bit
+            // typed code / 128-bit QR token over 10 min cannot be guessed online.
             return {
               entry,
               handshake: createNoiseHandshake(nodeNoisePrimitives, {

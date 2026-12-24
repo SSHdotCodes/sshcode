@@ -9,6 +9,7 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -26,7 +27,7 @@ import * as XPostReader from "./XPostReader.ts";
 export const X_API_KEY_NAME = "X_API_BEARER_TOKEN";
 export const X_SEARCH_UNAVAILABLE = `X search needs Grok Build switched on and signed in (Settings > Providers), or an X API bearer token saved for all sessions as ${X_API_KEY_NAME}.`;
 const X_SEARCH_EMPTY =
-  "No posts in the last 7 days. For older posts, call search_x again with deep: true (slower, 1-4 min).";
+  "No posts in the last 7 days. For older posts, call search_x again with deep: true (slower).";
 const X_SEARCH_RECENT_NOTE = "Last 7 days only; deep: true searches all dates.";
 const X_SEARCH_NONE = "No matching posts on X.";
 const X_API_RECENT_URL = "https://api.x.com/2/tweets/search/recent";
@@ -40,9 +41,14 @@ const RECENT_DAYS = 7;
  * back did not). Six days back overlaps the last-week index by under a day.
  */
 const GROK_ARCHIVE_UNTIL_DAYS = 6;
+/** Nine in ten searches answer sooner; after this the next account searches too. */
+const X_SEARCH_SLOW = "45 seconds";
+/** An account whose last search failed or was slow goes last for this long. */
+const X_SEARCH_GOES_LAST_MS = 30 * 60_000;
 /** Grok answers with links; each post is then read from X's free embed endpoints. */
 const POST_LINK =
-  /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})/giu;
+  /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})\b/giu;
+const POST_LINKS_MAX = 25;
 const POST_READ_TIMEOUT = "8 seconds";
 const POST_READ_CONCURRENCY = 5;
 /** Searches repeat (an agent checking an account every few minutes); read posts are reused briefly. */
@@ -55,7 +61,10 @@ export function xPostLinks(
 ): ReadonlyArray<{ readonly id: string; readonly url: string }> {
   const links = new Map<string, string>();
   for (const [url, id] of text.matchAll(POST_LINK)) {
-    if (id !== undefined && !links.has(id)) links.set(id, url);
+    if (id !== undefined && !links.has(id)) {
+      links.set(id, url);
+      if (links.size >= POST_LINKS_MAX) break;
+    }
   }
   return [...links].map(([id, url]) => ({ id, url }));
 }
@@ -280,6 +289,7 @@ const make = Effect.gen(function* () {
   const reader = yield* XPostReader.XPostReader;
   const postCache = new Map<string, { readonly at: number; readonly text: string }>();
   let nextSearcher = 0;
+  const troubledAt = new Map<string, number>();
 
   const readPost = (id: string, url: string) =>
     Effect.gen(function* () {
@@ -379,7 +389,13 @@ const make = Effect.gen(function* () {
         const instances = yield* registry.listInstances;
         const signedIn = instances.flatMap((instance) =>
           instance.enabled && instance.xSearch !== undefined
-            ? [{ run: instance.xSearch, label: instance.displayName || instance.instanceId }]
+            ? [
+                {
+                  id: instance.instanceId,
+                  run: instance.xSearch,
+                  label: instance.displayName || instance.instanceId,
+                },
+              ]
             : [],
         );
         // Spreading searches over several Grok accounts is account balancing, off by default:
@@ -390,19 +406,52 @@ const make = Effect.gen(function* () {
         );
         const searchers = balance ? signedIn : signedIn.slice(0, 1);
         if (searchers.length === 0) return yield* backup();
-        // Searches alternate between Grok accounts, and one that fails is retried on the next.
+        // Searches alternate between Grok accounts that work. A failed one hands over at once, a
+        // slow one only gets company, and the first answer ends the rest.
         const grokSearch = Effect.fnUntraced(function* (text: string) {
+          const at = yield* Clock.currentTimeMillis;
           const first = nextSearcher++ % searchers.length;
+          const turns = searchers.map(
+            (_, offset) => searchers[(first + offset) % searchers.length]!,
+          );
+          const troubled = ({ id }: (typeof turns)[number]) =>
+            at - (troubledAt.get(id) ?? -Infinity) < X_SEARCH_GOES_LAST_MS;
+          const order = [
+            ...turns.filter((account) => !troubled(account)),
+            ...turns.filter(troubled),
+          ];
           const failures: string[] = [];
-          for (let offset = 0; offset < searchers.length; offset++) {
-            const account = searchers[(first + offset) % searchers.length]!;
-            const result = yield* Effect.result(account.run(text));
-            if (Result.isSuccess(result)) return result.success;
-            failures.push(
-              account.label ? `${account.label}: ${result.failure.detail}` : result.failure.detail,
+          const handOver = yield* Effect.forEach(order, () => Deferred.make<void>());
+          const attempt = Effect.fnUntraced(function* (index: number) {
+            if (index > 0) yield* Deferred.await(handOver[index - 1]!);
+            const account = order[index]!;
+            const next = Clock.currentTimeMillis.pipe(
+              Effect.tap((now) => Effect.sync(() => troubledAt.set(account.id, now))),
+              Effect.andThen(Deferred.succeed(handOver[index]!, undefined)),
             );
-          }
-          return yield* new XSearchError({ reason: "failed", detail: failures.join(" ") });
+            const result = yield* Effect.result(account.run(text)).pipe(
+              Effect.raceFirst(
+                Effect.sleep(X_SEARCH_SLOW).pipe(
+                  Effect.andThen(next),
+                  Effect.andThen(Effect.never),
+                ),
+              ),
+            );
+            if (Result.isSuccess(result)) {
+              troubledAt.delete(account.id);
+              return result.success;
+            }
+            failures[index] = account.label
+              ? `${account.label}: ${result.failure.detail}`
+              : result.failure.detail;
+            yield* next;
+            return yield* new XSearchError({ reason: "failed", detail: result.failure.detail });
+          });
+          return yield* Effect.raceAll(order.map((_, index) => attempt(index))).pipe(
+            Effect.mapError(
+              () => new XSearchError({ reason: "failed", detail: failures.join(" ") }),
+            ),
+          );
         });
         const olderQuery = history ? grokXSearchQueries(query, now)[1] : undefined;
         if (olderQuery === undefined) {

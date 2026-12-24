@@ -7,7 +7,6 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 
@@ -290,19 +289,11 @@ export const make = Effect.gen(function* () {
   const e2e = yield* Effect.serviceOption(E2eClient);
   // Session mode's login is proved per handshake by the key that authorized the route.
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
-  // A pinned T3 Connect route takes its address from the list discovery already fetched.
+  // A pinned T3 Connect route takes its address from the list discovery fetches.
   const discovery = yield* Effect.serviceOption(RelayEnvironmentDiscovery);
   const relayAddress: RelayAddressLookup | undefined = Option.isNone(discovery)
     ? undefined
-    : (environmentId) =>
-        SubscriptionRef.get(discovery.value.state).pipe(
-          Effect.map((state) => {
-            const listed = state.environments.get(environmentId)?.environment;
-            return listed?.environmentId === environmentId
-              ? listed.endpoint.httpBaseUrl
-              : undefined;
-          }),
-        );
+    : discovery.value.address;
 
   const authorizeTarget = Effect.fn("clientRuntime.connection.broker.authorizeTarget")(function* (
     entry: ConnectionCatalogEntry,
@@ -398,6 +389,7 @@ export const make = Effect.gen(function* () {
     if (skipDescriptor === true && prepared.descriptor === undefined) {
       return {
         ...prepared,
+        skipDescriptor: true as const,
         socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
       } satisfies PreparedConnection;
     }

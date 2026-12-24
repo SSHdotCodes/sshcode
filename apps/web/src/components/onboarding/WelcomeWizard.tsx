@@ -390,18 +390,9 @@ function ConnectionStep({
         ) : null}
         <div className="rounded-lg border border-border bg-background">
           <Collapsible open={pairingOpen} onOpenChange={setPairingOpen}>
-            <CollapsibleTrigger
-              disabled={isPairing}
-              render={
-                <Button
-                  variant="ghost"
-                  size="sm-multiline"
-                  className="min-h-14 w-full justify-start"
-                />
-              }
-            >
+            <CollapsibleTrigger disabled={isPairing} className={optionRowClassName}>
               <LinkIcon className="size-4 text-muted-foreground" />
-              <span className="flex-1 text-left">Add a computer</span>
+              <span className="flex-1">Add a computer</span>
               <ChevronRightIcon
                 className={cn("size-4 text-muted-foreground", pairingOpen && "rotate-90")}
               />
@@ -444,6 +435,10 @@ function ConnectionStep({
   );
 }
 
+/** Lines up with the computer rows above, which are labels with the same padding and gap. */
+const optionRowClassName =
+  "flex min-h-14 w-full cursor-pointer items-center gap-3 rounded-lg px-3 text-left text-sm font-medium outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:cursor-default disabled:opacity-64";
+
 function ConnectAccountOption({
   autoSelectedComputers,
   disabled,
@@ -474,12 +469,10 @@ function ConnectAccountOption({
               openAuthPrompt();
             }
           }}
-          render={
-            <Button variant="ghost" size="sm-multiline" className="min-h-14 w-full justify-start" />
-          }
+          className={optionRowClassName}
         >
           <CloudIcon className="size-4 text-muted-foreground" />
-          <span className="flex-1 text-left">T3 Connect</span>
+          <span className="flex-1">T3 Connect</span>
           <span className="text-xs text-muted-foreground">
             {!isLoaded
               ? "Loading sign-in…"
@@ -530,7 +523,7 @@ function ConnectAccountOption({
 function SshcodeCommandSource({ subcommand }: { readonly subcommand: string }) {
   return (
     <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-      On a Mac with SSHCode, install the command from Settings → General → About. In a source
+      On a Mac with SSHCode, install the command from Settings › General › About. In a source
       checkout, run <code className="font-mono">node apps/server/dist/bin.mjs {subcommand}</code>.
     </p>
   );
@@ -681,7 +674,7 @@ function AgentsStep({
       title="Connect your agents"
       description="Choose an agent to start coding. You can add more later."
     >
-      <ScrollArea scrollFade className="mt-5 h-auto max-h-[min(32rem,55dvh)]">
+      <ScrollArea scrollFade className="mt-5 -mr-3 h-auto w-auto max-h-[min(32rem,55dvh)]">
         <div className="space-y-5 pr-3">
           {environmentIds.map((environmentId) => (
             <ConnectedAgentsStep
@@ -974,6 +967,15 @@ function AgentCard({
   const nowMs = useNowMinuteMs();
   const summary = getProviderSummary(provider, nowMs);
   const providerState = getOnboardingProviderState(provider);
+  // "Disabled" and what needs attention already stand at the end of the row.
+  const description =
+    providerState === "ready"
+      ? "Ready to code."
+      : providerState === "disabled"
+        ? "Turn it on in Settings › Providers."
+        : providerState === "attention" && summary.detail
+          ? summary.detail
+          : [summary.headline, summary.detail].filter(Boolean).join(" · ");
 
   return (
     <div className="flex items-center gap-3 rounded-lg border border-border bg-background px-4 py-4">
@@ -985,8 +987,7 @@ function AgentCard({
       <div className="min-w-0 flex-1">
         <span className="block text-sm font-medium text-foreground">{displayName}</span>
         <p className="mt-0.5 text-xs leading-relaxed break-words whitespace-pre-wrap text-muted-foreground">
-          {providerState === "ready" ? "Ready to code." : summary.headline}
-          {providerState !== "ready" && summary.detail ? ` · ${summary.detail}` : ""}
+          {description}
         </p>
       </div>
       <div className="shrink-0">
@@ -1454,6 +1455,9 @@ function ImportStep({
     );
   }
 
+  const nothingToImport =
+    candidates.length === 0 && scans.every((scan) => scan.data !== null && scan.error === null);
+
   return (
     <StepShell
       title="Import your projects"
@@ -1484,7 +1488,7 @@ function ImportStep({
           </div>
         </div>
       ) : null}
-      <ScrollArea scrollFade className="mt-2 h-auto max-h-80">
+      <ScrollArea scrollFade className="mt-2 -mr-3 h-auto w-auto max-h-80">
         <div className="space-y-5 pr-3">
           {scans.map((scan) => {
             const scanCandidates = candidates.filter(
@@ -1541,18 +1545,28 @@ function ImportStep({
         <p className="mt-3 text-sm text-destructive">{visibleImportError}</p>
       ) : null}
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
-        <Button variant="ghost-muted" disabled={isImporting} onClick={finishAfterImport}>
-          Do not import projects
-        </Button>
-        <Button
-          autoFocus
-          disabled={!canImport || isImporting || selected.length === 0}
-          onClick={() => void runImport(selected)}
-        >
-          {isImporting
-            ? "Importing…"
-            : `Import ${selected.length} ${selected.length === 1 ? "project" : "projects"}`}
-        </Button>
+        {nothingToImport ? (
+          <Button autoFocus onClick={finishAfterImport}>
+            Finish
+          </Button>
+        ) : (
+          <>
+            <Button variant="ghost-muted" disabled={isImporting} onClick={finishAfterImport}>
+              Do not import projects
+            </Button>
+            <Button
+              autoFocus
+              disabled={!canImport || isImporting || selected.length === 0}
+              onClick={() => void runImport(selected)}
+            >
+              {isImporting
+                ? "Importing…"
+                : selected.length === 0
+                  ? "Import projects"
+                  : `Import ${selected.length} ${selected.length === 1 ? "project" : "projects"}`}
+            </Button>
+          </>
+        )}
       </div>
     </StepShell>
   );

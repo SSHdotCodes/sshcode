@@ -21,11 +21,14 @@
  *
  * @module provider/Drivers/CodexDriver
  */
-import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -63,6 +66,12 @@ import {
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
+  statBinaryFingerprint,
+  statPathsFingerprint,
+  type ServerProviderDraft,
+} from "@t3tools/provider-core/server/snapshotProbe";
+import { isUsageLimitReadingStale } from "../usageLimitFreshness.ts";
+import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
@@ -85,6 +94,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
+/** Bounded single-entry stat cache TTL for unchanged Codex binaries/auth/config with fresh limits. */
+const CODEX_STAT_CACHE_MAX_AGE_MS = 30 * 60_000;
 // The standalone installer lays out `<CODEX_HOME>/packages/standalone/…`;
 // CODEX_HOME is not always `~/.codex`.
 function isCodexStandaloneCommandPath(commandPath: string): boolean {
@@ -213,6 +224,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
         ),
       );
 
+      const liveUsageLimitsRef = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
       const orchestrationAdapter = yield* createCodexAdapterV2(
         {
           instanceId,
@@ -223,7 +235,11 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
           config,
         },
         {
-          onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+          onUsageLimits: (update) =>
+            snapshot.applyUsageLimits(update).pipe(
+              Effect.andThen(snapshot.getSnapshot),
+              Effect.flatMap((current) => Ref.set(liveUsageLimitsRef, current.usageLimits)),
+            ),
           getUsageLimits: Effect.suspend(() =>
             snapshot.getSnapshot.pipe(Effect.map((value) => value.usageLimits)),
           ),
@@ -247,6 +263,23 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
         ),
       );
 
+      const signInHome =
+        homeLayout.effectiveHomePath ?? processEnv.CODEX_HOME ?? homeLayout.sharedHomePath;
+      const statPaths = [
+        pathService.join(signInHome, "auth.json"),
+        pathService.join(homeLayout.sharedHomePath, "config.toml"),
+        pathService.join(homeLayout.sharedHomePath, "AGENTS.md"),
+      ];
+      // Bounded single-entry stat cache per instance: skips spawning `codex app-server`
+      // on periodic checks when binary, auth, and config are unchanged and limits are fresh.
+      const statCacheRef = yield* Ref.make<{
+        readonly binaryFp: string;
+        readonly filesFp: string;
+        readonly probedAt: number;
+        readonly draft: ServerProviderDraft;
+      } | null>(null);
+      const bypassStatCacheRef = yield* Ref.make(false);
+
       // Build a managed snapshot whose settings never change — mutations come
       // in as instance rebuilds from the registry rather than in-place
       // updates. Pre-provide `ChildProcessSpawner` so the check fits
@@ -256,12 +289,59 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
       // provider check. A refresh that lands mid-probe applies on the next one.
       const checkProvider = modelCatalog.refreshInBackground.pipe(
         Effect.andThen(
-          Effect.zipWith(
-            checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
-            currentCatalog,
-            (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
-            { concurrent: true },
-          ),
+          Effect.gen(function* () {
+            const bypass = yield* Ref.getAndSet(bypassStatCacheRef, false);
+            const [binaryFp, filesFp, now] = yield* Effect.all([
+              statBinaryFingerprint(effectiveConfig.binaryPath, processEnv),
+              statPathsFingerprint(statPaths),
+              Clock.currentTimeMillis,
+            ]);
+            const cached = bypass ? null : yield* Ref.get(statCacheRef);
+            if (
+              cached !== null &&
+              binaryFp !== null &&
+              filesFp !== null &&
+              cached.binaryFp === binaryFp &&
+              cached.filesFp === filesFp &&
+              now - cached.probedAt < CODEX_STAT_CACHE_MAX_AGE_MS
+            ) {
+              const publishedLimits = yield* Ref.get(liveUsageLimitsRef);
+              const limits = publishedLimits ?? cached.draft.usageLimits;
+              const limitsFresh =
+                limits?.unavailable?.reason === "unsupported" ||
+                (limits !== undefined && !isUsageLimitReadingStale(DRIVER_KIND, limits, now));
+              if (limitsFresh) {
+                const catalog = yield* currentCatalog;
+                const checkedAt = DateTime.formatIso(yield* DateTime.now);
+                return stampIdentity(
+                  applyCodexModelCatalog(
+                    {
+                      ...cached.draft,
+                      checkedAt,
+                      ...(limits ? { usageLimits: limits } : {}),
+                    },
+                    catalog,
+                  ),
+                );
+              }
+            }
+            const [draft, catalog] = yield* Effect.all(
+              [checkCodexProviderStatus(effectiveConfig, undefined, processEnv), currentCatalog],
+              { concurrency: "unbounded" },
+            );
+            yield* Ref.set(liveUsageLimitsRef, draft.usageLimits);
+            if (draft.status === "ready" && binaryFp !== null && filesFp !== null) {
+              yield* Ref.set(statCacheRef, {
+                binaryFp,
+                filesFp,
+                probedAt: yield* Clock.currentTimeMillis,
+                draft,
+              });
+            } else {
+              yield* Ref.set(statCacheRef, null);
+            }
+            return stampIdentity(applyCodexModelCatalog(draft, catalog));
+          }),
         ),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -280,6 +360,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
             (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           ),
         checkProvider,
+        signInFiles: [pathService.join(signInHome, "auth.json")],
         enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
           resolveMaintenance().pipe(
             Effect.flatMap((maintenanceCapabilities) =>
@@ -302,6 +383,10 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
             }),
         ),
       );
+      const managedSnapshot = {
+        ...snapshot,
+        refresh: Ref.set(bypassStatCacheRef, true).pipe(Effect.andThen(snapshot.refresh)),
+      };
       const textGeneration = yield* makeCodexTextGeneration(
         effectiveConfig,
         processEnv,
@@ -380,8 +465,8 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
             // unconfirmed refresh.
             Effect.tap((outcome) =>
               Effect.gen(function* () {
-                const before = (yield* snapshot.getSnapshot).usageLimits?.checkedAt;
-                const refreshed = yield* snapshot.refresh;
+                const before = (yield* managedSnapshot.getSnapshot).usageLimits?.checkedAt;
+                const refreshed = yield* managedSnapshot.refresh;
                 const after = refreshed.usageLimits?.checkedAt;
                 if (
                   outcome === "reset" &&
@@ -407,7 +492,11 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
         displayName,
         accentColor,
         enabled,
-        snapshot,
+        snapshot: managedSnapshot,
+        invalidateCaches: Ref.set(statCacheRef, null).pipe(
+          Effect.andThen(Ref.set(liveUsageLimitsRef, undefined)),
+          Effect.andThen(snapshot.invalidate ?? Effect.void),
+        ),
         snapshotForCwd,
         consumeResetCredit,
         orchestrationAdapter,

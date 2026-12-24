@@ -12,11 +12,14 @@ import {
 } from "@t3tools/client-runtime/thread-links";
 import { useOpenChatBeside } from "../../hooks/useOpenChatBeside";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
+import { resolveRenameCommit } from "../../lib/renameCommit";
 import { DiscordMemberList } from "../discord/DiscordMemberList";
 import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
 import { CasualVoiceControl } from "../discord/CasualVoiceControl";
 import { ComputerUseStatus } from "../computer-use/ComputerUseStatus";
 import { PinnedMessagesControl } from "./PinnedMessagesControl";
+import { SubagentChatState } from "./SubagentChatState";
+import { SubagentStepper } from "./SubagentStepper";
 import {
   AuthOrchestrationOperateScope,
   type CommandId,
@@ -107,28 +110,6 @@ interface ChatHeaderProps {
   onNewThreadInProject: () => void;
   onOpenMedia?: (() => void) | undefined;
   onOpenProjectSettings?: (() => void) | undefined;
-}
-
-/**
- * Rename commit rule shared with the sidebar's inline rename: trim, reject
- * empty (the caller toasts), and skip the mutation when nothing changed.
- */
-export function resolveRenameCommit(input: {
-  readonly title: string;
-  readonly originalTitle: string;
-  /**
-   * The title the field opened with. Leaving it untouched is a no-op even if
-   * the live title changed meanwhile (a generated title, or a rename from
-   * another device), so blurring the field never writes the old text back.
-   */
-  readonly startTitle?: string;
-}): { action: "commit"; title: string } | { action: "reject-empty" } | { action: "noop" } {
-  const trimmed = input.title.trim();
-  if (trimmed.length === 0) return { action: "reject-empty" };
-  if (trimmed === input.originalTitle || trimmed === input.startTitle?.trim()) {
-    return { action: "noop" };
-  }
-  return { action: "commit", title: trimmed };
 }
 
 // How long a click on the thread title waits before opening the action menu,
@@ -238,9 +219,14 @@ export const ChatHeader = memo(function ChatHeader({
         (total, item) => {
           const label = item.querySelector('[data-slot="workspace-breadcrumb-text"]');
           const ellipsis = item.querySelector("[data-parent-breadcrumb-ellipsis]");
+          const beside = Array.from(
+            item.querySelectorAll("[data-subagent-chat-state], [data-subagent-steps]"),
+            (element) => element.getBoundingClientRect().width,
+          ).reduce((sum, own) => sum + (own === 0 ? 0 : own + gap), 0);
           return (
             total +
             (item.firstElementChild?.getBoundingClientRect().width ?? 0) +
+            beside +
             (label && getComputedStyle(label).maxWidth === "none"
               ? label.scrollWidth - label.clientWidth
               : 0) -
@@ -407,7 +393,6 @@ export const ChatHeader = memo(function ChatHeader({
         key={activeThreadId}
         environmentId={activeThreadEnvironmentId}
         threadId={activeThreadId}
-        compact={inSplitPane}
       />
     ) : null;
   // The header's menu dialogs (link a chat, change its look), placed once per layout.
@@ -717,8 +702,16 @@ export const ChatHeader = memo(function ChatHeader({
     <div
       ref={breadcrumbContainerRef}
       className={cn(
-        "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : inSplitPane ? "pr-2" : sideChatControlShown ? "pr-32" : "pr-24",
+        "@container/chat-heading flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
+        // A split pane's own buttons follow and leave the room themselves. The panel buttons
+        // this leaves room for are wider in a narrow window.
+        inSplitPane
+          ? "pr-2"
+          : rightPanelOpen
+            ? "pr-10"
+            : sideChatControlShown
+              ? "pr-32 max-sm:pr-38"
+              : "pr-24 max-sm:pr-29",
       )}
       onContextMenu={handleHeaderContextMenu}
     >
@@ -744,11 +737,12 @@ export const ChatHeader = memo(function ChatHeader({
                   }
                 >
                   <ProjectFavicon project={activeProject} className="size-3.5" />
-                  {/* A split pane keeps the icon and gives the name's room to the title. */}
+                  {/* A split pane and a narrow header keep the icon and give the name's room
+                      to the title. */}
                   {inSplitPane ? (
                     <span className="sr-only">{activeProjectName}</span>
                   ) : (
-                    <WorkspaceBreadcrumbText className="max-w-40">
+                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/chat-heading:sr-only">
                       {activeProjectName}
                     </WorkspaceBreadcrumbText>
                   )}
@@ -757,7 +751,7 @@ export const ChatHeader = memo(function ChatHeader({
               </Tooltip>
             </WorkspaceBreadcrumbItem>
             {inSplitPane ? null : (
-              <WorkspaceBreadcrumbSeparator>
+              <WorkspaceBreadcrumbSeparator className="@max-sm/chat-heading:hidden">
                 <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
               </WorkspaceBreadcrumbSeparator>
             )}
@@ -777,7 +771,7 @@ export const ChatHeader = memo(function ChatHeader({
                       {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
                     </span>
                   ) : (
-                    <WorkspaceBreadcrumbText className="max-w-40">
+                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/chat-heading:sr-only">
                       {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
                     </WorkspaceBreadcrumbText>
                   )}
@@ -788,7 +782,7 @@ export const ChatHeader = memo(function ChatHeader({
               </Tooltip>
             </WorkspaceBreadcrumbItem>
             {inSplitPane ? null : (
-              <WorkspaceBreadcrumbSeparator>
+              <WorkspaceBreadcrumbSeparator className="@max-sm/chat-heading:hidden">
                 <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
               </WorkspaceBreadcrumbSeparator>
             )}
@@ -831,7 +825,10 @@ export const ChatHeader = memo(function ChatHeader({
         ) : null}
         <WorkspaceBreadcrumbItem
           current
-          className={cn("min-w-10 flex-1", linkedChatControl && "gap-2 whitespace-nowrap")}
+          className={cn(
+            "min-w-10 flex-1",
+            (linkedChatControl || parentThreadLink) && "gap-2 whitespace-nowrap",
+          )}
         >
           {renamingTitle !== null ? (
             <input
@@ -893,6 +890,18 @@ export const ChatHeader = memo(function ChatHeader({
             </Tooltip>
           )}
           {linkedChatControl}
+          {parentThreadLink ? (
+            <>
+              <SubagentChatState
+                environmentId={activeThreadEnvironmentId}
+                threadId={activeThreadId}
+              />
+              <SubagentStepper
+                environmentId={activeThreadEnvironmentId}
+                threadId={activeThreadId}
+              />
+            </>
+          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {linkDialog}

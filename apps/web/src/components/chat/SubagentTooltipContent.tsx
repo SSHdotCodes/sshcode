@@ -6,11 +6,13 @@ import type {
   ProviderDriverKind,
   ProviderInstanceId,
   OrchestrationV2Subagent,
+  ThreadAutoModel,
 } from "@t3tools/contracts";
 import {
   resolveSubagentMetadata,
   subagentDetailPreview,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { autoModelSubagentNote } from "@t3tools/client-runtime/auto-model";
 import { getExplicitModelEffortLabel, resolveSelectableModel } from "@t3tools/shared/model";
 import { acpSpeedChoices } from "@t3tools/shared/acpComposer";
 import { getTraitsSpeedDisplay, TraitsSpeedIcon } from "./TraitsSpeed";
@@ -22,11 +24,13 @@ import {
   CircleXIcon,
   FolderIcon,
   GitBranchIcon,
+  RouteIcon,
   TerminalIcon,
 } from "lucide-react";
 import { WorkingStatusIndicator } from "../WorkingStatusIndicator";
 import { ThreadHoverCard } from "../ThreadHoverCard";
 import { MiddleTruncate } from "../ui/middle-truncate";
+import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { deriveProviderInstanceEntries, shouldShowInstanceBadge } from "../../providerInstances";
@@ -43,6 +47,8 @@ export function SubagentTooltipContent(props: {
   providers?: ReadonlyArray<ServerProvider> | undefined;
   driver?: ProviderDriverKind | undefined;
   elapsed?: ReactNode;
+  /** How Auto picked the model it runs on, when it did. */
+  autoModel?: ThreadAutoModel | undefined;
   parentThread?: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath"> | undefined;
   childThread?:
     | Pick<OrchestrationV2ThreadShell, "branch" | "worktreePath" | "modelSelection">
@@ -154,10 +160,16 @@ export function SubagentTooltipContent(props: {
           ) : null}
         </span>
       </div>
+      {props.autoModel ? (
+        <div className="flex min-w-0 items-start gap-2">
+          <RouteIcon aria-hidden className="mt-0.5 size-3 shrink-0" />
+          <span className="min-w-0">{autoModelSubagentNote(props.autoModel)}</span>
+        </div>
+      ) : null}
       <div className="flex min-w-0 items-center justify-between gap-4">
         <span
           className={cn(
-            "inline-flex items-center gap-1 rounded-sm font-medium capitalize",
+            "inline-flex items-center gap-1 rounded-sm font-medium",
             working
               ? "text-info-foreground"
               : failed
@@ -168,7 +180,7 @@ export function SubagentTooltipContent(props: {
           )}
         >
           <StatusIcon aria-hidden className="size-3 shrink-0" />
-          {props.status.replaceAll("_", " ")}
+          {props.status === "pending" ? "Starting" : threadRelationshipStatusLabel(props.status)}
         </span>
         {props.elapsed}
       </div>

@@ -88,13 +88,13 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
       state = next;
       get.setSelf(next);
     };
-    const applyList = (result: PreviewListResult) => {
+    const applyList = (result: PreviewListResult, listed = true) => {
       if (list?.serverEpoch === result.serverEpoch && result.revision < list.revision) return;
       list = result;
       events = events.filter(
         (event) => event.serverEpoch === result.serverEpoch && event.revision > result.revision,
       );
-      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed: true });
+      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed });
     };
     get.addFinalizer(() => {
       disposed = true;
@@ -120,7 +120,7 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     get.mount(listAtom);
     get.mount(eventsAtom);
     const cached = get.once(listAtom);
-    if (AsyncResult.isSuccess(cached)) state = applyList(cached.value) ?? state;
+    if (AsyncResult.isSuccess(cached)) state = applyList(cached.value, sawLiveList) ?? state;
     if (!sawLiveList && !AsyncResult.isInitial(cached) && !cached.waiting) {
       queueMicrotask(() => {
         if (disposed || sawLiveList) return;

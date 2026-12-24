@@ -762,6 +762,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
               )
                 return;
               if (frame.t === "ack" && frame.status === "queued") return;
+              // Still in the outbox: it goes out again, and its real answer comes then.
+              if (frame.t === "refused" && (frame.reason === "rate" || frame.reason === "busy"))
+                break;
               unsettled.get(linkId)?.delete(frame.id);
               break;
             default:

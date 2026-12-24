@@ -32,6 +32,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { CodexAppServerUnresponsiveError } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -42,6 +43,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerConfig from "../config.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
@@ -55,6 +57,17 @@ const providerThreadId = ProviderThreadId.make("provider-thread:effect-worker-re
 const providerTurnId = ProviderTurnId.make("provider-turn:effect-worker-restart");
 const attemptId = RunAttemptId.make("run-attempt:effect-worker-restart");
 const runId = RunId.make("run:effect-worker-restart");
+
+const idleReservedLane = {
+  awaitWork: Effect.never,
+  awaitAvailable: Effect.never,
+  runOnce: Effect.succeed(false),
+  nextClaimableAt: Effect.succeedNone,
+};
+const idleReservedLanes = {
+  "non-start": idleReservedLane,
+  "interactive-start": idleReservedLane,
+};
 
 function restartEffect(
   now: DateTime.Utc,
@@ -101,6 +114,9 @@ function layerExecutorFor(input: {
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(EffectOutbox.EffectOutboxV2)({
+      pendingRestartContinuation: () => Effect.succeed(undefined),
+    }),
     Layer.succeed(
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
@@ -473,13 +489,17 @@ it.effect.each([
       });
     });
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
+      claimNext: ({ lane }) =>
+        lane === "all" ? Effect.succeedSome(claimedEffect) : Effect.succeedNone,
       get: () => Effect.succeedSome(claimedEffect),
       awaitCancellation: () => Effect.never,
       clearCancellation: () => Effect.void,
       succeed: () => Effect.fail(new EffectOutbox.EffectOutboxError({ operation: "succeed" })),
       retry: () => lockedWrite,
       fail: () => lockedWrite,
+      nextClaimableAt: Effect.succeedNone,
+      awaitAvailable: Effect.never,
+      reservedLanes: Effect.succeed(idleReservedLanes),
     });
     const layerExecutor = Layer.succeed(
       EffectWorker.OrchestrationEffectExecutorV2,
@@ -859,6 +879,7 @@ it.effect("uses durable deadlines, notifications, and a slow liveness poll", () 
     );
     const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
       awaitWork: Queue.take(available),
+      reservedLanes: Effect.succeed(idleReservedLanes),
       runRecoveryOnce: Effect.succeed(false),
       runOnce: Effect.gen(function* () {
         const count = yield* Ref.updateAndGet(attempts, (current) => current + 1);
@@ -910,6 +931,7 @@ it.effect("does not hot-loop when a claim fails", () =>
     const now = yield* DateTime.now;
     const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
       awaitWork: Effect.never,
+      reservedLanes: Effect.succeed(idleReservedLanes),
       runRecoveryOnce: Effect.succeed(false),
       runOnce: Ref.update(attempts, (count) => count + 1).pipe(
         Effect.andThen(
@@ -945,6 +967,7 @@ it.effect("backs off briefly when a due deadline loses a claim race", () =>
     const now = yield* DateTime.now;
     const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
       awaitWork: Effect.never,
+      reservedLanes: Effect.succeed(idleReservedLanes),
       runRecoveryOnce: Effect.succeed(false),
       runOnce: Ref.update(attempts, (count) => count + 1).pipe(Effect.as(false)),
       nextClaimableAt: Effect.succeed(Option.some(now)),
@@ -1368,7 +1391,11 @@ it.effect("acknowledges a board steer only after the existing provider turn acce
   ),
 );
 
-it.effect("drops a created-chat failure notice when its creator is missing", () =>
+it.effect.each([
+  ["missing", null, 0],
+  ["linked to another chat since", { threadLink: { memberIds: [] } }, 0],
+  ["unlinked", {}, 1],
+] as const)("a created-chat failure notice with its creator %s", ([, creator, expected]) =>
   Effect.gen(function* () {
     const events = yield* Ref.make<ReadonlyArray<string>>([]);
     let dispatches = 0;
@@ -1377,7 +1404,11 @@ it.effect("drops a created-chat failure notice when its creator is missing", () 
         layerExecutorFor({
           events,
           threads: {
-            getThreadShell: () => Effect.succeed(null),
+            getThreadShell: (id) =>
+              Effect.succeed(
+                creator === null ? null : { ...liveThreadShell(id), ...(creator as object) },
+              ),
+            mayHaveThreadLink: () => Effect.succeed(false),
             dispatch: () =>
               Effect.sync(() => {
                 dispatches += 1;
@@ -1391,14 +1422,74 @@ it.effect("drops a created-chat failure notice when its creator is missing", () 
       ...restartEffect(yield* DateTime.now, { type: "detach" }),
       request: {
         type: "created-chat.failure" as const,
-        creatorThreadId: ThreadId.make("deleted-creator"),
+        creatorThreadId: ThreadId.make("creator"),
         title: "Created chat",
         error: "Budget exhausted",
       },
     };
     yield* executor.execute(effect);
-    assert.equal(dispatches, 0);
+    assert.equal(dispatches, expected);
   }),
+);
+
+it.effect.each([
+  ["linked to another chat since", { threadLink: { memberIds: [] } }, 0],
+  ["unlinked", {}, 1],
+] as const)(
+  "a created-chat failure and a thread-send completion with their reader %s",
+  ([, reader, expected]) =>
+    Effect.gen(function* () {
+      const creatorId = ThreadId.make("creator-link-check");
+      const targetId = ThreadId.make("target-link-check");
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      let dispatches = 0;
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2.pipe(
+        Effect.provide(
+          layerExecutorFor({
+            events,
+            threads: {
+              getThreadShell: (id) =>
+                Effect.succeed({ ...liveThreadShell(id), ...(reader as object) }),
+              mayHaveThreadLink: () => Effect.succeed(false),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  messages: [{ id: MessageId.make("send-msg"), runId, role: "user" }],
+                  runs: [{ id: runId, ordinal: 1, status: "completed" }],
+                  turnItems: [],
+                } as never),
+              dispatch: () =>
+                Effect.sync(() => {
+                  dispatches += 1;
+                  return { sequence: 0, storedEvents: [] };
+                }),
+            },
+          }),
+        ),
+      );
+      const now = yield* DateTime.now;
+      yield* executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        threadId: targetId,
+        request: {
+          type: "created-chat.failure" as const,
+          creatorThreadId: creatorId,
+          title: "Created chat",
+          error: "Budget exhausted",
+        },
+      });
+      yield* executor.execute({
+        ...restartEffect(now, { type: "detach" }),
+        threadId: targetId,
+        request: {
+          type: "thread-send.complete" as const,
+          runId,
+          assignedRunId: runId,
+          messageId: MessageId.make("send-msg"),
+          senderThreadId: creatorId,
+        },
+      });
+      assert.equal(dispatches, expected * 2);
+    }),
 );
 
 it.effect("delivers secret answers through the quiet server mailbox", () =>
@@ -1458,8 +1549,13 @@ it.effect("takes other chats' effects while one waits in a Workstation model's l
     const claims = [effectFor("waiting-for-a-slot"), effectFor("other-chat")];
     const otherRan = yield* Deferred.make<void>();
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.sync(() => Option.fromNullishOr(claims.shift())),
+      claimNext: ({ lane }) =>
+        lane === "all"
+          ? Effect.sync(() => Option.fromNullishOr(claims.shift()))
+          : Effect.succeedNone,
       nextClaimableAt: Effect.succeedNone,
+      awaitAvailable: Effect.never,
+      reservedLanes: Effect.succeed(idleReservedLanes),
       get: (id) => Effect.succeedSome(effectFor(id.replace("effect:", ""))),
       awaitCancellation: () => Effect.never,
       clearCancellation: () => Effect.void,
@@ -1488,4 +1584,162 @@ it.effect("takes other chats' effects while one waits in a Workstation model's l
     yield* Deferred.await(otherRan);
     yield* Fiber.interrupt(daemon);
   }),
+);
+
+it.effect("starts every chat's turn at once, however few worker slots there are", () =>
+  Effect.gen(function* () {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const chats = 60;
+    const effectFor = (
+      name: string,
+      request: EffectOutbox.OrchestrationEffectRequestV2,
+    ): EffectOutbox.OrchestrationEffectV2 => ({
+      id: `effect:${name}`,
+      commandId: CommandId.make(`command:${name}`),
+      threadId: ThreadId.make(`thread:${name}`),
+      request,
+      status: "running",
+      attemptCount: 1,
+      availableAt: now,
+      leaseOwner: "worker-start-storm",
+      leaseExpiresAt: now,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+      lastError: null,
+    });
+    const claims = Array.from({ length: chats }, (_, index) =>
+      effectFor(`start-${index}`, {
+        type: "provider-turn.start",
+        runId: RunId.make(`run:start-${index}`),
+      }),
+    );
+    const claimed: Array<string> = [];
+    const settled: Array<string> = [];
+    const everyoneStarting = yield* Deferred.make<void>();
+    const everyoneSettled = yield* Deferred.make<void>();
+    let starting = 0;
+    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+      claimNext: ({ lane }) =>
+        lane === "all"
+          ? Effect.sync(() => {
+              const next = claims.shift();
+              if (next !== undefined) claimed.push(next.id);
+              return Option.fromNullishOr(next);
+            })
+          : Effect.succeedNone,
+      nextClaimableAt: Effect.succeedNone,
+      awaitAvailable: Effect.never,
+      reservedLanes: Effect.succeed(idleReservedLanes),
+      get: (id) =>
+        Effect.succeedSome(effectFor(id.replace("effect:", ""), { type: "terminal.cleanup" })),
+      awaitCancellation: () => Effect.never,
+      clearCancellation: () => Effect.void,
+      succeed: ({ effectId }) =>
+        Effect.sync(() => {
+          settled.push(effectId);
+          return settled.length === chats;
+        }).pipe(
+          Effect.tap((all) => (all ? Deferred.succeed(everyoneSettled, undefined) : Effect.void)),
+          Effect.as(true),
+        ),
+    });
+    const layerExecutor = Layer.succeed(
+      EffectWorker.OrchestrationEffectExecutorV2,
+      EffectWorker.OrchestrationEffectExecutorV2.of({
+        // Each start only gets through once all of them are under way.
+        execute: () =>
+          Effect.suspend(() => {
+            starting += 1;
+            return starting === chats
+              ? Deferred.succeed(everyoneStarting, undefined)
+              : Deferred.await(everyoneStarting);
+          }).pipe(Effect.asVoid),
+      }),
+    );
+    const layerWorker = EffectWorker.layerWithOptions({ workerId: "worker-start-storm" }).pipe(
+      Layer.provide(Layer.merge(layerOutbox, layerExecutor)),
+    );
+    const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 1 }).pipe(
+      Effect.provide(layerWorker),
+      Effect.forkChild,
+    );
+    // No clock moves: one slot started them all without its 30 s wait per effect.
+    yield* Deferred.await(everyoneSettled);
+    yield* Fiber.interrupt(daemon);
+
+    assert.deepStrictEqual(
+      claimed,
+      Array.from({ length: chats }, (_, index) => `effect:start-${index}`),
+    );
+    // Every effect still settles its own row, once.
+    assert.strictEqual(new Set(settled).size, chats);
+  }),
+);
+
+it.effect("keeps one chat's starts in order while other chats start beside it", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const chats = ["one", "two", "three"];
+    const starts = 4;
+    // Interleaved, as sends to several chats arrive.
+    yield* outbox.enqueue(
+      Array.from({ length: starts }, (_, start) => start).flatMap((start) =>
+        chats.map((chat) => ({
+          id: `effect:${chat}:${start}`,
+          commandId: CommandId.make(`command:${chat}:${start}`),
+          threadId: ThreadId.make(`thread:${chat}`),
+          request: {
+            type: "provider-turn.start" as const,
+            runId: RunId.make(`run:${chat}:${start}`),
+          },
+        })),
+      ),
+    );
+    const begun: Array<string> = [];
+    const running = new Set<string>();
+    const overlaps: Array<string> = [];
+    const everyChatStarted = yield* Deferred.make<void>();
+    const everythingEnded = yield* Deferred.make<void>();
+    let ended = 0;
+    const layerExecutor = Layer.succeed(
+      EffectWorker.OrchestrationEffectExecutorV2,
+      EffectWorker.OrchestrationEffectExecutorV2.of({
+        execute: (effect) =>
+          Effect.gen(function* () {
+            if (running.has(effect.threadId)) overlaps.push(effect.id);
+            running.add(effect.threadId);
+            begun.push(effect.id);
+            // The first starts only get through once every chat has one under way.
+            if (running.size === chats.length) yield* Deferred.succeed(everyChatStarted, undefined);
+            yield* Deferred.await(everyChatStarted);
+            yield* Effect.yieldNow;
+            running.delete(effect.threadId);
+            ended += 1;
+            if (ended === chats.length * starts)
+              yield* Deferred.succeed(everythingEnded, undefined);
+          }),
+      }),
+    );
+    const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 1 }).pipe(
+      Effect.provide(
+        EffectWorker.layerWithOptions({ workerId: "worker-chat-order" }).pipe(
+          Layer.provide(layerExecutor),
+        ),
+      ),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(everythingEnded);
+    yield* Fiber.interrupt(daemon);
+
+    assert.deepStrictEqual(overlaps, []);
+    for (const chat of chats) {
+      assert.deepStrictEqual(
+        begun.filter((id) => id.startsWith(`effect:${chat}:`)),
+        Array.from({ length: starts }, (_, start) => `effect:${chat}:${start}`),
+      );
+    }
+  }).pipe(
+    Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );

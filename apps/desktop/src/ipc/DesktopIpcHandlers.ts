@@ -9,7 +9,18 @@ import { installLocalEnvironmentBootstrapsBroadcast } from "./methods/localEnvir
 import { installMenuBarStatus } from "./methods/menuBarStatus.ts";
 import { installNotificationBadge } from "./methods/notificationBadge.ts";
 import { installNotifications } from "./methods/notifications.ts";
-import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
+import {
+  getKeepOnTop,
+  listChatWindows,
+  openChatWindow,
+  openInMainWindow,
+  setKeepOnTop,
+} from "./methods/chatWindows.ts";
+import {
+  getClientSettings,
+  setClientSettings,
+  takeSettingsRepairs,
+} from "./methods/clientSettings.ts";
 import {
   clearConnectionCatalog,
   getConnectionCatalog,
@@ -20,6 +31,7 @@ import {
   getLocalEnvironmentEnabled,
   setLocalEnvironmentEnabled,
 } from "./methods/localEnvironment.ts";
+import { getServerTrouble, restartServer } from "./methods/serverTrouble.ts";
 import {
   getAdvertisedEndpoints,
   getServerExposureState,
@@ -107,6 +119,12 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(AppActivationIpc.complete);
   yield* ipc.handle(WebLinksIpc.setReady);
 
+  yield* ipc.handle(openChatWindow);
+  yield* ipc.handle(listChatWindows);
+  yield* ipc.handle(openInMainWindow);
+  yield* ipc.handle(getKeepOnTop);
+  yield* ipc.handle(setKeepOnTop);
+
   yield* ipc.handleSync(takeLegacyLocalStorage);
   yield* ipc.handle(completeLegacyLocalStorage);
   yield* ipc.handleSync(getAppBranding);
@@ -116,10 +134,13 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handleSync(getLocalEnvironmentEnabled);
   yield* ipc.handle(setLocalEnvironmentEnabled);
   yield* ipc.handle(getHostEnvironmentId);
+  yield* ipc.handle(getServerTrouble);
+  yield* ipc.handle(restartServer);
   yield* ipc.handle(getLocalEnvironmentBearerToken);
 
   yield* ipc.handle(getClientSettings);
   yield* ipc.handle(setClientSettings);
+  yield* ipc.handle(takeSettingsRepairs);
   yield* ipc.handle(getConnectionCatalog);
   yield* ipc.handle(getSnapShotState);
   yield* ipc.handle(setupSnapShot);

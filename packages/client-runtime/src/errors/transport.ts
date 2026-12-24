@@ -36,6 +36,22 @@ export function isTransportConnectionErrorMessage(message: string | null | undef
   return TRANSPORT_ERROR_PATTERNS.some((pattern) => pattern.test(normalizedMessage));
 }
 
+const NO_ANSWER = new Set([
+  "ConnectionTransientError",
+  "RpcClientError",
+  "EnvironmentRpcUnavailableError",
+  "EnvironmentNotRegisteredError",
+]);
+/**
+ * Whether a request failed without the server's own answer, so it can have arrived all the same.
+ * An answer's reason can also say "unavailable" or "timeout", so a tagged error goes by its tag.
+ */
+export function gotNoAnswer(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "_tag" in error)
+    return NO_ANSWER.has(String(error._tag));
+  return isTransportConnectionErrorMessage(error instanceof Error ? error.message : String(error));
+}
+
 /**
  * Strip transport connection errors from user-facing error messages.
  * Returns `null` for transport errors so the UI can distinguish between

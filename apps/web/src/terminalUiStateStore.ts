@@ -9,7 +9,7 @@ import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/e
 import { type ScopedThreadRef } from "@t3tools/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import { resolveStorage } from "./lib/storage";
+import { windowLayoutStorage } from "./lib/storage";
 import {
   DEFAULT_THREAD_TERMINAL_HEIGHT,
   DEFAULT_THREAD_TERMINAL_ID,
@@ -52,10 +52,6 @@ export function migratePersistedTerminalUiStateStoreState(
   );
 
   return { terminalUiStateByThreadKey };
-}
-
-function createTerminalUiStateStorage() {
-  return resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined);
 }
 
 function normalizeTerminalIds(terminalIds: string[]): string[] {
@@ -693,10 +689,16 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
               return reconcileThreadTerminalSessionIds(state, nextIds);
             }
             const suppressedIds = new Set(suppressedTerminalIds);
-            return reconcileThreadTerminalSessionIds(
-              state,
-              nextIds.filter((terminalId) => !suppressedIds.has(terminalId)),
-            );
+            const openIds = nextIds.filter((terminalId) => !suppressedIds.has(terminalId));
+            // After a restart the server lists only the tabs viewed since. Closing one of
+            // those must not take the others with it.
+            if (
+              openIds.length < state.terminalIds.length &&
+              openIds.every((terminalId) => state.terminalIds.includes(terminalId))
+            ) {
+              return state;
+            }
+            return reconcileThreadTerminalSessionIds(state, openIds);
           }),
         clearTerminalUiState: (threadRef) =>
           set((state) => {
@@ -771,7 +773,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
     {
       name: TERMINAL_UI_STATE_STORAGE_KEY,
       version: 4,
-      storage: createJSONStorage(createTerminalUiStateStorage),
+      storage: createJSONStorage(windowLayoutStorage),
       migrate: migratePersistedTerminalUiStateStoreState,
       partialize: (state) => ({
         terminalUiStateByThreadKey: state.terminalUiStateByThreadKey,

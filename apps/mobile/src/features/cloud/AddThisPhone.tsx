@@ -25,7 +25,7 @@ const MESSAGES = {
 } as const;
 
 /**
- * Over T3 Connect, owner actions need this phone added on the Mac once: Settings ›
+ * Over T3 Connect, owner actions need this phone added on the host once: Settings ›
  * Connections › Your phones › Show code, typed here. Only a proof bound to this
  * phone's key leaves the phone.
  */
@@ -50,6 +50,9 @@ export function AddThisPhone({ environmentId }: { readonly environmentId: Enviro
       live = false;
     };
   }, []);
+  const managedByMac =
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
+      .ownerPhoneSync === true;
   const ready = normalizePairingCode(code).length === CODE_LENGTH;
   // The Mac accepts the code only over the encrypted connection.
   const connection = useAtomValue(environmentCatalog.stateAtom(environmentId));
@@ -88,6 +91,15 @@ export function AddThisPhone({ environmentId }: { readonly environmentId: Enviro
   if (state === "added") {
     return (
       <Text className="text-sm text-foreground-muted">Added. Reconnecting with full access…</Text>
+    );
+  }
+
+  if (managedByMac) {
+    return (
+      <Text className="text-sm leading-5 text-foreground-muted">
+        This computer gets your phone from your Mac. Add this phone there, and it has full access
+        here too.
+      </Text>
     );
   }
 

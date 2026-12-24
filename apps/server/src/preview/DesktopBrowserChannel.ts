@@ -45,6 +45,18 @@ export interface DesktopTabKey {
 export const relayPathMatches = (url: string, secret: string) =>
   timingSafeEqualText(url.split("?", 1)[0]!, `/${secret}`);
 
+/**
+ * How long a tab the desktop never showed waits for it to say it is mounting one. The desktop
+ * mounts only tabs of chats open there, so most agent tabs hear nothing and run headless.
+ */
+const MOUNTING_TIMEOUT = "1500 millis";
+const REMEMBERED_TABS = 500;
+
+interface TabChange {
+  readonly key: DesktopTabKey;
+  readonly type: "mounting" | "attached" | "detached";
+}
+
 const keyOf = ({ threadId, tabId }: DesktopTabKey) => `${threadId}\u0000${tabId}`;
 
 export class DesktopBrowserChannel extends Context.Service<
@@ -54,7 +66,8 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly available: boolean;
     /**
      * Waits for a tab to be attached. Subscribes before it checks, so an
-     * attach landing in between is never missed. False after `timeout`.
+     * attach landing in between is never missed. False after `timeout`, or
+     * soon when the desktop is not mounting the tab at all.
      */
     readonly awaitAttached: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
     /** Desktop tabs as they detach. */
@@ -79,8 +92,16 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const inputFd = config.desktopBrowserFd;
   const controlFd = config.desktopBrowserControlFd;
-  const changes = yield* PubSub.unbounded<{ key: DesktopTabKey; attached: boolean }>();
+  const changes = yield* PubSub.unbounded<TabChange>();
+  const publish = (change: TabChange) => PubSub.publish(changes, change);
   const attachedTabs = new Set<string>();
+  /** Tabs the desktop mounted at some point. One that detached may come back, so it gets the full wait. */
+  const mountedTabs = new Set<string>();
+  const remember = (id: string) => {
+    mountedTabs.delete(id);
+    mountedTabs.add(id);
+    if (mountedTabs.size > REMEMBERED_TABS) mountedTabs.delete(mountedTabs.values().next().value!);
+  };
   /** CDP frames from the desktop, per tab, for the endpoint connected to it. */
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
@@ -130,14 +151,18 @@ const make = Effect.gen(function* () {
           const queue = inbound.get(id);
           return queue ? Queue.offer(queue, event.message).pipe(Effect.asVoid) : Effect.void;
         }
+        case "mounting":
+          remember(id);
+          return publish({ key, type: "mounting" });
         case "attached":
+          remember(id);
           attachedTabs.add(id);
-          return PubSub.publish(changes, { key, attached: true });
+          return publish({ key, type: "attached" });
         case "detached": {
           attachedTabs.delete(id);
           const queue = inbound.get(id);
           return (queue ? Queue.shutdown(queue) : Effect.void).pipe(
-            Effect.andThen(PubSub.publish(changes, { key, attached: false })),
+            Effect.andThen(publish({ key, type: "detached" })),
           );
         }
       }
@@ -214,22 +239,29 @@ const make = Effect.gen(function* () {
       Effect.scoped(
         Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);
-          if (attachedTabs.has(keyOf(key))) return true;
-          return yield* Stream.fromSubscription(subscription).pipe(
-            Stream.filter((change) => change.attached && keyOf(change.key) === keyOf(key)),
-            Stream.runHead,
-            Effect.map(Option.isSome),
-            Effect.timeoutOption(timeout),
-            Effect.map((result) => Option.getOrElse(result, () => false)),
-          );
+          const id = keyOf(key);
+          const hears = (limit: Duration.Input, type?: TabChange["type"]) =>
+            Stream.fromSubscription(subscription).pipe(
+              Stream.filter(
+                (change) =>
+                  keyOf(change.key) === id && (type === undefined || change.type === type),
+              ),
+              Stream.runHead,
+              Effect.timeoutOption(limit),
+              Effect.map((heard) => Option.isSome(Option.flatten(heard))),
+            );
+          if (attachedTabs.has(id)) return true;
+          if (!mountedTabs.has(id) && !(yield* hears(MOUNTING_TIMEOUT))) return false;
+          // Checked again: the first wait may have read past an attach that followed at once.
+          return attachedTabs.has(id) || (yield* hears(timeout, "attached"));
         }),
       ),
     detached: Stream.fromPubSub(changes).pipe(
-      Stream.filter((change) => !change.attached),
+      Stream.filter((change) => change.type === "detached"),
       Stream.map((change) => change.key),
     ),
     attached: Stream.fromPubSub(changes).pipe(
-      Stream.filter((change) => change.attached),
+      Stream.filter((change) => change.type === "attached"),
       Stream.map((change) => change.key),
     ),
     isAttached: (key) => Effect.sync(() => attachedTabs.has(keyOf(key))),

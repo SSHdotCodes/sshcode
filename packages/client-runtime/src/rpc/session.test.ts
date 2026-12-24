@@ -42,6 +42,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { savedDigest } from "../platform/savedDigest.ts";
 import * as RpcSession from "./session.ts";
 import { makeEnvironmentServerConfigState } from "../state/server.ts";
 import { applyServerConfigProjection } from "../state/serverConfigProjection.ts";
@@ -625,6 +626,10 @@ describe("RpcSessionFactory", () => {
       const model = { slug: "big", name: "Big", isCustom: false, capabilities: null };
       const held = { ...CONFIG_PROVIDER, models: [model], catalogDigest: "digest-1" };
       const fullConfig = { ...SERVER_CONFIG, providers: [held] };
+      const saved = {
+        ...SERVER_CONFIG,
+        providers: [{ ...held, catalogDigest: savedDigest("digest-1") }],
+      };
       const { factory, sockets } = yield* makeFactory(options);
 
       const first = yield* Scope.make();
@@ -636,7 +641,7 @@ describe("RpcSessionFactory", () => {
         ...options,
         heldCatalogs: [],
       });
-      expect(yield* session.initialConfig).toEqual(fullConfig);
+      expect(yield* session.initialConfig).toEqual(saved);
       yield* Scope.close(first, Exit.void);
 
       const replacement = yield* factory.connect(PREPARED);
@@ -657,7 +662,7 @@ describe("RpcSessionFactory", () => {
       yield* completeInitialConfig(nextSocket, leftOut, {
         heldCatalogs: [{ instanceId: held.instanceId, catalogDigest: "digest-1" }],
       });
-      expect(yield* replacement.initialConfig).toEqual(fullConfig);
+      expect(yield* replacement.initialConfig).toEqual(saved);
     }).pipe(Effect.scoped),
   );
 
@@ -665,7 +670,7 @@ describe("RpcSessionFactory", () => {
     Effect.gen(function* () {
       const cached = {
         ...SERVER_CONFIG,
-        providers: [{ ...CONFIG_PROVIDER, catalogDigest: "cached-digest" }],
+        providers: [{ ...CONFIG_PROVIDER, catalogDigest: savedDigest("cached-digest") }],
       };
       const { factory, sockets } = yield* makeFactory(
         { compactProviders: true, heldCatalogs: true },
@@ -681,6 +686,7 @@ describe("RpcSessionFactory", () => {
           providers: [
             {
               ...cached.providers[0],
+              catalogDigest: "cached-digest",
               skills: [],
               slashCommands: [],
               unchangedCatalogs: ["models", "skills", "slashCommands"],
@@ -694,6 +700,48 @@ describe("RpcSessionFactory", () => {
         },
       );
       expect(yield* session.initialConfig).toEqual(cached);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("asks for everything once when another version of the app saved the settings", () =>
+    Effect.gen(function* () {
+      const cached = {
+        ...SERVER_CONFIG,
+        cwd: "/saved",
+        providers: [{ ...CONFIG_PROVIDER, catalogDigest: "digest-1" }],
+      };
+      let saved: Persistence.BootSyncCursor = { serverConfigDigest: "zz123:config-1" };
+      const { factory, sockets } = yield* makeFactory(
+        { compactProviders: true, heldCatalogs: true },
+        cached,
+      );
+      const session = yield* factory.connect(PREPARED).pipe(
+        Effect.provideService(Persistence.BootSyncCursorStore, {
+          readSync: () => saved,
+          save: (_id, patch) => Effect.sync(() => void (saved = { ...saved, ...patch })),
+        }),
+      );
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      const request = yield* awaitRequest(socket);
+      expect(request.payload).toMatchObject({ heldCatalogs: [] });
+      expect(request.payload).not.toHaveProperty("knownConfigDigest");
+      socket.serverMessage(
+        encodeJson({
+          _tag: "Chunk",
+          requestId: request.id,
+          values: [
+            encodeServerConfigStreamWireEvent({
+              version: 1,
+              type: "snapshot",
+              config: SERVER_CONFIG,
+              configDigest: "config-1",
+            }),
+          ],
+        }),
+      );
+      expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+      expect(saved.serverConfigDigest).toBe(savedDigest("config-1"));
     }).pipe(Effect.scoped),
   );
 
@@ -1650,7 +1698,7 @@ describe("RpcSessionFactory", () => {
       const error = yield* Fiber.join(readyFiber);
       expect(error).toMatchObject({
         reason: "configuration",
-        message: "Connected environment environment-2 does not match environment-1.",
+        message: "Connected computer environment-2 does not match environment-1.",
       });
       expect((yield* Fiber.join(configFiber))._tag).toBe("RpcClientError");
       expect((yield* Fiber.join(customConfigFiber))._tag).toBe("RpcClientError");
@@ -2014,7 +2062,9 @@ describe("RpcSessionFactory", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const digestStore = new Map<string, string>([[TARGET.environmentId, "cold-digest"]]);
+          const digestStore = new Map([
+            [TARGET.environmentId as string, savedDigest("cold-digest")],
+          ]);
           const digestLayer = Layer.succeed(RpcSession.ServerConfigDigestCache, {
             getSync: (id) => digestStore.get(id),
             set: (id, digest) => {
@@ -2097,7 +2147,7 @@ describe("RpcSessionFactory", () => {
       Effect.scoped(
         Effect.gen(function* () {
           // Shared backing store (matches mobile boot-snapshot setup).
-          let sharedDigest: string | undefined = "d1";
+          let sharedDigest: string | undefined = savedDigest("d1");
           let digestWrites = 0;
           let cursorWrites = 0;
           const sharedLayer = Layer.merge(
@@ -2166,7 +2216,7 @@ describe("RpcSessionFactory", () => {
           yield* Effect.yieldNow;
           expect(digestWrites).toBe(1);
           expect(cursorWrites).toBe(0);
-          expect(sharedDigest).toBe("d2");
+          expect(sharedDigest).toBe(savedDigest("d2"));
 
           // Repeat of same digest -> still 1 write total.
           socket.serverMessage(
@@ -2202,7 +2252,7 @@ it.effect("review: adopts the native boot:config subscription on cold launch", (
     const bootId = "boot:config";
     const digest = "boot-digest";
     const digestLayer = Layer.succeed(RpcSession.ServerConfigDigestCache, {
-      getSync: () => digest,
+      getSync: () => savedDigest(digest),
       set: () => {},
     });
     const { factory, sockets } = yield* makeFactory(
@@ -2262,7 +2312,7 @@ it.effect("review: sends the initial config request while cold config hydration 
       () => Deferred.await(pending),
     ).pipe(
       Effect.provideService(RpcSession.ServerConfigDigestCache, {
-        getSync: () => "old-digest",
+        getSync: () => savedDigest("old-digest"),
         set: () => {},
       }),
     );
@@ -2285,7 +2335,7 @@ it.effect("review: hydrates an unchanged reply using a config saved during the h
       () => Effect.sync(() => Option.some(diskConfig)),
     ).pipe(
       Effect.provideService(RpcSession.ServerConfigDigestCache, {
-        getSync: () => "new-digest",
+        getSync: () => savedDigest("new-digest"),
         set: () => {},
       }),
     );
@@ -2358,6 +2408,57 @@ it.effect(
         );
         yield* session.initialConfig;
       }
-      expect(digest).toBe("d1");
+      expect(digest).toBe(savedDigest("d1"));
     }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "closes a never-opened blackholed session immediately without waiting for the 1s RPC interrupt timeout",
+  () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory({});
+      const sessionScope = yield* Scope.make();
+      yield* factory.connect(PREPARED).pipe(Scope.provide(sessionScope));
+      // Wait for the socket to be constructed, but never open or close it (blackholed route).
+      yield* awaitSocket(sockets);
+      yield* Effect.yieldNow;
+
+      const closing = yield* Scope.close(sessionScope, Exit.void).pipe(Effect.forkChild);
+      // Teardown must settle without advancing the clock by 1,000 ms.
+      yield* TestClock.adjust("50 millis");
+      expect(closing.pollUnsafe()).toBeDefined();
+      yield* Fiber.join(closing);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "skips RPC interrupt writes when closing a session whose watchdog already marked it disconnected (S3)",
+  () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory({});
+      const sessionScope = yield* Scope.make();
+      const session = yield* factory.connect(PREPARED).pipe(Scope.provide(sessionScope));
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* awaitRequest(socket);
+      const closedFiber = yield* Effect.flip(session.closed).pipe(Effect.forkChild);
+
+      // Drive the ping watchdog past its timeout so `disconnected` settles while the
+      // underlying WebSocket is still open and `serverConfigSource` is still subscribed.
+      for (let i = 0; i < 6; i += 1) {
+        yield* TestClock.adjust("5 seconds");
+        yield* Effect.yieldNow;
+      }
+      yield* Fiber.join(closedFiber);
+
+      const interruptsBeforeClose = socket.sent.filter((frame) =>
+        frame.includes('"Interrupt"'),
+      ).length;
+      yield* Scope.close(sessionScope, Exit.void);
+      const interruptsAfterClose = socket.sent.filter((frame) =>
+        frame.includes('"Interrupt"'),
+      ).length;
+      // No RPC Interrupt frame may be written once `disconnected` is already done.
+      expect(interruptsAfterClose).toBe(interruptsBeforeClose);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
 );

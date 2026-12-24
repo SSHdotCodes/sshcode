@@ -30,6 +30,7 @@ vi.mock("~/localApi", () => ({
   ensureLocalApi: () => ({ persistence: { getClientSettings: async () => null } }),
 }));
 
+import { toastManager } from "~/components/ui/toast";
 import { useToggleEnvironmentModelFavorite } from "./useSettings";
 
 const primaryId = EnvironmentId.make("primary");
@@ -117,6 +118,19 @@ afterEach(async () => {
 });
 
 describe("environment favorite toggles", () => {
+  it("says so when the server refuses the change", async () => {
+    const notices = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    await mount();
+    const toggled = click();
+    await act(async () => {});
+    writes[0]!.finish(false);
+    await toggled;
+    expect(notices.mock.calls).toMatchObject([
+      [{ title: "Model preferences not saved", description: "save failed" }],
+    ]);
+    notices.mockRestore();
+  });
+
   it.each([false, true])(
     "toggles twice before any server echo when initially favorited=%s",
     async (initiallyFavorited) => {

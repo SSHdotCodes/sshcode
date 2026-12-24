@@ -1,6 +1,11 @@
 import * as NodeOS from "node:os";
 import * as Option from "effect/Option";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import {
+  isPrivateNetworkHost,
+  isSharedAddressSpaceHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 
 import { isOwnerSession } from "./auth/ownerAccess.ts";
 import type { AuthenticatedSession } from "./auth/EnvironmentAuth.ts";
@@ -260,6 +265,19 @@ export function httpRequestProvenance(request: HttpServerRequest.HttpServerReque
     remoteAddress: Option.getOrUndefined(request.remoteAddress),
     protocol: requestProtocol(request),
   });
+}
+
+/**
+ * Whether a request comes straight from this machine, its LAN or its tailnet. A tunnel or proxy
+ * reaches the server from a near address too, and only the headers it adds show it.
+ */
+export function isDirectNetworkRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  const address = Option.getOrElse(request.remoteAddress, () => "").replace(/^::ffff:/i, "");
+  return (
+    address !== "" &&
+    !httpRequestProvenance(request).proxied &&
+    (isPrivateNetworkHost(address) || isSharedAddressSpaceHost(address) || isTailnetHost(address))
+  );
 }
 
 /** Host-only transport policy for cookies, including local development hostnames. */

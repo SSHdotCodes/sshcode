@@ -25,7 +25,7 @@ import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
   event: { payload: unknown },
-  ctx: { model: { provider: string } },
+  ctx: { model: { provider: string; contextWindow?: number; maxTokens?: number } },
 ) => Record<string, unknown> | undefined;
 
 interface SkillCommand {
@@ -502,7 +502,7 @@ describe("Pi tool discovery permissions", () => {
   });
 });
 
-async function loadRequestHook(): Promise<RequestHook> {
+async function loadRequestHook(version?: string): Promise<RequestHook> {
   const handlers = new Map<string, RequestHook>();
   // Execute the shipped extension with MCP disabled; this path needs no Typebox.
   const source = NodeModule.stripTypeScriptTypes(
@@ -513,6 +513,7 @@ async function loadRequestHook(): Promise<RequestHook> {
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: { env: {} },
+    VERSION: version,
     pi: { on: (name: string, handler: RequestHook) => handlers.set(name, handler) },
   });
   const hook = handlers.get("before_provider_request");
@@ -765,17 +766,35 @@ describe("Pi background compaction", () => {
 });
 
 describe("Pi upstream output-budget workaround", () => {
+  it.each(["1.5.1", "1.10.0"])(
+    "keeps Pi %s's context-adjusted OpenRouter budget",
+    async (version) => {
+      const hook = await loadRequestHook(version);
+      const model = { provider: "openrouter", contextWindow: 262_144, maxTokens: 131_072 };
+      for (const payload of [{ max_tokens: 131_072 }, { max_completion_tokens: 51_000 }]) {
+        assert.isUndefined(hook({ payload }, { model }));
+      }
+      const payload = { max_tokens: 231_969 };
+      assert.equal(hook({ payload }, { model: { provider: "openrouter" } })?.max_tokens, 32_768);
+    },
+  );
+
   it.each(["max_tokens", "max_completion_tokens"])(
-    "caps %s without changing the conversation or tools",
+    "caps %s on older Pi without changing the conversation or tools",
     async (key) => {
-      const hook = await loadRequestHook();
+      const hook = await loadRequestHook("1.5.0");
       const payload = {
         model: "moonshotai/kimi-k2.6",
         messages: [{ role: "user", content: "hello" }],
         tools: [{ type: "function", function: { name: "read" } }],
         [key]: 231_969,
       };
-      const result = hook({ payload }, { model: { provider: "openrouter" } });
+      const result = hook(
+        { payload },
+        {
+          model: { provider: "openrouter", contextWindow: 262_144, maxTokens: 262_144 },
+        },
+      );
       assert.equal(result?.[key], 32_768);
       assert.strictEqual(result?.messages, payload.messages);
       assert.strictEqual(result?.tools, payload.tools);

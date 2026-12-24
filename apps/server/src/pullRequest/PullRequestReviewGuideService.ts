@@ -327,7 +327,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new PullRequestOperationError({
             operation: "generateReviewGuide",
-            detail: "Check that the worktree folder in Settings → Storage is writable.",
+            detail: "Check that the worktree folder in Settings › Storage is writable.",
             cause,
           }),
       ),
@@ -480,7 +480,7 @@ const make = Effect.gen(function* () {
     if (!settings.reviewGuidesEnabled) {
       return yield* new PullRequestOperationError({
         operation: "generateReviewGuide",
-        detail: "Review guides are off. Turn them on in Settings → Source Control.",
+        detail: "Review guides are off. Turn them on in Settings › Source Control.",
       });
     }
     const { key, workspaceRoot, identity } = yield* keyFor(input);
@@ -501,7 +501,7 @@ const make = Effect.gen(function* () {
     if (checkoutParent === null) {
       return yield* new PullRequestOperationError({
         operation: "generateReviewGuide",
-        detail: "Choose an absolute worktree folder below the drive root in Settings → Storage.",
+        detail: "Choose an absolute worktree folder below the drive root in Settings › Storage.",
       });
     }
     const runKey = keyString(key);

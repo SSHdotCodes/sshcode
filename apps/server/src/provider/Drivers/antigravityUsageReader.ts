@@ -133,7 +133,7 @@ const MODEL_IDS: Record<number, string> = {
 };
 
 // Effort and routing variants share the base model's price.
-function antigravityRateModel(model: string): string {
+export function antigravityRateModel(model: string): string {
   const base = model.replace(
     /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator|trial|n|r)$/,
     "",
@@ -246,12 +246,15 @@ class AntigravityDatabaseDecodeError extends Schema.TaggedError<AntigravityDatab
 }
 
 /**
- * Rows per statement. One statement.all() holds the event loop until every row
- * it returns is in memory, and a generation row carries the conversation's
- * whole context so far, often megabytes, so generations are read one at a time.
+ * Rows and bytes per statement. A statement's rows reach the event loop in one piece, and a
+ * generation row can carry the conversation's whole context, so pages are cut by size: a few
+ * large rows, or many small ones. Asking for one generation at a time cost a round trip per
+ * generation, seconds for a long conversation.
  */
-const GENERATION_PAGE_ROWS = 1;
-const STEP_PAGE_ROWS = 64;
+const PAGE_ROWS = 256;
+const PAGE_BYTES = 1024 * 1024;
+/** Row sizes come from the record headers, so a page of them reads no blobs. */
+const SIZE_ROWS = 4096;
 
 const readDatabase = Effect.fn("readDatabase")(function* (
   path: string,
@@ -273,49 +276,60 @@ const readDatabase = Effect.fn("readDatabase")(function* (
     );
     // Not a conversation store, e.g. agy's conversation_summaries.db index.
     if (!tables.has("gen_metadata") && !tables.has("steps")) return null;
-    // Runs `query` a page at a time, binding the last rowid read and the page
-    // size. A rowid seek works whatever the table's indexes. Antigravity declares
-    // idx as the INTEGER PRIMARY KEY, so rowid order is idx order; the sort keeps
-    // idx order where rows are stored otherwise.
+    // Pages by rowid, which seeks whatever the table's indexes. Antigravity declares idx as the
+    // INTEGER PRIMARY KEY, so rowid order is idx order; the sort keeps idx order where rows are
+    // stored otherwise. Untraced: a cold read runs many of these per conversation.
     const readMetadata = Effect.fnUntraced(function* (
-      query: string,
-      pageRows: number,
+      table: "gen_metadata" | "steps",
+      column: "data" | "metadata",
       step: boolean,
     ) {
       const entries: Array<{ idx: number; entry: Metadata }> = [];
+      const readPage = Effect.fnUntraced(function* (from: number, to: number) {
+        const rows = yield* sql
+          .unsafe<{ readonly idx: unknown; readonly data: unknown }>(
+            `SELECT idx, ${column} AS data FROM ${table} WHERE rowid BETWEEN ? AND ? ORDER BY rowid`,
+            [from, to],
+          )
+          .pipe(Effect.withTracerEnabled(false));
+        yield* decode(() => {
+          for (const row of rows) {
+            if (step && row.data === null) continue;
+            if (typeof row.idx !== "number") throw new Error("Invalid Antigravity row index");
+            entries.push({ idx: row.idx, entry: metadata(blob(row.data), step) });
+          }
+        });
+        yield* Effect.yieldNow;
+      });
       // Below every rowid.
       let after = -Infinity;
       while (true) {
-        // Untraced: a cold read runs one of these per generation.
-        const rows = yield* sql
-          .unsafe<{
-            readonly row_id: number;
-            readonly idx: unknown;
-            readonly data: unknown;
-          }>(query, [after, pageRows])
+        const sizes = yield* sql
+          .unsafe<{ readonly row_id: number; readonly bytes: number | null }>(
+            `SELECT rowid AS row_id, length(${column}) AS bytes FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+            [after, SIZE_ROWS],
+          )
           .pipe(Effect.withTracerEnabled(false));
-        for (const row of rows) {
-          // Skipped here rather than in SQL, so a statement never scans past
-          // more than one page of steps that have no metadata.
-          if (step && row.data === null) continue;
-          const idx = row.idx;
-          if (typeof idx !== "number") {
-            return yield* new AntigravityDatabaseDecodeError({ path });
+        let start = 0;
+        let bytes = 0;
+        for (const [index, row] of sizes.entries()) {
+          const size = row.bytes ?? 0;
+          if (index > start && (index - start >= PAGE_ROWS || bytes + size > PAGE_BYTES)) {
+            yield* readPage(sizes[start]!.row_id, sizes[index - 1]!.row_id);
+            start = index;
+            bytes = 0;
           }
-          entries.push({ idx, entry: yield* decode(() => metadata(blob(row.data), step)) });
+          bytes += size;
         }
-        if (rows.length < pageRows) break;
-        after = rows[rows.length - 1]!.row_id;
-        yield* Effect.yieldNow;
+        if (start < sizes.length)
+          yield* readPage(sizes[start]!.row_id, sizes[sizes.length - 1]!.row_id);
+        if (sizes.length < SIZE_ROWS) break;
+        after = sizes[sizes.length - 1]!.row_id;
       }
       return entries.sort((a, b) => a.idx - b.idx);
     });
     const generations = tables.has("gen_metadata")
-      ? yield* readMetadata(
-          "SELECT rowid AS row_id, idx, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid LIMIT ?",
-          GENERATION_PAGE_ROWS,
-          false,
-        )
+      ? yield* readMetadata("gen_metadata", "data", false)
       : [];
     let trajectoryTimestamp: number | null = null;
     if (tables.has("trajectory_metadata_blob")) {
@@ -325,13 +339,7 @@ const readDatabase = Effect.fn("readDatabase")(function* (
         trajectoryTimestamp ??= yield* decode(() => timestamp(nested(fields(blob(row.data)), 2)));
       }
     }
-    const steps = tables.has("steps")
-      ? yield* readMetadata(
-          "SELECT rowid AS row_id, idx, metadata AS data FROM steps WHERE rowid > ? ORDER BY rowid LIMIT ?",
-          STEP_PAGE_ROWS,
-          true,
-        )
-      : [];
+    const steps = tables.has("steps") ? yield* readMetadata("steps", "metadata", true) : [];
     return yield* decode(() => {
       const models = new Map<number, string | null>();
       for (const { entry } of [...generations, ...steps]) {
@@ -449,8 +457,10 @@ const mergedUsageCache = new WeakMap<Map<string, CachedDatabase>, MergedCacheEnt
 function filterMergedFiles(
   mergedFiles: readonly MergedFileEntry[],
   sinceMs: number,
-): Array<{ root: string; path: string; records: UsageRecord[] }> {
+): Array<{ root: string; path: string; records: readonly UsageRecord[] }> {
   return mergedFiles.map((file) => {
+    // The same array each time, so a reader can tell that nothing changed.
+    if (sinceMs <= 0) return { root: file.root, path: file.path, records: file.records };
     if (file.records.length === 0 || file.maxTimestampMs < sinceMs) {
       return { root: file.root, path: file.path, records: [] };
     }
@@ -462,7 +472,10 @@ function filterMergedFiles(
   });
 }
 
-export const ANTIGRAVITY_USAGE_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
+/** One small file per conversation, so a chat that grew rewrites only its own. */
+export const ANTIGRAVITY_USAGE_CACHE_DIRECTORY = "usage-antigravity-cache-v2";
+/** Every conversation in one file, rewritten whole on each change. Read once, then removed. */
+export const LEGACY_ANTIGRAVITY_USAGE_CACHE_FILE = "usage-antigravity-cache-v1.json";
 
 const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
@@ -496,11 +509,6 @@ const PersistedCachedDatabaseSchema = Schema.Struct({
 });
 
 type PersistedCachedDatabase = typeof PersistedCachedDatabaseSchema.Type;
-
-interface SerializedAntigravityDiskCache {
-  readonly version: 2;
-  readonly entries: ReadonlyArray<readonly [string, PersistedCachedDatabase]>;
-}
 
 const antigravityDiskCacheJsonSchema = Schema.fromJsonString(Schema.Unknown);
 const decodeAntigravityDiskCacheJson = Schema.decodeUnknownSync(antigravityDiskCacheJsonSchema);
@@ -562,106 +570,124 @@ function hydrateCachedDatabase(canonical: string, entry: PersistedCachedDatabase
   };
 }
 
-function readValidPersistedEntriesSync(raw: string): Map<string, PersistedCachedDatabase> {
-  const result = new Map<string, PersistedCachedDatabase>();
-  const parsed = decodeAntigravityDiskCacheJson(
-    raw,
-  ) as Partial<SerializedAntigravityDiskCache> | null;
-  if (
-    parsed === null ||
-    typeof parsed !== "object" ||
-    parsed.version !== 2 ||
-    !Array.isArray(parsed.entries)
-  ) {
-    return result;
-  }
-  for (const pair of parsed.entries) {
-    if (!Array.isArray(pair) || pair.length !== 2) continue;
-    const [canonical, entry] = pair;
-    if (typeof canonical !== "string" || canonical.length === 0) continue;
-    const decoded = decodePersistedCachedDatabase(entry);
-    if (decoded._tag === "None") continue;
-    result.set(canonical, decoded.value);
-  }
-  return result;
-}
+type AntigravityUsageCache = Map<string, CachedDatabase>;
 
-/**
- * Loads previously parsed Antigravity database entries from disk into `cache`
- * so a server restart only decodes `.db` files whose inode, size, mtime, ctime or WAL changed.
- * Malformed entries are individually discarded and re-read from SQLite on the next scan.
- */
-export const loadAntigravityUsageDiskCache = Effect.fn("loadAntigravityUsageDiskCache")(function* (
-  cachePath: string,
-  cache: Map<string, CachedDatabase>,
-) {
-  const raw = yield* Effect.tryPromise(() => NodeFSP.readFile(cachePath, "utf8")).pipe(
+/** What each cache already has on disk: database path to its file and the fingerprint in it. */
+const persistedCaches = new WeakMap<
+  ReadonlyMap<string, CachedDatabase>,
+  Map<string, { readonly file: string; readonly fingerprint: string }>
+>();
+const persistedIn = (cache: ReadonlyMap<string, CachedDatabase>) => {
+  const known = persistedCaches.get(cache);
+  if (known !== undefined) return known;
+  const created = new Map<string, { readonly file: string; readonly fingerprint: string }>();
+  persistedCaches.set(cache, created);
+  return created;
+};
+const cacheFileName = (canonical: string) =>
+  `${NodeCrypto.createHash("sha256").update(canonical).digest("hex").slice(0, 40)}.json`;
+const decodePersistedPair = (pair: unknown): readonly [string, CachedDatabase] | null => {
+  if (!Array.isArray(pair) || pair.length !== 2) return null;
+  const [canonical, entry] = pair;
+  if (typeof canonical !== "string" || canonical.length === 0) return null;
+  const decoded = decodePersistedCachedDatabase(entry);
+  return decoded._tag === "None"
+    ? null
+    : [canonical, hydrateCachedDatabase(canonical, decoded.value)];
+};
+const readCacheFile = (file: string) =>
+  Effect.tryPromise(() => NodeFSP.readFile(file, "utf8")).pipe(
+    Effect.flatMap((raw) => Effect.try(() => decodeAntigravityDiskCacheJson(raw))),
     Effect.orElseSucceed(() => null),
   );
-  if (raw === null) return 0;
-  return yield* Effect.try(() => {
-    const valid = readValidPersistedEntriesSync(raw);
-    for (const [canonical, entry] of valid) {
-      cache.set(canonical, hydrateCachedDatabase(canonical, entry));
+
+/**
+ * Loads previously parsed Antigravity databases from disk into `cache`, so a server restart only
+ * decodes `.db` files whose inode, size, mtime, ctime or WAL changed. An unreadable or malformed
+ * file is skipped and its database is read again on the next scan. Returns how many loaded.
+ */
+export const loadAntigravityUsageDiskCache = Effect.fn("loadAntigravityUsageDiskCache")(function* (
+  directory: string,
+  cache: AntigravityUsageCache,
+) {
+  const persisted = persistedIn(cache);
+  let loaded = 0;
+  const add = (pair: readonly [string, CachedDatabase]) => {
+    cache.set(pair[0], pair[1]);
+    loaded += 1;
+  };
+  const names = yield* Effect.tryPromise(() => NodeFSP.readdir(directory)).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+  if (names === null) {
+    const legacy = yield* readCacheFile(
+      NodePath.join(NodePath.dirname(directory), LEGACY_ANTIGRAVITY_USAGE_CACHE_FILE),
+    );
+    const document = legacy as { version?: unknown; entries?: unknown } | null;
+    if (document?.version !== 2 || !Array.isArray(document.entries)) return 0;
+    for (const entry of document.entries) {
+      const pair = decodePersistedPair(entry);
+      if (pair !== null) add(pair);
+      yield* Effect.yieldNow;
     }
-    return valid.size;
-  }).pipe(Effect.orElseSucceed(() => 0));
+    return loaded;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const pair = decodePersistedPair(yield* readCacheFile(NodePath.join(directory, name)));
+    // The name is its path's hash, so a stray copy never stands in for another database.
+    if (pair === null || cacheFileName(pair[0]) !== name) continue;
+    add(pair);
+    persisted.set(pair[0], { file: name, fingerprint: pair[1].fingerprint });
+  }
+  return loaded;
 });
 
 /**
- * Atomically persists parsed Antigravity database cache entries to disk with
- * owner-only permissions (`0o600`), merging with existing valid on-disk entries
- * so concurrent writers for other root sets never lose their warm entries.
+ * Writes the databases that changed since `cache` was loaded or last saved, each to its own
+ * owner-only file, and removes the files of databases the cache dropped. Servers sharing the
+ * folder never touch each other's entries.
  */
 export const saveAntigravityUsageDiskCache = Effect.fn("saveAntigravityUsageDiskCache")(function* (
-  cachePath: string,
+  directory: string,
   cache: ReadonlyMap<string, CachedDatabase>,
-  options?: { readonly ownedRoots?: ReadonlyArray<string> },
 ) {
-  const existingRaw = yield* Effect.tryPromise(() => NodeFSP.readFile(cachePath, "utf8")).pipe(
-    Effect.orElseSucceed(() => null),
-  );
-  const merged = new Map<string, PersistedCachedDatabase>();
-  if (existingRaw !== null) {
-    try {
-      const existing = readValidPersistedEntriesSync(existingRaw);
-      const ownedRoots = options?.ownedRoots;
-      for (const [canonical, entry] of existing) {
-        const ownedByWriter =
-          ownedRoots !== undefined &&
-          ownedRoots.some(
-            (root) => canonical === root || canonical.startsWith(`${root}${NodePath.sep}`),
-          );
-        // Preserve entries outside this writer's roots, or still present in `cache`.
-        if (!ownedByWriter || cache.has(canonical)) {
-          merged.set(canonical, entry);
-        }
-      }
-    } catch {
-      // Ignore corrupt on-disk file and overwrite cleanly with validated entries.
-    }
-  }
-  for (const [canonical, entry] of cache) {
-    merged.set(canonical, serializeCachedDatabase(entry));
-  }
-  const payload: SerializedAntigravityDiskCache = {
-    version: 2,
-    entries: [...merged.entries()],
-  };
-  const serialized = encodeAntigravityDiskCacheJson(payload);
+  const persisted = persistedIn(cache);
   yield* Effect.tryPromise(async () => {
-    const dir = NodePath.dirname(cachePath);
-    await NodeFSP.mkdir(dir, { recursive: true, mode: 0o700 });
-    const tempPath = `${cachePath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
-    try {
-      await NodeFSP.writeFile(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
-      await NodeFSP.chmod(tempPath, 0o600).catch(() => undefined);
-      await NodeFSP.rename(tempPath, cachePath);
-    } catch (cause) {
-      await NodeFSP.rm(tempPath, { force: true }).catch(() => undefined);
-      throw cause;
-    }
+    await NodeFSP.mkdir(directory, { recursive: true, mode: 0o700 });
   }).pipe(Effect.ignore);
+  let failed = false;
+  for (const [canonical, entry] of cache) {
+    if (persisted.get(canonical)?.fingerprint === entry.fingerprint) continue;
+    const file = cacheFileName(canonical);
+    const target = NodePath.join(directory, file);
+    const temporary = `${target}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+    const contents = encodeAntigravityDiskCacheJson([canonical, serializeCachedDatabase(entry)]);
+    const written = yield* Effect.tryPromise(async () => {
+      try {
+        await NodeFSP.writeFile(temporary, contents, { encoding: "utf8", mode: 0o600 });
+        await NodeFSP.rename(temporary, target);
+      } catch (cause) {
+        await NodeFSP.rm(temporary, { force: true }).catch(() => undefined);
+        throw cause;
+      }
+    }).pipe(Effect.isSuccess);
+    if (written) persisted.set(canonical, { file, fingerprint: entry.fingerprint });
+    else failed = true;
+  }
+  for (const [canonical, { file }] of persisted) {
+    if (cache.has(canonical)) continue;
+    persisted.delete(canonical);
+    yield* Effect.tryPromise(() =>
+      NodeFSP.rm(NodePath.join(directory, file), { force: true }),
+    ).pipe(Effect.ignore);
+  }
+  if (failed) return;
+  yield* Effect.tryPromise(() =>
+    NodeFSP.rm(NodePath.join(NodePath.dirname(directory), LEGACY_ANTIGRAVITY_USAGE_CACHE_FILE), {
+      force: true,
+    }),
+  ).pipe(Effect.ignore);
 });
 
 export interface ReadAntigravityUsageOptions {
@@ -725,7 +751,10 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
   ) {
     const data = yield* readDbSemaphore.withPermit(
       readDatabase(path, pathService.basename(path, ".db"), mtimeMs).pipe(
-        Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
+        NodeSqliteClient.readOnly,
+        Effect.provide(
+          NodeSqliteClient.layer({ filename: path, readonly: true, readerWorker: true }),
+        ),
       ),
     );
     // Verify file identity/metadata did not move during the SQLite read before caching.

@@ -1,9 +1,10 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind, TextGenerationError } from "@t3tools/contracts";
 import type { VcsStatusResult } from "@t3tools/contracts";
 import { assert, describe, it } from "vite-plus/test";
 import {
   buildGitActionProgressStages,
   buildMenuItems,
+  describeGitActionFailure,
   requiresDefaultBranchConfirmation,
   resolveAutoFeatureBranchName,
   resolveLiveThreadBranchUpdate,
@@ -378,7 +379,7 @@ describe("when: ref has diverged from upstream", () => {
   it("resolveQuickAction returns a disabled sync hint", () => {
     const quick = resolveQuickAction(status({ aheadCount: 2, behindCount: 1 }), false);
     assert.deepEqual(quick, {
-      label: "Sync ref",
+      label: "Sync branch",
       disabled: true,
       kind: "show_hint",
       hint: "Branch has diverged from upstream. Rebase/merge first.",
@@ -1098,5 +1099,28 @@ describe("resolveAutoFeatureBranchName", () => {
   it("falls back to feature/update when no preferred name is provided", () => {
     const ref = resolveAutoFeatureBranchName(["main"]);
     assert.equal(ref, "feature/update");
+  });
+});
+
+describe("a failed git action", () => {
+  it("says what to do when the commit message could not be written", () => {
+    const failure = describeGitActionFailure(
+      new TextGenerationError({
+        operation: "generateCommitMessage",
+        detail: "Failed to spawn Codex CLI process",
+      }),
+    );
+    assert.equal(failure.title, "Could not write the commit message");
+    assert.equal(
+      failure.description,
+      "Failed to spawn Codex CLI process. To type the message yourself, choose Commit in the Git menu. To use another model, open Settings \u203a Source control.",
+    );
+  });
+
+  it("keeps the server's words for other failures", () => {
+    assert.deepEqual(describeGitActionFailure(new Error("Push was rejected.")), {
+      title: "Action failed",
+      description: "Push was rejected.",
+    });
   });
 });

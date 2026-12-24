@@ -3,14 +3,21 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { isChatWindow } from "../chatWindow/chatWindowRole";
 import ChatView from "./ChatView";
 import { ModelComparisonView } from "./ModelComparisonView";
 import { resolveDraftPromotionNavigationTarget, threadHasStarted } from "./ChatView.logic";
 import { waitForDraftHeroTransition } from "./chat/draftHeroTransition";
-import { EnvironmentRecoveryScreen } from "./chat/EnvironmentRecovery";
+import {
+  EnvironmentRecoveryScreen,
+  LookingForChat,
+  UnknownComputerScreen,
+} from "./chat/EnvironmentRecovery";
+import { SubagentStartView } from "./chat/SubagentStartView";
 import { SidebarInset } from "./ui/sidebar";
+import { toastManager } from "./ui/toast";
 import {
   finalizePromotedDraftThreadByRef,
   markPromotedDraftThreadByRef,
@@ -25,6 +32,11 @@ import {
   useThreadStatus,
 } from "../state/entities";
 import { environmentShell } from "../state/shell";
+import {
+  isKnownNotToHaveRun,
+  useHeldSubagentStart,
+  useSubagentStart,
+} from "../state/subagentStart";
 import { environmentCatalog } from "../connection/catalog";
 import { useEnvironmentPresentation } from "../state/presentation";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -105,10 +117,12 @@ export function ThreadRouteView({
     serverThreadRef === null ? shellNotReadyAtom : shellReadyAtom(serverThreadRef.environmentId),
   );
   const serverThreadShell = serverThread;
+  const missingThreadRef =
+    target.kind === "server" && serverThreadShell === null ? target.threadRef : null;
+  const subagentStart = useSubagentStart(missingThreadRef);
   // A chat this client never loaded has nothing cached to show while its environment is away.
-  const { presentation: unloadedEnvironment } = useEnvironmentPresentation(
-    target.kind === "server" && serverThreadShell === null ? target.threadRef.environmentId : null,
-  );
+  const { isReady: environmentsReady, presentation: unloadedEnvironment } =
+    useEnvironmentPresentation(missingThreadRef?.environmentId ?? null);
   const retryEnvironment = useAtomCommand(environmentCatalog.retryNow);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
   const promotedDraftId = useComposerDraftStore((store) =>
@@ -144,6 +158,16 @@ export function ThreadRouteView({
     serverThreadDeleted: serverThreadShell?.deletedAt != null,
     draftThreadExists: draftThread !== null,
   });
+  // Its chat opens the moment it exists and has its messages. Until then the lead's record of it
+  // stands in, unless the subagent already ran and only its computer is out of reach.
+  const startingSubagent = useHeldSubagentStart(
+    target.kind === "server" ? target.threadRef : null,
+    subagentStart !== null &&
+      (isKnownNotToHaveRun(subagentStart.agent) || renderState === "missing")
+      ? subagentStart
+      : null,
+    serverThreadShell !== null,
+  );
   const serverThreadStarted = threadHasStarted(serverThreadShell);
   const environmentHasAnyThreads = environmentThreadRefs.length > 0 || environmentHasDraftThreads;
 
@@ -181,6 +205,13 @@ export function ThreadRouteView({
     void navigate({ to: "/", replace: true });
   }, [canonicalThreadRef, draftSession, navigate, target.kind]);
 
+  // A chat that was on screen and got deleted needs no word about it; a link to none does.
+  const shownThreadKey = useRef<string | null>(null);
+  const threadIsShown = serverThreadShell !== null && serverThreadShell.deletedAt === null;
+  useEffect(() => {
+    if (threadIsShown) shownThreadKey.current = serverThreadKey;
+  }, [serverThreadKey, threadIsShown]);
+
   useEffect(() => {
     if (target.kind !== "server" || !bootstrapComplete) {
       return;
@@ -188,14 +219,31 @@ export function ThreadRouteView({
     // Navigation already resolved onto this path, so a drop aimed here
     // passed its landing check; once the thread reads as missing it can
     // never be attached, release it even when there is nowhere to redirect.
-    if (renderState === "missing" && redirectMissing) {
+    if (renderState === "missing" && redirectMissing && startingSubagent === null) {
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
-      if (environmentHasAnyThreads) {
+      // Its own window has nothing else to show and closes, however few chats are left.
+      if (environmentHasAnyThreads || isChatWindow()) {
+        if (shownThreadKey.current !== serverThreadKey && !isChatWindow()) {
+          toastManager.add({
+            type: "info",
+            title: "That chat isn't here",
+            description: "It was deleted, or the link is from another computer.",
+          });
+        }
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [bootstrapComplete, environmentHasAnyThreads, redirectMissing, navigate, renderState, target]);
+  }, [
+    bootstrapComplete,
+    environmentHasAnyThreads,
+    redirectMissing,
+    navigate,
+    renderState,
+    serverThreadKey,
+    startingSubagent,
+    target,
+  ]);
 
   useEffect(() => {
     if (target.kind !== "server" || !serverThreadStarted || !draftThread) {
@@ -218,6 +266,19 @@ export function ThreadRouteView({
         />
       );
     }
+  } else if (startingSubagent !== null) {
+    view = <SubagentStartView child={target.threadRef} start={startingSubagent} />;
+  } else if (
+    renderState !== "ready" &&
+    serverThreadShell === null &&
+    environmentsReady &&
+    unloadedEnvironment === null
+  ) {
+    view = (
+      <UnknownComputerScreen
+        onOpenConnections={() => void navigate({ to: "/settings/connections" })}
+      />
+    );
   } else if (renderState === "loading" && serverThreadShell === null && unloadedEnvironment) {
     const { environmentId, label } = unloadedEnvironment.entry.target;
     view = (
@@ -242,6 +303,8 @@ export function ThreadRouteView({
         routeKind="server"
       />
     );
+  } else if (renderState === "loading") {
+    view = <LookingForChat />;
   }
 
   if (embedded) return view;

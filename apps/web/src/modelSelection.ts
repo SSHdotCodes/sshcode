@@ -230,6 +230,8 @@ export function getAppModelOptionsForInstance(
   settings: UnifiedSettings,
   entry: ProviderInstanceEntry,
   selectedModel?: string | null,
+  // A saved schedule keeps a model the user hid later; hiding only affects new choices.
+  listOptions?: { readonly keepHiddenSelection?: boolean },
 ): AppModelOption[] {
   const options: AppModelOption[] = entry.models
     .filter((model) => !model.isCustom)
@@ -251,7 +253,10 @@ export function getAppModelOptionsForInstance(
     options.push({ slug: custom.slug, name: custom.name, isCustom: true });
   }
 
-  const preferences = readInstanceModelPreferences(settings, entry.instanceId);
+  const saved = readInstanceModelPreferences(settings, entry.instanceId);
+  const preferences = listOptions?.keepHiddenSelection
+    ? { ...saved, hiddenModels: saved.hiddenModels.filter((slug) => slug !== selectedModel) }
+    : saved;
   return appendUnavailableDynamicModelSelection(
     applyInstanceModelPreferences(options, preferences),
     entry.models,
@@ -320,6 +325,7 @@ export function getCustomModelOptionsByInstance(
   providers: ReadonlyArray<ServerProvider>,
   selectedInstanceId?: ProviderInstanceId | null,
   selectedModel?: string | null,
+  listOptions?: { readonly keepHiddenSelection?: boolean },
 ): ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>> {
   const out = new Map<ProviderInstanceId, ReadonlyArray<ModelEsque>>();
   for (const entry of deriveProviderInstanceEntries(providers)) {
@@ -329,6 +335,7 @@ export function getCustomModelOptionsByInstance(
         settings,
         entry,
         entry.instanceId === selectedInstanceId ? selectedModel : null,
+        listOptions,
       ),
     );
   }

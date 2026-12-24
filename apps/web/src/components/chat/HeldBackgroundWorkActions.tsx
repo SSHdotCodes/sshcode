@@ -2,6 +2,7 @@ import type { PendingBackgroundWorkItem } from "@t3tools/client-runtime/state/th
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import { useRef, useState } from "react";
 
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { threadEnvironment } from "../../state/threads";
 import { useEnvironmentScope } from "../../state/session";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -32,8 +33,16 @@ export function HeldBackgroundWorkActions({
     busyRef.current = true;
     setBusy(true);
     try {
-      if (action === "resume") await resume({ environmentId, input: { threadId } });
-      else await remove({ environmentId, input: { threadId, runId: held.runId } });
+      if (action === "resume")
+        toastCommandFailure(
+          await resume({ environmentId, input: { threadId } }),
+          "Could not resume the held message",
+        );
+      else
+        toastCommandFailure(
+          await remove({ environmentId, input: { threadId, runId: held.runId } }),
+          "Could not remove the held message",
+        );
     } finally {
       busyRef.current = false;
       setBusy(false);

@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useUpdateClientSettings } from "../../hooks/useSettings";
+import { AUTO_MODEL_LABEL, type AutoModelMenu } from "@t3tools/client-runtime/auto-model";
 import {
   composerModelName,
   modelDisplayLabel,
@@ -16,7 +16,8 @@ import {
   type ModelPickerChoice,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { RouteIcon } from "lucide-react";
+import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Badge } from "../ui/badge";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -24,6 +25,7 @@ import { cn } from "~/lib/utils";
 import { ModelPickerContent, resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import { ChatGptSharingControl } from "./ChatGptSharingControl";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { QuietTag } from "./QuietTag";
 import {
   ModelEsque,
   getTriggerDisplayModelLabel,
@@ -91,7 +93,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
    * model keeps the picker open so its effort can be picked next.
    */
   reasoningColumn?: ReactNode;
-  autoModelEnabled?: boolean;
+  /** Offers Auto, and whether an unsent chat is on it; see `ModelPickerContent`. */
+  onSelectAuto?: (() => void) | undefined;
+  autoOpensChat?: boolean | undefined;
+  autoSelected?: boolean | undefined;
+  /** How Auto started this running chat: tags its model and heads the menu. */
+  autoMenu?: AutoModelMenu | null | undefined;
   /** Receives the trigger, for the suggestion the composer anchors to it. Keep it stable. */
   onAutoModelAnchor?: (anchor: HTMLButtonElement | null) => void;
   /** The effort shown after the model name on the trigger. */
@@ -108,14 +115,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 }) {
   // Read once here: the React Compiler treats a `props` object whose member is used as a `ref`
   // as a ref itself, and then skips this component for reading any other prop during render.
-  const { onAutoModelAnchor } = props;
-  const updateClientSettings = useUpdateClientSettings();
-  const setAutoModelEnabled = useCallback(
-    (enabled: boolean) => {
-      void updateClientSettings({ autoModelEnabled: enabled }).catch(() => undefined);
-    },
-    [updateClientSettings],
-  );
+  const { onAutoModelAnchor, onSelectAuto } = props;
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
   const isMenuOpen = props.open ?? uncontrolledIsMenuOpen;
@@ -144,14 +144,27 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
       ? undefined
       : selectedInstanceOptions[0]);
-  const triggerTitle = selectedModel
-    ? modelTriggerName(selectedModel)
-    : props.model === ANTIGRAVITY_DEFAULT_MODEL
-      ? "Choose model"
-      : props.model || "Choose model";
-  const triggerLabel = selectedModel
-    ? `${props.isComposerOwned ? modelDisplayLabel(selectedModel.name) : getTriggerDisplayModelLabel(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
-    : triggerTitle;
+  // Comparing names its own models, so Auto steps aside until the comparison closes.
+  const autoShown =
+    onSelectAuto !== undefined &&
+    props.autoSelected === true &&
+    props.selectedModels === undefined &&
+    props.triggerLabel === undefined;
+  const autoMenu =
+    props.selectedModels === undefined && props.triggerLabel === undefined && !autoShown
+      ? (props.autoMenu ?? null)
+      : null;
+  const triggerTitle = autoShown
+    ? AUTO_MODEL_LABEL
+    : selectedModel
+      ? modelTriggerName(selectedModel)
+      : props.model === ANTIGRAVITY_DEFAULT_MODEL
+        ? "Choose model"
+        : props.model || "Choose model";
+  const triggerLabel =
+    selectedModel && !autoShown
+      ? `${props.isComposerOwned ? modelDisplayLabel(selectedModel.name) : getTriggerDisplayModelLabel(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
+      : triggerTitle;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryProviders = useAtomValue(
     serverEnvironment.configValueAtom(
@@ -175,7 +188,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     props.reasoningColumn !== null &&
     props.selectedModels === undefined;
   const effort =
-    props.triggerLabel === undefined && props.selectedModels === undefined
+    props.triggerLabel === undefined && props.selectedModels === undefined && !autoShown
       ? props.triggerEffort
       : null;
 
@@ -285,6 +298,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? `Compare: ${selectedEntries.map((selection) => selection.label).join(", ") || "choose models"}`
     : undefined;
   const effortLabel = effort ? `Effort: ${effort.label}` : null;
+  const triggerDetail = [effortLabel, autoMenu?.onPick ? "picked by Auto" : null].filter(
+    (part) => part !== null,
+  );
   const fullTriggerLabel = effortLabel ? `${triggerLabel} · ${effortLabel}` : triggerLabel;
   const triggerTooltipContent = shortcutLabel
     ? `${props.triggerLabel ?? allModelNames ?? fullTriggerLabel} · ${shortcutLabel}`
@@ -308,8 +324,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             aria-label={
               props.triggerAriaLabel ??
               allModelNames ??
-              (effortLabel ? `${triggerTitle}, ${effortLabel}` : undefined)
+              (triggerDetail.length > 0 ? [triggerTitle, ...triggerDetail].join(", ") : undefined)
             }
+            aria-description={autoMenu?.grown ? autoMenu.line : undefined}
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcut}
@@ -352,6 +369,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 </span>
               ) : null}
             </span>
+          ) : autoShown ? (
+            <RouteIcon className="size-4 shrink-0" aria-hidden />
           ) : activeEntry && props.triggerLabel === undefined ? (
             <ProviderInstanceIcon
               model={selectedModel ?? props.model}
@@ -373,6 +392,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   className={cn(
                     "min-w-0 flex-1 overflow-hidden truncate",
                     props.isComposerOwned && "max-w-56",
+                    // The account letter hangs 4 px past its icon, right where the name starts.
+                    showInstanceBadge && "ms-1",
                   )}
                   data-chat-provider-model-picker-label="true"
                 />
@@ -398,7 +419,20 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               <TooltipPopup side="top">{effortLabel}</TooltipPopup>
             </Tooltip>
           ) : null}
-          {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
+          {autoMenu?.onPick ? (
+            <Tooltip>
+              <TooltipTrigger render={<QuietTag aria-hidden="true" data-auto-model-tag="true" />}>
+                {AUTO_MODEL_LABEL}
+              </TooltipTrigger>
+              <TooltipPopup side="top">
+                {autoMenu.reason === null ? autoMenu.line : `${autoMenu.line}. ${autoMenu.reason}.`}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
+          {selectedModel?.isUnavailable &&
+          !autoShown &&
+          !selectedEntries &&
+          props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               Unavailable
             </Badge>
@@ -407,6 +441,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         <span aria-hidden="true" className="flex items-center">
           <ComposerControlChevron size={size} />
         </span>
+        {autoMenu?.grown ? (
+          <span
+            aria-hidden="true"
+            data-auto-model-grown="true"
+            className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+          />
+        ) : null}
       </PopoverTrigger>
       <PopoverPopup
         data-model-picker-popup
@@ -428,12 +469,18 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         ) : null}
         <ModelPickerContent
           environmentId={props.environmentId}
-          {...(props.isComposerOwned && props.autoModelEnabled !== undefined
+          {...(onSelectAuto !== undefined && props.selectedModels === undefined
             ? {
-                autoModelEnabled: props.autoModelEnabled,
-                onAutoModelEnabledChange: setAutoModelEnabled,
+                autoSelected: autoShown,
+                autoOpensChat: props.autoOpensChat,
+                onSelectAuto: () => {
+                  if (props.disabled) return;
+                  onSelectAuto();
+                  setIsMenuOpen(false);
+                },
               }
             : {})}
+          autoMenu={autoMenu}
           activeInstanceId={activeInstanceId}
           model={props.model}
           {...(props.selectedModels !== undefined ? { selectedModels: props.selectedModels } : {})}
@@ -462,7 +509,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           {...(showReasoningColumn ? { reasoningColumn: props.reasoningColumn } : {})}
           onInstanceModelChange={handleInstanceModelChange}
         />
-        {props.selectedModels === undefined ? (
+        {props.selectedModels === undefined && !autoShown ? (
           <ChatGptSharingControl provider={activeEntry?.snapshot ?? null} />
         ) : null}
       </PopoverPopup>

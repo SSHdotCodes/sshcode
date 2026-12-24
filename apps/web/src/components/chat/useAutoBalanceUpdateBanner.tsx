@@ -103,7 +103,7 @@ export function useAutoBalanceUpdateBanner(
         <PopoverTrigger
           render={<InlineButton />}
           className="max-w-full"
-          aria-label={`${title}. View machines`}
+          aria-label={`${title}. View computers`}
         >
           <span className="min-w-0 truncate">{title}</span>
         </PopoverTrigger>
@@ -123,7 +123,7 @@ export function useAutoBalanceUpdateBanner(
                   <div className="text-muted-foreground">
                     {machine.connected
                       ? `Ready to update to ${machine.targetVersion}`
-                      : "Reconnect this machine to update"}
+                      : "Reconnect this computer to update"}
                   </div>
                 )}
               </div>

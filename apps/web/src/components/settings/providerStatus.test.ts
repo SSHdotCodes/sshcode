@@ -33,7 +33,7 @@ describe("a provider whose last run ended on its account", () => {
   };
   const later = Date.parse("2026-08-23T12:00:00.000Z");
 
-  it("says so instead of Authenticated, long after another try became fair", () => {
+  it("says so instead of Signed in, long after another try became fair", () => {
     const summary = getProviderSummary(signedOut, later);
     expect(summary.headline).toMatch(/^Signed out since \S/);
     expect(summary.detail).toBe("Signed out. Sign in again.");
@@ -50,7 +50,7 @@ describe("a provider whose last run ended on its account", () => {
         resetAt: "2999-01-01T00:00:00.000Z",
       },
     };
-    expect(getProviderSummary(limited, later).headline).toBe("Authenticated · ChatGPT");
+    expect(getProviderSummary(limited, later).headline).toBe("Signed in · ChatGPT");
     expect(providerStatusKey(limited)).toBe("ready");
     expect(providerStatusKey(provider)).toBe("ready");
     expect(providerStatusKey({ ...signedOut, status: "error" })).toBe("error");
@@ -65,7 +65,7 @@ describe("getProviderSummary", () => {
     expect(providerStatusKey(saved)).toBe("ready");
     expect(providerStatusKey({ ...saved, status: "warning", installed: false })).toBe("neutral");
     expect(getProviderSummary({ ...saved, auth: { status: "unauthenticated" } }).headline).toBe(
-      "Not authenticated",
+      "Not signed in",
     );
   });
 
@@ -111,7 +111,7 @@ describe("getProviderSummary", () => {
         message: "Run codex login.",
       }),
     ).toEqual({
-      headline: "Not authenticated",
+      headline: "Not signed in",
       detail: "Run codex login.",
     });
   });
@@ -202,7 +202,7 @@ describe("provider status copy", () => {
     } as ServerProvider;
 
     expect(getProviderSummary(provider)).toEqual({
-      headline: "Not authenticated · Company login",
+      headline: "Not signed in · Company login",
       detail: "Complete this authentication method on the server.",
     });
   });
@@ -234,7 +234,7 @@ describe("Antigravity with unchecked sign-in", () => {
       {
         name: "confirmed sign-out",
         change: { auth: { status: "unauthenticated" } },
-        headline: "Not authenticated",
+        headline: "Not signed in",
         status: "warning",
       },
       {

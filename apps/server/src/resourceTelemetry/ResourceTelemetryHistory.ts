@@ -53,6 +53,7 @@ export interface BuildResourceTelemetryHistoryInput {
   readonly bucketMs: number;
   readonly sampleIntervalMs: number;
   readonly serverPid: number;
+  readonly launcherPid?: number | undefined;
   readonly sidecarPid: Option.Option<number>;
   readonly desktopSnapshot: Option.Option<DesktopHostTelemetrySnapshot>;
   readonly snapshots: ReadonlyArray<ResourceMonitorSnapshotEvent>;
@@ -206,6 +207,7 @@ export function buildResourceTelemetryHistory(
     );
     const merged = mergeProcesses({
       serverPid: input.serverPid,
+      launcherPid: input.launcherPid,
       sidecarPid: input.sidecarPid,
       fallbackSampledAtMs: snapshot.sampledAtUnixMs,
       nativeSnapshot: Option.some(snapshot),

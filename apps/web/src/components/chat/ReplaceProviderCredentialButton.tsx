@@ -9,13 +9,13 @@ import {
 import { ArrowUpRightIcon } from "lucide-react";
 import { useContext, useEffect, useId, useRef, useState } from "react";
 
-import { newMessageId } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
 import {
   environmentThreadDetails,
   environmentThreadShells,
   threadEnvironment,
 } from "../../state/threads";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import {
@@ -131,22 +131,22 @@ function ReplaceCredentialDialog(props: {
         setSaved(true);
       }
       if (!active.current) return;
-      const result = await startTurn({
-        environmentId: props.threadRef.environmentId,
-        input: {
-          threadId: props.threadRef.threadId,
-          continueWorkOfRunId: props.run.id,
-          message: {
-            messageId: newMessageId(),
-            role: "user",
-            text: "Continue.",
-            attachments: [],
+      const words = ["continue", props.threadRef.environmentId, props.run.id];
+      const result = await sendOnce(words, (id) => {
+        const { commandId, messageId } = sentMessageIds(id);
+        return startTurn({
+          environmentId: props.threadRef.environmentId,
+          input: {
+            commandId,
+            threadId: props.threadRef.threadId,
+            continueWorkOfRunId: props.run.id,
+            message: { messageId, role: "user", text: "Continue.", attachments: [] },
+            modelSelection: props.run.modelSelection,
+            runtimeMode: props.thread.runtimeMode,
+            interactionMode: props.thread.interactionMode,
+            dispatchMode: "auto",
           },
-          modelSelection: props.run.modelSelection,
-          runtimeMode: props.thread.runtimeMode,
-          interactionMode: props.thread.interactionMode,
-          dispatchMode: "auto",
-        },
+        });
       });
       if (!active.current) return;
       if (result._tag === "Success") close();

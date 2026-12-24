@@ -1,3 +1,4 @@
+import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -39,6 +40,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useState, type ReactElement } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { useLinkedThreadShell, useThreadShell } from "../../state/entities";
@@ -52,11 +54,7 @@ import { ThreadDetailsControl } from "../chat/ThreadDetailsControl";
 import type { ThreadDetailsPanelProps } from "../chat/ThreadDetailsPanel";
 import { ThreadDetailsSection } from "../chat/ThreadDetailsSection";
 import { THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS } from "../chat/threadDetailsPanelStyles";
-import {
-  isFinishedOnceTask,
-  relativeLabel,
-  scheduleLabel,
-} from "../settings/scheduledTasksSettings.logic";
+import { relativeLabel, scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { Button } from "../ui/button";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
@@ -145,7 +143,9 @@ export function BotChatHeader(props: {
         <p
           className={cn(
             "truncate text-xs leading-4",
-            presence.status.kind === "needsYou" ? "text-warning" : "text-muted-foreground",
+            presence.status.kind === "needsYou"
+              ? "text-warning-foreground"
+              : "text-muted-foreground",
           )}
         >
           {presence.status.label}
@@ -244,6 +244,8 @@ export function BotInfoPanel(
   const canEdit = useCanEditBots(environmentId);
   const runBotCommand = useBotCommand();
   const { setPaused, remove } = useBotActions();
+  // The composer can switch the chat's model too, so the chat's own is the one in use.
+  const shell = useThreadShell(scopeThreadRef(environmentId, bot.threadId));
   const update = (
     patch: Omit<Extract<Parameters<typeof runBotCommand>[1], { type: "update" }>, "type" | "botId">,
   ) =>
@@ -274,7 +276,9 @@ export function BotInfoPanel(
               <p
                 className={cn(
                   "truncate text-xs",
-                  presence.status.kind === "needsYou" ? "text-warning" : "text-muted-foreground",
+                  presence.status.kind === "needsYou"
+                    ? "text-warning-foreground"
+                    : "text-muted-foreground",
                 )}
               >
                 {presence.status.label}
@@ -329,7 +333,7 @@ export function BotInfoPanel(
             <div className="px-2.5 pb-1">
               <BotModelPicker
                 environmentId={environmentId}
-                value={bot.target}
+                value={shell?.modelSelection ?? bot.target}
                 disabled={!canEdit}
                 onChange={(target) => void update({ target })}
               />
@@ -584,6 +588,7 @@ function BotRoutinesSection(props: {
     reportFailure: false,
   });
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const nowMs = Date.parse(`${useNowMinute()}:00Z`);
   const routines = (tasksQuery.data?.tasks ?? []).filter(
     (task) => task.threadId === props.threadId && !isFinishedOnceTask(task, nowMs),
@@ -633,7 +638,7 @@ function BotRoutinesSection(props: {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-foreground/80">{task.title}</p>
                 <p className="truncate text-2xs text-muted-foreground">
-                  {scheduleLabel(task.schedule)}
+                  {scheduleLabel(task.schedule, timestampFormat)}
                   {task.enabled && task.nextRunAt !== null
                     ? ` · next ${relativeLabel(task.nextRunAt, nowMs)}`
                     : task.enabled

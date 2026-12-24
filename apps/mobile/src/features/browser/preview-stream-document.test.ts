@@ -128,6 +128,9 @@ describe("preview stream bridge validation", () => {
         }),
       ),
     ).toMatchObject({ type: "control", controller: "you" });
+    expect(
+      previewStreamMessage(JSON.stringify({ type: "popup", tabId: "tab-2", other: 1 })),
+    ).toEqual({ type: "popup", tabId: "tab-2" });
   });
 
   it.each([
@@ -135,6 +138,7 @@ describe("preview stream bridge validation", () => {
     "null",
     "{}",
     '{"type":"unknown"}',
+    '{"type":"popup"}',
     '{"type":"clipboard","text":42}',
     '{"type":"download","fileName":"   ","sizeBytes":10,"url":"https://mac.tailnet.ts.net/api/preview-stream/download"}',
     '{"type":"download","fileName":"a.txt","sizeBytes":-1,"url":"https://mac.tailnet.ts.net/api/preview-stream/download"}',

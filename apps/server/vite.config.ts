@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
+import { asciiBundle } from "../../scripts/lib/ascii-bundle.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import packageJson from "./package.json" with { type: "json" };
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
@@ -83,6 +84,7 @@ export default mergeConfig(
       entry: packExecutable ? ["src/bin.ts"] : ["src/bin.ts", "src/claude-history-worker.ts"],
       outDir: packExecutable ? "dist-exe" : "dist",
       sourcemap: !packExecutable,
+      plugins: [asciiBundle()],
       // The UMD entry leaves require("./impl/format") relative to the
       // generated chunk. Resolve the static ESM graph for packaged builds.
       inputOptions: {
@@ -148,8 +150,6 @@ export default mergeConfig(
       // The server suite exercises sqlite, git, temp worktrees, and orchestration
       // runtimes heavily. Running files in parallel introduces load-sensitive flakes.
       fileParallelism: false,
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite config runs on the test host.
-      fsModuleCache: process.platform === "linux" && !process.env.CI,
       // CI runs the suite as `--shard` runs of equal recorded duration.
       sequence: { sequencer: WeightedShardSequencer },
       // Appended to the root setup, which mergeConfig concatenates.

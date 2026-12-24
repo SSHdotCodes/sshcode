@@ -24,6 +24,8 @@ class FakeWorker {
   > = [];
   private readonly errorListeners: Array<() => void> = [];
 
+  readonly terminate = vi.fn();
+
   postMessage(message: AutocorrectWorkerRequest): void {
     this.posted.push(message);
   }
@@ -147,5 +149,69 @@ describe("apps/web/src/autocorrect loader", () => {
       wordEnd: 9,
     });
     expect(fallbackFix?.replacement).toBe("receive");
+  });
+
+  it("retries dictionary loading after a failed fetch instead of caching an empty dictionary", async () => {
+    const fetchDictionary = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(MINI_DICT);
+    const loader = createAutocorrectLoader({
+      fetchDictionary,
+      createWorker: () => null,
+      origin: "http://localhost:5733",
+    });
+
+    await expect(loader.getAutocorrectEngine()).rejects.toThrow("offline");
+    const engine = await loader.getAutocorrectEngine();
+    expect(fetchDictionary).toHaveBeenCalledTimes(2);
+    const fix = await engine.correct({ text: "i recieve mail", wordStart: 2, wordEnd: 9 });
+    expect(fix?.replacement).toBe("receive");
+  });
+
+  it("lets the model go after a rest, and the next word waits for it to come back", async () => {
+    const workers: FakeWorker[] = [];
+    const loader = createAutocorrectLoader({
+      fetchDictionary: async () => MINI_DICT,
+      createWorker: () => {
+        workers.push(new FakeWorker());
+        return workers.at(-1) as unknown as Worker;
+      },
+      origin: "t3code://app",
+      restAfterMs: 10 * 60_000,
+    });
+    const engine = await loader.getAutocorrectEngine();
+    vi.useFakeTimers();
+    try {
+      workers[0]!.emitMessage({ type: "ready", device: "webgpu" });
+      const typed = () =>
+        engine.correct({ text: "i switched it nacl", wordStart: 14, wordEnd: 18 });
+      const answer = async (worker: FakeWorker) => {
+        await vi.waitFor(() => expect(worker.posted.at(-1)?.type).toBe("score"));
+        const asked = worker.posted.at(-1)!;
+        if (asked.type !== "score") throw new Error("Expected score message");
+        const scores = asked.texts.map((text) => (text.endsWith(" back") ? -6 : -26));
+        worker.emitMessage({ type: "result", id: asked.id, scores });
+      };
+
+      // Each word starts the ten minutes again.
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      const first = typed();
+      await answer(workers[0]!);
+      expect((await first)?.replacement).toBe("back");
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      expect(workers[0]!.terminate).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(workers[0]!.terminate).toHaveBeenCalledOnce();
+
+      const afterRest = typed();
+      await vi.waitFor(() => expect(workers).toHaveLength(2));
+      expect(workers[1]!.posted.map(({ type }) => type)).toEqual(["init"]);
+      workers[1]!.emitMessage({ type: "ready", device: "webgpu" });
+      await answer(workers[1]!);
+      expect((await afterRest)?.replacement).toBe("back");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

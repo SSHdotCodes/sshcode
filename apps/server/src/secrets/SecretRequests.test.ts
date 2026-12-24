@@ -8,12 +8,17 @@ import {
   ProjectId,
   type OrchestrationV2ServerCommand,
   SecretRef,
+  type SecretRequestError,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Only mkfifo makes a named pipe.
+import * as NodeChildProcess from "node:child_process";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
@@ -26,7 +31,14 @@ import * as PlatformError from "effect/PlatformError";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ApiKeyVault from "./ApiKeyVault.ts";
+import type { SecretCard } from "./SecretCards.ts";
 import * as SecretRequests from "./SecretRequests.ts";
+import * as Redacted from "effect/Redacted";
+import {
+  registerThreadLinkAndLineageCheck,
+  unregisterThreadLinkAndLineageCheck,
+} from "../bots/botsRuntime.ts";
 
 const threadId = ThreadId.make("thread-orchestrator");
 const turnItemId = TurnItemId.make("turn-item:secret-request:1");
@@ -41,6 +53,10 @@ const withService = <A, E>(
     readonly keyOperations: string[];
   }) => Effect.Effect<A, E>,
   options: {
+    /** Overrides what the card asks for. */
+    readonly card?: Partial<SecretCard>;
+    /** A real key store instead of the recording mock. */
+    readonly keys?: ApiKeyStore.ApiKeyStore["Service"];
     readonly threadId?: ThreadId;
     readonly delivery?: "file";
     readonly directory?: string;
@@ -48,11 +64,16 @@ const withService = <A, E>(
     readonly archived?: boolean;
     readonly deleted?: boolean;
     readonly removeFails?: boolean;
+    readonly fileSystem?: FileSystem.FileSystem;
     /** The agent's wait closes the card just before the answer's record lands. */
     readonly closedFirst?: boolean;
     /** How many record dispatches fail before one succeeds. */
     readonly failedRecords?: number;
     readonly committedFailures?: number;
+    /** Runs before a dispatch commits, or right after with `committed`. */
+    readonly onDispatch?: (committed: boolean) => Effect.Effect<void>;
+    /** The card cannot be read back after a dispatch, this many times. */
+    readonly unreadable?: number;
     readonly apiKey?: boolean;
     readonly access?: boolean;
     readonly settingsWrite?: boolean;
@@ -67,10 +88,16 @@ const withService = <A, E>(
     let secretStatus = "pending";
     let failedRecords = options.failedRecords ?? 0;
     let committedFailures = options.committedFailures ?? 0;
+    let unreadable = options.unreadable ?? 0;
+    let tried = false;
+    let completedAt: DateTime.Utc | null = null;
     const requestThreadId = options.threadId ?? threadId;
     const layerDependencies = Layer.mergeAll(
       NodeCrypto.layer,
       NodeServices.layer,
+      options.fileSystem === undefined
+        ? Layer.empty
+        : Layer.succeed(FileSystem.FileSystem, options.fileSystem),
       Layer.succeed(
         ServerSecretStore.ServerSecretStore,
         ServerSecretStore.ServerSecretStore.of({
@@ -113,10 +140,15 @@ const withService = <A, E>(
         }),
       ),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
-        getThreadRecords: () =>
-          Effect.succeed({
+        getThreadRecords: () => {
+          if (tried && unreadable > 0) {
+            unreadable -= 1;
+            return Effect.fail(new Error("projection unavailable") as never);
+          }
+          return Effect.succeed({
             thread: {
               projectId,
+              title: "Sample chat",
               archivedAt: options.archived ? DateTime.makeUnsafe(0) : null,
               deletedAt: options.deleted ? DateTime.makeUnsafe(0) : null,
             },
@@ -156,23 +188,31 @@ const withService = <A, E>(
                   : {}),
                 ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
                 ...(options.fields === undefined ? {} : { fields: options.fields }),
+                ...options.card,
                 secretStatus,
+                completedAt,
               },
             ],
-          } as never),
+          } as never);
+        },
         dispatch: (command) => {
+          tried = true;
           if (command.type === "secret_request.record" && failedRecords > 0) {
             failedRecords -= 1;
             return Effect.fail(new Error("orchestrator unavailable") as never);
           }
-          return Effect.sync(() => {
+          const hook = (committed: boolean) => options.onDispatch?.(committed) ?? Effect.void;
+          return Effect.gen(function* () {
+            yield* hook(false);
             dispatched.push(command);
+            if (secretStatus === "pending") completedAt = yield* DateTime.now;
             // Like the orchestrator, a card that is no longer pending keeps its answer.
             if (options.closedFirst && command.type === "secret_request.record") {
               secretStatus = "cancelled";
             } else if (command.type === "secret_request.record" && secretStatus === "pending") {
               secretStatus = command.secretStatus;
             }
+            yield* hook(true);
             return {} as never;
           }).pipe(
             Effect.flatMap((result) => {
@@ -202,67 +242,107 @@ const withService = <A, E>(
       Effect.provide(
         SecretRequests.layer.pipe(
           Layer.provide(
-            Layer.mock(ApiKeyStore.ApiKeyStore)({
-              ...(options.access
-                ? {
-                    peer: { machine: "Mac" } as never,
-                    projectCommands: {
-                      approve: () =>
-                        Effect.sync(() => {
-                          keyOperations.push("allow");
-                          return "approval-1";
-                        }),
-                      revoke: (id: string) =>
-                        Effect.sync(() => void keyOperations.push("revoke:" + id)),
-                    } as never,
-                  }
-                : {}),
-              list: () =>
-                Effect.sync(() => {
-                  const id = keyOperations
-                    .find((operation) => operation.startsWith("save:"))
-                    ?.slice(5);
-                  return id === undefined
-                    ? []
-                    : [
-                        {
-                          id,
-                          name: ApiKeyName.make("FAKE_API_KEY"),
-                          label: "Test",
-                          scope: "all" as const,
-                          threadId: null,
-                          createdAt: 0,
-                          expiresAt: 10_000,
-                        },
-                      ];
+            options.keys
+              ? Layer.succeed(ApiKeyStore.ApiKeyStore, options.keys)
+              : Layer.mock(ApiKeyStore.ApiKeyStore)({
+                  ...(options.access
+                    ? {
+                        peer: { machine: "Mac" } as never,
+                        projectCommands: {
+                          approve: () =>
+                            Effect.sync(() => {
+                              keyOperations.push("allow");
+                              return "approval-1";
+                            }),
+                          revoke: (id: string) =>
+                            Effect.sync(() => void keyOperations.push("revoke:" + id)),
+                        } as never,
+                      }
+                    : {
+                        projectCommands: {
+                          machine: "Mac",
+                          approveSaved: (chat: { title: string }, id: string) =>
+                            Effect.suspend(() => {
+                              keyOperations.push(`allow-saved:${id}:${chat.title}`);
+                              return Effect.fail("not essential");
+                            }),
+                        } as never,
+                      }),
+                  list: () =>
+                    Effect.sync(() => {
+                      const id = keyOperations
+                        .find((operation) => operation.startsWith("save:"))
+                        ?.slice(5);
+                      return id === undefined
+                        ? []
+                        : [
+                            {
+                              id,
+                              name: ApiKeyName.make("FAKE_API_KEY"),
+                              label: "Test",
+                              scope: "all" as const,
+                              threadId: null,
+                              createdAt: 0,
+                              expiresAt: 10_000,
+                            },
+                          ];
+                    }),
+                  save: (input) =>
+                    Effect.sync(() => {
+                      keyOperations.push(`save:${input.requestId}`);
+                      assert.equal(input.name, "FAKE_API_KEY");
+                      // The provider comes from the server's own card, never the answer.
+                      assert.equal(input.provider, "OPENROUTER_API_KEY");
+                      assert.equal(input.scope, "all");
+                      assert.equal(input.expiresAt, 10_000);
+                      return {
+                        id: input.requestId!,
+                        name: input.name,
+                        label: input.label,
+                        scope: input.scope,
+                        threadId: null,
+                        createdAt: 0,
+                        expiresAt: input.expiresAt,
+                      };
+                    }),
+                  // Like the real store, removing a key that is not there does nothing.
+                  remove: (id) =>
+                    Effect.sync(() => {
+                      if (keyOperations.findLast((op) => op.endsWith(id)) === `save:${id}`)
+                        keyOperations.push(`remove:${id}`);
+                    }),
+                  finalize: (id) =>
+                    Effect.sync(() => {
+                      const first = !keyOperations.includes(`finalize:${id}`);
+                      keyOperations.push(`finalize:${id}`);
+                      return first;
+                    }),
                 }),
-              save: (input) =>
-                Effect.sync(() => {
-                  keyOperations.push(`save:${input.requestId}`);
-                  assert.equal(input.name, "FAKE_API_KEY");
-                  // The provider comes from the server's own card, never the answer.
-                  assert.equal(input.provider, "OPENROUTER_API_KEY");
-                  assert.equal(input.scope, "all");
-                  assert.equal(input.expiresAt, 10_000);
-                  return {
-                    id: input.requestId!,
-                    name: input.name,
-                    label: input.label,
-                    scope: input.scope,
-                    threadId: null,
-                    createdAt: 0,
-                    expiresAt: input.expiresAt,
-                  };
-                }),
-              remove: (id) => Effect.sync(() => void keyOperations.push(`remove:${id}`)),
-              finalize: (id) => Effect.sync(() => void keyOperations.push(`finalize:${id}`)),
-            }),
           ),
           Layer.provide(layerDependencies),
         ),
       ),
     );
   });
+
+type Service = SecretRequests.SecretRequests["Service"];
+const refOf = (service: Service, part = 0, thread = threadId) =>
+  service
+    .collect({ threadId: thread, turnItemId, delivery: "secretRef" })
+    .pipe(Effect.map((saved) => ("refs" in saved ? saved.refs[part]! : assert.fail("no refs"))));
+const filesOf = (service: Service) =>
+  service
+    .collect({ threadId, turnItemId, delivery: "file" })
+    .pipe(Effect.map((saved) => ("files" in saved ? saved : assert.fail("no files"))));
+const assertGone = (service: Service) =>
+  Effect.forEach(["secretRef", "file"] as const, (delivery) =>
+    service.collect({ threadId, turnItemId, delivery }).pipe(
+      Effect.flip,
+      Effect.map((error) => assert.equal(error.reason, "value_gone")),
+    ),
+  );
+const fileOf = (service: Service, part = 0) =>
+  filesOf(service).pipe(Effect.map(({ files }) => files[part]!));
 
 /** The secret values in the store, leaving out the server's own salt. */
 const valuesOf = (stored: Map<string, Uint8Array>) =>
@@ -324,7 +404,7 @@ it.effect("a saved answer becomes a one-use ref, and the thread only learns it w
         answerNoticeSummary: 'The user saved "GitHub token".',
       });
 
-      const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+      const ref = yield* refOf(service);
       assert.equal(yield* service.consume({ ref, projectId }), "ghp_secret");
       // Used once: the value is gone from the store and the ref fails.
       assert.isFalse(valuesOf(stored).some((value) => value.includes("ghp_secret")));
@@ -342,7 +422,7 @@ it.effect("two concurrent uses of one ref hand the value out once", () =>
         turnItemId,
         answer: { type: "save", secret: "ghp_secret" },
       });
-      const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+      const ref = yield* refOf(service);
       const results = yield* Effect.all(
         [service.consume({ ref, projectId }), service.consume({ ref, projectId })].map(
           Effect.result,
@@ -381,7 +461,7 @@ it.effect("a save whose record failed can be saved again", () =>
           turnItemId,
           answer: { type: "save", secret: "ghp_secret" },
         });
-        const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+        const ref = yield* refOf(service);
         assert.equal(yield* service.consume({ ref, projectId }), "ghp_secret");
       }),
     { failedRecords: 1 },
@@ -400,7 +480,7 @@ it.effect("a save whose record and cleanup both failed is finished by saving aga
           turnItemId,
           answer: { type: "save", secret: "ghp_secret" },
         });
-        assert.isTrue(Option.isSome(yield* service.savedRef({ threadId, turnItemId })));
+        assert.match(yield* refOf(service), /^secret-ref:/);
       }),
     { failedRecords: 1, removeFails: true },
   ),
@@ -414,7 +494,7 @@ it.effect("a ref only works in the project it was entered for", () =>
         turnItemId,
         answer: { type: "save", secret: "ghp_secret" },
       });
-      const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+      const ref = yield* refOf(service);
       const elsewhere = yield* service
         .consume({ ref, projectId: ProjectId.make("project-other") })
         .pipe(Effect.flip);
@@ -430,7 +510,7 @@ it.effect("declining stores nothing, and a request is answered once", () =>
     Effect.gen(function* () {
       yield* service.answer({ threadId, turnItemId, answer: { type: "decline" } });
       assert.deepEqual(valuesOf(stored), []);
-      assert.isTrue(Option.isNone(yield* service.savedRef({ threadId, turnItemId })));
+      assert.equal((yield* refOf(service).pipe(Effect.flip)).reason, "not_found");
       const late = yield* service
         .answer({ threadId, turnItemId, answer: { type: "save", secret: "ghp_secret" } })
         .pipe(Effect.flip);
@@ -469,7 +549,7 @@ it.effect("traces and counts a saved answer without ever recording the value", (
           turnItemId,
           answer: { type: "save", secret: "ghp_secret" },
         });
-        const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+        const ref = yield* refOf(service);
         yield* service.consume({ ref, projectId });
       }),
     ).pipe(Effect.withTracer(tracer));
@@ -498,9 +578,7 @@ it.effect("works in threads with long ids, such as a delegated subagent's", () =
         });
         // Store names never grow with the thread id, so they fit any filesystem.
         assert.isTrue(Array.from(stored.keys()).every((name) => name.length < 100));
-        const ref = Option.getOrThrow(
-          yield* service.savedRef({ threadId: delegatedThreadId, turnItemId }),
-        );
+        const ref = yield* refOf(service, 0, delegatedThreadId);
         assert.equal(yield* service.consume({ ref, projectId }), "ghp_secret");
       }),
     { threadId: delegatedThreadId },
@@ -620,7 +698,7 @@ it.effect("a used value that cannot be deleted is not handed out", () =>
           turnItemId,
           answer: { type: "save", secret: "ghp_secret" },
         });
-        const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+        const ref = yield* refOf(service);
         const failed = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
         assert.include(failed.message, "Could not use");
       }),
@@ -651,10 +729,40 @@ it.effect(
           });
           assert.isFalse(JSON.stringify(dispatched).includes("obviously-fake-api-key"));
           assert.lengthOf(valuesOf(stored), 0);
-          assert.isTrue(Option.isNone(yield* service.savedRef({ threadId, turnItemId })));
+          assert.equal((yield* refOf(service).pipe(Effect.flip)).reason, "not_found");
         }),
       { apiKey: true },
     ),
+);
+
+it.effect("a failed API key save removes its key, unless the card cannot be read back", () =>
+  Effect.gen(function* () {
+    const input = {
+      threadId,
+      turnItemId,
+      answer: {
+        type: "save" as const,
+        secret: "obviously-fake-api-key",
+        scope: "all" as const,
+        expiresAt: 10_000,
+      },
+    };
+    const kinds = (operations: string[]) => operations.map((op) => op.split(":")[0]);
+    for (const unreadable of [0, 1])
+      yield* withService(
+        ({ service, dispatched, keyOperations }) =>
+          Effect.gen(function* () {
+            const failed = yield* service.answer(input).pipe(Effect.flip);
+            assert.equal(failed.reason, "record_failed");
+            assert.deepEqual(kinds(keyOperations), unreadable ? ["save"] : ["save", "remove"]);
+            // Declining clears whatever an earlier answer had to leave.
+            yield* service.answer({ threadId, turnItemId, answer: { type: "decline" } });
+            assert.deepEqual(kinds(keyOperations), ["save", "remove"]);
+            assert.include(dispatched[0] as object, { secretStatus: "declined" });
+          }),
+        { apiKey: true, failedRecords: 1, unreadable },
+      );
+  }),
 );
 
 const MODAL_FIELDS = [{ label: "Token ID" }, { label: "Token secret" }];
@@ -675,13 +783,11 @@ it.effect("a card in parts saves one one-use ref per field, in order, and names 
         assert.notInclude(JSON.stringify(dispatched), "fake-id");
         assert.notInclude(JSON.stringify(dispatched), "fake-secret");
 
-        const refs = yield* Effect.forEach([0, 1], (part) =>
-          service.savedRef({ threadId, turnItemId, part }).pipe(Effect.map(Option.getOrThrow)),
-        );
+        const refs = yield* Effect.forEach([0, 1], (part) => refOf(service, part));
         assert.notEqual(refs[0], refs[1]);
         assert.equal(
           record.answerNotice,
-          `The user saved "GitHub token". Token ID secretRef: ${refs[0]}. Token secret secretRef: ${refs[1]}`,
+          `The user saved "GitHub token". Token ID secretRef: ${refs[0]}. Token secret secretRef: ${refs[1]}\nIt works once, in a tool that takes a secretRef. For commands, call request_secret with clientRequestId "1" and delivery "file".`,
         );
         assert.equal(yield* service.consume({ ref: refs[0]!, projectId }), "ak-fake-id");
         assert.equal(yield* service.consume({ ref: refs[1]!, projectId }), "as-fake-secret");
@@ -728,22 +834,16 @@ it.effect("a file card in parts writes one private file per field and lists them
             turnItemId,
             answer: { type: "save", secrets: ["ak-fake-id", "as-fake-secret"] },
           });
-          const files = yield* Effect.forEach([0, 1], (part) =>
-            service.saveToFile({ threadId, turnItemId, part }),
-          );
+          const files = yield* Effect.forEach([0, 1], (part) => fileOf(service, part));
           assert.equal(yield* fs.readFileString(files[0]!), "ak-fake-id");
           assert.equal(yield* fs.readFileString(files[1]!), "as-fake-secret");
           assert.deepEqual(valuesOf(stored), []);
-          const deletedAt = yield* service.fileDeletedAt(files[0]!);
+          const { deletedAt } = yield* filesOf(service);
           const record = dispatched[0];
           assert.equal(
             record?.type === "secret_request.record" ? record.answerNotice : undefined,
-            `The user saved "GitHub token". Token ID file: ${files[0]}. Token secret file: ${files[1]}. Read them inside commands, never print them. They are deleted ${deletedAt} (24 hours); a key needed longer uses request_api_key.`,
+            `The user saved "GitHub token". Token ID file: ${files[0]}. Token secret file: ${files[1]}. Read them inside commands, never print them. They are deleted ${deletedAt}; a key needed longer uses request_api_key.`,
           );
-          const beyond = yield* service
-            .saveToFile({ threadId, turnItemId, part: 2 })
-            .pipe(Effect.flip);
-          assert.equal(beyond.reason, "not_a_file_request");
         }),
       { delivery: "file", directory, fields: MODAL_FIELDS },
     );
@@ -788,7 +888,7 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
             answerNoticeSummary: 'The user saved "GitHub token".',
           });
           assert.notInclude(JSON.stringify(dispatched), "sudo-pass'$(id)");
-          const file = yield* service.saveToFile({ threadId, turnItemId });
+          const file = yield* fileOf(service);
           assert.equal(yield* fs.readFileString(file), "sudo-pass'$(id)");
           assert.deepEqual(valuesOf(stored), []);
           if ((yield* HostProcess.Platform) !== "win32") {
@@ -796,15 +896,15 @@ it.effect("a file request moves its value to an owner-only file, once", () =>
             assert.equal((yield* fs.stat(path.dirname(file))).mode & 0o777, 0o700);
           }
           // A retried request_secret gets the same file; the value is never a ref again.
-          assert.equal(yield* service.saveToFile({ threadId, turnItemId }), file);
+          assert.equal(yield* fileOf(service), file);
           // The agent is told when the file goes: 24 hours after it was written.
           const written = Option.getOrThrow((yield* fs.stat(file)).mtime).getTime();
-          const deletedAt = yield* service.fileDeletedAt(file);
+          const { deletedAt } = yield* filesOf(service);
           assert.equal(Date.parse(deletedAt), written + 24 * 60 * 60 * 1000);
           const notice = dispatched[0];
           assert.isTrue(
             notice?.type === "secret_request.record" &&
-              notice.answerNotice?.includes(`It is deleted ${deletedAt} (24 hours)`),
+              notice.answerNotice?.includes(`It is deleted ${deletedAt}`),
           );
           const ref = SecretRef.make(`secret-ref:${path.basename(file)}`);
           const reused = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
@@ -832,7 +932,7 @@ it.effect("a failed file write leaves the card pending and can retry", () =>
     const files = path.join(directory, "files");
     yield* fs.writeFileString(files, "block");
     yield* withService(
-      ({ service, dispatched }) =>
+      ({ service, stored, dispatched }) =>
         Effect.gen(function* () {
           const input = {
             threadId,
@@ -841,16 +941,52 @@ it.effect("a failed file write leaves the card pending and can retry", () =>
           };
           assert.equal((yield* service.answer(input).pipe(Effect.flip)).reason, "store_failed");
           assert.lengthOf(dispatched, 0);
+          // Nothing is left, so a corrected value is the one that counts.
+          assert.deepEqual(valuesOf(stored), []);
           yield* fs.remove(files);
-          yield* service.answer(input);
-          const file = yield* service.saveToFile({ threadId, turnItemId });
-          assert.equal(yield* fs.readFileString(file), "sudo-pass");
+          yield* service.answer({ ...input, answer: { type: "save", secret: "right-pass" } });
+          const file = yield* fileOf(service);
+          assert.equal(yield* fs.readFileString(file), "right-pass");
           const record = dispatched[0];
           assert.isTrue(
             record?.type === "secret_request.record" && record.answerNotice?.includes(file),
           );
         }),
       { delivery: "file", directory },
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a file write that fails halfway leaves no part of the value on disk", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    yield* withService(
+      ({ service, stored }) =>
+        Effect.gen(function* () {
+          const failed = yield* service
+            .answer({ threadId, turnItemId, answer: { type: "save", secret: "sudo-pass" } })
+            .pipe(Effect.flip);
+          assert.equal(failed.reason, "store_failed");
+          assert.deepEqual(valuesOf(stored), []);
+          assert.deepEqual(yield* fs.readDirectory(path.join(directory, "files")), []);
+        }),
+      {
+        delivery: "file",
+        directory,
+        fileSystem: {
+          ...fs,
+          rename: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "rename",
+              }),
+            ),
+        },
+      },
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -869,7 +1005,7 @@ it.effect("a file is not delivered while its stored copy cannot be removed", () 
           };
           const first = yield* service.answer(input).pipe(Effect.flip);
           assert.equal(first.reason, "consume_failed");
-          // A retry finds the file but still will not hand it out until the removal works.
+          // A retry will not hand one out either, until the removal works.
           const retried = yield* service.answer(input).pipe(Effect.flip);
           assert.equal(retried.reason, "consume_failed");
         }),
@@ -878,18 +1014,420 @@ it.effect("a file is not delivered while its stored copy cannot be removed", () 
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a secret the card promised to keep from the agent is never written to a file", () =>
-  withService(({ service, stored }) =>
+it.effect(
+  "a saved value moves between its ref and its file, one copy at a time, for 24 hours",
+  () =>
     Effect.gen(function* () {
-      yield* service.answer({
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+      yield* TestClock.adjust("10 days");
+      const savedAt = yield* Clock.currentTimeMillis;
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "ghp_secret" },
+            });
+            const ref = yield* refOf(service);
+            assert.lengthOf(valuesOf(stored), 1);
+
+            const { files, deletedAt } = yield* filesOf(service);
+            assert.equal(yield* fs.readFileString(files[0]!), "ghp_secret");
+            assert.deepEqual(valuesOf(stored), []);
+            assert.equal(
+              (yield* service.consume({ ref, projectId }).pipe(Effect.flip)).reason,
+              "ref_unavailable",
+            );
+            assert.equal(Date.parse(deletedAt), savedAt + SECRET_FILE_TTL_MS);
+
+            // Moving it late does not start another 24 hours.
+            yield* TestClock.adjust("23 hours");
+            assert.equal(yield* refOf(service), ref);
+            assert.isFalse(yield* fs.exists(files[0]!));
+            assert.lengthOf(valuesOf(stored), 1);
+            assert.equal((yield* filesOf(service)).deletedAt, deletedAt);
+            yield* TestClock.adjust("1 hour");
+            yield* TestClock.adjust(1);
+            yield* assertGone(service);
+          }),
+        { directory },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a used ref or a deleted file cannot be collected again either way", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    const answer = { type: "save" as const, secrets: ["ak-fake-id", "as-fake-secret"] };
+    yield* withService(
+      ({ service, stored }) =>
+        Effect.gen(function* () {
+          yield* service.answer({ threadId, turnItemId, answer });
+          yield* service.consume({ ref: yield* refOf(service), projectId });
+          yield* assertGone(service);
+          // One used part does not half move the other.
+          assert.lengthOf(valuesOf(stored), 1);
+        }),
+      { directory, fields: MODAL_FIELDS },
+    );
+    yield* withService(
+      ({ service, stored }) =>
+        Effect.gen(function* () {
+          yield* service.answer({ threadId, turnItemId, answer });
+          yield* fs.remove(yield* fileOf(service));
+          yield* assertGone(service);
+          assert.deepEqual(valuesOf(stored), []);
+        }),
+      { directory, fields: MODAL_FIELDS, delivery: "file" },
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("asking for the ref and the file at once leaves one copy", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "secret-files-test-" });
+    yield* withService(
+      ({ service, stored }) =>
+        Effect.gen(function* () {
+          yield* service.answer({
+            threadId,
+            turnItemId,
+            answer: { type: "save", secret: "ghp_secret" },
+          });
+          yield* Effect.all([refOf(service), filesOf(service), refOf(service), filesOf(service)], {
+            concurrency: "unbounded",
+          });
+          const files = yield* fs.readDirectory(`${directory}/files`);
+          assert.equal(files.length + valuesOf(stored).length, 1);
+        }),
+      { directory },
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+/** A dispatch the test holds open, so it can interrupt the answer waiting for it. */
+const heldDispatch = (hold: "before the commit" | "after the commit") =>
+  Effect.gen(function* () {
+    const reached = yield* Deferred.make<void>();
+    let holding = true;
+    return {
+      onDispatch: (committed: boolean) =>
+        holding && committed === (hold === "after the commit")
+          ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.void,
+      /** Starts an answer and disconnects its window while the dispatch is held. */
+      disconnect: (answer: Effect.Effect<void, SecretRequestError>) =>
+        Effect.gen(function* () {
+          const window = yield* Effect.forkChild(answer);
+          yield* Deferred.await(reached);
+          yield* Fiber.interrupt(window);
+          holding = false;
+        }),
+    };
+  });
+
+it.effect.each([
+  { delivery: "file" as const },
+  {},
+  { delivery: "file" as const, fields: MODAL_FIELDS },
+  { fields: MODAL_FIELDS },
+])("an answer cut off by its window leaves nothing, and the next value counts %o", (card) =>
+  withKeys("Mac", ({ directory, files }) =>
+    Effect.gen(function* () {
+      const held = yield* heldDispatch("before the commit");
+      const reply = (value: string) => ({
         threadId,
         turnItemId,
-        answer: { type: "save", secret: "ghp_secret" },
+        answer: card.fields
+          ? { type: "save" as const, secrets: [`${value}-id`, value] }
+          : { type: "save" as const, secret: value },
       });
-      const refused = yield* service.saveToFile({ threadId, turnItemId }).pipe(Effect.flip);
-      assert.equal(refused.reason, "not_a_file_request");
-      assert.isTrue(valuesOf(stored).some((value) => value.includes("ghp_secret")));
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* held.disconnect(service.answer(reply("typo")));
+            assert.lengthOf(yield* files, 0);
+            assert.deepEqual(valuesOf(stored), []);
+            yield* service.answer(reply("corrected"));
+            const ref = yield* refOf(service, card.fields ? 1 : 0);
+            assert.equal(yield* service.consume({ ref, projectId }), "corrected");
+          }),
+        { directory, onDispatch: held.onDispatch, ...card },
+      );
     }),
+  ),
+);
+
+it.effect("an answer cut off after its card was recorded is finished, not undone", () =>
+  withKeys("Mac", ({ keys, directory }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const secret = yield* heldDispatch("after the commit");
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* secret.disconnect(
+              service.answer({ threadId, turnItemId, answer: { type: "save", secret: "kept" } }),
+            );
+            assert.equal(yield* fs.readFileString(yield* fileOf(service)), "kept");
+          }),
+        { directory, delivery: "file", onDispatch: secret.onDispatch },
+      );
+      const key = yield* heldDispatch("after the commit");
+      yield* withService(
+        ({ service }) =>
+          key.disconnect(
+            service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "fake-key", scope: "all" },
+            }),
+          ),
+        { keys, card: keyCard, onDispatch: key.onDispatch },
+      );
+      // Usable and approved here, though no window waited for it.
+      const [saved] = yield* keys.list();
+      assert.equal(saved?.name, "AUTOPILOT_ANTHROPIC_API_KEY");
+      assert.lengthOf(saved?.projectPermissions ?? [], 1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("an API key whose card failed can be corrected with another value and scope", () =>
+  withKeys("Mac", ({ keys }) =>
+    Effect.gen(function* () {
+      const paste = (secret: string, scope: "chat" | "all") => ({
+        threadId,
+        turnItemId,
+        answer: { type: "save" as const, secret, scope },
+      });
+      for (const race of [{ failedRecords: 1 }, { failedRecords: 1, unreadable: 1 }]) {
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const failed = yield* service.answer(paste("fake-typo", "all")).pipe(Effect.flip);
+              assert.equal(failed.reason, "record_failed");
+              yield* service.answer(paste("fake-corrected", "chat"));
+            }),
+          { keys, card: keyCard, ...race },
+        );
+        const saved = yield* keys.list(threadId);
+        assert.deepEqual(
+          saved.map((key) => key.scope),
+          ["chat"],
+        );
+        const ticket = yield* keys.prepare("AUTOPILOT_ANTHROPIC_API_KEY", threadId);
+        assert.equal(Redacted.value((yield* keys.redeem(ticket)).value), "fake-corrected");
+        yield* keys.remove(saved[0]!.id);
+      }
+    }),
+  ),
+);
+
+it.effect("a value left by an answer whose card could not be read is replaced or declined", () =>
+  withKeys("Mac", ({ directory, files }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const answer = (secret: string) => ({
+        threadId,
+        turnItemId,
+        answer: { type: "save" as const, secret },
+      });
+      const options = { directory, delivery: "file", failedRecords: 1, unreadable: 1 } as const;
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer(answer("typo")).pipe(Effect.flip);
+            assert.lengthOf(yield* files, 1);
+            yield* service.answer(answer("corrected"));
+            assert.equal(yield* fs.readFileString(yield* fileOf(service)), "corrected");
+            yield* fs.remove(yield* fileOf(service));
+          }),
+        options,
+      );
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer(answer("typo")).pipe(Effect.flip);
+            assert.lengthOf(yield* files, 1);
+            yield* service.answer({ threadId, turnItemId, answer: { type: "decline" } });
+            assert.lengthOf(yield* files, 0);
+            assert.deepEqual(valuesOf(stored), []);
+          }),
+        options,
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("a crash while recording an answer leaves nothing behind", () =>
+  withKeys("Mac", ({ keys, add, directory, files }) =>
+    Effect.gen(function* () {
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      const crash = { onDispatch: () => Effect.die("crash") };
+      const paste = {
+        threadId,
+        turnItemId,
+        answer: { type: "save" as const, secret: "fake", scope: "all" as const },
+      };
+      for (const [card, answer] of [
+        [secretCard, paste],
+        [keyCard, paste],
+        [keyCard, useSaved(id)],
+      ] as const)
+        yield* withService(
+          ({ service, stored }) =>
+            Effect.gen(function* () {
+              const failed = yield* service.answer(answer).pipe(Effect.flip);
+              assert.equal(failed.reason, "record_failed");
+              assert.deepEqual(valuesOf(stored), []);
+            }),
+          { keys, directory, delivery: "file", card, ...crash },
+        );
+      assert.lengthOf(yield* files, 0);
+      assert.deepEqual(
+        (yield* keys.list()).map((key) => [key.name, key.projectPermissions]),
+        [["MY_CLAUDE", undefined]],
+      );
+    }),
+  ),
+);
+
+const mkfifo = (path: string) => Effect.sync(() => NodeChildProcess.execFileSync("mkfifo", [path]));
+
+it.effect("touching a file does not keep its secret past 24 hours", () =>
+  withKeys("Mac", ({ directory, files }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      yield* TestClock.adjust("10 days");
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: { type: "save", secret: "fake-secret" },
+            });
+            const { files: saved, deletedAt } = yield* filesOf(service);
+            const touch = (days: number) => {
+              const at = DateTime.toDateUtc(DateTime.makeUnsafe(days * SECRET_FILE_TTL_MS));
+              return fs.utimes(saved[0]!, at, at);
+            };
+            yield* touch(20);
+            assert.equal((yield* filesOf(service)).deletedAt, deletedAt);
+            // The time it was saved goes with it into a ref and back.
+            yield* refOf(service);
+            assert.equal((yield* filesOf(service)).deletedAt, deletedAt);
+            yield* touch(20);
+            yield* TestClock.adjust("24 hours");
+            yield* filesOf(service);
+            yield* TestClock.adjust(1);
+            yield* assertGone(service);
+            assert.lengthOf(yield* files, 0);
+          }),
+        { directory, delivery: "file" },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("expired secrets are looked for every hour", () => {
+  const sweeps: number[] = [];
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    yield* withService(() => TestClock.adjust("3 hours"), {
+      directory: "/isolated",
+      fileSystem: {
+        ...fs,
+        exists: () => Effect.succeed(true),
+        readDirectory: (path) =>
+          path === "/isolated/files"
+            ? Effect.map(Clock.currentTimeMillis, (now) => {
+                sweeps.push(now / 3_600_000);
+                return [];
+              })
+            : Effect.succeed([]),
+      },
+    });
+    assert.deepEqual(sweeps, [0, 1, 2, 3]);
+  }).pipe(Effect.provide(NodeServices.layer));
+});
+
+it.effect("a link, a pipe or a huge file in a secret's place is never read", () =>
+  withKeys("Mac", ({ directory }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      // Windows has no named pipes, and links need extra rights there.
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const outside = `${directory}/outside`;
+      yield* fs.writeFileString(outside, "outside-data");
+      const swaps = {
+        link: (file: string) => fs.symlink(outside, file),
+        pipe: mkfifo,
+        huge: (file: string) => fs.writeFileString(file, "x".repeat(1024 * 1024 + 1)),
+      };
+      for (const [kind, swap] of Object.entries(swaps))
+        yield* withService(
+          ({ service, stored }) =>
+            Effect.gen(function* () {
+              yield* service.answer({
+                threadId,
+                turnItemId,
+                answer: { type: "save", secret: "fake-secret" },
+              });
+              const file = yield* fileOf(service);
+              yield* fs.remove(file);
+              yield* swap(file);
+              const refused = yield* refOf(service).pipe(Effect.flip);
+              assert.equal(refused.reason, "read_failed", kind);
+              assert.deepEqual(valuesOf(stored), []);
+              if (kind !== "huge")
+                assert.equal((yield* fileOf(service).pipe(Effect.flip)).reason, "read_failed");
+              yield* fs.remove(file);
+              // The same for a ref's own place in the store.
+              const name = `secret-request-${file.split("/").at(-1)!}`;
+              const ref = SecretRef.make(name.replace("secret-request-", "secret-ref:"));
+              yield* mkfifo(`${directory}/${name}.bin`);
+              const blocked = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
+              assert.equal(blocked.reason, "read_failed");
+              yield* fs.remove(`${directory}/${name}.bin`);
+            }),
+          { directory, delivery: "file" },
+        );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("one broken entry does not keep expired secrets on disk", () =>
+  withKeys("Mac", ({ directory, files }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const at = (name: string) => `${directory}/files/${name.repeat(32)}`;
+      yield* fs.makeDirectory(`${directory}/files`);
+      yield* fs.symlink(`${directory}/gone`, at("0"));
+      yield* mkfifo(at("1"));
+      // Cannot be removed as a file, so it only fails on its own.
+      yield* fs.makeDirectory(at("2"));
+      const old = DateTime.toDateUtc(DateTime.makeUnsafe(0));
+      const now = DateTime.toDateUtc(DateTime.makeUnsafe(2 * SECRET_FILE_TTL_MS));
+      for (const [name, time] of [
+        ["3", old],
+        ["4", now],
+        ["f", old],
+      ] as const) {
+        yield* fs.writeFileString(at(name), "fake-secret");
+        yield* fs.utimes(at(name), time, time);
+      }
+      yield* TestClock.adjust("2 days");
+      // Starting the service runs the first sweep.
+      yield* withService(() => Effect.void, { directory });
+      assert.deepEqual((yield* files).toSorted(), ["2".repeat(32), "4".repeat(32)]);
+    }).pipe(Effect.provide(NodeServices.layer)),
   ),
 );
 
@@ -915,13 +1453,17 @@ it.effect.each(["dispatch failure", "closed card"] as const)(
             failure === "closed card" ? "already_answered" : "record_failed",
           );
           assert.isFalse(keyOperations.some((op) => op.startsWith("finalize:")));
+          assert.equal(keyOperations[1], keyOperations[0]!.replace("save:", "remove:"));
+          assert.lengthOf(keyOperations, 2);
           if (failure === "dispatch failure") {
-            assert.lengthOf(keyOperations, 1);
             yield* service.answer(input);
-            assert.equal(keyOperations[0], keyOperations[1]);
-            assert.equal(keyOperations[2], keyOperations[0]!.replace("save:", "finalize:"));
-          } else {
-            assert.equal(keyOperations[1], keyOperations[0]!.replace("save:", "remove:"));
+            assert.equal(keyOperations[2], keyOperations[0]);
+            assert.equal(keyOperations[3], keyOperations[0]!.replace("save:", "finalize:"));
+            // Saving here is the approval here, and a failed approval does not fail the save.
+            assert.equal(
+              keyOperations[4],
+              keyOperations[0]!.replace("save:", "allow-saved:") + ":Sample chat",
+            );
           }
         }),
       {
@@ -932,7 +1474,10 @@ it.effect.each(["dispatch failure", "closed card"] as const)(
     ),
 );
 
-it.effect("an ambiguous committed API key answer can finish replacement on retry", () =>
+it.effect.each([
+  ["at once when the card reads saved", 0],
+  ["on retry when the card could not be read", 1],
+] as const)("an API key whose answer committed without a reply is finished %s", ([, unreadable]) =>
   withService(
     ({ service, keyOperations }) =>
       Effect.gen(function* () {
@@ -946,12 +1491,26 @@ it.effect("an ambiguous committed API key answer can finish replacement on retry
             expiresAt: 10_000,
           },
         };
-        assert.equal((yield* service.answer(input).pipe(Effect.flip)).reason, "record_failed");
-        assert.lengthOf(keyOperations, 1);
-        yield* service.answer(input);
+        const first = yield* service.answer(input).pipe(Effect.result);
+        if (unreadable) {
+          assert.equal(first._tag === "Failure" && first.failure.reason, "record_failed");
+          assert.lengthOf(keyOperations, 1);
+          yield* service.answer(input);
+        } else assert.equal(first._tag, "Success");
         assert.equal(keyOperations[1], keyOperations[0]!.replace("save:", "finalize:"));
+        assert.isTrue(keyOperations[2]!.startsWith("allow-saved:"));
+        // The owner may have revoked that approval since: another answer must not renew it.
+        yield* service.answer(input);
+        const declined = yield* service
+          .answer({ threadId, turnItemId, answer: { type: "decline" } })
+          .pipe(Effect.flip);
+        assert.equal(declined.reason, "already_answered");
+        assert.lengthOf(
+          keyOperations.filter((op) => op.startsWith("allow-saved:")),
+          1,
+        );
       }),
-    { apiKey: true, committedFailures: 1 },
+    { apiKey: true, committedFailures: 1, unreadable },
   ),
 );
 
@@ -1018,5 +1577,447 @@ it.effect("an untrusted connection cannot bypass owner checks with a chat-only k
         assert.deepEqual(dispatched, []);
       }),
     { apiKey: true, settingsWrite: false },
+  ),
+);
+
+const KEY_VALUE = "obviously-fake-saved-key";
+/** Runs `body` with a real key store on `machine`. */
+const withKeys = <A, E>(
+  machine: "Mac" | "Remote" | undefined,
+  body: (input: {
+    readonly keys: ApiKeyStore.ApiKeyStore["Service"];
+    readonly directory: string;
+    readonly files: Effect.Effect<ReadonlyArray<string>>;
+    readonly add: (
+      name: string,
+      options?: { provider?: string; chat?: ThreadId; expiresAt?: number },
+    ) => Effect.Effect<string>;
+  }) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "use-saved-test-" });
+    const index = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        registerThreadLinkAndLineageCheck(index);
+      }),
+      () =>
+        Effect.sync(() => {
+          unregisterThreadLinkAndLineageCheck(index);
+        }),
+    );
+    yield* Effect.gen(function* () {
+      const keys = yield* ApiKeyStore.ApiKeyStore;
+      return yield* body({
+        keys,
+        directory,
+        files: fs.readDirectory(`${directory}/files`).pipe(Effect.orElseSucceed(() => [])),
+        add: (name, options = {}) =>
+          keys
+            .save({
+              name,
+              provider: options.provider,
+              label: name,
+              scope: options.chat ? "chat" : "all",
+              threadId: options.chat ?? null,
+              expiresAt: options.expiresAt ?? null,
+              value: Redacted.make(KEY_VALUE),
+            })
+            .pipe(
+              Effect.map((key) => key.id),
+              Effect.orDie,
+            ),
+      });
+    }).pipe(
+      Effect.provide(
+        ApiKeyStore.layerForDevice(machine).pipe(
+          Layer.provide(
+            Layer.mergeAll(ApiKeyVault.layerMemory, ServerConfig.layerTest(directory, directory)),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+const ANTHROPIC = "ANTHROPIC_API_KEY";
+const secretCard = { label: "AUTOPILOT_ANTHROPIC_API_KEY (for Pi)" };
+const keyCard = {
+  label: "Anthropic key for Pi",
+  apiKey: { name: ApiKeyName.make("AUTOPILOT_ANTHROPIC_API_KEY"), provider: ANTHROPIC },
+};
+const useSaved = (keyId: string) => ({
+  threadId,
+  turnItemId,
+  answer: { type: "use-saved" as const, keyId },
+});
+
+it.effect("a saved key answers a secret card with one private copy, deleted when the key is", () =>
+  withKeys("Mac", ({ keys, add, directory, files }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const expiresAt = 2 * 60 * 60 * 1000;
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC, expiresAt });
+      const spans: Array<Tracer.NativeSpan> = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      yield* withService(
+        ({ service, stored, dispatched }) =>
+          Effect.gen(function* () {
+            yield* service.answer(useSaved(id));
+            const saved = yield* filesOf(service);
+            assert.equal(yield* fs.readFileString(saved.files[0]!), KEY_VALUE);
+            assert.equal(Date.parse(saved.deletedAt), expiresAt);
+            assert.deepEqual(valuesOf(stored), []);
+            assert.lengthOf(yield* files, 1);
+            assert.include(dispatched[0] as object, {
+              secretStatus: "saved",
+              answerNoticeSummary:
+                'The user chose the saved key "MY_CLAUDE" for "AUTOPILOT_ANTHROPIC_API_KEY (for Pi)".',
+            });
+            assert.notInclude(JSON.stringify(dispatched), KEY_VALUE);
+          }).pipe(Effect.withTracer(tracer)),
+        { keys, directory, card: secretCard, delivery: "file" },
+      );
+      assert.isFalse(
+        spans
+          .flatMap((span) => Array.from(span.attributes.values(), String))
+          .some((value) => value.includes(KEY_VALUE)),
+      );
+      // The key itself is untouched, and choosing it here approves nothing.
+      assert.deepEqual(
+        (yield* keys.list()).map((key) => [key.id, key.projectPermissions]),
+        [[id, undefined]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("a saved key answers a ref card, whose ref still works once", () =>
+  withKeys(undefined, ({ keys, add }) =>
+    Effect.gen(function* () {
+      const id = yield* add("AUTOPILOT_ANTHROPIC_API_KEY");
+      yield* withService(
+        ({ service, stored }) =>
+          Effect.gen(function* () {
+            yield* service.answer(useSaved(id));
+            const ref = yield* refOf(service);
+            assert.equal(yield* service.consume({ ref, projectId }), KEY_VALUE);
+            assert.deepEqual(valuesOf(stored), []);
+            assert.equal((yield* refOf(service).pipe(Effect.flip)).reason, "value_gone");
+          }),
+        { keys, card: secretCard },
+      );
+    }),
+  ),
+);
+
+it.effect("a saved key is refused without owner rights, or when the card could not offer it", () =>
+  withKeys("Mac", ({ keys, add, directory, files }) =>
+    Effect.gen(function* () {
+      const good = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      const named = yield* add("AUTOPILOT_ANTHROPIC_API_KEY");
+      const ultra = yield* add("GEMINI_API_KEY_AUTO");
+      const gone = yield* add("OLD_CLAUDE", { provider: ANTHROPIC });
+      yield* keys.manage({ action: "delete", id: gone });
+      const expired = yield* add("SHORT_CLAUDE", { provider: ANTHROPIC, expiresAt: 1000 });
+      const other = ThreadId.make("another-chat");
+      const refused: Array<readonly [string, string, Partial<SecretCard>, object?]> = [
+        [good, "settings_write_required", secretCard, { settingsWrite: false }],
+        [good, "settings_write_required", keyCard, { settingsWrite: false }],
+        [good, "thread_unavailable", secretCard, { archived: true }],
+        [good, "load_failed", keyCard, { access: true, card: {} }],
+        [good, "saved_key_unavailable", { ...secretCard, fields: MODAL_FIELDS }],
+        [good, "saved_key_unavailable", { label: "OpenAI key" }],
+        // The label asks for something else, and only mentions the key.
+        [
+          named,
+          "saved_key_unavailable",
+          { label: "Anthropic webhook signing secret (AUTOPILOT_ANTHROPIC_API_KEY)" },
+        ],
+        [ultra, "saved_key_unavailable", { label: "GEMINI_API_KEY_AUTO" }],
+        // This card asks about one key, and offers no other.
+        [
+          good,
+          "saved_key_unavailable",
+          { ...keyCard, apiKey: { ...keyCard.apiKey, savedId: named } },
+        ],
+      ];
+      for (const card of [secretCard, keyCard]) {
+        refused.push(
+          [gone, "saved_key_unavailable", card],
+          [expired, "saved_key_unavailable", card],
+          ["not-a-key", "saved_key_unavailable", card],
+          [yield* add("MY_GPT", { provider: "OPENAI_API_KEY" }), "saved_key_unavailable", card],
+          // A chat's own key is never offered, not even to that chat, and never crosses to another.
+          [
+            yield* add("AUTOPILOT_ANTHROPIC_API_KEY", { chat: other }),
+            "saved_key_unavailable",
+            card,
+          ],
+          [yield* add("CHAT_CLAUDE", { chat: threadId }), "saved_key_unavailable", card],
+        );
+      }
+      yield* TestClock.adjust("1 minute");
+      for (const [id, reason, card, options] of refused)
+        yield* withService(
+          ({ service, stored, dispatched }) =>
+            Effect.gen(function* () {
+              const error = yield* service.answer(useSaved(id)).pipe(Effect.flip);
+              assert.equal(error.reason, reason, `${id} ${JSON.stringify(card)}`);
+              assert.notInclude(JSON.stringify(error), KEY_VALUE);
+              assert.deepEqual(valuesOf(stored), []);
+              assert.lengthOf(dispatched, 0);
+            }),
+          { keys, directory, delivery: "file", card, ...options },
+        );
+      assert.lengthOf(yield* files, 0);
+      assert.deepEqual(
+        (yield* keys.list()).flatMap((key) => key.projectPermissions ?? []),
+        [],
+      );
+    }),
+  ),
+);
+
+it.effect("racing answers and a closed card leave at most one copy of a saved key", () =>
+  withKeys("Mac", ({ keys, add, directory, files }) =>
+    Effect.gen(function* () {
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      const base = { keys, directory, delivery: "file" as const, card: secretCard };
+      yield* withService(
+        ({ service, stored, dispatched }) =>
+          Effect.gen(function* () {
+            const results = yield* Effect.all(
+              [
+                service.answer(useSaved(id)),
+                service.answer({
+                  threadId,
+                  turnItemId,
+                  answer: { type: "save", secret: "typed-by-hand" },
+                }),
+                service.answer(useSaved(id)),
+              ].map(Effect.result),
+              { concurrency: "unbounded" },
+            );
+            assert.deepEqual(results.map((result) => result._tag).toSorted(), [
+              "Failure",
+              "Failure",
+              "Success",
+            ]);
+            assert.lengthOf(dispatched, 1);
+            assert.lengthOf(yield* files, 1);
+            assert.deepEqual(valuesOf(stored), []);
+          }),
+        base,
+      );
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.remove(`${directory}/files`, { recursive: true });
+      for (const [race, reason] of [
+        [{ closedFirst: true }, "already_answered"],
+        [{ failedRecords: 1 }, "record_failed"],
+      ] as const)
+        yield* withService(
+          ({ service, stored }) =>
+            Effect.gen(function* () {
+              const error = yield* service.answer(useSaved(id)).pipe(Effect.flip);
+              assert.equal(error.reason, reason);
+              assert.lengthOf(yield* files, 0);
+              assert.deepEqual(valuesOf(stored), []);
+            }),
+          { ...base, ...race },
+        );
+      // Deleting the key at the same moment: a copy exists only if the card says so.
+      yield* withService(
+        ({ service, stored, dispatched }) =>
+          Effect.gen(function* () {
+            yield* Effect.all(
+              [
+                service.answer(useSaved(id)).pipe(Effect.result),
+                keys.manage({ action: "delete", id }).pipe(Effect.result),
+              ],
+              { concurrency: "unbounded" },
+            );
+            assert.lengthOf(yield* files, dispatched.length);
+            assert.deepEqual(valuesOf(stored), []);
+            assert.deepEqual(yield* keys.list(), []);
+          }),
+        base,
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.effect("a saved key replaces an earlier paste whose card failed, and ends the card", () =>
+  withKeys("Mac", ({ keys, add }) =>
+    Effect.gen(function* () {
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const paste = {
+              threadId,
+              turnItemId,
+              answer: { type: "save" as const, secret: "typed-by-hand", scope: "all" as const },
+            };
+            assert.equal((yield* service.answer(paste).pipe(Effect.flip)).reason, "record_failed");
+            yield* service.answer(useSaved(id));
+            // Another device still showing the paste box cannot add its key afterwards.
+            const late = yield* service.answer(paste).pipe(Effect.flip);
+            assert.equal(late.reason, "already_answered");
+          }),
+        { keys, card: keyCard, failedRecords: 1 },
+      );
+      assert.deepEqual(
+        (yield* keys.list()).map((key) => key.name),
+        ["MY_CLAUDE"],
+      );
+    }),
+  ),
+);
+
+const chatCaller = (id = threadId, ancestors: ThreadId[] = []) => ({
+  thread: id,
+  project: { id: "id", name: "Sample" },
+  chat: { id, device: "Mac" as const, title: "Sample chat" },
+  ancestors,
+  privateNow: () => true,
+  current: async () => true,
+});
+
+it.effect("a saved key answers a key card without a copy, under the name the chat asked for", () =>
+  withKeys("Mac", ({ keys, add, files }) =>
+    Effect.gen(function* () {
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      const ready = (id = threadId, ancestors: ThreadId[] = []) =>
+        keys
+          .projectCommands!.request(
+            chatCaller(id, ancestors),
+            ["AUTOPILOT_ANTHROPIC_API_KEY"],
+            true,
+          )
+          .pipe(
+            Effect.map((result) => "ticket" in result),
+            Effect.orElseSucceed(() => false),
+          );
+      assert.isFalse(yield* ready());
+      yield* withService(
+        ({ service, stored, dispatched }) =>
+          Effect.gen(function* () {
+            yield* service.answer(useSaved(id));
+            assert.deepEqual(valuesOf(stored), []);
+            assert.include(dispatched[0] as object, {
+              secretStatus: "saved",
+              answerNoticeSummary: "Approved MY_CLAUDE for this chat.",
+              answerNotice:
+                "Approved MY_CLAUDE for this chat. Call prepare_api_key with AUTOPILOT_ANTHROPIC_API_KEY and run the returned command.",
+            });
+          }),
+        { keys, card: keyCard },
+      );
+      assert.isTrue(yield* ready());
+      assert.lengthOf(yield* files, 0);
+      const saved = yield* keys.list();
+      assert.deepEqual(
+        saved.map((key) => key.id),
+        [id],
+      );
+      // This chat and its subagents only, and only until the owner revokes it in Settings.
+      assert.isTrue(yield* ready(ThreadId.make("subagent"), [threadId]));
+      assert.isFalse(yield* ready(ThreadId.make("another-chat")));
+      yield* keys.manage({
+        action: "revoke-project",
+        approvalId: saved[0]!.projectPermissions![0]!.id,
+      });
+      assert.isFalse(yield* ready());
+    }),
+  ),
+);
+
+it.effect.each([
+  [{ closedFirst: true }, "already_answered"],
+  [{ failedRecords: 1 }, "record_failed"],
+] as const)("a key card that closed first leaves nothing usable %#", ([race, reason]) =>
+  withKeys("Mac", ({ keys, add }) =>
+    Effect.gen(function* () {
+      const id = yield* add("MY_CLAUDE", { provider: ANTHROPIC });
+      const side = yield* add("SIDE_KEY");
+      const confirm = {
+        label: "Side key",
+        apiKey: {
+          name: ApiKeyName.make("SIDE_KEY"),
+          provider: "OPENROUTER_API_KEY",
+          savedId: side,
+        },
+      };
+      for (const [card, key] of [
+        [keyCard, id],
+        [confirm, side],
+      ] as const)
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const error = yield* service.answer(useSaved(key)).pipe(Effect.flip);
+              assert.equal(error.reason, reason);
+            }),
+          { keys, card, ...race },
+        );
+      assert.deepEqual(
+        (yield* keys.list()).map((key) => [key.name, key.provider, key.projectPermissions]),
+        [
+          ["MY_CLAUDE", ANTHROPIC, undefined],
+          ["SIDE_KEY", undefined, undefined],
+        ],
+      );
+    }),
+  ),
+);
+
+it.effect("confirming a provider sets it on the saved key and approves the chat", () =>
+  withKeys("Mac", ({ keys, add }) =>
+    Effect.gen(function* () {
+      const openrouter = "OPENROUTER_API_KEY";
+      const card = (name: string, savedId: string) => ({
+        label: "Side key",
+        apiKey: { name: ApiKeyName.make(name), provider: openrouter, savedId },
+      });
+      const shared = yield* add("SIDE_KEY");
+      const own = yield* add("CHAT_KEY", { chat: threadId });
+      const other = yield* add("OTHER_KEY", { chat: ThreadId.make("another-chat") });
+      for (const [name, id] of [
+        ["SIDE_KEY", shared],
+        ["CHAT_KEY", own],
+      ] as const) {
+        const request = keys.projectCommands!.request(chatCaller(), [name], true);
+        assert.equal((yield* request.pipe(Effect.flip)).reason, "no_provider");
+        yield* withService(({ service }) => service.answer(useSaved(id)), {
+          keys,
+          card: card(name, id),
+        });
+        assert.property(yield* request, "ticket");
+      }
+      // Another chat's key is out of reach even when a card names it.
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const error = yield* service.answer(useSaved(other)).pipe(Effect.flip);
+            assert.equal(error.reason, "saved_key_unavailable");
+          }),
+        { keys, card: card("OTHER_KEY", other) },
+      );
+      assert.deepEqual(
+        (yield* keys.list()).map((key) => [key.name, key.provider]),
+        [
+          ["SIDE_KEY", openrouter],
+          ["CHAT_KEY", openrouter],
+          ["OTHER_KEY", undefined],
+        ],
+      );
+    }),
   ),
 );

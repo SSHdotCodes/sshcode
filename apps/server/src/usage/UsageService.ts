@@ -62,11 +62,13 @@ import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import type {
-  ProviderUsageInstance,
-  TranscriptUsageFormat,
-  UsageRecord,
+import {
+  EMPTY_TOTALS,
+  type ProviderUsageInstance,
+  type TranscriptUsageFormat,
+  type UsageRecord,
 } from "@t3tools/provider-core/server/usage";
+import { antigravityRateModel } from "../provider/Drivers/antigravityUsageReader.ts";
 import { claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";
 import {
   aggregateContributors,
@@ -78,6 +80,7 @@ import { createUsageAttribution, type UsageAccountBinding } from "./usageAttribu
 import { claudeSidechain } from "./usageSessionDetails.ts";
 import {
   createOverrideRateTable,
+  priceUsage,
   isUnlistedModel,
   parseRateTable,
   type RateTable,
@@ -86,6 +89,7 @@ import {
   isCompressedTranscript,
   listTranscriptFiles,
   readDirectoryVolumeId,
+  readFileFingerprint,
   readTranscriptRecords,
   readZstdContentSize,
 } from "./usageTranscriptReader.ts";
@@ -103,6 +107,8 @@ import {
   type ScanCache,
 } from "./usageScanCache.ts";
 import type { ThreadUsageSource } from "./threadUsageAggregation.ts";
+
+const encodeUnknownJsonSync = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -207,6 +213,8 @@ const encodeRatesCache = Schema.encodeEffect(
 
 /** The scan cache is narrowed by hand in `usageScanCache`, so JSON is enough here. */
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>);
+/** How often the scan cache is written while transcripts keep changing. */
+const SCAN_CACHE_SAVE_EVERY_MS = 60_000;
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 /** Keep identical responses within one file, and count moved copies only once. */
@@ -299,6 +307,27 @@ export class UsageService extends Context.Service<
         readonly priceOverrides: RateTable;
         readonly modelAliases: ReadonlyMap<string, string>;
         readonly partial: boolean;
+        readonly refreshing?: true;
+      },
+      UsageReadError
+    >;
+    /**
+     * Scoped chat-usage read: scans only the sources used by `instanceIds`, and
+     * when `preferCached` is set and `awaitRefresh` is false, answers immediately
+     * from the last cached corpus with `refreshing: true` while refreshing.
+     */
+    readonly readThreadRecordsFor?: (options: {
+      readonly instanceIds: ReadonlySet<ProviderInstanceId>;
+      readonly preferCached?: boolean;
+      readonly awaitRefresh?: boolean;
+    }) => Effect.Effect<
+      {
+        readonly sources: readonly ThreadUsageSource[];
+        readonly rates: RateTable;
+        readonly priceOverrides: RateTable;
+        readonly modelAliases: ReadonlyMap<string, string>;
+        readonly partial: boolean;
+        readonly refreshing?: true;
       },
       UsageReadError
     >;
@@ -367,6 +396,8 @@ export const make = Effect.gen(function* () {
   const fileCache: ScanCache = new Map();
   const sourceCache = new Map<string, typeof CachedSource.Type>();
   let cacheDirty = false;
+  let scanCacheSavedAt = -Infinity;
+  let lastKnownScanCacheStamp: string | null = null;
   const serviceScope = yield* Effect.scope;
   const scanCacheLoadLock = yield* Semaphore.make(1);
   let scanCacheLoaded = false;
@@ -413,6 +444,17 @@ export const make = Effect.gen(function* () {
       }),
     );
   const isWithinDirectory = (filePath: string, dir: string) => {
+    if (
+      path.sep === "/" &&
+      dir.startsWith("/") &&
+      filePath.startsWith("/") &&
+      !filePath.includes("/../") &&
+      !dir.includes("/../")
+    ) {
+      if (filePath === dir) return true;
+      const prefix = dir.endsWith("/") ? dir : dir + "/";
+      return filePath.startsWith(prefix);
+    }
     const relative = path.relative(dir, filePath);
     return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   };
@@ -518,6 +560,23 @@ export const make = Effect.gen(function* () {
 
   const ensureRates = (force: boolean) => ratesLock.withPermit(loadRates(force));
 
+  // Non-blocking cached usage reads load the on-disk rate table without waiting on HTTP.
+  const ensureRatesFromDiskOnly = ratesLock.withPermit(
+    Effect.gen(function* () {
+      if (ratesFetchedAtMs !== null) return;
+      const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
+        Effect.flatMap((raw) => decodeRatesCache(raw)),
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      if (fromDisk === null) return;
+      const parsed = parseRateTable(fromDisk.document);
+      if (parsed.size === 0) return;
+      rates = parsed;
+      ratesFetchedAtMs = fromDisk.fetchedAtMs;
+      ratesStatus = "cached";
+    }),
+  );
+
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
   // that long. A scan that meets a model the table does not list refetches early: once per model against
   // a fresh table, at most once per RATES_REFRESH_FLOOR_MS so an offline server does not refetch every
@@ -549,6 +608,7 @@ export const make = Effect.gen(function* () {
       // request a summary. A previous scan must not satisfy that request.
       summaryGeneration++;
       completedSummaries.clear();
+      lastCompletedFullScan = undefined;
       return pricing();
     }),
     Effect.withSpan("UsageService.refreshRates"),
@@ -608,12 +668,14 @@ export const make = Effect.gen(function* () {
   const resolveTranscriptDirs = Effect.fn("UsageService.resolveTranscriptDirs")(function* (
     settings: ServerSettingsValue,
     retentionCutoffMs: number,
+    filterInstanceIds?: ReadonlySet<ProviderInstanceId>,
   ) {
     const warmDir = path.join(config.stateDir, "claude-keep-warm");
     const dirs: Array<TranscriptSource> = [];
     if (
-      (yield* fileSystem.exists(warmDir).pipe(Effect.orElseSucceed(() => false))) ||
-      fileCache.keys().some((file) => isWithinDirectory(file, warmDir))
+      filterInstanceIds === undefined &&
+      ((yield* fileSystem.exists(warmDir).pipe(Effect.orElseSucceed(() => false))) ||
+        fileCache.keys().some((file) => isWithinDirectory(file, warmDir)))
     ) {
       dirs.push({
         provider: "claude",
@@ -630,6 +692,12 @@ export const make = Effect.gen(function* () {
       transcriptReaders,
       Effect.fnUntraced(function* ({ driver, reader }) {
         const instances = yield* usageInstances(driver, settings);
+        if (
+          filterInstanceIds !== undefined &&
+          !instances.some((instance) => filterInstanceIds.has(instance.instanceId))
+        ) {
+          return [];
+        }
         return yield* Effect.forEach(instances, (instance) =>
           reader.directories(instance).pipe(
             Effect.map((directories) =>
@@ -714,7 +782,9 @@ export const make = Effect.gen(function* () {
       seen.set(key, source);
       dirs.push(source);
     }
-    return dirs;
+    return filterInstanceIds === undefined
+      ? dirs
+      : dirs.filter((source) => source.instanceIds.some((id) => filterInstanceIds.has(id)));
   });
 
   /**
@@ -732,7 +802,9 @@ export const make = Effect.gen(function* () {
           Effect.catchCause(() => Effect.succeed(null)),
         );
       let document = yield* readDocument(scanCachePath);
-      if (document === null) {
+      if (document !== null) {
+        lastKnownScanCacheStamp = yield* Effect.promise(() => readFileFingerprint(scanCachePath));
+      } else {
         for (const legacyPath of legacyScanCachePaths) {
           document = yield* readDocument(legacyPath);
           if (document !== null) break;
@@ -799,66 +871,82 @@ export const make = Effect.gen(function* () {
   // in flight marks it dirty again. A failed write restores the flag, so the
   // next persist retries instead of leaving disk stale. A cache we cannot
   // write is a slower next start, not a failed read.
-  const persistCaches = Effect.gen(function* () {
-    const latest = pendingUsageSummary;
-    if (latest !== undefined) {
-      pendingUsageSummary = undefined;
-      yield* hashSummaryKey(latest.key).pipe(
-        Effect.flatMap((digest) => encodeStoredUsageSummary({ digest, summary: latest.summary })),
-        Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
-        Effect.ignore,
-      );
-    }
-    if (cacheDirty) {
-      cacheDirty = false;
-      let compromised = false;
-      yield* Effect.acquireUseRelease(
-        Effect.tryPromise(() =>
-          lock(scanCachePath, {
-            realpath: false,
-            retries: { retries: 40, factor: 1, minTimeout: 25, maxTimeout: 25 },
-            onCompromised: () => {
-              compromised = true;
-            },
-          }),
-        ),
-        () =>
-          Effect.gen(function* () {
-            // Servers sharing this home must merge under the same filesystem lock;
-            // a process-local semaphore cannot prevent stale snapshots losing data.
-            yield* mergePersistedCache;
-            const contents = writeScanCache(fileCache, {
-              sources: Object.fromEntries(sourceCache),
-            });
-            if (compromised) {
+  //
+  // The scan cache is one document of tens of megabytes, joined and written whole, so while
+  // agents keep writing transcripts it is saved once a minute. `flush` saves it now.
+  const persistCaches = Effect.fnUntraced(
+    function* (flush: boolean) {
+      const latest = pendingUsageSummary;
+      if (latest !== undefined) {
+        pendingUsageSummary = undefined;
+        yield* hashSummaryKey(latest.key).pipe(
+          Effect.flatMap((digest) => encodeStoredUsageSummary({ digest, summary: latest.summary })),
+          Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
+          Effect.ignore,
+        );
+      }
+      const now = yield* Clock.currentTimeMillis;
+      if (cacheDirty && (flush || now - scanCacheSavedAt >= SCAN_CACHE_SAVE_EVERY_MS)) {
+        cacheDirty = false;
+        scanCacheSavedAt = now;
+        let compromised = false;
+        yield* Effect.acquireUseRelease(
+          Effect.tryPromise(() =>
+            lock(scanCachePath, {
+              realpath: false,
+              retries: { retries: 40, factor: 1, minTimeout: 25, maxTimeout: 25 },
+              onCompromised: () => {
+                compromised = true;
+              },
+            }),
+          ),
+          () =>
+            Effect.gen(function* () {
+              // Servers sharing this home must merge under the same filesystem lock;
+              // skip re-reading and parsing our own cache when no other process wrote it.
+              const diskStamp = yield* Effect.promise(() => readFileFingerprint(scanCachePath));
+              if (diskStamp !== null && diskStamp !== lastKnownScanCacheStamp) {
+                yield* mergePersistedCache;
+              }
+              const contents = writeScanCache(fileCache, {
+                sources: Object.fromEntries(sourceCache),
+              });
+              if (compromised) {
+                cacheDirty = true;
+                return;
+              }
+              yield* writeCacheFile(scanCachePath, contents);
+              lastKnownScanCacheStamp = yield* Effect.promise(() =>
+                readFileFingerprint(scanCachePath),
+              );
+            }),
+          (release) => Effect.promise(() => release()).pipe(Effect.ignore),
+        ).pipe(
+          Effect.catchCause(() =>
+            Effect.sync(() => {
               cacheDirty = true;
-              return;
-            }
-            yield* writeCacheFile(scanCachePath, contents);
-          }),
-        (release) => Effect.promise(() => release()).pipe(Effect.ignore),
-      ).pipe(
-        Effect.catchCause(() =>
-          Effect.sync(() => {
-            cacheDirty = true;
-          }),
-        ),
-      );
-    }
-  }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
+            }),
+          ),
+        );
+      }
+    },
+    persistLock.withPermit,
+    Effect.withSpan("UsageService.persistCaches"),
+  );
 
   const pendingPersists = new Set<Fiber.Fiber<void>>();
   /** Writes dirty caches in the background, after the summary that dirtied them answers. */
-  const schedulePersist = Effect.forkDetach(persistCaches).pipe(
+  const schedulePersist = Effect.forkDetach(persistCaches(false)).pipe(
     Effect.map((fiber) => {
       pendingPersists.add(fiber);
       fiber.addObserver(() => pendingPersists.delete(fiber));
     }),
   );
-  /** Waits for every write scheduled so far, as a restart would need. */
-  const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...pendingPersists])).pipe(
-    Effect.asVoid,
-  );
+  /** Waits for every write scheduled so far and makes one that was put off, as a restart needs. */
+  const awaitPersisted = Effect.gen(function* () {
+    yield* Fiber.awaitAll([...pendingPersists]);
+    if (cacheDirty) yield* persistCaches(true);
+  });
   // A write still running when the service shuts down finishes first, so the
   // next start does not lose the last scan.
   yield* Effect.addFinalizer(() => awaitPersisted);
@@ -1032,7 +1120,7 @@ export const make = Effect.gen(function* () {
     readonly refreshing?: true;
   }
 
-  const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
+  const scanTranscriptDirUncached = Effect.fn("UsageService.scanTranscriptDir")(function* (
     source: TranscriptSource,
     windowStartMs: number,
     retentionCutoffMs: number,
@@ -1136,20 +1224,77 @@ export const make = Effect.gen(function* () {
     } satisfies ScannedDir;
   });
 
+  // Share one directory walk/parse across concurrent callers scanning the same window
+  // (e.g. overlapping chat-usage scopes scanning from 0, or duplicate summary windows).
+  const inFlightDirScans = new Map<string, Deferred.Deferred<ScannedDir>>();
+
+  const scanTranscriptDir = (
+    source: TranscriptSource,
+    windowStartMs: number,
+    retentionCutoffMs: number,
+    readSemaphore: Semaphore.Semaphore,
+  ): Effect.Effect<ScannedDir> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const dirKey = `${source.provider}\0${source.dir}\0${source.fileName ?? ""}\0${windowStartMs}`;
+        const existing = inFlightDirScans.get(dirKey);
+        if (existing !== undefined) {
+          const shared = yield* restore(Deferred.await(existing));
+          return {
+            ...shared,
+            instanceIds: source.instanceIds,
+            ...(source.instanceId ? { instanceId: source.instanceId } : {}),
+            ...(source.displayName ? { displayName: source.displayName } : {}),
+            volumeId: source.volumeId,
+          } satisfies ScannedDir;
+        }
+        const created = Deferred.makeUnsafe<ScannedDir>();
+        inFlightDirScans.set(dirKey, created);
+        yield* scanTranscriptDirUncached(
+          source,
+          windowStartMs,
+          retentionCutoffMs,
+          readSemaphore,
+        ).pipe(
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              if (inFlightDirScans.get(dirKey) === created) inFlightDirScans.delete(dirKey);
+              return Deferred.done(created, exit);
+            }),
+          ),
+          Effect.forkDetach,
+        );
+        return yield* restore(Deferred.await(created));
+      }),
+    );
+
   const collectDirs = Effect.fn("UsageService.collectDirs")(function* (
     windowStartMs: number,
     settings: ServerSettingsValue,
     retentionCutoffMs: number,
     awaitRefresh: boolean,
+    filterInstanceIds?: ReadonlySet<ProviderInstanceId>,
   ) {
     const scans = Effect.forEach(
       scanReaders,
       ({ driver, reader }) =>
         usageInstances(driver, settings)
           .pipe(
-            Effect.flatMap((instances) =>
-              reader.scan({ instances, settings, windowStartMs, retentionCutoffMs, awaitRefresh }),
-            ),
+            Effect.flatMap((instances) => {
+              if (
+                filterInstanceIds !== undefined &&
+                !instances.some((instance) => filterInstanceIds.has(instance.instanceId))
+              ) {
+                return Effect.succeed([] as const);
+              }
+              return reader.scan({
+                instances,
+                settings,
+                windowStartMs,
+                retentionCutoffMs,
+                awaitRefresh,
+              });
+            }),
           )
           .pipe(
             Effect.flatMap((sources) =>
@@ -1178,7 +1323,7 @@ export const make = Effect.gen(function* () {
     const readSemaphore = yield* Semaphore.make(TRANSCRIPT_READ_CONCURRENCY);
     const [transcripts, scanDirs] = yield* Effect.all(
       [
-        resolveTranscriptDirs(settings, retentionCutoffMs).pipe(
+        resolveTranscriptDirs(settings, retentionCutoffMs, filterInstanceIds).pipe(
           Effect.provideContext(readerContext),
           Effect.flatMap((dirs) =>
             Effect.forEach(
@@ -1196,6 +1341,15 @@ export const make = Effect.gen(function* () {
     return scanned;
   });
 
+  const accountBindingsCache = new Map<
+    string,
+    {
+      readonly at: number;
+      readonly generation: number;
+      readonly bindings: readonly UsageAccountBinding[];
+    }
+  >();
+
   const readAccountBindings = Effect.fnUntraced(function* (
     sources: readonly { readonly instanceIds?: readonly string[] | undefined }[],
   ) {
@@ -1209,7 +1363,17 @@ export const make = Effect.gen(function* () {
       ),
     ];
     if (sharedInstanceIds.length === 0) return [];
-    return yield* sql<UsageAccountBinding>`
+    const cacheKey = [...sharedInstanceIds].sort().join("\0");
+    const now = yield* Clock.currentTimeMillis;
+    const cached = accountBindingsCache.get(cacheKey);
+    if (
+      cached !== undefined &&
+      cached.generation === summaryGeneration &&
+      now - cached.at < USAGE_SUMMARY_FRESH_MS
+    ) {
+      return cached.bindings;
+    }
+    const bindings = yield* sql<UsageAccountBinding>`
       SELECT a.provider_instance_id AS instanceId,
         COALESCE(json_extract(a.payload_json, '$.nativeThreadId'),
           json_extract(p.payload_json, '$.nativeThreadRef.nativeId')) AS sessionId,
@@ -1236,72 +1400,82 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
+    accountBindingsCache.set(cacheKey, {
+      at: yield* Clock.currentTimeMillis,
+      generation: summaryGeneration,
+      bindings,
+    });
+    return bindings;
   });
 
-  const scanSummary = Effect.fn("UsageService.scanSummary")(function* (
+  let lastCompletedFullScan:
+    | {
+        readonly settingsKey: string;
+        readonly windowStartMs: number;
+        readonly scannedDirs: readonly ScannedDir[];
+        readonly accountBindings: readonly UsageAccountBinding[];
+        readonly completedAt: number;
+      }
+    | undefined;
+
+  const parseSummaryWindow = (input: UsageSummaryInput) =>
+    Effect.gen(function* () {
+      if (input.sinceDay > input.untilDay) {
+        return yield* new UsageReadError({
+          reason: "invalidWindow",
+          detail: `sinceDay '${input.sinceDay}' is after untilDay '${input.untilDay}'`,
+        });
+      }
+
+      let hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null =
+        null;
+      if (input.resolution === "hour") {
+        const sinceTime =
+          input.sinceTime === undefined ? Option.none() : DateTime.make(input.sinceTime);
+        const untilTime =
+          input.untilTime === undefined ? Option.none() : DateTime.make(input.untilTime);
+        if (Option.isNone(sinceTime) || Option.isNone(untilTime)) {
+          return yield* new UsageReadError({
+            reason: "invalidWindow",
+            detail: "Hourly usage requires valid sinceTime and untilTime instants",
+          });
+        }
+        const sinceTimeMs = DateTime.toEpochMillis(sinceTime.value);
+        const untilTimeMs = DateTime.toEpochMillis(untilTime.value);
+        const durationMs = untilTimeMs - sinceTimeMs;
+        if (durationMs <= 0 || durationMs > MAX_HOURLY_WINDOW_MS) {
+          return yield* new UsageReadError({
+            reason: "invalidWindow",
+            detail: "Hourly usage window must be greater than zero and at most 24 hours",
+          });
+        }
+        hourlyWindow = { sinceTimeMs, untilTimeMs };
+      }
+
+      const windowStart = DateTime.make(`${input.sinceDay}T00:00:00Z`);
+      if (Option.isNone(windowStart)) {
+        return yield* new UsageReadError({
+          reason: "invalidWindow",
+          detail: `sinceDay '${input.sinceDay}' is not a valid date`,
+        });
+      }
+      const windowStartMs =
+        (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
+      return { hourlyWindow, windowStartMs };
+    });
+
+  const aggregateScannedSummary = Effect.fnUntraced(function* (
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
+    scannedDirs: readonly ScannedDir[],
+    accountBindings: readonly UsageAccountBinding[],
+    startedAtMs: number,
+    windowStartMs: number,
+    retentionCutoffMs: number,
+    hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null,
+    options?: { readonly forceRefreshing?: boolean; readonly skipUnlistedRefresh?: boolean },
   ) {
-    if (input.sinceDay > input.untilDay) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `sinceDay '${input.sinceDay}' is after untilDay '${input.untilDay}'`,
-      });
-    }
-
-    let hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null = null;
-    if (input.resolution === "hour") {
-      const sinceTime =
-        input.sinceTime === undefined ? Option.none() : DateTime.make(input.sinceTime);
-      const untilTime =
-        input.untilTime === undefined ? Option.none() : DateTime.make(input.untilTime);
-      if (Option.isNone(sinceTime) || Option.isNone(untilTime)) {
-        return yield* new UsageReadError({
-          reason: "invalidWindow",
-          detail: "Hourly usage requires valid sinceTime and untilTime instants",
-        });
-      }
-      const sinceTimeMs = DateTime.toEpochMillis(sinceTime.value);
-      const untilTimeMs = DateTime.toEpochMillis(untilTime.value);
-      const durationMs = untilTimeMs - sinceTimeMs;
-      if (durationMs <= 0 || durationMs > MAX_HOURLY_WINDOW_MS) {
-        return yield* new UsageReadError({
-          reason: "invalidWindow",
-          detail: "Hourly usage window must be greater than zero and at most 24 hours",
-        });
-      }
-      hourlyWindow = { sinceTimeMs, untilTimeMs };
-    }
-
-    const startedAtMs = yield* Clock.currentTimeMillis;
-    yield* ensureScanCacheLoaded;
-
     const hostId = NodeOS.hostname();
-    const windowStart = DateTime.make(`${input.sinceDay}T00:00:00Z`);
-    if (Option.isNone(windowStart)) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `sinceDay '${input.sinceDay}' is not a valid date`,
-      });
-    }
-    const windowStartMs =
-      (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
-
-    const retentionCutoffMs = startedAtMs - CACHE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-
-    // Pricing only matters once records are aggregated, so the rate table
-    // loads while transcripts stream instead of gating them: a cold rates
-    // fetch on a slow network no longer delays the scan by its own timeout.
-    const [, scannedDirs] = yield* Effect.all(
-      [
-        ensureRates(false),
-        collectDirs(windowStartMs, settings, retentionCutoffMs, input.awaitRefresh === true),
-      ],
-      { concurrency: 2 },
-    );
-
-    const accountBindings = yield* readAccountBindings(scannedDirs);
-
     const priceOverrides = createOverrideRateTable(settings.usagePriceOverrides);
     const modelAliases = resolveModelAliases(settings.usageModelAliases);
     const sources: UsageSource[] = [];
@@ -1332,19 +1506,21 @@ export const make = Effect.gen(function* () {
       }
       return retainedFiles;
     });
-    // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
-    const rateModels = new Set<string>();
-    for (const files of filesByDir) {
-      for (const file of files) {
-        for (const record of file.records) {
-          const alias = modelAliases.get(record.model);
-          const model = alias ?? record.model;
-          if (priceOverrides.has(model.trim())) continue;
-          rateModels.add(alias === undefined ? (record.rateModel ?? model) : model);
+    if (!options?.skipUnlistedRefresh) {
+      // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
+      const rateModels = new Set<string>();
+      for (const files of filesByDir) {
+        for (const file of files) {
+          for (const record of file.records) {
+            const alias = modelAliases.get(record.model);
+            const model = alias ?? record.model;
+            if (priceOverrides.has(model.trim())) continue;
+            rateModels.add(alias === undefined ? (record.rateModel ?? model) : model);
+          }
         }
       }
+      yield* refreshForUnlistedModels(rateModels);
     }
-    yield* refreshForUnlistedModels(rateModels);
 
     // Read once, before aggregating: a rate refresh that lands mid-aggregation would otherwise
     // pair these totals with pricing metadata they were not computed from.
@@ -1403,6 +1579,7 @@ export const make = Effect.gen(function* () {
           )
         : undefined;
 
+      let processedSinceYield = 0;
       for (const file of filesByDir[index] ?? []) {
         if (file.records.length === 0) {
           skippedFiles += 1;
@@ -1412,6 +1589,11 @@ export const make = Effect.gen(function* () {
         const sidechain = accountFor ? claudeSidechain(file.path, file.records) : null;
         const eventOccurrences = new Map<string, number>();
         for (const record of file.records) {
+          processedSinceYield += 1;
+          if (processedSinceYield >= 2_000) {
+            processedSinceYield = 0;
+            yield* Effect.yieldNow;
+          }
           let usageRecord = record;
           const shared =
             sharedSessionProviders.has(record.provider) && crossFileSessions.has(record.sessionId);
@@ -1442,6 +1624,7 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      const sourceRefreshing = options?.forceRefreshing === true ? true : refreshing;
       sources.push({
         ...(instanceId ? { instanceId } : {}),
         ...(displayName ? { displayName } : {}),
@@ -1466,12 +1649,9 @@ export const make = Effect.gen(function* () {
         message:
           message ?? (files === null ? "No transcript directory on this environment." : null),
         ...(action ? { action } : {}),
-        ...(refreshing ? { refreshing } : {}),
+        ...(sourceRefreshing ? { refreshing: sourceRefreshing } : {}),
       });
     }
-
-    const pruned = pruneScanCache(fileCache, retentionCutoffMs);
-    if (pruned > 0) cacheDirty = true;
 
     const aggregated = aggregator.finish();
     const readAt = yield* DateTime.now;
@@ -1488,6 +1668,62 @@ export const make = Effect.gen(function* () {
       pricing: summaryPricing,
       scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
     } satisfies UsageSummary;
+  });
+
+  const scanSummary = Effect.fn("UsageService.scanSummary")(function* (
+    input: UsageSummaryInput,
+    settings: ServerSettingsValue,
+  ) {
+    const { hourlyWindow, windowStartMs } = yield* parseSummaryWindow(input);
+    const startedAtMs = yield* Clock.currentTimeMillis;
+    yield* ensureScanCacheLoaded;
+
+    const retentionCutoffMs = startedAtMs - CACHE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+    // Pricing only matters once records are aggregated, so the rate table
+    // loads while transcripts stream instead of gating them: a cold rates
+    // fetch on a slow network no longer delays the scan by its own timeout.
+    const [, scannedDirs] = yield* Effect.all(
+      [
+        ensureRates(false),
+        collectDirs(windowStartMs, settings, retentionCutoffMs, input.awaitRefresh === true),
+      ],
+      { concurrency: 2 },
+    );
+
+    const accountBindings = yield* readAccountBindings(scannedDirs);
+    const summary = yield* aggregateScannedSummary(
+      input,
+      settings,
+      scannedDirs,
+      accountBindings,
+      startedAtMs,
+      windowStartMs,
+      retentionCutoffMs,
+      hourlyWindow,
+    );
+
+    const pruned = pruneScanCache(fileCache, retentionCutoffMs);
+    if (pruned > 0) cacheDirty = true;
+
+    const settingsKey = encodeUnknownJsonSync(settings);
+    if (
+      !summary.sources.some((source) => source.refreshing === true) &&
+      (lastCompletedFullScan === undefined ||
+        lastCompletedFullScan.settingsKey !== settingsKey ||
+        windowStartMs <= lastCompletedFullScan.windowStartMs ||
+        startedAtMs - lastCompletedFullScan.completedAt >= USAGE_SUMMARY_FRESH_MS)
+    ) {
+      lastCompletedFullScan = {
+        settingsKey,
+        windowStartMs,
+        scannedDirs,
+        accountBindings,
+        completedAt: yield* Clock.currentTimeMillis,
+      };
+    }
+
+    return summary;
   });
 
   /**
@@ -1608,6 +1844,68 @@ export const make = Effect.gen(function* () {
           };
         }
       }
+      // Never block on a folder scan when the caller accepts a cached response:
+      // answer immediately from the last completed scan or disk scan cache with
+      // `refreshing: true` and share one background scan for follow-up `awaitRefresh`.
+      if (cached === undefined && input.awaitRefresh !== true) {
+        const { hourlyWindow, windowStartMs } = yield* parseSummaryWindow(input);
+        const startedAtMs = yield* Clock.currentTimeMillis;
+        const retentionCutoffMs = startedAtMs - CACHE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+        const lastScan = lastCompletedFullScan;
+        if (
+          lastScan !== undefined &&
+          lastScan.settingsKey === encodeUnknownJsonSync(settings) &&
+          lastScan.windowStartMs <= windowStartMs
+        ) {
+          const summary = yield* aggregateScannedSummary(
+            input,
+            settings,
+            lastScan.scannedDirs,
+            lastScan.accountBindings,
+            startedAtMs,
+            windowStartMs,
+            retentionCutoffMs,
+            hourlyWindow,
+            { forceRefreshing: true, skipUnlistedRefresh: true },
+          );
+          if (summary.sources.length > 0) {
+            yield* startSummaryScan({ ...input, awaitRefresh: true }, settings, key);
+            return summary;
+          }
+        }
+        yield* ensureScanCacheLoaded;
+        yield* ensureRatesFromDiskOnly;
+        const dirs = yield* resolveTranscriptDirs(settings, retentionCutoffMs).pipe(
+          Effect.provideContext(readerContext),
+        );
+        const cachedDirs: ScannedDir[] = dirs.map((source) => ({
+          instanceIds: source.instanceIds,
+          ...(source.instanceId ? { instanceId: source.instanceId } : {}),
+          ...(source.displayName ? { displayName: source.displayName } : {}),
+          provider: source.provider,
+          dir: source.dir,
+          volumeId: source.volumeId,
+          files: [],
+        }));
+        if (cachedDirs.length > 0) {
+          const accountBindings = yield* readAccountBindings(cachedDirs);
+          const summary = yield* aggregateScannedSummary(
+            input,
+            settings,
+            cachedDirs,
+            accountBindings,
+            startedAtMs,
+            windowStartMs,
+            retentionCutoffMs,
+            hourlyWindow,
+            { forceRefreshing: true, skipUnlistedRefresh: true },
+          );
+          if (summary.sources.length > 0) {
+            yield* startSummaryScan({ ...input, awaitRefresh: true }, settings, key);
+            return summary;
+          }
+        }
+      }
     }
     const deferred = yield* startSummaryScan(input, settings, key);
     // Waiting stays interruptible. The detached scan continues for other
@@ -1622,108 +1920,143 @@ export const make = Effect.gen(function* () {
   // server's own thread: about 4 s with one 1 GB chat transcript growing. So a result
   // stays current for `THREAD_RECORDS_FRESH_MS`, and an older one still answers at once
   // while its replacement is built.
-  const loadThreadRecords = withCorpusUse(
-    Effect.gen(function* () {
-      yield* ensureScanCacheLoaded;
-      const settings = yield* readSettings;
-      const now = yield* Clock.currentTimeMillis;
-      const [, scanned] = yield* Effect.all(
-        [
-          ensureRates(false),
-          collectDirs(0, settings, now - CACHE_RETENTION_DAYS * 86_400_000, false),
-        ],
-        { concurrency: 2 },
-      );
-      const accountBindings = yield* readAccountBindings(scanned);
-      const sources = scanned.map((source) => {
-        const files = [...(source.files ?? [])];
-        const live = new Set(files.map((file) => file.path));
-        for (const [filePath, entry] of fileCache) {
-          if (
-            entry.provider === source.provider &&
-            !live.has(filePath) &&
-            isWithinDirectory(filePath, source.dir)
-          )
-            files.push({
-              path: filePath,
-              records:
-                entry.tailRecords.length === 0
-                  ? entry.records
-                  : dedupeWithinFile([...entry.records, ...entry.tailRecords]),
-            });
-        }
-        return {
-          instanceId: source.instanceId,
-          instanceIds: source.instanceIds,
-          files: files.map((file) => {
-            const cached = fileCache.get(file.path);
-            const details =
-              cached === undefined
-                ? EMPTY_DETAILS
-                : cached.tailDetails === undefined || cached.tailDetails.length === 0
-                  ? (cached.details ?? EMPTY_DETAILS)
-                  : [...(cached.details ?? EMPTY_DETAILS), ...cached.tailDetails];
-            return {
-              ...file,
-              details,
-            };
-          }),
-        };
-      });
-      const shared = sharedSessions(sources.flatMap((source) => source.files));
-      const normalized = sources.map((source) => ({
-        ...source,
-        ...((source.instanceIds?.length ?? 0) > 1
-          ? {
-              accountFor: createUsageAttribution(
-                accountBindings,
-                source.instanceIds ?? [],
-                source.files,
-              ),
-            }
-          : {}),
-        files:
-          shared.size === 0
-            ? source.files
-            : source.files.map((file) => {
-                let hasShared = false;
-                for (const record of file.records) {
-                  if (sharedSessionProviders.has(record.provider) && shared.has(record.sessionId)) {
-                    hasShared = true;
-                    break;
-                  }
-                }
-                if (!hasShared) return file;
-                const occurrences = new Map<string, number>();
-                return {
-                  ...file,
-                  records: file.records.map((record) => {
-                    if (
-                      !sharedSessionProviders.has(record.provider) ||
-                      !shared.has(record.sessionId)
-                    )
-                      return record;
-                    return { ...record, dedupeKey: occurrenceKey(record, occurrences) };
-                  }),
-                };
-              }),
-      }));
-      yield* schedulePersist;
+  const buildThreadRecords = Effect.fnUntraced(function* (
+    scanned: readonly ScannedDir[],
+    settings: ServerSettingsValue,
+    accountBindings?: readonly UsageAccountBinding[],
+  ) {
+    const resolvedBindings = accountBindings ?? (yield* readAccountBindings(scanned));
+    const sources = scanned.map((source) => {
+      const files = [...(source.files ?? [])];
+      const live = new Set(files.map((file) => file.path));
+      for (const [filePath, entry] of fileCache) {
+        if (
+          entry.provider === source.provider &&
+          !live.has(filePath) &&
+          isWithinDirectory(filePath, source.dir)
+        )
+          files.push({
+            path: filePath,
+            records:
+              entry.tailRecords.length === 0
+                ? entry.records
+                : dedupeWithinFile([...entry.records, ...entry.tailRecords]),
+          });
+      }
       return {
-        sources: normalized,
-        rates,
-        priceOverrides: createOverrideRateTable(settings.usagePriceOverrides),
-        modelAliases: resolveModelAliases(settings.usageModelAliases),
-        partial: scanned.some(
-          (source) =>
-            source.status === "partial" || source.status === "failed" || source.refreshing === true,
-        ),
+        instanceId: source.instanceId,
+        instanceIds: source.instanceIds,
+        files: files.map((file) => {
+          const cached = fileCache.get(file.path);
+          const details =
+            cached === undefined
+              ? EMPTY_DETAILS
+              : cached.tailDetails === undefined || cached.tailDetails.length === 0
+                ? (cached.details ?? EMPTY_DETAILS)
+                : [...(cached.details ?? EMPTY_DETAILS), ...cached.tailDetails];
+          return {
+            ...file,
+            details,
+          };
+        }),
       };
-    }),
-  );
-  let latestThreadRecords:
-    | { readonly at: number; readonly value: Effect.Success<typeof loadThreadRecords> }
-    | undefined;
+    });
+    const shared = sharedSessions(sources.flatMap((source) => source.files));
+    const normalized = sources.map((source) => ({
+      ...source,
+      ...((source.instanceIds?.length ?? 0) > 1
+        ? {
+            accountFor: createUsageAttribution(
+              resolvedBindings,
+              source.instanceIds ?? [],
+              source.files,
+            ),
+          }
+        : {}),
+      files:
+        shared.size === 0
+          ? source.files
+          : source.files.map((file) => {
+              let hasShared = false;
+              for (const record of file.records) {
+                if (sharedSessionProviders.has(record.provider) && shared.has(record.sessionId)) {
+                  hasShared = true;
+                  break;
+                }
+              }
+              if (!hasShared) return file;
+              const occurrences = new Map<string, number>();
+              return {
+                ...file,
+                records: file.records.map((record) => {
+                  if (!sharedSessionProviders.has(record.provider) || !shared.has(record.sessionId))
+                    return record;
+                  return { ...record, dedupeKey: occurrenceKey(record, occurrences) };
+                }),
+              };
+            }),
+    }));
+    return {
+      sources: normalized,
+      rates,
+      priceOverrides: createOverrideRateTable(settings.usagePriceOverrides),
+      modelAliases: resolveModelAliases(settings.usageModelAliases),
+      partial: scanned.some(
+        (source) =>
+          source.status === "partial" || source.status === "failed" || source.refreshing === true,
+      ),
+    };
+  });
+
+  const loadThreadRecordsFor = (
+    filterInstanceIds: ReadonlySet<ProviderInstanceId> | undefined,
+    awaitRefresh: boolean,
+  ) =>
+    withCorpusUse(
+      Effect.gen(function* () {
+        yield* ensureScanCacheLoaded;
+        const settings = yield* readSettings;
+        const now = yield* Clock.currentTimeMillis;
+        const [, scanned] = yield* Effect.all(
+          [
+            ensureRates(false),
+            collectDirs(
+              0,
+              settings,
+              now - CACHE_RETENTION_DAYS * 86_400_000,
+              awaitRefresh,
+              filterInstanceIds,
+            ),
+          ],
+          { concurrency: 2 },
+        );
+        const built = yield* buildThreadRecords(scanned, settings);
+        yield* schedulePersist;
+        return built;
+      }),
+    );
+
+  const loadThreadRecords = loadThreadRecordsFor(undefined, false);
+  type ThreadRecordsValue = Effect.Success<typeof loadThreadRecords>;
+  let latestThreadRecords: { readonly at: number; readonly value: ThreadRecordsValue } | undefined;
+  const SCOPED_THREAD_RECORDS_MAX = 32;
+  const scopedThreadRecords = new Map<
+    string,
+    { readonly at: number; readonly value: ThreadRecordsValue }
+  >();
+  const inFlightScopedThreadRecords = new Map<
+    string,
+    Deferred.Deferred<ThreadRecordsValue, UsageReadError>
+  >();
+  const rememberScopedThreadRecords = (key: string, at: number, value: ThreadRecordsValue) => {
+    scopedThreadRecords.delete(key);
+    scopedThreadRecords.set(key, { at, value });
+    while (scopedThreadRecords.size > SCOPED_THREAD_RECORDS_MAX) {
+      const oldest = scopedThreadRecords.keys().next().value;
+      if (oldest === undefined) break;
+      scopedThreadRecords.delete(oldest);
+    }
+  };
   const threadRecords = yield* Cache.make({
     capacity: 1,
     timeToLive: Duration.millis(THREAD_RECORDS_FRESH_MS),
@@ -1738,18 +2071,21 @@ export const make = Effect.gen(function* () {
   });
   invalidateThreadRecordsCache = Effect.suspend(() => {
     latestThreadRecords = undefined;
+    scopedThreadRecords.clear();
     return Cache.invalidateAll(threadRecords);
   });
   releaseCorpusMemory = Effect.gen(function* () {
     const startedGeneration = corpusGeneration;
     if (pendingPersists.size > 0) yield* awaitPersisted;
     if (cacheDirty && activeCorpusUsers === 0 && corpusGeneration === startedGeneration) {
-      yield* persistCaches;
+      yield* persistCaches(true);
     }
     yield* scanCacheLoadLock.withPermit(
       Effect.gen(function* () {
         if (activeCorpusUsers > 0 || corpusGeneration !== startedGeneration) return;
         latestThreadRecords = undefined;
+        scopedThreadRecords.clear();
+        lastCompletedFullScan = undefined;
         yield* Cache.invalidateAll(threadRecords);
         // Only drop the raw scan cache if every parsed entry is safely on disk.
         if (!cacheDirty && pendingPersists.size === 0) {
@@ -1784,6 +2120,161 @@ export const make = Effect.gen(function* () {
     fiber.addObserver(() => pendingThreadRecordRefreshes.delete(fiber));
     return latest.value;
   });
+
+  const sameMap = <K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>) => {
+    if (left === right) return true;
+    if (left.size !== right.size) return false;
+    for (const [key, value] of left) {
+      if (!right.has(key) || right.get(key) !== value) return false;
+    }
+    return true;
+  };
+  const sameThreadRecords = (previous: ThreadRecordsValue, next: ThreadRecordsValue) => {
+    if (
+      previous.partial !== next.partial ||
+      previous.rates !== next.rates ||
+      !sameMap(previous.priceOverrides, next.priceOverrides) ||
+      !sameMap(previous.modelAliases, next.modelAliases) ||
+      previous.sources.length !== next.sources.length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < previous.sources.length; i += 1) {
+      const a = previous.sources[i]!;
+      const b = next.sources[i]!;
+      if (
+        a.instanceId !== b.instanceId ||
+        a.accountFor !== undefined ||
+        b.accountFor !== undefined ||
+        (a.instanceIds?.length ?? 0) !== (b.instanceIds?.length ?? 0) ||
+        a.files.length !== b.files.length
+      ) {
+        return false;
+      }
+      if (a.instanceIds !== undefined && b.instanceIds !== undefined) {
+        for (let j = 0; j < a.instanceIds.length; j += 1) {
+          if (a.instanceIds[j] !== b.instanceIds[j]) return false;
+        }
+      }
+      for (let j = 0; j < a.files.length; j += 1) {
+        const fa = a.files[j]!;
+        const fb = b.files[j]!;
+        if (fa.path !== fb.path || fa.records !== fb.records || fa.details !== fb.details) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const startScopedThreadRecordsRefresh = Effect.fnUntraced(function* (
+    scopeKey: string,
+    instanceIds: ReadonlySet<ProviderInstanceId>,
+  ) {
+    const existing = inFlightScopedThreadRecords.get(scopeKey);
+    if (existing !== undefined) return existing;
+    const created = Deferred.makeUnsafe<ThreadRecordsValue, UsageReadError>();
+    inFlightScopedThreadRecords.set(scopeKey, created);
+    const fiber = yield* loadThreadRecordsFor(instanceIds, true).pipe(
+      Effect.onExit((exit) =>
+        Effect.gen(function* () {
+          let resolved = exit;
+          if (Exit.isSuccess(exit)) {
+            const at = yield* Clock.currentTimeMillis;
+            const previous = scopedThreadRecords.get(scopeKey)?.value;
+            if (previous !== undefined && sameThreadRecords(previous, exit.value)) {
+              rememberScopedThreadRecords(scopeKey, at, previous);
+              resolved = Exit.succeed(previous);
+            } else {
+              rememberScopedThreadRecords(scopeKey, at, exit.value);
+              threadUsageVersion += 1;
+            }
+          }
+          inFlightScopedThreadRecords.delete(scopeKey);
+          yield* Deferred.done(created, resolved);
+        }),
+      ),
+      Effect.ignore,
+      Effect.forkDetach,
+    );
+    pendingThreadRecordRefreshes.add(fiber);
+    fiber.addObserver(() => pendingThreadRecordRefreshes.delete(fiber));
+    return created;
+  }, Effect.uninterruptible);
+
+  const readThreadRecordsFor: NonNullable<UsageService["Service"]["readThreadRecordsFor"]> = (
+    options,
+  ) =>
+    Effect.gen(function* () {
+      const scopeKey = [...options.instanceIds].sort().join("\0");
+      const now = yield* Clock.currentTimeMillis;
+      const latestFull = latestThreadRecords;
+      if (latestFull !== undefined && now - latestFull.at < THREAD_RECORDS_FRESH_MS) {
+        corpusGeneration += 1;
+        if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
+        return latestFull.value;
+      }
+      const cachedScope = scopedThreadRecords.get(scopeKey);
+      if (cachedScope !== undefined && now - cachedScope.at < THREAD_RECORDS_FRESH_MS) {
+        corpusGeneration += 1;
+        if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
+        return cachedScope.value;
+      }
+
+      if (options.preferCached === true && options.awaitRefresh !== true) {
+        const stale =
+          cachedScope !== undefined && now - cachedScope.at < THREAD_RECORDS_MAX_STALE_MS
+            ? cachedScope.value
+            : latestFull !== undefined && now - latestFull.at < THREAD_RECORDS_MAX_STALE_MS
+              ? latestFull.value
+              : undefined;
+        if (stale !== undefined) {
+          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+          return { ...stale, refreshing: true as const };
+        }
+        // Reuse the last completed dashboard scan or disk scan cache immediately
+        // so opening a chat's Usage line never blocks on a full rescan.
+        const settings = yield* readSettings;
+        const lastScan = lastCompletedFullScan;
+        if (lastScan !== undefined && lastScan.settingsKey === encodeUnknownJsonSync(settings)) {
+          const matching = lastScan.scannedDirs.filter((source) =>
+            source.instanceIds !== undefined
+              ? source.instanceIds.some((id) => options.instanceIds.has(id))
+              : source.instanceId !== undefined &&
+                options.instanceIds.has(ProviderInstanceId.make(source.instanceId)),
+          );
+          if (matching.length > 0) {
+            const built = yield* buildThreadRecords(matching, settings, lastScan.accountBindings);
+            yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+            return { ...built, refreshing: true as const };
+          }
+        }
+        yield* ensureScanCacheLoaded;
+        yield* ensureRatesFromDiskOnly;
+        const dirs = yield* resolveTranscriptDirs(
+          settings,
+          now - CACHE_RETENTION_DAYS * 86_400_000,
+          options.instanceIds,
+        ).pipe(Effect.provideContext(readerContext));
+        const cachedDirs: ScannedDir[] = dirs.map((source) => ({
+          instanceIds: source.instanceIds,
+          ...(source.instanceId ? { instanceId: source.instanceId } : {}),
+          ...(source.displayName ? { displayName: source.displayName } : {}),
+          provider: source.provider,
+          dir: source.dir,
+          volumeId: source.volumeId,
+          files: [],
+        }));
+        // Agents that keep their usage in a database have nothing saved here yet: waiting beats a zero.
+        if (cachedDirs.length > 0) {
+          const built = yield* buildThreadRecords(cachedDirs, settings);
+          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+          return { ...built, refreshing: true as const };
+        }
+      }
+
+      const deferred = yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+      return yield* Deferred.await(deferred);
+    });
   /** Waits for the background refreshes started so far. Tests only, like `awaitPersisted`. */
   const awaitThreadRecordsRefreshed = Effect.suspend(() =>
     Fiber.awaitAll([...pendingThreadRecordRefreshes]),
@@ -1815,15 +2306,33 @@ export const make = Effect.gen(function* () {
         coalesce(json_extract(t.payload_json, '$.turnTokenUsage.inputTokens'), 0)
           + coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS tokens,
         coalesce(json_extract(t.payload_json, '$.turnTokenUsage.cachedInputTokens'), 0) AS cached,
-        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS output
+        coalesce(json_extract(t.payload_json, '$.turnTokenUsage.outputTokens'), 0) AS output,
+        json_extract(r.payload_json, '$.modelSelection.model') AS model,
+        root.thread_id AS rootId,
+        CASE json_extract(root.payload_json, '$.lineage.relationshipToParent')
+          WHEN 'subagent' THEN json_extract(root.payload_json, '$.lineage.parentThreadId')
+        END AS awayParentId,
+        substr(root.title, 1, 120) AS rootTitle,
+        c.deleted_at IS NOT NULL AS deleted
       FROM orchestration_v2_projection_provider_turns t
       JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = t.provider_thread_id
       JOIN orchestration_v2_projection_threads c ON c.thread_id = t.thread_id
       LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = t.run_attempt_id
+      LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.run_id
+      -- A fork is a chat of its own, though its lineage names the chat it came from.
+      LEFT JOIN orchestration_v2_projection_threads root
+        ON root.thread_id = CASE json_extract(c.payload_json, '$.lineage.relationshipToParent')
+          WHEN 'fork' THEN c.thread_id
+          ELSE json_extract(c.payload_json, '$.lineage.rootThreadId')
+        END
       WHERE (t.completed_at BETWEEN ${since} AND ${readAt}
         OR (t.completed_at IS NULL AND t.status = 'running' AND t.started_at <= ${readAt}))
-        AND c.deleted_at IS NULL
         AND coalesce(a.provider_instance_id, p.provider_instance_id) IN ${sql.in(input.instanceIds)}
+        ${
+          input.modelIds === undefined
+            ? sql``
+            : sql`AND json_extract(r.payload_json, '$.modelSelection.model') IN ${sql.in(input.modelIds)}`
+        }
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(
@@ -1849,7 +2358,7 @@ export const make = Effect.gen(function* () {
               const key =
                 record.dedupeKey === null
                   ? occurrenceKey(record, occurrences)
-                  : encodeUsageRecordKey([record.provider, record.sessionId, record.dedupeKey]);
+                  : encodeUsageRecordKey([record.provider, record.dedupeKey]);
               if (seen.has(key)) return false;
               seen.add(key);
               return true;
@@ -1860,7 +2369,35 @@ export const make = Effect.gen(function* () {
         }),
       );
     }
-    return aggregateContributors(rows, activity, since, readAt);
+    yield* ensureRatesFromDiskOnly;
+    const settings = yield* settingsService.getSettings.pipe(Effect.option);
+    const aliases = resolveModelAliases(
+      Option.isSome(settings) ? settings.value.usageModelAliases : {},
+    );
+    const priceOverrides = Option.isSome(settings)
+      ? createOverrideRateTable(settings.value.usagePriceOverrides)
+      : undefined;
+    return aggregateContributors(rows, activity, since, readAt, (turn, mix) => {
+      if (!turn.model) return undefined;
+      const model = aliases.get(turn.model) ?? turn.model;
+      const priced = priceUsage(
+        rates,
+        {
+          model,
+          rateModel: turn.driver === "antigravity" ? antigravityRateModel(model) : model,
+          totals: {
+            ...EMPTY_TOTALS,
+            uncachedInputTokens: Math.max(0, mix.tokens - mix.cachedTokens - mix.outputTokens),
+            cachedInputTokens: mix.cachedTokens,
+            outputTokens: mix.outputTokens,
+          },
+          speed: "standard",
+          reportedCostUsd: null,
+        },
+        priceOverrides,
+      );
+      return priced.costSource === "unpriced" ? undefined : priced.costUsd;
+    });
   });
 
   /** In-memory corpus residency counts for memory-release tests. */
@@ -1872,6 +2409,7 @@ export const make = Effect.gen(function* () {
     readSummary,
     readContributors,
     readThreadRecords,
+    readThreadRecordsFor,
     refreshRates,
     threadUsageCacheVersion: Effect.sync(() => threadUsageVersion),
     awaitPersisted,

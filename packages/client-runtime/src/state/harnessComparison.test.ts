@@ -5,7 +5,12 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
-import { compareHarnesses, launchCompaction, sessionConfiguration } from "./harnessComparison.ts";
+import {
+  compareHarnesses,
+  comparisonSummary,
+  launchCompaction,
+  sessionConfiguration,
+} from "./harnessComparison.ts";
 
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const provider = {
@@ -93,8 +98,13 @@ it("compares personal levels on default and non-default agy models until both ch
       ?.rows.filter((r) => r.different)
       .map((r) => r.label),
   ).toEqual(["Default effort", "Flash effort"]);
-  expect(compareHarnesses([host("Mac", agy(true)), host("Workstation", agy(true))]).differences).toBe(0);
-  const masked = compareHarnesses([host("Mac", agy(true, "medium")), host("Workstation", agy(true))]);
+  expect(
+    compareHarnesses([host("Mac", agy(true)), host("Workstation", agy(true))]).differences,
+  ).toBe(0);
+  const masked = compareHarnesses([
+    host("Mac", agy(true, "medium")),
+    host("Workstation", agy(true)),
+  ]);
   expect(
     masked.groups.flatMap((g) => g.rows).find((r) => r.label === "Default effort"),
   ).toMatchObject({
@@ -136,6 +146,19 @@ it("compares effective defaults, skill names and instructions without exposing h
   expect(JSON.stringify(report)).not.toMatch(/signature|\/local\/|\/workstation\//u);
 });
 
+it("keeps what it knows on screen while a harness is checked again", () => {
+  const checking: ServerProvider = { ...provider, refreshing: true };
+  const older: ServerProvider = { ...checking, version: "2.9.0" };
+  const summary = (...hosts: ReturnType<typeof host>[]) =>
+    comparisonSummary(compareHarnesses(hosts));
+  expect(summary(host("Mac", checking))).toBe(summary(host("Mac")));
+  expect(summary(host("Mac"), host("Tower"))).toBe("No differences found");
+  // "No differences" is a claim about every harness, so it waits for the check.
+  expect(summary(host("Mac", checking), host("Tower"))).toBe("Checking harnesses…");
+  expect(summary(host("Mac"), host("Tower", older))).toBe(
+    "1 difference across 2 computers · checking…",
+  );
+});
 it("does not assume missing data is a mismatch or merge two accounts with the same label", () => {
   const { nativeAutoCompactTokens: _tokens, homeInstructions: _instructions, ...older } = provider;
   expect(compareHarnesses([host("Mac"), host("Workstation", older)]).differences).toBe(0);

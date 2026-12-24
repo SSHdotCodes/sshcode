@@ -3,7 +3,11 @@ import { act, Activity, startTransition, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import { useCommittedRef } from "./useCommittedRef";
-import { useThreadVisitWatermark } from "./useThreadVisitWatermark";
+import {
+  isMarkedUnreadWhileOpen,
+  useThreadVisitWatermark,
+  visitDispatchDelayMs,
+} from "./useThreadVisitWatermark";
 
 it("keeps actions and the unread boundary on the visible chat during a suspended switch", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -94,4 +98,33 @@ it("retains a visit across receipts and captures a fresh one after a kept pane o
     visibility.mockRestore();
     vi.unstubAllGlobals();
   }
+});
+
+it("marks an unseen reply read at once, but pauses after the mark failed", () => {
+  const unseen = { hasUnseenCompletion: true, elapsedMs: 0 };
+  expect(visitDispatchDelayMs({ ...unseen, failed: false })).toBe(0);
+  // Taking a failed mark back makes the reply unseen again: going at once would never end.
+  expect(visitDispatchDelayMs({ ...unseen, failed: true })).toBe(10_000);
+  expect(visitDispatchDelayMs({ ...unseen, failed: true, elapsedMs: 12_000 })).toBe(0);
+  expect(
+    visitDispatchDelayMs({ hasUnseenCompletion: false, failed: false, elapsedMs: 4_000 }),
+  ).toBe(6_000);
+});
+
+it("leaves the open chat unread after Mark unread until a new reply or a reopen", () => {
+  const completed = Date.parse("2026-12-20T10:00:00.000Z");
+  // Mark unread puts the read mark one millisecond before the last reply.
+  const marked = { lastVisitedAtMs: completed - 1, latestCompletedAtMs: completed };
+  // This visit had read that reply, so a later pin or rename must not read it again.
+  expect(isMarkedUnreadWhileOpen({ ...marked, seenCompletedAtMs: completed })).toBe(true);
+  // Reopened: nothing seen yet in this visit, so opening reads it.
+  expect(isMarkedUnreadWhileOpen({ ...marked, seenCompletedAtMs: null })).toBe(false);
+  // A new reply landed: it is read as usual.
+  expect(
+    isMarkedUnreadWhileOpen({
+      lastVisitedAtMs: completed - 1,
+      latestCompletedAtMs: completed + 60_000,
+      seenCompletedAtMs: completed,
+    }),
+  ).toBe(false);
 });

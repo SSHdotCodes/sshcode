@@ -3,6 +3,7 @@
 import { Autocomplete as AutocompletePrimitive } from "@base-ui/react/autocomplete";
 import { ChevronsUpDownIcon, XIcon } from "lucide-react";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
@@ -91,8 +92,9 @@ function AutocompletePopup({
   side?: AutocompletePrimitive.Positioner.Props["side"];
   anchor?: AutocompletePrimitive.Positioner.Props["anchor"];
 }) {
+  const viewHidden = useKeptViewHidden();
   return (
-    <AutocompletePrimitive.Portal>
+    <AutocompletePrimitive.Portal hidden={viewHidden}>
       <AutocompletePrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

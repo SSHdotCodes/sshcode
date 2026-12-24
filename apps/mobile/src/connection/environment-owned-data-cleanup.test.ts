@@ -61,6 +61,7 @@ describe("EnvironmentOwnedDataCleanup", () => {
 
       expect(draftsCleared).toBe(true);
       expect(harness.clearRecentShortcuts).toHaveBeenCalledWith(ENVIRONMENT_ID);
+      expect(harness.clearComposerErrors).toHaveBeenCalledWith(ENVIRONMENT_ID);
       expect(warnings).toEqual([
         [
           "Could not clear mobile environment-owned data.",

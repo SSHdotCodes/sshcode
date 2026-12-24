@@ -1,3 +1,4 @@
+import { placeLiveChatsFirst } from "@t3tools/client-runtime/state/thread-search";
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
@@ -12,6 +13,9 @@ export interface CommandPaletteItem {
   readonly activityAt?: string | null;
   readonly searchAboutTerms?: ReadonlyArray<string>;
   readonly searchTerms: ReadonlyArray<string>;
+  /** Keys of the chat this one was before it moved, or became when it did. */
+  readonly movedFrom?: string | undefined;
+  readonly movedTo?: string | undefined;
   readonly run: () => void;
 }
 
@@ -28,7 +32,7 @@ export function filterCommandPaletteItems(
   const tokens = normalized.split(/\s+/);
   const matchesContext = makeThreadSearchContextMatcher(normalized);
   const titleStrength = makeThreadSearchTitleStrength(normalized);
-  return items
+  const ranked = items
     .flatMap((item, index) => {
       if (actionsOnly && item.kind !== "action") return [];
       if (!normalized)
@@ -85,6 +89,7 @@ export function filterCommandPaletteItems(
       );
     })
     .map(({ item }) => item);
+  return placeLiveChatsFirst(ranked, (item) => item);
 }
 
 export function nextPaletteIndex(index: number, direction: -1 | 1, count: number) {

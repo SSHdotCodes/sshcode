@@ -311,7 +311,9 @@ export const layer = Layer.effect(
       watch: (id, localClient) =>
         Stream.merge(
           state.changes(id),
-          threads.streamDomainEvents.pipe(
+          Threads.streamDomainEventsFiltered(threads, {
+            eventTypes: ["provider-thread.updated"],
+          }).pipe(
             Stream.filter(
               (event) => event.threadId === id && event.type === "provider-thread.updated",
             ),

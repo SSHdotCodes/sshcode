@@ -31,6 +31,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import { BOARD_CROSS_CHAT_PREFIX } from "./TeamBoardMailbox.ts";
 import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
+import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
 
 it.effect(
@@ -380,7 +381,7 @@ it.effect(
       expect(yield* Deferred.await(wakeDispatched)).toContain("first stopped");
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
           Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "team-board-runtime-" })),
           Layer.provideMerge(NodeServices.layer),

@@ -13,9 +13,11 @@ import {
 import { MessageSquareIcon, RotateCcwIcon, SquareIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
-import { cn, newMessageId } from "../../lib/utils";
+import { useKeptText } from "../../hooks/useKeptText";
+import { cn } from "../../lib/utils";
 import { useThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
+import { sentMessageIds, useSendOnce } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -264,22 +266,27 @@ function SteerField({
 }) {
   const send = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const shell = useThreadShell(scopeThreadRef(environmentId, threadId));
-  const [text, setText] = useState("");
+  const { sendOnce, edited } = useSendOnce();
+  const [text, setText] = useKeptText(`steer-agent:${environmentId}:${threadId}`);
   const [sending, setSending] = useState(false);
   const submit = async () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
     setSending(true);
-    const result = await send({
-      environmentId,
-      input: {
-        threadId,
-        message: { messageId: newMessageId(), role: "user", text: message, attachments: [] },
-        // Only a new thread reads these; a steer goes to the turn already running.
-        runtimeMode: shell?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-        interactionMode: shell?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
-        dispatchMode: "steer",
-      },
+    const result = await sendOnce([environmentId, threadId, message], (id) => {
+      const { commandId, messageId } = sentMessageIds(id);
+      return send({
+        environmentId,
+        input: {
+          commandId,
+          threadId,
+          message: { messageId, role: "user", text: message, attachments: [] },
+          // Only a new thread reads these; a steer goes to the turn already running.
+          runtimeMode: shell?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+          interactionMode: shell?.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
+          dispatchMode: "steer",
+        },
+      });
     });
     setSending(false);
     if (result._tag === "Failure") {
@@ -308,7 +315,10 @@ function SteerField({
         value={text}
         maxLength={4_000}
         disabled={disabled}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => {
+          edited();
+          setText(event.target.value);
+        }}
       />
       <Button
         type="submit"

@@ -47,6 +47,7 @@ import {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  ThreadAutoModel,
 } from "./orchestrationV2.ts";
 
 import { ScheduledTaskUpsertInput } from "./scheduledTask.ts";
@@ -79,6 +80,18 @@ it("round-trips a per-chat account-tip dismissal in a metadata update", () => {
     accountTipDismissed: true,
   } as const;
   expect(decodeOrchestrationCommand(encodeOrchestrationCommand(input))).toEqual(input);
+});
+
+it("round-trips muting and unmuting a chat in a metadata update", () => {
+  for (const notificationsMuted of [true, false]) {
+    const input = {
+      type: "thread.metadata.update",
+      commandId: CommandId.make("mute"),
+      threadId: ThreadId.make("thread-1"),
+      notificationsMuted,
+    } as const;
+    expect(decodeOrchestrationCommand(encodeOrchestrationCommand(input))).toEqual(input);
+  }
 });
 
 function emptyThreadProjection() {
@@ -1722,6 +1735,23 @@ describe("internal workspace preparation", () => {
     expect(decodeWorkspacePreparation(workspaceStrategy)).toEqual(workspaceStrategy);
   });
 
+  it("takes Auto on a launch, and a server from before it drops the field", () => {
+    const launch = {
+      commandId: "launch",
+      projectId: "project",
+      title: "Task",
+      autoModel: true,
+      modelSelection: selection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+    };
+    expect(decodeThreadLaunch(launch)).toEqual(launch);
+    const { autoModel: _autoModel, ...older } = launch;
+    const { autoModel: _field, ...olderFields } = OrchestrationV2ThreadLaunchInput.fields;
+    expect(Schema.decodeUnknownSync(Schema.Struct(olderFields))(launch)).toEqual(older);
+  });
+
   it("strips sourcePath from websocket launches and scheduled tasks", () => {
     const common = {
       projectId: "project",
@@ -1783,5 +1813,50 @@ describe("internal workspace preparation", () => {
         message.dispatchMode.type === "defer_start" &&
         message.dispatchMode.workspaceStrategy,
     ).toEqual(publicStrategy);
+  });
+});
+
+describe("the record of an Auto pick", () => {
+  const selection = { instanceId: "claudeAgent", model: "claude-opus-5-6" };
+  const decode = Schema.decodeUnknownSync(ThreadAutoModel);
+
+  it("reads chats from before it said why, and reasons it does not know yet", () => {
+    const older = { picked: true, modelSelection: selection };
+    expect(decode(older)).toEqual(older);
+    const newer = { ...older, work: "design work", because: "a newer reason", light: false };
+    expect(decode({ ...newer, laterField: 1 })).toEqual(newer);
+  });
+
+  it("is still a plain pick to a client from before it said why", () => {
+    const before = Schema.Struct({
+      picked: ThreadAutoModel.fields.picked,
+      modelSelection: ThreadAutoModel.fields.modelSelection,
+    });
+    expect(
+      Schema.decodeUnknownSync(before)({
+        picked: true,
+        modelSelection: selection,
+        work: "design work",
+        runnerUps: [{ instanceId: "codex", model: "gpt-6" }],
+        outgrown: { instanceId: "codex", model: "gpt-6", seen: true },
+      }),
+    ).toEqual({ picked: true, modelSelection: selection });
+  });
+
+  it("is written by the server alone: a client may only say it saw the offer", () => {
+    const update = {
+      type: "thread.metadata.update",
+      commandId: "seen",
+      threadId: "thread",
+      autoModelOutgrownSeen: true,
+    };
+    expect(
+      decodeOrchestrationV2Command({
+        ...update,
+        autoModelOutgrown: { instanceId: "codex", model: "gpt-6" },
+        autoStart: { modelSelection: selection },
+        autoModel: { picked: true, modelSelection: selection },
+      }),
+    ).toEqual(update);
   });
 });

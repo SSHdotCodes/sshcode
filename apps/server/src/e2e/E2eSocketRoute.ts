@@ -17,8 +17,9 @@
  */
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { HttpRouter, HttpServerRequest } from "effect/http";
-import { RpcSerialization, RpcServer } from "effect/rpc";
+import { RpcServer } from "effect/rpc";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as OwnerSession from "../auth/OwnerSession.ts";
@@ -31,7 +32,7 @@ import * as DefectReporter from "../observability/DefectReporter.ts";
 import * as OtlpEndpointCheck from "../observability/OtlpEndpointCheck.ts";
 import { rpcInstrumentationLayer } from "../observability/RpcInstrumentation.ts";
 import { canManageApiKeys } from "../secrets/ApiKeyAccess.ts";
-import { httpRequestProvenance, noteOwnerPhone } from "../requestProvenance.ts";
+import { httpRequestProvenance } from "../requestProvenance.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import { servePreviewChannel } from "../preview/ServerBrowserStream.ts";
 import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
@@ -49,9 +50,15 @@ import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
-import { AllWsRpcGroup, layerWsRpc, WS_RPC_SERVER_OPTIONS } from "../ws.ts";
+import {
+  AllWsRpcGroup,
+  layerModelRoutingExtensionRpc,
+  layerWsRpc,
+  WS_RPC_SERVER_OPTIONS,
+} from "../ws.ts";
+import { layerSharedUpdatesJson } from "../wsSharedEncoding.ts";
 import * as E2eChannels from "./E2eChannels.ts";
-import { e2eSocketEnabled } from "./E2eRequire.ts";
+import * as E2eRequire from "./E2eRequire.ts";
 import * as E2eSessionLogin from "./E2eSessionLogin.ts";
 import {
   clientAnalyticsPropsOf,
@@ -64,21 +71,29 @@ import {
 
 /**
  * While the socket is mounted, the main routes are assembled behind the route
- * guard (observe: it allows every plaintext request as before), because the
- * guard is where an inner request is checked against the entry the registry
- * matched, after the router picks a route (E6, review R1-M2). Off: nothing.
+ * guard in `require` mode backed live by `E2eRequire`: while require is off
+ * (the default), every plaintext request is allowed untouched; once require is
+ * turned on, denied and encrypted-only routes are refused before their handlers
+ * on plaintext while inner requests are still checked against the matched
+ * registry entry (E6, review R1-M2). Off (`e2eSocket: false`): nothing.
  */
 export const layerRouteGate = Layer.unwrap(
   Effect.gen(function* () {
     const current = yield* RouteGate;
-    if (current.mode !== "off" || !(yield* e2eSocketEnabled)) return Layer.empty;
-    return Layer.succeed(RouteGate, { mode: "observe" as const });
+    if (current.mode !== "off" || !(yield* E2eRequire.e2eSocketEnabled)) return Layer.empty;
+    const requireService = Option.getOrUndefined(
+      yield* Effect.serviceOption(E2eRequire.E2eRequire),
+    );
+    return Layer.succeed(RouteGate, {
+      mode: "require" as const,
+      isEnforced: () => E2eRequire.currentOf(requireService).enforced,
+    });
   }),
 );
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
-    if (!(yield* e2eSocketEnabled)) return Layer.empty;
+    if (!(yield* E2eRequire.e2eSocketEnabled)) return Layer.empty;
     const serverScope = yield* Effect.scope;
     const previewAutomationBroker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
@@ -126,17 +141,21 @@ export const layer = Layer.unwrap(
                   sessions.markDisconnected(login.sessionId),
                 );
               }
-              // Inside the encrypted socket the owner's approved phone key is the proof.
-              noteOwnerPhone(session);
-              const directOwner = canManageApiKeys(session, httpRequestProvenance(outer), {
-                encrypted: true,
-              });
+              // Inside the encrypted socket the owner's approved phone key is the proof. One
+              // added after this login was checked counts from the phone's next connection.
+              const directOwner =
+                context.trustedOwnerPhone === false
+                  ? false
+                  : canManageApiKeys(session, httpRequestProvenance(outer), {
+                      encrypted: true,
+                    });
               const rpcHttpEffect = yield* Effect.gen(function* () {
                 const { protocol, httpEffect } =
                   yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
                 yield* RpcServer.make(AllWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
                   Effect.provide(
                     Layer.mergeAll(
+                      layerModelRoutingExtensionRpc(session),
                       RpcAuthorization.layer(context.scopes, directOwner),
                       rpcInstrumentationLayer,
                     ),
@@ -165,7 +184,7 @@ export const layer = Layer.unwrap(
                       Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage),
                     ),
                     Layer.provide(Layer.succeed(AgentTokenCost.AgentTokenCost, agentTokenCost)),
-                    Layer.provideMerge(RpcSerialization.layerJson),
+                    Layer.provideMerge(layerSharedUpdatesJson),
                     Layer.provide(DefectReporter.layer),
                     Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
                     Layer.provide(AgentSessionScanner.layer),

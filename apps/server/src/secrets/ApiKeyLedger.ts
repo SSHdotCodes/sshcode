@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { allowsKeyOrigin } from "./ApiKeyProvider.ts";
 
@@ -62,6 +63,25 @@ export interface Peer {
   ) => Effect.Effect<void, ApiKeyError>;
 }
 
+/** Only a provider's default takes its approvals to the other computer. Any other key keeps
+ * them on the computer where the owner gave them. */
+export const syncsApprovals = (item: Pick<ApiKeyMetadata, "projectKey">) =>
+  !!item.projectKey && !item.projectKey.account;
+
+/** Whether two versions of a key go to the same place, so an approval of one holds for the other. */
+export const sameDestination = (
+  a: Pick<ApiKeyMetadata, "provider" | "projectKey" | "connections">,
+  b: Pick<ApiKeyMetadata, "provider" | "projectKey" | "connections">,
+) => {
+  const proxies = (item: typeof a) => (item.connections ?? []).filter((c) => c.kind === "api");
+  return (
+    Equal.equals(a.projectKey ?? null, b.projectKey ?? null) &&
+    // A provider's default goes to that provider, whatever its request card recorded.
+    (syncsApprovals(a) || a.provider === b.provider) &&
+    Equal.equals(proxies(a), proxies(b))
+  );
+};
+
 export function metadata(item: StoredKey): ApiKeyMetadata {
   const { id, name, label, scope, threadId, createdAt, expiresAt, connections, devices } = item;
   return {
@@ -96,7 +116,9 @@ export function exportKey(item: StoredKey): WireKey | undefined {
     connections: connections ?? [],
     ...(item.provider !== undefined ? { provider: item.provider } : {}),
     ...(item.projectKey !== undefined ? { projectKey: item.projectKey } : {}),
-    ...(item.projectPermissions?.length ? { projectPermissions: item.projectPermissions } : {}),
+    ...(item.projectPermissions?.length && syncsApprovals(item)
+      ? { projectPermissions: item.projectPermissions }
+      : {}),
     ...(item.macManaged ? { macManaged: true as const } : {}),
   };
 }
@@ -240,7 +262,7 @@ export function validateConnection(
       (delivery !== "file" ||
         binding.fileTemplate.includes("\0") ||
         binding.fileTemplate.split("{{KEY}}").length !== 2)) ||
-    name === "GEMINI_API_KEY_ULTRA" ||
+    name === "GEMINI_API_KEY_AUTO" ||
     (binding.providerProxy
       ? !validEndpoint(target)
       : target.startsWith("https:") && !allowsKeyOrigin(key, target)) ||

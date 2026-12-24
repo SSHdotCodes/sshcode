@@ -36,6 +36,7 @@ import {
   type ProviderInstanceId,
   type ModelSelection,
   type ServerProvider,
+  type ServerProviderAccountLoad,
   type ServerProviderIncident,
   type ServerProviderRecentFailure,
   type ServerProviderUpdateState,
@@ -121,6 +122,7 @@ import {
 import { signedOutReason } from "@t3tools/provider-core/server/failure";
 import { makeModelFailureTracker, type ModelFailure } from "./modelFailures.ts";
 import { recentUseMoved } from "./providerRecentUse.ts";
+import { accountLoadMoved } from "./accountLoad.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
@@ -143,10 +145,10 @@ export class ProviderRegistry extends Context.Service<
       source: ProviderMaintenanceCapabilities,
       latest: string | null,
     ) => Effect.Effect<void>;
-    /** Delivery only. Read the cached catalog without projecting every provider on each turn. */
+    /** Delivery only. Null when the model requires an explicit effort choice. */
     readonly resolveTurnModelSelection: (
       selection: ModelSelection,
-    ) => Effect.Effect<ModelSelection>;
+    ) => Effect.Effect<ModelSelection | null>;
 
     /** Refresh stale quota readings in parallel, waiting at most three seconds for the batch. */
     readonly getProvidersForUsageLimits: (
@@ -164,7 +166,7 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly refresh: (
       provider?: ProviderDriverKind,
-      options?: { readonly freshUsage?: boolean },
+      options?: { readonly freshUsage?: boolean; readonly limitsOnly?: boolean },
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /**
@@ -232,6 +234,14 @@ export class ProviderRegistry extends Context.Service<
       measured: ReadonlyMap<ProviderInstanceId, number>,
     ) => Effect.Effect<void>;
 
+    /**
+     * What runs on each account now, as `accountLoad` on its snapshot. An instance is
+     * republished only when its load moved enough to change a pick or what is said about it.
+     */
+    readonly setProviderAccountLoads: (
+      loads: ReadonlyMap<ProviderInstanceId, ServerProviderAccountLoad>,
+    ) => Effect.Effect<void>;
+
     /** Open incidents from public provider status feeds. In-memory only. */
     readonly setProviderIncidents: (
       incidents: ReadonlyMap<
@@ -288,6 +298,8 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
 const CACHED_READINESS_GRACE_MS = 2 * 60_000;
+/** How long a presented list stands while nothing but the clock changes. */
+const PRESENTED_FOR_MS = 5_000;
 const USAGE_LIMIT_RETRY_BASE_MS = 60_000;
 const USAGE_LIMIT_RETRY_MAX_MS = 15 * 60_000;
 
@@ -899,6 +911,9 @@ export const layer = Layer.effect(
     );
 
     const recentUseRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
+    const accountLoadsRef = yield* Ref.make<
+      ReadonlyMap<ProviderInstanceId, ServerProviderAccountLoad>
+    >(new Map());
     const unavailableModelsPath = path.join(config.providerStatusCacheDir, UNAVAILABLE_MODELS_FILE);
     const modelFailures = makeModelFailureTracker();
     const unavailableModelsJson = Schema.fromJsonString(UnavailableModelsFile);
@@ -1015,6 +1030,7 @@ export const layer = Layer.effect(
             workspaceSnapshots: _workspaceSnapshots,
             recentFailure: _recentFailure,
             recentUse: _recentUse,
+            accountLoad: _accountLoad,
             incident: _incident,
             ...machineProvider
           } = lastComplete;
@@ -1114,10 +1130,12 @@ export const layer = Layer.effect(
           ))
         : null;
       const recentUse = (yield* Ref.get(recentUseRef)).get(provider.instanceId);
+      const accountLoad = (yield* Ref.get(accountLoadsRef)).get(provider.instanceId);
       const {
         updateState: _updateState,
         recentFailure: _recentFailure,
         recentUse: _recentUse,
+        accountLoad: _accountLoad,
         incident: _incident,
         ...probedProvider
       } = provider;
@@ -1126,6 +1144,7 @@ export const layer = Layer.effect(
         ...(updateState ? { updateState } : {}),
         ...(recentFailure ? { recentFailure } : {}),
         ...(recentUse === undefined ? {} : { recentUse }),
+        ...(accountLoad === undefined ? {} : { accountLoad }),
       };
     });
 
@@ -1457,6 +1476,28 @@ export const layer = Layer.effect(
       if (matching.length > 0) yield* upsertProviders(matching, { persist: false });
     });
 
+    const setProviderAccountLoads = Effect.fn("setProviderAccountLoads")(function* (
+      loads: ReadonlyMap<ProviderInstanceId, ServerProviderAccountLoad>,
+    ) {
+      const changed = yield* Ref.modify(accountLoadsRef, (published) => {
+        const next = new Map(published);
+        const moved = new Set<ProviderInstanceId>();
+        for (const instanceId of new Set([...published.keys(), ...loads.keys()])) {
+          const load = loads.get(instanceId);
+          if (!accountLoadMoved(published.get(instanceId), load)) continue;
+          moved.add(instanceId);
+          if (load === undefined) next.delete(instanceId);
+          else next.set(instanceId, load);
+        }
+        return [moved, moved.size === 0 ? published : next] as const;
+      });
+      if (changed.size === 0) return;
+      const matching = (yield* Ref.get(providersRef)).filter((provider) =>
+        changed.has(provider.instanceId),
+      );
+      if (matching.length > 0) yield* upsertProviders(matching, { persist: false });
+    });
+
     const setProviderIncidents = Effect.fn("setProviderIncidents")(function* (
       incidents: ReadonlyMap<
         ProviderInstanceId,
@@ -1693,6 +1734,77 @@ export const layer = Layer.effect(
     const refreshAllInFlightRef = yield* Ref.make<Option.Option<RefreshAllCompletion>>(
       Option.none(),
     );
+    const refreshLimitsInFlightRef = yield* Ref.make<Option.Option<RefreshAllCompletion>>(
+      Option.none(),
+    );
+
+    // Limits-only refreshes (Usage Limits page, mobile widget) only probe
+    // dedicated usage-limit readers and limit-bearing providers whose reading
+    // is stale or explicitly forced, leaving non-limit providers untouched.
+    const refreshLimitsAll = Effect.fn("refreshLimitsAll")(function* (freshUsage: boolean) {
+      const claimed = yield* Ref.modify(
+        refreshLimitsInFlightRef,
+        (
+          inFlight,
+        ): readonly [
+          { readonly owner: boolean; readonly completion: RefreshAllCompletion },
+          Option.Option<RefreshAllCompletion>,
+        ] => {
+          if (Option.isSome(inFlight)) {
+            return [{ owner: false, completion: inFlight.value }, inFlight];
+          }
+          const completion = Deferred.makeUnsafe<ReadonlyArray<ServerProvider>>();
+          return [{ owner: true, completion }, Option.some(completion)];
+        },
+      );
+      if (claimed.owner) {
+        yield* Effect.all([getLiveSources, Ref.get(providersRef), Clock.currentTimeMillis]).pipe(
+          Effect.flatMap(([sources, currentProviders, now]) => {
+            const byId = new Map(currentProviders.map((p) => [p.instanceId, p] as const));
+            const activeSources = sources.filter((source) => source.instance.enabled);
+            return Effect.forEach(
+              activeSources,
+              (source) => {
+                if (source.instance.snapshot.refreshUsageLimits !== undefined) {
+                  return refreshOneSourceUsageLimits(source);
+                }
+                const published = byId.get(source.instanceId);
+                // Providers that do not report usage limits (e.g. ACP agents without
+                // quota APIs, Cursor) do not need a full CLI probe during limits refresh.
+                if (
+                  published?.usageLimits === undefined &&
+                  source.instance.snapshot.refreshUsage === undefined
+                ) {
+                  return Effect.void;
+                }
+                if (
+                  !freshUsage &&
+                  published?.usageLimits !== undefined &&
+                  !isUsageLimitReadingStale(published.driver, published.usageLimits, now)
+                ) {
+                  return Effect.void;
+                }
+                return refreshOneSource(source, {
+                  kind: freshUsage ? "explicit" : "background",
+                });
+              },
+              {
+                concurrency: "unbounded",
+                discard: true,
+              },
+            );
+          }),
+          Effect.andThen(Ref.get(providersRef)),
+          Effect.onExit((exit) =>
+            Ref.set(refreshLimitsInFlightRef, Option.none()).pipe(
+              Effect.andThen(Deferred.done(claimed.completion, exit)),
+            ),
+          ),
+          Effect.forkIn(serviceScope, { startImmediately: true }),
+        );
+      }
+      return yield* Deferred.await(claimed.completion);
+    });
 
     // Untargeted refreshes probe every live source, so any read-scoped client
     // can request them. Concurrent callers share one in-flight pass instead of
@@ -1751,7 +1863,7 @@ export const layer = Layer.effect(
 
     const refresh = Effect.fn("refresh")(function* (
       provider?: ProviderDriverKind,
-      options?: { readonly freshUsage?: boolean },
+      options?: { readonly freshUsage?: boolean; readonly limitsOnly?: boolean },
     ) {
       if (provider === undefined) {
         usageLimitRetryByInstance.clear();
@@ -1763,6 +1875,9 @@ export const layer = Layer.effect(
             (source) => source.instance.snapshot.refreshUsage ?? Effect.void,
             { concurrency: "unbounded", discard: true },
           );
+        }
+        if (options?.limitsOnly) {
+          return yield* refreshLimitsAll(options.freshUsage === true);
         }
         return yield* refreshAll();
       }
@@ -1799,6 +1914,7 @@ export const layer = Layer.effect(
       return yield* refreshOneSource(providerSource, { kind: "explicit" });
     });
 
+    let releasesRevision = 0;
     const releases = new Map<
       ProviderInstanceId,
       { installed: string | null; advisory: NonNullable<ServerProvider["versionAdvisory"]> }
@@ -1827,6 +1943,7 @@ export const layer = Layer.effect(
           maintenanceCapabilities: source,
         });
         releases.set(id, { installed, advisory });
+        releasesRevision++;
         yield* PubSub.publish(changesPubSub, providers);
       });
     const presentReleases = (providers: ReadonlyArray<ServerProvider>) =>
@@ -1900,7 +2017,8 @@ export const layer = Layer.effect(
         }
         const previousSubs = liveInstances;
         for (const id of releases.keys())
-          if (previousSubs.get(id) !== nextByInstance.get(id)) releases.delete(id);
+          if (previousSubs.get(id) !== nextByInstance.get(id) && releases.delete(id))
+            releasesRevision++;
         const changedCredentials = new Map<
           ProviderInstanceId,
           ProviderInstanceRegistry.ConfiguredProviderInstance
@@ -2201,6 +2319,14 @@ export const layer = Layer.effect(
       );
     });
 
+    // Everything the last presented list was made from. With dozens of agents working it is read
+    // several times a second, and making it walks every model of every account.
+    let lastPresented:
+      | {
+          readonly from: ReadonlyArray<unknown>;
+          readonly providers: ReadonlyArray<ServerProvider>;
+        }
+      | undefined;
     // What every client and agent sees: harness defaults, models the provider said are
     // gone, then replaced releases, both filed as legacy.
     const present = (
@@ -2210,10 +2336,22 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const unavailable = yield* Ref.get(unavailableModelsRef);
         const now = yield* Clock.currentTimeMillis;
+        const from = [
+          providers,
+          defaults,
+          unavailable,
+          releasesRevision,
+          // A refusal ends with time alone.
+          Math.floor(now / PRESENTED_FOR_MS),
+        ];
+        if (lastPresented?.from.every((input, index) => input === from[index]))
+          return lastPresented.providers;
         const presented = markSupersededModelsLegacy(
           markUnavailableModels(applyHarnessDefaults(providers, defaults), unavailable, now),
         );
-        return presentReleases(presented);
+        const presentedProviders = presentReleases(presented);
+        lastPresented = { from, providers: presentedProviders };
+        return presentedProviders;
       });
     const projectDefaults = (providers: ReadonlyArray<ServerProvider>) =>
       harnessDefaults.get.pipe(Effect.flatMap((defaults) => present(providers, defaults)));
@@ -2369,6 +2507,7 @@ export const layer = Layer.effect(
         setProviderMaintenanceActionState(input).pipe(Effect.flatMap(projectDefaults)),
       setProviderRecentFailure,
       setProviderRecentUse,
+      setProviderAccountLoads,
       setProviderIncidents,
       setModelUnavailable,
       recordModelHealthEvent: (event) => Effect.sync(() => modelFailures.record(event)),

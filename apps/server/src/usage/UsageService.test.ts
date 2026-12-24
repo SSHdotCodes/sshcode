@@ -18,9 +18,11 @@ import {
   ProviderInstanceId,
   ThreadId,
   UsageDay,
+  UsageReadError,
   type UsageSource,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -293,7 +295,10 @@ describe("UsageService", () => {
           const since = "2026-08-01T06:00:00.000Z";
           const second = ProviderInstanceId.make("codex_work");
           for (const id of ["main", "worker", "deleted"]) {
-            const lineage = { relationshipToParent: id === "worker" ? "subagent" : null };
+            const lineage =
+              id === "worker"
+                ? { relationshipToParent: "subagent", rootThreadId: "main", parentThreadId: "main" }
+                : { relationshipToParent: null };
             yield* sql`INSERT INTO orchestration_v2_projection_threads
             (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
             VALUES (${id}, 'project', ${id}, 'codex', 'codex', 'full-access', 'default', ${start}, ${start}, ${id === "deleted" ? since : null}, ${JSON.stringify({ lineage })})`;
@@ -332,9 +337,20 @@ describe("UsageService", () => {
           }
           const instanceIds = [ProviderInstanceId.make("codex")];
           const result = yield* service.readContributors({ instanceIds, since });
-          assert.equal(result.totalTokens, 64);
-          assert.equal(result.cachedTokens, 58);
-          assert.equal(result.outputTokens, 4);
+          // The deleted chat's 602 used the plan too; it is only not listed.
+          assert.equal(result.totalTokens, 666);
+          assert.equal(result.cachedTokens, 657);
+          assert.equal(result.outputTokens, 6);
+          assert.equal(result.work?.total.tokens, 666);
+          assert.deepEqual(
+            result.work?.items.map((item) => [
+              item.title,
+              item.tokens,
+              item.subagentCount,
+              item.subagents.map((child) => [child.title, child.tokens]),
+            ]),
+            [["main", 64, 1, [["worker", 52]]]],
+          );
           assert.deepEqual(result.recent?.chats, []);
           assert.equal(result.subagentTokens, 52);
           assert.equal(result.incompleteTurns, 1);
@@ -564,7 +580,7 @@ describe("UsageService", () => {
         );
         const threadId = ThreadId.make("second-only-claude-second");
         const instanceId = ProviderInstanceId.make("claude-second");
-        const usage = aggregateThreadUsage({
+        const usage = yield* aggregateThreadUsage({
           ...(yield* service.readThreadRecords),
           threadId,
           bindings: [
@@ -2913,7 +2929,9 @@ describe("UsageService", () => {
       );
       const options = { preferCached: true } as const;
       yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
-      const original = yield* service.readSummary(WINDOW, options);
+      const cold = yield* service.readSummary(WINDOW, options);
+      assert.isTrue(cold.sources.some((source) => source.refreshing === true));
+      const original = yield* service.readSummary({ ...WINDOW, awaitRefresh: true }, options);
       assert.strictEqual(totalOutputTokens(original), 5);
       assert.strictEqual(yield* service.readSummary(WINDOW, options), original);
       assert.strictEqual(scans, 1);
@@ -2932,7 +2950,12 @@ describe("UsageService", () => {
 
       yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 8)));
       yield* service.refreshRates;
-      assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW, options)), 20);
+      const afterRefreshRates = yield* service.readSummary(WINDOW, options);
+      assert.isTrue(afterRefreshRates.sources.some((source) => source.refreshing === true));
+      assert.strictEqual(
+        totalOutputTokens(yield* service.readSummary({ ...WINDOW, awaitRefresh: true }, options)),
+        20,
+      );
       yield* service.awaitPersisted;
     }).pipe(Effect.scoped),
   );
@@ -2947,7 +2970,7 @@ describe("UsageService", () => {
       const options = { preferCached: true } as const;
       yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
       const before = yield* make;
-      const original = yield* before.readSummary(WINDOW, options);
+      const original = yield* before.readSummary({ ...WINDOW, awaitRefresh: true }, options);
       yield* before.awaitPersisted;
 
       yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
@@ -3487,6 +3510,354 @@ describe("UsageService idle corpus release", () => {
             hasLatestThreadRecords: true,
           });
         }).pipe(Effect.provide(layerService({ prefix: "usage-idle-release", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "answers narrower dashboard windows immediately from the last scan with refreshing:true and scopes thread records to requested instances",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-05T12:00:00Z"));
+        const { home, transcript, settings } = yield* setup;
+        const opencodeDir = NodePath.join(home, "opencode");
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(transcript, claudeLine(1, 50));
+          await NodeFSP.mkdir(NodePath.join(opencodeDir, "storage", "message", "s1"), {
+            recursive: true,
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(opencodeDir, "storage", "message", "s1", "m1.json"),
+            JSON.stringify({
+              id: "m1",
+              sessionID: "s1",
+              role: "assistant",
+              modelID: "claude-test",
+              time: { created: Date.parse("2026-08-01T10:00:00Z") },
+              tokens: { input: 100, output: 77 },
+            }),
+          );
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const wide = {
+            sinceDay: UsageDay.make("2026-07-10"),
+            untilDay: UsageDay.make("2026-08-05"),
+            timeZone: "UTC",
+          };
+          const narrow = {
+            sinceDay: UsageDay.make("2026-08-01"),
+            untilDay: UsageDay.make("2026-08-05"),
+            timeZone: "UTC",
+          };
+          const coldWide = yield* service.readSummary(wide, { preferCached: true });
+          assert.isTrue(coldWide.sources.some((source) => source.refreshing === true));
+          const initial = yield* service.readSummary(
+            { ...wide, awaitRefresh: true },
+            { preferCached: true },
+          );
+          assert.strictEqual(totalOutputTokens(initial), 127);
+
+          // Append new usage then switch to a narrower window: answers immediately
+          // from the cached corpus with refreshing:true, then awaitRefresh gets fresh totals.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 25)));
+          const switched = yield* service.readSummary(narrow, { preferCached: true });
+          assert.isTrue(switched.sources.some((source) => source.refreshing === true));
+          assert.strictEqual(totalOutputTokens(switched), 127);
+
+          const refreshed = yield* service.readSummary(
+            { ...narrow, awaitRefresh: true },
+            { preferCached: true },
+          );
+          assert.isFalse(refreshed.sources.some((source) => source.refreshing === true));
+          assert.strictEqual(totalOutputTokens(refreshed), 152);
+
+          // Scoped thread records only include the requested Claude instance, skipping OpenCode.
+          const scoped = yield* service.readThreadRecordsFor({
+            instanceIds: new Set([ProviderInstanceId.make("claudeAgent")]),
+            preferCached: true,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(scoped.refreshing, undefined);
+          const providers = new Set(
+            scoped.sources
+              .flatMap((source) => source.files ?? [])
+              .flatMap((file) => file.records)
+              .map((record) => record.provider),
+          );
+          assert.deepStrictEqual([...providers], ["claude"]);
+
+          // After advancing past THREAD_RECORDS_FRESH_MS, preferCached answers immediately
+          // with refreshing:true and awaitRefresh fetches newly appended tokens.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 10)));
+          yield* TestClock.adjust(Duration.millis(UsageService.THREAD_RECORDS_FRESH_MS + 1_000));
+          const staleScoped = yield* service.readThreadRecordsFor({
+            instanceIds: new Set([ProviderInstanceId.make("claudeAgent")]),
+            preferCached: true,
+            awaitRefresh: false,
+          });
+          assert.strictEqual(staleScoped.refreshing, true);
+          const freshScoped = yield* service.readThreadRecordsFor({
+            instanceIds: new Set([ProviderInstanceId.make("claudeAgent")]),
+            preferCached: true,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(freshScoped.refreshing, undefined);
+          const freshTokens = freshScoped.sources
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .reduce((sum, record) => sum + record.totals.outputTokens, 0);
+          assert.strictEqual(freshTokens, 85);
+          yield* service.awaitPersisted;
+        }).pipe(Effect.provide(layerService({ prefix: "usage-window-and-scope", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+
+  it.live("answers immediately during an in-flight scan and shares one scan across callers", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const probe = NodePath.join(dir, "probe.jsonl");
+      const hold = NodePath.join(dir, "hold.jsonl");
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      yield* makeGate(probe);
+      yield* makeGate(hold);
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        // Cold preferCached read returns immediately with refreshing:true and kicks off background scan.
+        const first = yield* service.readSummary(WINDOW, { preferCached: true });
+        assert.isTrue(first.sources.some((source) => source.refreshing === true));
+
+        // Wait until the background scan reaches the gate, then issue both a non-blocking
+        // and an awaiting call while the scan is still in flight.
+        yield* openGate(probe);
+        const duringNonBlocking = yield* service.readSummary(WINDOW, { preferCached: true });
+        assert.isTrue(duringNonBlocking.sources.some((source) => source.refreshing === true));
+
+        const waiterA = yield* service
+          .readSummary({ ...WINDOW, awaitRefresh: true }, { preferCached: true })
+          .pipe(Effect.forkChild);
+        const waiterB = yield* service
+          .readSummary({ ...WINDOW, awaitRefresh: true }, { preferCached: true })
+          .pipe(Effect.forkChild);
+
+        yield* openGate(hold);
+        const [a, b] = yield* Effect.all([Fiber.join(waiterA), Fiber.join(waiterB)]);
+        assert.strictEqual(totalOutputTokens(a), 5);
+        assert.strictEqual(totalOutputTokens(b), 5);
+        assert.strictEqual(a.readAt, b.readAt);
+        yield* service.awaitPersisted;
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-service-during-scan-test", home, settings })),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("recovers cleanly when a background scan fails and serves updated usage on retry", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      let failScan = true;
+      const flakyAntigravity = Layer.succeed(AntigravityUsage.AntigravityUsage, {
+        scan: () =>
+          failScan
+            ? Effect.fail(
+                new UsageReadError({ reason: "scanFailed", detail: "transient scan failure" }),
+              )
+            : Effect.succeed([]),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        // Initial preferCached call answers immediately while the background scan runs and fails.
+        const immediate = yield* service.readSummary(WINDOW, { preferCached: true });
+        assert.isTrue(immediate.sources.some((source) => source.refreshing === true));
+        const failed = yield* service
+          .readSummary({ ...WINDOW, awaitRefresh: true }, { preferCached: true })
+          .pipe(Effect.flip);
+        assert.strictEqual(failed._tag, "UsageReadError");
+
+        // Next call recovers cleanly without being stuck on the failed scan.
+        failScan = false;
+        const retryImmediate = yield* service.readSummary(WINDOW, { preferCached: true });
+        assert.isTrue(retryImmediate.sources.some((source) => source.refreshing === true));
+        const recovered = yield* service.readSummary(
+          { ...WINDOW, awaitRefresh: true },
+          { preferCached: true },
+        );
+        assert.strictEqual(totalOutputTokens(recovered), 5);
+        yield* service.awaitPersisted;
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerService({ prefix: "usage-service-scan-fail-test", home, settings }),
+            flakyAntigravity,
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "bumps threadUsageCacheVersion and updates thread records when a chat's usage changes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 10)));
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const ids = new Set([ProviderInstanceId.make("claudeAgent")]);
+          // Cold non-blocking read returns immediately with refreshing:true.
+          const cold = yield* service.readThreadRecordsFor({
+            instanceIds: ids,
+            preferCached: true,
+            awaitRefresh: false,
+          });
+          assert.strictEqual(cold.refreshing, true);
+          const v0 = yield* service.threadUsageCacheVersion;
+          const first = yield* service.readThreadRecordsFor({
+            instanceIds: ids,
+            preferCached: true,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(first.refreshing, undefined);
+          const v1 = yield* service.threadUsageCacheVersion;
+          assert.isAbove(v1, v0);
+
+          // An unchanged refresh past the fresh TTL reuses the cached corpus without bumping version.
+          yield* TestClock.adjust(Duration.millis(UsageService.THREAD_RECORDS_FRESH_MS + 1_000));
+          const unchanged = yield* service.readThreadRecordsFor({
+            instanceIds: ids,
+            preferCached: true,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(unchanged.sources, first.sources);
+          assert.strictEqual(yield* service.threadUsageCacheVersion, v1);
+
+          const sumOut = (res: typeof first) =>
+            res.sources
+              .flatMap((s) => s.files ?? [])
+              .flatMap((f) => f.records)
+              .reduce((sum, r) => sum + r.totals.outputTokens, 0);
+          assert.strictEqual(sumOut(first), 10);
+
+          // Chat emits more usage and cache ages past fresh TTL.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 25)));
+          yield* TestClock.adjust(Duration.millis(UsageService.THREAD_RECORDS_FRESH_MS + 1_000));
+          const stale = yield* service.readThreadRecordsFor({
+            instanceIds: ids,
+            preferCached: true,
+            awaitRefresh: false,
+          });
+          assert.strictEqual(stale.refreshing, true);
+          assert.strictEqual(sumOut(stale), 10);
+
+          const refreshed = yield* service.readThreadRecordsFor({
+            instanceIds: ids,
+            preferCached: true,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(refreshed.refreshing, undefined);
+          assert.strictEqual(sumOut(refreshed), 35);
+          assert.isAbove(yield* service.threadUsageCacheVersion, v1);
+          yield* service.awaitPersisted;
+        }).pipe(
+          Effect.provide(layerService({ prefix: "usage-thread-changed-test", home, settings })),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "readContributors deduplicates copied Claude messages across sessions and applies price overrides",
+    () =>
+      Effect.gen(function* () {
+        const { home, settings: baseSettings } = yield* setup;
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const isoAt = (offsetMs: number) =>
+          DateTime.formatIso(DateTime.makeUnsafe(nowMs + offsetMs));
+        const since = isoAt(-3_600_000);
+        const t1 = isoAt(-1_800_000);
+        const t2 = isoAt(-1_200_000);
+        const t3 = isoAt(-600_000);
+        const settings = {
+          ...baseSettings,
+          usagePriceOverrides: {
+            "custom-claude-model": {
+              inputCostPerMillionTokens: 10,
+              outputCostPerMillionTokens: 20,
+            },
+          },
+        };
+        const claudeDir = NodePath.join(home, "claude", "projects", "proj");
+        const entry = (id: number, sessionId: string, tokens: number, timestamp: string) =>
+          JSON.stringify({
+            type: "assistant",
+            requestId: `req_${id}`,
+            sessionId,
+            message: {
+              id: `msg_${id}`,
+              model: "custom-claude-model",
+              usage: { input_tokens: tokens, output_tokens: 0 },
+            },
+            timestamp,
+          }) + "\n";
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(claudeDir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(claudeDir, "sess-1.jsonl"),
+            entry(1, "sess-1", 100_000, t1),
+          );
+          await NodeFSP.writeFile(
+            NodePath.join(claudeDir, "sess-2.jsonl"),
+            entry(1, "sess-2", 100_000, t1) + entry(2, "sess-2", 50_000, t2),
+          );
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          // Warm the scan cache so readContributors reads saved transcript replies.
+          const day = isoAt(0).slice(0, 10);
+          yield* service.readSummary({
+            sinceDay: UsageDay.make(day),
+            untilDay: UsageDay.make(day),
+            timeZone: "UTC",
+          });
+          const sql = yield* SqlClient.SqlClient;
+          const modelRun = encodeUnknownJsonString({
+            modelSelection: { instanceId: "claudeAgent", model: "custom-claude-model" },
+          });
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES ('chat-1','project','Chat 1','claudeAgent','claudeAgent','full-access','default',${since},${t3},NULL,'{}'),
+                 ('chat-2','project','Chat 2','claudeAgent','claudeAgent','full-access','default',${since},${t3},NULL,'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id,thread_id,provider,driver,provider_instance_id,status,updated_at,payload_json)
+          VALUES ('pt-1','chat-1','claudeAgent','claudeAgent','claudeAgent','ready',${t3},'{"nativeThreadRef":{"nativeId":"sess-1"}}'),
+                 ('pt-2','chat-2','claudeAgent','claudeAgent','claudeAgent','ready',${t3},'{"nativeThreadRef":{"nativeId":"sess-2"}}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id,thread_id,ordinal,provider,provider_thread_id,status,provider_instance_id,requested_at,completed_at,payload_json)
+          VALUES ('r-1','chat-1',1,'claudeAgent','pt-1','running','claudeAgent',${since},NULL,${modelRun}),
+                 ('r-2','chat-2',1,'claudeAgent','pt-2','running','claudeAgent',${since},NULL,${modelRun})`;
+          yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+          (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_instance_id,status,payload_json)
+          VALUES ('a-1','chat-1','r-1',1,'root','claudeAgent','pt-1','claudeAgent','running','{}'),
+                 ('a-2','chat-2','r-2',1,'root','claudeAgent','pt-2','claudeAgent','running','{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+          VALUES ('t-1','chat-1','pt-1','node','a-1',1,'running',${since},NULL,'{}'),
+                 ('t-2','chat-2','pt-2','node','a-2',1,'running',${since},NULL,'{}')`;
+
+          const result = yield* service.readContributors({
+            instanceIds: [ProviderInstanceId.make("claudeAgent")],
+            since,
+          });
+          // msg_1 (100k) was copied into sess-2; total across both chats must be 150k, not 250k.
+          assert.strictEqual(result.totalTokens, 150_000);
+          // 150k tokens at $10 / 1M override = $1.50.
+          assert.closeTo(result.work?.total.costUsd ?? -1, 1.5, 1e-6);
+          yield* service.awaitPersisted;
+        }).pipe(
+          Effect.provide(layerService({ prefix: "usage-contrib-dedupe-override", home, settings })),
+        );
       }).pipe(Effect.scoped),
   );
 });

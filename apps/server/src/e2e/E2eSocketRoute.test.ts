@@ -24,9 +24,23 @@ import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
 import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as PairingGrantStore from "../auth/PairingGrantStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import "../http.ts";
+import { guardRoutes, registerRoute } from "../http/routeRegistry.ts";
+import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
+import { NoiseIdentity } from "@t3tools/shared/e2e/noise";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as Enrollment from "./E2eEnrollment.ts";
+import * as E2eRequire from "./E2eRequire.ts";
+import * as E2eRequireSwitch from "./E2eRequireSwitch.ts";
 import * as E2eSocketRoute from "./E2eSocketRoute.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import { HttpServerRequest } from "effect/http";
 
 type SettingsOnly = Layer.Layer<
   never,
@@ -169,12 +183,12 @@ it("copies the /ws RPC composition token for token, except the declared differen
     expect(stop).toBeGreaterThan(start);
     // The owner guard applies to both profile changes and key management.
     // It is bound once, outside the inner generator, for both RPC layers.
-    const guard = flat.lastIndexOf("constdirectOwner=canManageApiKeys(", start);
+    const guard = flat.lastIndexOf("constdirectOwner=", start);
     expect(guard).toBeGreaterThan(-1);
     const endGuard = flat.indexOf(";", guard);
     expect(endGuard).toBeLessThan(start);
     const handlers = flat.slice(start, stop);
-    expect(handlers).toContain("directOwner,serverScope)");
+    expect(handlers).toContain("directOwner,serverScope");
     return flat.slice(guard, endGuard + 1) + handlers;
   };
   // Each declared difference, `/ws` form → encrypted form, must apply exactly once.
@@ -193,14 +207,17 @@ it("copies the /ws RPC composition token for token, except the declared differen
       "false",
     ],
     // Preserve the actual handshake. The synthetic inner headers are empty. Only the
-    // encrypted socket lets the owner's approved phone key stand in for the route.
+    // encrypted socket lets the owner's approved phone key stand in for the route,
+    // bound to the handshake's trust snapshot so invalidation always matches.
     [
       "canManageApiKeys(session,httpRequestProvenance(request))",
-      "canManageApiKeys(session,httpRequestProvenance(outer),{encrypted:true})",
+      "context.trustedOwnerPhone===false?false:canManageApiKeys(session,httpRequestProvenance(outer),{encrypted:true})",
     ],
     // §5.4: plain JSON; compression and framing live in the record layer.
     ["withChunkedMessages(request,requestUrl.value)", "inner"],
-    ["rpcSerializationLayerFor(requestUrl.value)", "RpcSerialization.layerJson"],
+    ["ownerRpcSerializationLayerFor(requestUrl.value)", "layerSharedUpdatesJson"],
+    // Encrypted sessions carry large files on every route without a directNetwork flag.
+    ["serverScope,isDirectNetworkRequest(request))", "serverScope)"],
   ];
   let ws = composition(read("../ws.ts"), "return yield* Effect.acquireUseRelease");
   for (const [from, to] of DIFFERENCES) {
@@ -211,3 +228,135 @@ it("copies the /ws RPC composition token for token, except the declared differen
   const e2e = composition(read("./E2eSocketRoute.ts"), "yield* rpcHttpEffect");
   expect(e2e).toBe(ws);
 });
+
+it.effect(
+  "layerRouteGate wires E2eRequireSwitch live: plaintext routes work when require is OFF, denied routes are blocked before handlers when ON, and restored when turned OFF",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "e2e-route-gate-" });
+      const paths = yield* ServerConfig.deriveServerPaths(baseDir, undefined, {
+        baseDirIsExplicit: true,
+      });
+      yield* ServerConfig.ensureServerDirectories(paths);
+      const configLayer = Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (current) => ({
+          ...current,
+          ...paths,
+          baseDir,
+          mode: "web" as const,
+        })),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "e2e-route-gate-" })));
+      const settingsLayer = ServerSettings.layerTest({});
+      const storageLayer = Layer.mergeAll(
+        ServerSecretStore.layer,
+        SqlitePersistence.layerFromPath(paths.dbPath),
+      ).pipe(Layer.provideMerge(configLayer));
+      const devicesLayer = Devices.layer.pipe(Layer.provideMerge(storageLayer));
+      const requireLayer = E2eRequire.layer.pipe(
+        Layer.provideMerge(devicesLayer),
+        Layer.provideMerge(settingsLayer),
+      );
+      const switchLayer = E2eRequireSwitch.layer.pipe(
+        Layer.provideMerge(SessionStore.layer.pipe(Layer.provide(Environment.layerIdentity))),
+        Layer.provideMerge(PairingGrantStore.layer),
+        Layer.provideMerge(requireLayer),
+      );
+
+      let activityCalls = 0;
+      let debugCalls = 0;
+      let staticCalls = 0;
+      let descriptorCalls = 0;
+      const routes = Layer.mergeAll(
+        registerRoute(
+          "localActivity",
+          "GET",
+          "/api/local/activity",
+          Effect.sync(() => {
+            activityCalls += 1;
+            return HttpServerResponse.text("activity");
+          }),
+        ),
+        registerRoute(
+          "debugLog",
+          "*",
+          "/api/debug-log/*",
+          Effect.sync(() => {
+            debugCalls += 1;
+            return HttpServerResponse.text("debug");
+          }),
+        ),
+        registerRoute(
+          "staticAndDev",
+          "GET",
+          "*",
+          Effect.sync(() => {
+            staticCalls += 1;
+            return HttpServerResponse.text("static");
+          }),
+        ),
+        registerRoute(
+          "environmentHttpApi",
+          "GET",
+          "/.well-known/t3/environment",
+          Effect.sync(() => {
+            descriptorCalls += 1;
+            return HttpServerResponse.text("descriptor");
+          }),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const app = yield* HttpRouter.toHttpEffect(
+          guardRoutes(routes).pipe(Layer.provide(E2eSocketRoute.layerRouteGate)),
+        );
+        const send = (method: string, target: string) =>
+          app.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(new Request(`http://127.0.0.1${target}`, { method })),
+            ),
+          );
+        const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
+
+        // Require OFF (default): every route reaches its handler as today.
+        expect((yield* send("GET", "/api/local/activity")).status).toBe(200);
+        expect((yield* send("POST", "/api/debug-log/s1/t1")).status).toBe(200);
+        expect((yield* send("GET", "/api/unknown-route")).status).toBe(200);
+        expect((yield* send("GET", "/.well-known/t3/environment")).status).toBe(200);
+        expect([activityCalls, debugCalls, staticCalls, descriptorCalls]).toEqual([1, 1, 1, 1]);
+
+        // Owner turns require ON (requires at least one verified encrypted device or phone):
+        // denied routes are blocked BEFORE their handlers; descriptor stays open.
+        const store = yield* Devices.E2eDeviceStore;
+        const phoneIdentity = new NoiseIdentity(
+          nodeNoisePrimitives,
+          nodeNoisePrimitives.randomBytes(32),
+        );
+        try {
+          yield* store.addDevice(
+            Uint8Array.from(phoneIdentity.publicKey()),
+            { label: "iPhone", kind: "ios", enrolledVia: "qr" },
+            { hasLiveGrant: () => false },
+          );
+        } finally {
+          phoneIdentity.close();
+        }
+        yield* toggle.setRequire(true);
+        expect((yield* send("GET", "/api/local/activity")).status).toBe(404);
+        expect((yield* send("POST", "/api/debug-log/s1/t1")).status).toBe(404);
+        expect((yield* send("GET", "/api/unknown-route")).status).toBe(404);
+        expect((yield* send("GET", "/%61pi/local/activity")).status).toBe(400);
+        expect((yield* send("GET", "/.well-known/t3/environment")).status).toBe(200);
+        expect([activityCalls, debugCalls, staticCalls, descriptorCalls]).toEqual([1, 1, 1, 2]);
+
+        // Owner turns require OFF: plaintext routes immediately work again.
+        yield* toggle.setRequire(false);
+        expect((yield* send("GET", "/api/local/activity")).status).toBe(200);
+        expect((yield* send("POST", "/api/debug-log/s1/t1")).status).toBe(200);
+        expect((yield* send("GET", "/api/unknown-route")).status).toBe(200);
+        expect([activityCalls, debugCalls, staticCalls, descriptorCalls]).toEqual([2, 2, 2, 2]);
+      }).pipe(Effect.provide(switchLayer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

@@ -150,7 +150,7 @@ import {
 } from "../../lib/usualMachineModelDefault";
 import { resolveProjectThreadCreationBranch } from "./projectThreadCreationValidation";
 import { readModelRouteMemory } from "./modelMakerCatalog";
-import { stickyModelRerouter } from "@t3tools/client-runtime/model-makers";
+import { balancedStickyModelRerouter } from "@t3tools/client-runtime/account-routes";
 import { useCoarseNow } from "../../lib/useCoarseNow";
 import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
 
@@ -831,7 +831,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       stickyActiveProvider: useTargetDefault ? undefined : storedStickyModelSelection?.instanceId,
       stickyModelSelectionByProvider: useTargetDefault ? undefined : stickyModelSelectionByProvider,
       stickyOptionsByModelByProvider: useTargetDefault ? undefined : stickyOptionsByModelByProvider,
-      rerouteSticky: stickyModelRerouter({
+      rerouteSticky: balancedStickyModelRerouter({
         memory: readModelRouteMemory,
         preferences: selectedEnvironmentServerConfig?.settings?.providerModelPreferences,
       }),

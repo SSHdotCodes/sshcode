@@ -7,6 +7,7 @@ vi.mock("expo", () => ({
 
 import {
   Connection,
+  makeE2eWireSocketOpener,
   Sockets,
   type EarlyConnectionClaim,
   type EarlyConnectionStatus,
@@ -196,5 +197,48 @@ describe("nativeWebSocket.ios", () => {
     expect(sockets.hasMatchingEarlySocket("wss://early/ws", [], "DPoP tok-1")).toBe(false);
 
     sockets.dispose();
+  });
+
+  it("opens direct binary E2E sockets with phone origin and zero-base64 Uint8Array frames", () => {
+    const { native, emit, sentBinary, closed } = makeFakeNative();
+    const open = makeE2eWireSocketOpener(native);
+    expect(open).toBeDefined();
+
+    const wire = open!("wss://mac.lan/api/e2e/ws");
+    expect(native.connectWithHeaders).toHaveBeenCalledExactlyOnceWith(
+      "wss://mac.lan/api/e2e/ws",
+      [],
+      {
+        origin: "t3code-phone://app",
+      },
+    );
+    expect(native.claimEarlyConnection).not.toHaveBeenCalled();
+
+    const events: Array<unknown> = [];
+    const unlisten = wire.listen({
+      open: () => events.push("open"),
+      message: (data) => events.push(data),
+      error: () => events.push("error"),
+      close: () => events.push("close"),
+    });
+
+    emit("open", { id: 1 });
+    const incoming = new Uint8Array([9, 8, 7, 6]);
+    emit("message", { id: 1, data: incoming });
+    const outgoing = new Uint8Array([1, 2, 3]);
+    wire.send(outgoing);
+    emit("close", { id: 1, code: 1000, reason: "", wasClean: true });
+    unlisten();
+    wire.close();
+
+    expect(events).toEqual(["open", incoming, "close"]);
+    expect(events[1]).toBe(incoming);
+    expect(sentBinary).toEqual([{ id: 1, bytes: outgoing }]);
+    expect(closed).toEqual([{ id: 1, code: 1000, reason: "" }]);
+  });
+
+  it("returns undefined for E2E wire socket opener when connectWithHeaders is absent", () => {
+    const { native } = makeFakeNative({ connectWithHeaders: undefined });
+    expect(makeE2eWireSocketOpener(native)).toBeUndefined();
   });
 });

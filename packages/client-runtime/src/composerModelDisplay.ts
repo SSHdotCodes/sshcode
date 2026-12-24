@@ -23,6 +23,28 @@ export function modelDisplayLabel(name: string) {
   return pickerNameFromId(id) || label;
 }
 
+function stripLeadingQualifier(value: string, qualifier: string | null | undefined): string {
+  const trimmedQualifier = qualifier?.trim();
+  if (!trimmedQualifier) return value;
+  const escaped = trimmedQualifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^${escaped}(?:\\s*[.:/-]\\s*|\\s+)`, "iu");
+  return value.replace(pattern, "").trim() || value;
+}
+
+/** The model's name without the sub-provider a row already names. */
+export function getDisplayModelName(
+  model: { name: string; shortName?: string | undefined; subProvider?: string | undefined },
+  options?: { preferShortName?: boolean },
+): string {
+  const name = options?.preferShortName && model.shortName ? model.shortName : model.name;
+  return stripLeadingQualifier(name, model.subProvider);
+}
+
+/** The short name used wherever a model is mentioned in passing, such as a divider or a button. */
+export function shortModelName(model: Parameters<typeof getDisplayModelName>[0]): string {
+  return modelDisplayLabel(getDisplayModelName(model, { preferShortName: true }));
+}
+
 export type ReasoningDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
 type ReasoningChoice = ReasoningDescriptor["options"][number];
 

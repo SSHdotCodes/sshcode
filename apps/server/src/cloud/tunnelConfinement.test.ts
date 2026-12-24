@@ -235,10 +235,18 @@ describe("tunnelConfinement", () => {
   });
 
   describe("runConfinementSelfTest", () => {
+    const makeShortControlDir = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const platform = yield* HostProcess.Platform;
+      return yield* fs.makeTempDirectoryScoped({
+        ...(platform === "win32" ? {} : { directory: "/tmp" }),
+        prefix: "t3-cf-",
+      });
+    });
+
     it.effect("passes only when the main port connects and both canaries stay untouched", () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const controlDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-confine-ctrl-" });
+        const controlDir = yield* makeShortControlDir;
         yield* TestClock.setTime(Date.parse("2026-11-28T23:00:00.000Z"));
 
         const probedTargets: Array<string> = [];
@@ -282,11 +290,13 @@ describe("tunnelConfinement", () => {
 
     it.effect("fails when the main port probe does not connect", () =>
       Effect.gen(function* () {
+        const controlDir = yield* makeShortControlDir;
         const fakeProber: ConfinementProber = () => Effect.succeed({ connected: false });
         const result = yield* runConfinementSelfTest({
           mainPort: 41234,
           profile: generateCloudflaredSandboxProfile({ port: 41234 }),
           prober: fakeProber,
+          controlDir,
           platform: "darwin",
           checkBinaries: () => true,
         });
@@ -295,13 +305,14 @@ describe("tunnelConfinement", () => {
         expect(result.mainPortConnected).toBe(false);
         expect(result.tcpCanaryUntouched).toBe(true);
         expect(result.unixCanaryUntouched).toBe(true);
-      }),
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     it.effect(
       "fails when the TCP canary receives a connection even if the probe reports false",
       () =>
         Effect.gen(function* () {
+          const controlDir = yield* makeShortControlDir;
           const fakeProber: ConfinementProber = ({ target }) =>
             Effect.gen(function* () {
               if (target.kind === "tcp" && target.port === 41234) {
@@ -318,6 +329,7 @@ describe("tunnelConfinement", () => {
             mainPort: 41234,
             profile: generateCloudflaredSandboxProfile({ port: 41234 }),
             prober: fakeProber,
+            controlDir,
             platform: "darwin",
             checkBinaries: () => true,
           });
@@ -326,13 +338,14 @@ describe("tunnelConfinement", () => {
           expect(result.mainPortConnected).toBe(true);
           expect(result.tcpCanaryUntouched).toBe(false);
           expect(result.unixCanaryUntouched).toBe(true);
-        }),
+        }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     it.effect(
       "fails when the Unix canary receives a connection even if the probe reports false",
       () =>
         Effect.gen(function* () {
+          const controlDir = yield* makeShortControlDir;
           const fakeProber: ConfinementProber = ({ target }) =>
             Effect.gen(function* () {
               if (target.kind === "tcp") {
@@ -346,6 +359,7 @@ describe("tunnelConfinement", () => {
             mainPort: 41234,
             profile: generateCloudflaredSandboxProfile({ port: 41234 }),
             prober: fakeProber,
+            controlDir,
             platform: "darwin",
             checkBinaries: () => true,
           });
@@ -354,7 +368,7 @@ describe("tunnelConfinement", () => {
           expect(result.mainPortConnected).toBe(true);
           expect(result.tcpCanaryUntouched).toBe(true);
           expect(result.unixCanaryUntouched).toBe(false);
-        }),
+        }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     it.effect("fails on non-macOS platforms and when sandbox-exec is missing", () =>
@@ -388,9 +402,8 @@ describe("tunnelConfinement", () => {
         if ((yield* HostProcess.Platform) !== "darwin") {
           return;
         }
-        const fs = yield* FileSystem.FileSystem;
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const controlDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-real-cf-" });
+        const controlDir = yield* makeShortControlDir;
         const mainServer = yield* Effect.acquireRelease(
           Effect.promise(() => openEphemeralTcpServer()),
           (server) => Effect.promise(() => server.close()).pipe(Effect.ignore),

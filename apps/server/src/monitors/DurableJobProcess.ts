@@ -7,11 +7,13 @@ import { MonitorError } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import { CHAT_ID_ENV, darwinAgentCommand } from "../process/agentScope.ts";
+import { linuxGroupStartTime } from "../process/processGroup.ts";
 
 /** Bytes of `buffer[0, length)` up to the last complete UTF-8 character. */
 export function completeUtf8Length(buffer: Uint8Array, length: number): number {
@@ -60,6 +62,68 @@ export class DurableJobProcess extends Context.Service<
 >()("t3/monitors/DurableJobProcess") {}
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+
+export type DurableJobIdentityProbe =
+  | { readonly status: "matched"; readonly startTime: string }
+  | { readonly status: "transient" }
+  | { readonly status: "missing" };
+
+export function parseDarwinDurableJobIdentity(
+  output: string,
+  pid: number,
+  gatePath: string,
+): DurableJobIdentityProbe {
+  // Start time alone has one-second precision. The supervisor's argv also
+  // carries the private per-job gate path, including for existing journals.
+  const match = /^\s*(\d+)\s+(\S+)\s+(\S+ \S+ +\d+ \d\d:\d\d:\d\d \d{4})\s+([\s\S]+)$/.exec(output);
+  if (match === null || Number(match[1]) !== pid || match[2]!.startsWith("Z")) {
+    return { status: "missing" };
+  }
+  const command = match[4]!;
+  if (command.includes(` t3-durable-job ${gatePath} `)) {
+    return { status: "matched", startTime: match[3]! };
+  }
+  // On macOS, `ps -o command=` prints `(comm)` when KERN_PROCARGS2 is transiently
+  // unavailable while `nice` is exec'ing `/bin/sh`.
+  if (/^\([^)]+\)$/.test(command.trim())) {
+    return { status: "transient" };
+  }
+  return { status: "missing" };
+}
+
+export function darwinDurableJobStartTime(output: string, pid: number, gatePath: string) {
+  const parsed = parseDarwinDurableJobIdentity(output, pid, gatePath);
+  return parsed.status === "matched" ? parsed.startTime : undefined;
+}
+
+const SPAWN_IDENTITY_MAX_ATTEMPTS = 80;
+const SPAWN_IDENTITY_RETRY_DELAY = "25 millis";
+
+export const resolveSpawnStartTime = <E>(
+  probe: Effect.Effect<DurableJobIdentityProbe, E>,
+  killOrphan: Effect.Effect<void>,
+  options?: {
+    readonly maxAttempts?: number;
+    readonly retryDelay?: Duration.Input;
+  },
+): Effect.Effect<string, E | MonitorError> => {
+  const maxAttempts = options?.maxAttempts ?? SPAWN_IDENTITY_MAX_ATTEMPTS;
+  const retryDelay = options?.retryDelay ?? SPAWN_IDENTITY_RETRY_DELAY;
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const result = yield* probe;
+      if (result.status === "matched") return result.startTime;
+      if (result.status === "missing") {
+        return yield* new MonitorError({ reason: "spawn" });
+      }
+      if (attempt + 1 < maxAttempts) {
+        yield* Effect.sleep(retryDelay);
+      }
+    }
+    return yield* new MonitorError({ reason: "spawn" });
+  }).pipe(Effect.onError(() => killOrphan));
+};
+
 const io = <A>(reason: "spawn" | "read" | "stop" | "adopt", run: () => Promise<A>) => {
   const effect = Effect.tryPromise({
     try: run,
@@ -84,39 +148,35 @@ const make = Effect.gen(function* () {
   // A durable shell must never look like a leftover provider session.
   delete environment[CHAT_ID_ENV];
   const agentScope = yield* AgentScope;
-  const identity = (pid: number, operation: "spawn" | "read" | "stop") =>
+  const probeIdentity = (
+    pid: number,
+    gatePath: string,
+    operation: "spawn" | "read",
+  ): Effect.Effect<DurableJobIdentityProbe, MonitorError> =>
     io(operation, async () => {
       if (platform === "linux") {
-        const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
-          // The process can disappear either before opening stat or during the read.
-          if (
-            error instanceof Error &&
-            "code" in error &&
-            (error.code === "ENOENT" || error.code === "ESRCH")
-          )
-            return "";
-          throw error;
-        });
-        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-        const boot = await NodeFSP.readFile("/proc/sys/kernel/random/boot_id", "utf8");
-        return fields[0] === "Z" || Number(fields[2]) !== pid || fields[19] === undefined
-          ? undefined
-          : `${boot.trim()}:${fields[19]}`;
+        const startTime = await linuxGroupStartTime(pid);
+        return startTime === undefined
+          ? ({ status: "missing" } as const)
+          : ({ status: "matched", startTime } as const);
       }
-      const result = await execFile("/bin/ps", ["-p", String(pid), "-o", "pgid=,stat=,lstart="], {
-        timeout: 10_000,
-        env: { ...environment, TZ: "UTC", LC_ALL: "C" },
-      }).catch((error: unknown) => {
+      const result = await execFile(
+        "/bin/ps",
+        ["-ww", "-p", String(pid), "-o", "pgid=,stat=,lstart=,command="],
+        {
+          timeout: 10_000,
+          env: { ...environment, TZ: "UTC", LC_ALL: "C" },
+        },
+      ).catch((error: unknown) => {
         if (error instanceof Error && "code" in error && error.code === 1) return { stdout: "" };
         throw error;
       });
-      const match = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(result.stdout);
-      return match === null || Number(match[1]) !== pid || match[2]!.startsWith("Z")
-        ? undefined
-        : match[3];
+      return parseDarwinDurableJobIdentity(result.stdout, pid, gatePath);
     });
   const alive = (job: DurableJob) =>
-    identity(job.pid, "read").pipe(Effect.map((id) => id === job.startTime));
+    probeIdentity(job.pid, job.gatePath, "read").pipe(
+      Effect.map((result) => result.status === "matched" && result.startTime === job.startTime),
+    );
   const stop = (job: DurableJob) =>
     Effect.gen(function* () {
       if (!(yield* alive(job))) return;
@@ -216,14 +276,12 @@ const make = Effect.gen(function* () {
           }
         });
         const pid = child.pid!;
-        const startTime = yield* identity(pid, "spawn").pipe(
-          Effect.onError(() =>
-            io("stop", async () => {
-              process.kill(-pid, "SIGKILL");
-            }).pipe(Effect.ignoreCause),
-          ),
+        const startTime = yield* resolveSpawnStartTime(
+          probeIdentity(pid, gatePath, "spawn"),
+          io("stop", async () => {
+            process.kill(-pid, "SIGKILL");
+          }).pipe(Effect.ignoreCause),
         );
-        if (startTime === undefined) return yield* new MonitorError({ reason: "spawn" });
         return { pid, startTime, logPath, exitPath, gatePath, offset: 0, partial: "" };
       }),
     release: (job) => io("adopt", () => NodeFSP.writeFile(job.gatePath, "", { mode: 0o600 })),

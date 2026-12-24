@@ -3,6 +3,7 @@ import {
   type ThreadCatchUp,
   type ThreadCatchUpInput,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -78,5 +79,10 @@ export function readThreadCatchUp(sql: SqlClient.SqlClient, input: ThreadCatchUp
         } satisfies ThreadCatchUp;
       }),
     )
-    .pipe(Effect.mapError(failed));
+    .pipe(
+      // Overview asks for each job it shows, and old messages come from disk. On the writer
+      // that stopped the server, and every save waited for it.
+      NodeSqliteClient.readOnly,
+      Effect.mapError(failed),
+    );
 }

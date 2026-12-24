@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -26,7 +27,9 @@ import * as AuthHttp from "../auth/http.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ConnectHttp from "./http.ts";
 import * as OwnerSession from "../auth/OwnerSession.ts";
+import * as TrustedOwnerKeys from "../auth/TrustedOwnerKeys.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -51,6 +54,7 @@ const withService = <A, E>(
     readonly allowSigning?: boolean;
     /** End-to-end require state; off unless a test says otherwise. */
     readonly requireState?: "on" | "off" | "locked";
+    readonly requirePolicy?: E2eRequire.RequirePolicy;
     readonly createPairingLink?: EnvironmentAuth.EnvironmentAuth["Service"]["createPairingLink"];
     readonly failHoldWrite?: boolean;
     readonly failActivityWrite?: boolean;
@@ -147,6 +151,15 @@ const withService = <A, E>(
       Layer.mock(E2eDeviceStore.E2eDeviceStore)({
         requireState: Effect.succeed(options.requireState ?? "off"),
       }),
+      ...(options.requirePolicy
+        ? [
+            Layer.succeed(E2eRequire.E2eRequire, {
+              current: () => options.requirePolicy!,
+              recordSession: () => Effect.void,
+              recordLink: () => Effect.void,
+            }),
+          ]
+        : []),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({
         ...(options.createPairingLink && { createPairingLink: options.createPairingLink }),
       }),
@@ -229,6 +242,93 @@ it.effect(
           assert.isString(response.proof);
         }),
     ),
+);
+
+it.effect(
+  "under require, mintCredential issues a real grant only for a trusted phone key and returns a dummy for others",
+  () => {
+    const mintedKeys: Array<string | undefined> = [];
+    const trustedKey = "trusted-phone-thumbprint";
+    const attackerKey = "relay-attacker-thumbprint";
+    return withService(
+      {
+        allowSigning: true,
+        requireState: "on",
+        requirePolicy: {
+          enforced: true,
+          locked: false,
+          notValidBefore: null,
+          sessions: new Map(),
+          links: new Set(),
+          guestsAllowed: false,
+        },
+        createPairingLink: (input) =>
+          Effect.gen(function* () {
+            mintedKeys.push(input?.proofKeyThumbprint);
+            const now = yield* DateTime.now;
+            return {
+              id: "cloud-pairing-id",
+              credential: "real-trusted-phone-credential",
+              scopes: input?.scopes ?? [],
+              subject: "cloud-connect",
+              createdAt: now,
+              expiresAt: DateTime.add(now, { minutes: 2 }),
+            };
+          }),
+      },
+      ({ stored, mintCredential }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cloud-link-owner-keys-" });
+          TrustedOwnerKeys.loadTrustedOwnerKeys(`${dir}/trusted-owner-keys.json`);
+          assert.equal(TrustedOwnerKeys.setOwnerPhoneFromMac(trustedKey), "changed");
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              TrustedOwnerKeys.resetTrustedOwnerKeysForTest();
+            }),
+          );
+
+          const keys = NodeCrypto.generateKeyPairSync("ed25519", {
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+          });
+          stored.set(CLOUD_LINKED_USER_ID, encode("owner-account"));
+          stored.set(CLOUD_MINT_PUBLIC_KEY, encode(keys.publicKey));
+          const mintForKey = (thumbprint: string, id: string) =>
+            Effect.gen(function* () {
+              const issuedAt = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+              const proof = yield* signRelayJwt({
+                privateKey: keys.privateKey,
+                typ: RELAY_MINT_REQUEST_TYP,
+                payload: {
+                  iss: "https://relay.test",
+                  aud: "t3-env:environment-1",
+                  sub: "owner-account",
+                  jti: `mint-${id}`,
+                  iat: issuedAt,
+                  exp: issuedAt + 60,
+                  environmentId: "environment-1",
+                  nonce: `nonce-${id}`,
+                  clientProofKeyThumbprint: thumbprint,
+                  cnf: { jkt: thumbprint },
+                  scope: ["environment:connect"],
+                },
+              });
+              return yield* mintCredential({ proof });
+            });
+
+          // Untrusted key gets a signed response containing a dummy credential; no pairing row is created.
+          const attackerResponse = yield* mintForKey(attackerKey, "attacker");
+          assert.isString(attackerResponse.proof);
+          assert.deepEqual(mintedKeys, []);
+
+          // Trusted phone key gets a real pairing link bound to its proof key.
+          const trustedResponse = yield* mintForKey(trustedKey, "trusted");
+          assert.isString(trustedResponse.proof);
+          assert.deepEqual(mintedKeys, [trustedKey]);
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  },
 );
 
 const proofRequest = {

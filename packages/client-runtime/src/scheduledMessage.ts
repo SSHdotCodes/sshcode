@@ -1,5 +1,48 @@
 // @effect-diagnostics globalDate:off -- Local picker inputs use the device calendar and an injectable clock.
-import type { ServerConfig } from "@t3tools/contracts";
+import type {
+  ScheduledTask,
+  ScheduledTaskSetEnabledInput,
+  ServerConfig,
+  TurnItemId,
+} from "@t3tools/contracts";
+
+/**
+ * A one-time task with nothing left to do: its time has passed and it either
+ * ran or was paused. A failed or running one stays live, since it may need attention.
+ */
+export function isFinishedOnceTask(
+  task: Pick<ScheduledTask, "schedule" | "nextRunAt" | "lastRunStatus">,
+  nowMs: number,
+): boolean {
+  return (
+    task.schedule.type === "once" &&
+    task.nextRunAt === null &&
+    task.lastRunStatus !== "running" &&
+    task.lastRunStatus !== "failed" &&
+    Date.parse(task.schedule.runAt) <= nowMs
+  );
+}
+
+/** What running a task by hand is called right now. A webhook only runs when it is called. */
+export function scheduledTaskRunAction(
+  task: Pick<ScheduledTask, "schedule" | "nextRunAt" | "lastRunStatus">,
+): { readonly label: string; readonly done: boolean } | null {
+  if (task.schedule.type === "webhook") return null;
+  if (task.schedule.type !== "once") return { label: "Run now", done: false };
+  if (task.lastRunStatus === "succeeded" && task.nextRunAt === null)
+    return { label: "Already sent", done: true };
+  return { label: task.lastRunStatus === "failed" ? "Retry delivery" : "Send now", done: false };
+}
+
+/** What is still scheduled in its own order, and one-time tasks that are over, newest first. */
+export function splitScheduledTasks(tasks: ReadonlyArray<ScheduledTask>, nowMs: number) {
+  const scheduled: ScheduledTask[] = [];
+  const finished: ScheduledTask[] = [];
+  for (const task of tasks) (isFinishedOnceTask(task, nowMs) ? finished : scheduled).push(task);
+  const ranAt = (task: ScheduledTask) =>
+    task.schedule.type === "once" ? Date.parse(task.schedule.runAt) : 0;
+  return { scheduled, finished: finished.sort((a, b) => ranAt(b) - ranAt(a)) };
+}
 
 /** Local picker value; the server stores the selected instant in UTC. */
 export function scheduledMessageLocalDateTime(instant: string | number): string {
@@ -23,5 +66,44 @@ export function scheduledMessageUnavailableReason(
 ): string | null {
   return config?.scheduledMessages === true
     ? null
-    : "Update this environment to schedule messages.";
+    : "Update SSHCode on this computer to schedule messages.";
 }
+
+export interface SchedulePauseAction {
+  readonly label: string;
+  readonly input: ScheduledTaskSetEnabledInput;
+}
+
+/**
+ * The question, in the chat a schedule runs in, whether to pause it: the line and what it offers.
+ * The notice only points at the question. The answers come from the live schedule, so every
+ * window and an answer in Settings agree. Once the question was taken back, or the schedule
+ * edited or deleted, only the line stays.
+ */
+export function schedulePauseLine(
+  notice: { readonly id: TurnItemId; readonly message: string },
+  tasks: ReadonlyArray<ScheduledTask> | undefined,
+): { readonly label: string; readonly actions: ReadonlyArray<SchedulePauseAction> } {
+  const task = tasks?.find((entry) => entry.pauseQuestion?.id === notice.id);
+  if (task === undefined) return { label: notice.message, actions: [] };
+  if (!task.enabled)
+    return {
+      label: "Schedule paused",
+      actions: [{ label: "Resume", input: { id: task.id, enabled: true } }],
+    };
+  if (task.pauseQuestion?.keepsRunning) return { label: "Keeps running", actions: [] };
+  return {
+    label: notice.message,
+    actions: [
+      {
+        label: "Pause schedule",
+        input: { id: task.id, enabled: false, pauseQuestionId: notice.id },
+      },
+      { label: "Keep running", input: { id: task.id, enabled: true, pauseQuestionId: notice.id } },
+    ],
+  };
+}
+
+/** The schedule's open question in its row in Settings, answered there with "Pause". */
+export const openPauseQuestion = (task: Pick<ScheduledTask, "enabled" | "pauseQuestion">) =>
+  task.enabled && !task.pauseQuestion?.keepsRunning ? task.pauseQuestion : undefined;

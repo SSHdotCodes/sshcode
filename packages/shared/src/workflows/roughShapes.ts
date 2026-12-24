@@ -7,11 +7,18 @@ import type { RoughGenerator } from "roughjs/bin/generator.js";
  * from ids, so a box keeps the same wobble across renders; results are cached
  * because cards re-render on every status change while their size doesn't.
  */
-// roughjs is CommonJS with ESM typings: NodeNext sees its API under `default`, bundlers at the top.
-const rough = ((roughModule as { default?: unknown }).default ?? roughModule) as {
-  generator: () => RoughGenerator;
-};
-const generator = rough.generator();
+// Made on first use. Reading anything off roughjs as the module loads is a side effect that
+// keeps this file, and roughjs, in the web app's start bundle.
+let made: RoughGenerator | undefined;
+function generator(): RoughGenerator {
+  if (made) return made;
+  // roughjs is CommonJS with ESM typings: NodeNext sees its API under `default`, bundlers at
+  // the top.
+  const rough = ((roughModule as { default?: unknown }).default ?? roughModule) as {
+    generator: () => RoughGenerator;
+  };
+  return (made = rough.generator());
+}
 const cache = new Map<string, ReadonlyArray<RoughPath | null>>();
 
 export interface RoughPath {
@@ -38,12 +45,14 @@ function remember<T extends ReadonlyArray<RoughPath | null>>(key: string, make: 
   return value;
 }
 
-function toPaths(drawable: ReturnType<typeof generator.path>): RoughPath[] {
-  return generator.toPaths(drawable).map((info) => ({
-    d: info.d,
-    strokeWidth: info.strokeWidth,
-    fill: info.fill !== undefined && info.fill !== "none",
-  }));
+function toPaths(drawable: ReturnType<RoughGenerator["path"]>): RoughPath[] {
+  return generator()
+    .toPaths(drawable)
+    .map((info) => ({
+      d: info.d,
+      strokeWidth: info.strokeWidth,
+      fill: info.fill !== undefined && info.fill !== "none",
+    }));
 }
 
 const BASE: Options = {
@@ -81,7 +90,7 @@ export function roughCard(
       `L ${i} ${i + r}`,
       `Q ${i} ${i} ${i + r} ${i}`,
     ].join(" ");
-    return toPaths(generator.path(d, { ...BASE, seed, roughness }));
+    return toPaths(generator().path(d, { ...BASE, seed, roughness }));
   });
 }
 
@@ -104,7 +113,7 @@ export function roughArrow(
       x: from.x + dx / 2 - (dy / length) * bend,
       y: from.y + dy / 2 + (dx / length) * bend,
     };
-    const stroke = generator.curve(
+    const stroke = generator().curve(
       [
         [from.x, from.y],
         [mid.x, mid.y],
@@ -133,7 +142,7 @@ export function roughArrow(
         number,
         number,
       ];
-    const head = generator.linearPath([wing(0.45), [to.x, to.y], wing(-0.45)], {
+    const head = generator().linearPath([wing(0.45), [to.x, to.y], wing(-0.45)], {
       ...BASE,
       seed: seed + 1,
       roughness: 0.7,

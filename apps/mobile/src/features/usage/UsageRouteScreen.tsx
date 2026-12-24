@@ -7,6 +7,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollVie
 import { EnvironmentId, USAGE_CONTRACT_VERSION, type UsageProviderKind } from "@t3tools/contracts";
 import { type RouteProp, useIsFocused, useNavigation, useRoute } from "@react-navigation/native";
 import { cursorKeychainAccessEnvironments } from "@t3tools/client-runtime/state/usage";
+import { rankUsageModels, usageModelRow } from "@t3tools/client-runtime/state/usage-model-row";
 import {
   updatingProvidersLabel,
   usageEnvironmentProgress,
@@ -14,7 +15,6 @@ import {
 } from "@t3tools/client-runtime/state/usage-progress";
 import {
   isCompatibleUsageContractVersion,
-  isModelCostUnknown,
   usageInstanceKey,
   usageModelKey,
   type DailyTotals,
@@ -959,57 +959,38 @@ function ModelsSection(props: { readonly merged: MergedUsage; readonly metric: U
   const colors = useProviderColors();
   if (merged.models.length === 0) return null;
 
-  // Ranked like the provider rows. .sort() on a copy, not .toSorted(): Hermes
-  // doesn't ship the ES2023 method.
-  const ordered = [...merged.models].sort((a, b) =>
-    metric === "cost"
-      ? b.costUsd - a.costUsd || b.totalTokens - a.totalTokens
-      : b.totalTokens - a.totalTokens || b.costUsd - a.costUsd,
-  );
-
   return (
     <SettingsSection title="By model">
-      {ordered.map((model, index) => (
-        <View
-          key={usageModelKey(model)}
-          className={
-            index === 0
-              ? "flex-row items-center gap-3 p-4"
-              : "flex-row items-center gap-3 border-t border-border-subtle p-4"
-          }
-        >
+      {rankUsageModels(merged.models, metric).map((model, index) => {
+        const row = usageModelRow(model, metric);
+        return (
           <View
-            className="size-2.5 shrink-0 rounded-full"
-            style={{ backgroundColor: colors[model.provider] }}
-          />
-          <View className="min-w-0 flex-1 gap-0.5">
-            <Text className="text-base text-foreground" numberOfLines={1}>
-              {model.model}
-            </Text>
-            {model.instanceId !== undefined ? (
-              <Text className="text-sm text-foreground-muted" numberOfLines={1}>
-                {model.displayName ?? model.instanceId}
+            key={usageModelKey(model)}
+            className={
+              index === 0
+                ? "flex-row items-center gap-3 p-4"
+                : "flex-row items-center gap-3 border-t border-border-subtle p-4"
+            }
+          >
+            <View
+              className="size-2.5 shrink-0 rounded-full"
+              style={{ backgroundColor: colors[model.provider] }}
+            />
+            <View className="min-w-0 flex-1 gap-0.5">
+              <Text className="text-base text-foreground" numberOfLines={1}>
+                {model.model}
               </Text>
-            ) : null}
-            <Text className="text-sm text-foreground-muted">
-              {metric === "tokens"
-                ? `${formatPercent(model.tokenShare)} of tokens · ${
-                    isModelCostUnknown(model) ? "no known rates" : formatUsd(model.costUsd)
-                  }`
-                : isModelCostUnknown(model)
-                  ? `no known rates · ${formatTokens(model.totalTokens)} tokens`
-                  : `${formatPercent(model.costShare)} of cost · ${formatTokens(model.totalTokens)} tokens`}
-            </Text>
+              {row.account !== null ? (
+                <Text className="text-sm text-foreground-muted" numberOfLines={1}>
+                  {row.account}
+                </Text>
+              ) : null}
+              <Text className="text-sm text-foreground-muted">{row.detail}</Text>
+            </View>
+            <Text className="text-base tabular-nums text-foreground">{row.value}</Text>
           </View>
-          <Text className="text-base tabular-nums text-foreground">
-            {metric === "tokens"
-              ? formatTokens(model.totalTokens)
-              : isModelCostUnknown(model)
-                ? "Unpriced"
-                : formatUsd(model.costUsd)}
-          </Text>
-        </View>
-      ))}
+        );
+      })}
     </SettingsSection>
   );
 }

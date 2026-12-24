@@ -117,3 +117,74 @@ it("remeasures the open bar when its font size changes without resizing the canv
   expect(canvas?.detailsCardTopInset).toBe(72);
   expect(canvas?.layout.frame?.y).toBe(84);
 });
+
+it("opens the next chat in the space the last one measured", async () => {
+  await renderFind(false);
+  await act(() => root.render(null));
+
+  const widths: number[] = [];
+  const insets: string[] = [];
+  function Probe() {
+    const current = useChatCanvas();
+    const reportDetailsCard = current?.reportDetailsCard;
+    widths.push(current?.container.width ?? -1);
+    useLayoutEffect(() => {
+      insets.push(
+        document
+          .querySelector<HTMLElement>("[data-chat-canvas]")!
+          .style.getPropertyValue("--chat-lane-inset-end"),
+      );
+    });
+    useLayoutEffect(() => {
+      reportDetailsCard?.({ left: 1100, right: 1788, bottom: 700 });
+    }, [reportDetailsCard]);
+    return null;
+  }
+  await act(() =>
+    root.render(
+      <ChatCanvas key="with-card" composerOverlayElement={null}>
+        <Probe />
+      </ChatCanvas>,
+    ),
+  );
+  expect(new Set(widths)).toEqual(new Set([1800]));
+  const withCard = insets.at(-1);
+  expect(withCard).not.toBe(insets[0]);
+
+  // The next chat's card is still unmeasured, so its first layout keeps the same room.
+  insets.length = 0;
+  function MeasuringCard() {
+    const reportDetailsCard = useChatCanvas()?.reportDetailsCard;
+    useLayoutEffect(() => {
+      insets.push(
+        document
+          .querySelector<HTMLElement>("[data-chat-canvas]")!
+          .style.getPropertyValue("--chat-lane-inset-end"),
+      );
+    });
+    useLayoutEffect(() => reportDetailsCard?.("measuring"), [reportDetailsCard]);
+    return null;
+  }
+  await act(() =>
+    root.render(
+      <ChatCanvas key="measuring" composerOverlayElement={null}>
+        <MeasuringCard />
+      </ChatCanvas>,
+    ),
+  );
+  expect(new Set(insets)).toEqual(new Set([withCard]));
+
+  // A chat without a details card takes the whole space.
+  await act(() =>
+    root.render(
+      <ChatCanvas key="without-card" composerOverlayElement={null}>
+        {null}
+      </ChatCanvas>,
+    ),
+  );
+  expect(
+    document
+      .querySelector<HTMLElement>("[data-chat-canvas]")!
+      .style.getPropertyValue("--chat-lane-inset-end"),
+  ).toBe("0px");
+});

@@ -3,21 +3,28 @@ import {
   ImageGenerationCard,
   ResearchCard,
   SubagentCard,
-  subagentStatusVisual,
   plainDetail,
 } from "./SubagentCard";
+import { AUTO_MODEL_LABEL, currentAutoPick } from "@t3tools/client-runtime/auto-model";
 import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execution";
 import { findProjectedSubagent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
+import { SubagentTeamRow } from "./SubagentTeamRow";
 import { AgentElapsed } from "./AgentElapsed";
+import { usePersistentDisclosure } from "./usePersistentDisclosure";
 import {
   isActiveSubagentStatus,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import { FirstSubagentAsk } from "./FirstSubagentAsk";
 import { subagentBackgroundWaitLabel } from "@t3tools/shared/chatControls";
 import type { ReactNode } from "react";
-import { useLinkedThreadShell, useThreadShell, useProject } from "../../state/entities";
+import {
+  useChildThreadInputs,
+  useLinkedThreadShell,
+  useProject,
+  useThreadShell,
+} from "../../state/entities";
+import { useEnvironment } from "../../state/environments";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopeProjectRef } from "@t3tools/client-runtime/environment";
@@ -27,12 +34,21 @@ import {
   resolveHandoffEndpoints,
   type HandoffEndpoints,
   type HandoffTimelineRun,
-  resolveModelSwitchChange,
 } from "@t3tools/client-runtime/handoff";
+import {
+  forkPresentation,
+  handoffModelLabel,
+  interruptMarkerPresentation,
+  modelSwitchLabel,
+} from "@t3tools/client-runtime/state/chat-dividers";
 import {
   createdChatPresentation,
   resolveSubagentMetadata,
   subagentSeenLine,
+  subagentStatusLabel,
+  subagentActivityLine,
+  subagentChatsNeedingYou,
+  subagentLine,
   formatSubagentDisplayTitle,
   subagentCardDetail,
   SUBAGENT_SPEED_LABELS,
@@ -40,11 +56,12 @@ import {
   isResearchSubagent,
   researchReportPreview,
   researchSources,
+  SUBAGENT_WAITS_ON_LEAD,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import { useOpenLink } from "../../browser/useOpenLink";
 import {
   ProviderDriverKind,
-  type ModelSelection,
   type OrchestrationV2HandoffBriefSource,
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Notification,
@@ -58,24 +75,18 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import {
-  ArrowRightLeftIcon,
-  ArrowRightIcon,
-  ChevronRightIcon,
-  GitForkIcon,
-  MinusIcon,
-  XIcon,
-} from "lucide-react";
+import { ArrowRightLeftIcon, ArrowRightIcon, GitForkIcon, MinusIcon, XIcon } from "lucide-react";
 
 import { getExplicitModelEffortLabel, resolveSelectableModel } from "@t3tools/shared/model";
+import { InlineButton } from "../ui/button";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
 import { getProviderInstanceEntry } from "../../providerInstances";
 import { formatShortTimestamp } from "../../timestampFormat";
-import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 import { HandoffBriefMenu } from "./HandoffBriefMenu";
+import { AGENTS_SETTINGS_EXTENSIONS } from "../settings/agentsExtensions";
 
 const LIFECYCLE_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "run_interrupt_request",
@@ -102,8 +113,14 @@ export function V2LifecycleRow(props: {
   readonly providerStatuses: ReadonlyArray<ServerProvider>;
   readonly runs: ReadonlyArray<HandoffTimelineRun>;
   readonly onOpenThread: (threadId: ThreadId) => void;
+  /** On an interrupt marker a Stop asked for: that Stop's reason. */
+  readonly stopReason?: string | undefined;
+  /** That interrupt only moved the work to another account. */
+  readonly stopForAccountMove?: boolean | undefined;
   /** Pictures a painting subagent made: the final one large, earlier tries small. */
   readonly renderSubagentImages?: (paths: ReadonlyArray<string>) => ReactNode;
+  /** A member of an opened team: one line instead of a card. */
+  readonly subagentLayout?: "card" | "line" | undefined;
 }) {
   const { item } = props;
   if (item.type === "run_interrupt_request") {
@@ -126,12 +143,13 @@ export function V2LifecycleRow(props: {
     );
   }
   if (item.type === "run_interrupt_result") {
+    const marker = interruptMarkerPresentation(props.stopReason, props.stopForAccountMove);
     return (
       <TimelineSystemDivider
-        label="Run interrupted"
-        detail={item.message}
-        tone="danger"
-        icon={XIcon}
+        label={marker.label}
+        detail={marker.detail}
+        tone={marker.tone}
+        {...(marker.tone === "danger" ? { icon: XIcon } : {})}
       />
     );
   }
@@ -163,13 +181,13 @@ export function V2LifecycleRow(props: {
     );
   }
   if (item.type === "fork") {
-    const relatedThreadId = item.source.type === "run" ? item.source.threadId : item.targetThreadId;
+    const fork = forkPresentation(item);
     return (
       <TimelineSystemDivider
-        label={item.source.type === "run" ? "Forked from conversation" : "Conversation fork"}
+        label={fork.label}
         icon={GitForkIcon}
-        actionLabel={item.source.type === "run" ? "Open source conversation" : "Open fork"}
-        onAction={() => props.onOpenThread(relatedThreadId)}
+        actionLabel={fork.actionLabel}
+        onAction={() => props.onOpenThread(fork.threadId)}
       />
     );
   }
@@ -191,6 +209,7 @@ export function V2LifecycleRow(props: {
         providerInstanceId={item.providerInstanceId}
         origin={item.origin}
         status={item.status}
+        usageLimitPause={item.usageLimitPause}
         driver={item.driver}
         provider={props.providerStatuses.find(
           (provider) => provider.instanceId === item.providerInstanceId,
@@ -204,6 +223,7 @@ export function V2LifecycleRow(props: {
         threadId={item.childThreadId}
         onOpenThread={props.onOpenThread}
         renderImages={props.renderSubagentImages}
+        layout={props.subagentLayout}
       />
     );
   }
@@ -253,7 +273,7 @@ const NOTIFICATION_OUTCOME_LABEL: Record<OrchestrationV2Notification["outcome"],
 };
 
 /**
- * A notification about one subagent, drawn as that subagent's card, or as one
+ * A notification about one subagent, drawn as that subagent's card, or as its team
  * line when its card already shows earlier in the turn. Renders `fallback`
  * when the parent has no record of it.
  */
@@ -274,38 +294,6 @@ export function SubagentNotificationLink(props: {
     (thread) => notificationSubagent(thread?.projection.subagents ?? [], props.source) ?? null,
   );
   if (agent === null) return props.fallback;
-  if (props.repeatsCard) {
-    const title = formatSubagentDisplayTitle(agent.title ?? "Subagent");
-    const status = NOTIFICATION_OUTCOME_STATUS[props.outcome];
-    const timestamp = formatShortTimestamp(props.createdAt, props.timestampFormat);
-    return (
-      <button
-        type="button"
-        data-subagent-notice="line"
-        aria-label={`Open ${title}`}
-        onClick={() => props.onOpenThread(props.childThreadId)}
-        className="group/notice flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-sm py-1 text-left text-xs text-muted-foreground transition-colors duration-120 ease-out hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 motion-reduce:transition-none"
-      >
-        {status ? (
-          <span
-            aria-hidden
-            className={cn("size-1.5 shrink-0 rounded-full", subagentStatusVisual(status).dotClass)}
-          />
-        ) : null}
-        <span className="min-w-0 truncate">
-          {title} {NOTIFICATION_OUTCOME_LABEL[props.outcome].toLowerCase()}
-        </span>
-        <span aria-hidden className="shrink-0 opacity-60">
-          ·
-        </span>
-        <span className="shrink-0 tabular-nums">{timestamp}</span>
-        <ChevronRightIcon
-          aria-hidden
-          className="size-3 shrink-0 opacity-55 transition-transform duration-150 ease-out group-hover/notice:translate-x-0.5 motion-reduce:transition-none motion-reduce:group-hover/notice:translate-x-0"
-        />
-      </button>
-    );
-  }
   return (
     <SubagentTimelineLink
       parentRef={props.parentRef}
@@ -325,6 +313,7 @@ export function SubagentNotificationLink(props: {
       completedAt={agent.completedAt}
       threadId={props.childThreadId}
       onOpenThread={props.onOpenThread}
+      layout={props.repeatsCard ? "line" : "card"}
       event={{
         status: NOTIFICATION_OUTCOME_STATUS[props.outcome],
         label: NOTIFICATION_OUTCOME_LABEL[props.outcome],
@@ -333,6 +322,81 @@ export function SubagentNotificationLink(props: {
     />
   );
 }
+
+/** Several subagents that reported in one wake: a line each, with what came of it. */
+export function SubagentReports(props: {
+  readonly parentRef: ScopedThreadRef;
+  readonly taskIds: ReadonlyArray<NodeId>;
+  readonly providerStatuses: ReadonlyArray<ServerProvider>;
+  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly fallback: ReactNode;
+  readonly entryId: string;
+  /** The chat's opened rows, so the full list is still there after scrolling away and back. */
+  readonly expandedEntries: Set<string>;
+  /** Called as the rest opens, so the chat holds its place instead of following its end. */
+  readonly onExpand: () => void;
+}) {
+  const subagents = useAtomValue(
+    environmentThreadDetails.threadAtom(props.parentRef),
+    (thread) => thread?.projection.subagents,
+  );
+  const [showAll, setShowAll] = usePersistentDisclosure(
+    props.expandedEntries,
+    `subagent-reports:${props.entryId}`,
+  );
+  // What went wrong comes first, so folding the rest never hides it.
+  const agents = props.taskIds
+    .flatMap((id) => findProjectedSubagent(subagents, id) ?? [])
+    .toSorted(
+      (left, right) => Number(right.status === "failed") - Number(left.status === "failed"),
+    );
+  if (agents.length === 0) return props.fallback;
+  // One over the limit is quicker to show than to hide.
+  const limit =
+    showAll || agents.length <= SUBAGENT_REPORTS_SHOWN + 1 ? agents.length : SUBAGENT_REPORTS_SHOWN;
+  return (
+    <div data-subagent-reports>
+      {agents.slice(0, limit).map((agent) => (
+        <SubagentTimelineLink
+          key={agent.id}
+          layout="line"
+          parentRef={props.parentRef}
+          subagentId={agent.id}
+          providerInstanceId={agent.providerInstanceId}
+          origin={agent.origin}
+          status={agent.status}
+          driver={agent.driver}
+          provider={props.providerStatuses.find(
+            (provider) => provider.instanceId === agent.providerInstanceId,
+          )}
+          providers={props.providerStatuses}
+          title={formatSubagentDisplayTitle(agent.title ?? "Subagent")}
+          result={agent.result}
+          progress={agent.progress}
+          startedAt={agent.startedAt}
+          completedAt={agent.completedAt}
+          threadId={agent.childThreadId}
+          onOpenThread={props.onOpenThread}
+        />
+      ))}
+      {limit < agents.length ? (
+        <div className="flex h-8.5 items-center ps-13 text-xs">
+          <InlineButton
+            tone="muted"
+            onClick={() => {
+              props.onExpand();
+              setShowAll(true);
+            }}
+          >
+            Show {agents.length - limit} more
+          </InlineButton>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const SUBAGENT_REPORTS_SHOWN = 6;
 
 function SubagentTimelineLink(props: {
   readonly parentRef: ScopedThreadRef;
@@ -346,11 +410,13 @@ function SubagentTimelineLink(props: {
   readonly result: string | null;
   readonly progress: string | undefined;
   readonly status: OrchestrationV2TurnItem["status"];
+  readonly usageLimitPause?: OrchestrationV2Subagent["usageLimitPause"];
   readonly startedAt: DateTime.Utc | null;
   readonly completedAt: DateTime.Utc | null;
   readonly threadId: ThreadId | null;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly renderImages?: ((paths: ReadonlyArray<string>) => ReactNode) | undefined;
+  readonly layout?: "card" | "line" | undefined;
   /** Draws a past event about the subagent: its status then, and when it happened instead of elapsed time. */
   readonly event?: {
     readonly status: OrchestrationV2TurnItem["status"] | null;
@@ -365,24 +431,67 @@ function SubagentTimelineLink(props: {
   const threadId = props.threadId;
   const openLink = useOpenLink(props.parentRef);
   const liveStatus = agent?.status ?? props.status;
+  const pause = props.event
+    ? undefined
+    : agent === null
+      ? props.usageLimitPause
+      : agent.usageLimitPause;
   const status = props.event ? props.event.status : liveStatus;
   // A subagent whose turn ended with jobs still out reads as plain "Running"
   // otherwise, which looks like a result that never arrived. Its live progress
   // (token use High) also rides on its chat's shell.
   const childShell = useThreadShell(
-    threadId && props.event === undefined && isActiveSubagentStatus(liveStatus)
-      ? scopeThreadRef(props.parentRef.environmentId, threadId)
+    threadId &&
+      props.event === undefined &&
+      pause === undefined &&
+      isActiveSubagentStatus(liveStatus)
+      ? // A subagent on the other computer reports from there.
+        scopeThreadRef(agent?.remote?.environmentId ?? props.parentRef.environmentId, threadId)
       : null,
   );
+  const asking = useChildThreadInputs(props.event === undefined ? props.parentRef : null);
+  const waitsOn = childShell === null ? null : subagentWaitsOn(childShell.source);
+  // Its own question, or one from a subagent under it.
+  const needsYou =
+    threadId === null || props.event !== undefined
+      ? null
+      : waitsOn === "approval" ||
+          asking.some((child) => child.id === threadId && child.hasPendingApprovals)
+        ? ("approval" as const)
+        : waitsOn === "user_input" || subagentChatsNeedingYou(asking).has(threadId)
+          ? ("input" as const)
+          : null;
+  const computer = useEnvironment(
+    agent?.remote !== undefined && agent.remote.environmentId !== props.parentRef.environmentId
+      ? agent.remote.environmentId
+      : null,
+  )?.label;
   const liveProgress = childShell?.source.liveProgress;
   const waitingLabel =
     childShell === null || liveStatus !== "running"
       ? null
-      : subagentBackgroundWaitLabel({
-          runtimeStatus: childShell.runtime?.status ?? null,
-          longRunningWork: childShell.longRunningWork,
-        });
-  const statusLabel = props.event?.label ?? waitingLabel ?? subagentStatusVisual(liveStatus).label;
+      : waitsOn === "lead"
+        ? SUBAGENT_WAITS_ON_LEAD
+        : subagentBackgroundWaitLabel({
+            runtimeStatus: childShell.runtime?.status ?? null,
+            longRunningWork: childShell.longRunningWork,
+          });
+  const result = (agent?.result ?? props.result)?.trim();
+  const progress = (agent?.progress ?? props.progress)?.trim();
+  const line = subagentLine({
+    status: status ?? liveStatus,
+    needsYou,
+    usageLimitPause: pause,
+    waitLabel: waitingLabel,
+    activity: isActiveSubagentStatus(liveStatus) ? subagentActivityLine(childShell?.source) : null,
+    progress,
+    result,
+  });
+  const statusLabel =
+    props.event?.label ??
+    (needsYou === null ? null : line.lead) ??
+    waitingLabel ??
+    subagentStatusLabel(liveStatus);
   // A running subagent leading its own subagents says so; otherwise they show only in its chat.
   const nestedRunning =
     props.event || waitingLabel !== null || liveStatus !== "running"
@@ -390,11 +499,15 @@ function SubagentTimelineLink(props: {
       : (childShell?.longRunningWork?.runningSubagentCount ?? 0);
   const nestedLabel =
     nestedRunning > 0 ? `${nestedRunning} ${nestedRunning === 1 ? "subagent" : "subagents"}` : null;
-  const result = (agent?.result ?? props.result)?.trim();
-  const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
   const rawDetail = settled ? result || progress : progress || result;
-  const detail = subagentCardDetail(rawDetail);
+  // Its words under the status, in every state, so the card keeps its height from start to finish.
+  const detail =
+    props.event !== undefined || pause !== undefined
+      ? subagentCardDetail(rawDetail)
+      : waitingLabel !== null || needsYou !== null
+        ? (subagentActivityLine(childShell?.source) ?? subagentCardDetail(rawDetail))
+        : line.detail;
   const timing = {
     status: liveStatus,
     startedAt: isoOrNull(agent?.startedAt ?? props.startedAt),
@@ -407,7 +520,12 @@ function SubagentTimelineLink(props: {
     provider: props.provider,
   });
   const speed = subagentSpeed(agent?.modelSelection);
-  if (props.event === undefined && agent?.nativeType === IMAGE_GENERATOR_NATIVE_TYPE) {
+  const autoModel = currentAutoPick(agent?.autoModel, model);
+  if (
+    props.event === undefined &&
+    pause === undefined &&
+    agent?.nativeType === IMAGE_GENERATOR_NATIVE_TYPE
+  ) {
     const imagePaths = agent.imagePaths ?? [];
     return (
       <ImageGenerationCard
@@ -425,28 +543,84 @@ function SubagentTimelineLink(props: {
     );
   }
   const trailing = (
-    <SubagentGradeBadge
-      environmentId={props.parentRef.environmentId}
-      taskId={props.subagentId}
-      origin={agent?.origin ?? props.origin}
+    <>
+      <SubagentGradeBadge
+        environmentId={props.parentRef.environmentId}
+        taskId={props.subagentId}
+        origin={agent?.origin ?? props.origin}
+        status={liveStatus}
+      />
+      {(agent?.origin ?? props.origin) === "app_owned"
+        ? AGENTS_SETTINGS_EXTENSIONS.map((ext) =>
+            ext.SubagentCardMenu ? (
+              <ext.SubagentCardMenu
+                key={ext.id}
+                environmentId={props.parentRef.environmentId}
+                taskId={props.subagentId}
+              />
+            ) : null,
+          )
+        : null}
+    </>
+  );
+  const facts = [
+    // An unknown model says nothing; "Not reported" read as the subagent not reporting.
+    agent?.model?.trim() ? modelLabel : null,
+    speed ? SUBAGENT_SPEED_LABELS[speed] : null,
+    computer ?? null,
+  ];
+  const tooltip = (
+    <SubagentTimelineTooltip
+      {...props}
+      elapsed={
+        agent && !pause ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
+      }
+      model={agent?.model ?? null}
+      modelSelection={agent?.modelSelection}
+      autoModel={autoModel}
       status={liveStatus}
+      result={agent?.result ?? props.result}
+      progress={agent?.progress ?? props.progress}
     />
   );
-  // Its own line above the card: the card keeps its width, the buttons stay easy to tap, and
-  // several subagents started at once stay together below the question.
-  const firstAsk =
+  // A harness's own subagent has no chat here: it opens in place instead.
+  const inline =
+    threadId === null && props.event === undefined && agent?.origin === "provider_native"
+      ? { prompt: agent.prompt?.trim() || null, output: rawDetail || null }
+      : undefined;
+  if (props.layout === "line") {
+    return (
+      <SubagentTeamRow
+        title={props.title}
+        line={line}
+        status={pause ? null : liveStatus}
+        statusLabel={statusLabel}
+        model={model}
+        driver={props.driver}
+        provider={props.provider}
+        facts={[...facts, autoModel ? AUTO_MODEL_LABEL : null].filter(Boolean).join(" · ")}
+        elapsed={pause ? null : <SubagentElapsed agent={timing} />}
+        threadId={threadId}
+        onOpenThread={props.onOpenThread}
+        inline={inline}
+        trailing={trailing}
+      >
+        {tooltip}
+      </SubagentTeamRow>
+    );
+  }
+  if (
     props.event === undefined &&
-    agent?.origin === "app_owned" &&
-    isActiveSubagentStatus(agent.status) ? (
-      <FirstSubagentAsk parentRef={props.parentRef} agent={agent} />
-    ) : null;
-  if (props.event === undefined && agent !== null && isResearchSubagent(agent)) {
+    pause === undefined &&
+    agent !== null &&
+    needsYou === null &&
+    isResearchSubagent(agent)
+  ) {
     const done = SETTLED_SUBAGENT_STATUSES.has(liveStatus);
     const report = done && liveStatus !== "failed" ? (result ?? null) : null;
     return (
       <div className="min-w-0">
-        {firstAsk}
-        <div className="flex min-w-0 items-center">
+        <div className="group/subagent-row flex min-w-0 items-center">
           <div className="min-w-0 flex-1">
             <ResearchCard
               model={model}
@@ -454,14 +628,7 @@ function SubagentTimelineLink(props: {
               provider={props.provider}
               title={props.title}
               status={liveStatus}
-              statusLabel={
-                waitingLabel ??
-                (!done
-                  ? "Researching…"
-                  : liveStatus === "completed"
-                    ? "Research done"
-                    : subagentStatusVisual(liveStatus).label)
-              }
+              statusLabel={waitingLabel ?? subagentStatusLabel(liveStatus, true)}
               modelLabel={[
                 agent.model?.trim() ? modelLabel : null,
                 speed ? SUBAGENT_SPEED_LABELS[speed] : null,
@@ -469,6 +636,7 @@ function SubagentTimelineLink(props: {
               ]
                 .filter(Boolean)
                 .join(" · ")}
+              autoPicked={autoModel !== undefined}
               elapsed={<SubagentElapsed agent={timing} />}
               threadId={threadId}
               onOpenThread={props.onOpenThread}
@@ -489,53 +657,44 @@ function SubagentTimelineLink(props: {
   }
   return (
     <div className="min-w-0">
-      {firstAsk}
-      <div className="flex min-w-0 items-center">
+      <div className="group/subagent-row flex min-w-0 items-center">
         <div className="min-w-0 flex-1">
           <SubagentCard
             model={model}
             title={props.title}
             status={status}
             statusLabel={statusLabel}
+            usageLimitPause={pause}
+            needsYou={needsYou !== null}
             detail={detail}
             driver={props.driver}
             provider={props.provider}
             modelLabel={
               // A past event keeps its own moment; only the live card reads what the app saw.
               [
-                // An unknown model says nothing; "Not reported" read as the subagent not reporting.
-                agent?.model?.trim() ? modelLabel : null,
-                speed ? SUBAGENT_SPEED_LABELS[speed] : null,
+                ...facts,
                 props.event || agent === null ? null : subagentSeenLine(agent),
                 nestedLabel,
               ]
                 .filter(Boolean)
                 .join(" · ")
             }
+            autoPicked={autoModel !== undefined}
             speed={speed}
-            elapsed={props.event ? props.event.timestamp : <SubagentElapsed agent={timing} />}
+            elapsed={
+              props.event ? (
+                props.event.timestamp
+              ) : pause ? null : (
+                <SubagentElapsed agent={timing} />
+              )
+            }
             threadId={threadId}
             onOpenThread={props.onOpenThread}
             itemType="subagent"
             liveProgress={liveProgress}
-            inline={
-              // A harness's own subagent has no chat here: its card opens in place instead.
-              threadId === null && props.event === undefined && agent?.origin === "provider_native"
-                ? { prompt: agent.prompt?.trim() || null, output: rawDetail || null }
-                : undefined
-            }
+            inline={inline}
           >
-            <SubagentTimelineTooltip
-              {...props}
-              elapsed={
-                agent ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
-              }
-              model={agent?.model ?? null}
-              modelSelection={agent?.modelSelection}
-              status={liveStatus}
-              result={agent?.result ?? props.result}
-              progress={agent?.progress ?? props.progress}
-            />
+            {tooltip}
           </SubagentCard>
         </div>
         {trailing}
@@ -617,6 +776,7 @@ function SubagentTimelineTooltip(
     model: string | null;
     modelSelection: OrchestrationV2Subagent["modelSelection"];
     elapsed: ReactNode;
+    autoModel: OrchestrationV2Subagent["autoModel"];
   },
 ) {
   const environmentId = props.parentRef.environmentId;
@@ -635,6 +795,7 @@ function SubagentTimelineTooltip(
       providerInstanceId={props.providerInstanceId}
       origin={props.origin}
       modelSelection={props.modelSelection}
+      autoModel={props.autoModel}
       provider={props.provider}
       providers={props.providers}
       driver={props.driver}
@@ -655,21 +816,8 @@ export function ModelSwitchRow(props: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly modelSwitch: OrchestrationV2ModelSwitch;
 }) {
-  const { providers } = props;
-  const change = resolveModelSwitchChange(props.modelSwitch, providers);
-  if (change === null) return null;
-  const describe = (selection: ModelSelection, effort: string | undefined) => {
-    const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
-    const model = provider?.models.find((candidate) => candidate.slug === selection.model);
-    const modelName = model ? getTriggerDisplayModelName(model) : selection.model;
-    return [change.modelChanged ? modelName : null, effort].filter(Boolean).join(" ");
-  };
-  const { from, to } = props.modelSwitch;
-  return (
-    <TimelineSystemDivider
-      label={`${describe(from, change.effort?.from)} → ${describe(to, change.effort?.to)}`}
-    />
-  );
+  const label = modelSwitchLabel(props.modelSwitch, props.providers);
+  return label === null ? null : <TimelineSystemDivider label={label} />;
 }
 
 export function HandoffRow(props: {
@@ -722,9 +870,6 @@ export function HandoffRow(props: {
               environmentId={props.briefEnvironmentId}
               providers={props.providers}
               leaving={leaving}
-              modelLabel={(instanceId, model) =>
-                handoffModelLabel(props.providers, instanceId, model)
-              }
             />
           ) : null}
           {props.brief === undefined ? null : (
@@ -741,24 +886,6 @@ export function HandoffRow(props: {
       }
     />
   );
-}
-
-function handoffModelLabel(
-  providers: ReadonlyArray<ServerProvider>,
-  instanceId: ProviderInstanceId,
-  model: string | undefined,
-) {
-  const entry = getProviderInstanceEntry(providers, instanceId);
-  const slug = model?.trim();
-  const providerModel =
-    slug === undefined || slug.length === 0
-      ? undefined
-      : entry?.models.find((candidate) => candidate.slug === slug);
-  return providerModel !== undefined
-    ? getTriggerDisplayModelName(providerModel)
-    : slug !== undefined && slug.length > 0
-      ? slug
-      : (entry?.displayName ?? instanceId);
 }
 
 function HandoffEndpoint(props: {

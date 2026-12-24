@@ -37,11 +37,12 @@ export function subagentThreadTitle(input: {
   readonly parentTitle: string;
   readonly title?: string | null;
   readonly prompt: string;
-  readonly ordinal: number;
+  /** Tells untitled ones apart when the prompt can be empty. */
+  readonly ordinal?: number;
 }): string {
   const detail = trimmed(input.title) ?? trimmed(input.prompt);
   if (detail === undefined) {
-    return `${input.parentTitle} subagent ${input.ordinal}`;
+    return `${input.parentTitle} subagent${input.ordinal === undefined ? "" : ` ${input.ordinal}`}`;
   }
   const clipped = detail.length > 72 ? `${detail.slice(0, 69)}...` : detail;
   return clipped;
@@ -60,9 +61,19 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
-  const { accountTipDismissed: _accountTipDismissed, ...parentThread } = input.parentThread;
+  // How the lead got its model says nothing about the child's.
+  const {
+    accountTipDismissed: _accountTipDismissed,
+    // Read from the lead, whose alerts are the subagent's: a copy would outlive an unmute.
+    notificationsMuted: _notificationsMuted,
+    autoModel: _autoModel,
+    ...parentThread
+  } = input.parentThread;
   return {
     ...parentThread,
+    // The lead's picture file is its own: a copied reference would let this chat's cleanup delete it.
+    appearance: undefined,
+    detectedPicture: undefined,
     createdBy: input.createdBy,
     creationSource: input.creationSource,
     id: input.childThreadId,
@@ -428,6 +439,7 @@ export function delegatedTaskProgress(projection: {
         (run.startedAt !== null ||
           run.ordinal === 1 ||
           run.id === projection.initialRunId ||
+          run.delegatedLimitContinuationOfRunId !== undefined ||
           // A completion wake can fail opening its session before it ever starts.
           ((run.status === "failed" || run.status === "interrupted") &&
             projection.messages.some(

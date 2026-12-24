@@ -17,7 +17,6 @@ import {
   type WorkflowNoteNode,
   type WorkflowRun,
   type WorkflowRunAgent,
-  type WorkflowRunStatus,
   type WorkflowStrokeMark,
   type WorkflowTextMark,
 } from "@t3tools/contracts";
@@ -197,20 +196,6 @@ export function countCapacity(count: WorkflowAgentCount): number {
   return count.kind === "upTo" ? count.max : count.n;
 }
 
-export function firstLine(text: string): string {
-  return (
-    text
-      .split("\n")
-      .map((line) => line.trim())
-      .find((line) => line.length > 0) ?? ""
-  );
-}
-
-/** Title shown on a box: its label, else what was typed, else a placeholder. */
-export function agentTitle(node: WorkflowAgentNode): string {
-  return node.label.trim() || firstLine(node.text) || "Untitled agent";
-}
-
 /**
  * The lead: the only agent without a parent. Kept in sync with the edges so a
  * saved draft always names its root once one exists.
@@ -326,16 +311,6 @@ function contentKey(node: WorkflowNode): string {
 // ---------------------------------------------------------------------------
 // Runs
 
-export const LIVE_AGENT_STATUSES: ReadonlySet<WorkflowAgentStatus> = new Set([
-  "pending",
-  "running",
-  "waiting",
-]);
-
-export function isRunLive(status: WorkflowRunStatus): boolean {
-  return status === "starting" || status === "running" || status === "waiting";
-}
-
 export interface RunBox {
   readonly node: WorkflowAgentNode;
   /** Agents filling this box, by slot. Empty while the box is still planned. */
@@ -381,70 +356,14 @@ export function runBoxes(run: WorkflowRun): Map<WorkflowNodeId, RunBox> {
   return boxes;
 }
 
-export type AgentChatTarget =
-  | { readonly kind: "app"; readonly environmentId: string; readonly threadId: string }
-  | { readonly kind: "web"; readonly url: string };
-
-/**
- * Where an agent's chat opens. Remote agents carry a link to
- * `<app>/<environment>/<thread>`: open it in the app when this client is
- * connected to that environment, else as a web link.
- */
-export function agentChatTarget(
-  agent: Pick<WorkflowRunAgent, "threadId" | "threadLink">,
-  environmentId: string,
-  isConnected: (environmentId: string) => boolean,
-): AgentChatTarget {
-  const local = { kind: "app", environmentId, threadId: agent.threadId } as const;
-  if (!agent.threadLink) return local;
-  let url: URL;
-  try {
-    url = new URL(agent.threadLink);
-  } catch {
-    return local;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return local;
-  const [remoteEnvironment, remoteThread] = url.pathname.split("/").filter(Boolean).slice(-2);
-  try {
-    if (remoteEnvironment && remoteThread) {
-      const target = decodeURIComponent(remoteEnvironment);
-      if (isConnected(target)) {
-        return { kind: "app", environmentId: target, threadId: decodeURIComponent(remoteThread) };
-      }
-    }
-  } catch {
-    // A malformed escape still has a usable web link.
-  }
-  return { kind: "web", url: url.href };
-}
-
-/** "42s", "3m 05s", "1h 02m". */
-export function formatElapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
-}
-
-export function elapsedBetween(
-  startedAt: string | null,
-  completedAt: string | null,
-  now: number,
-): number | null {
-  if (startedAt === null) return null;
-  const end = completedAt === null ? now : Date.parse(completedAt);
-  return end - Date.parse(startedAt);
-}
-
-export { WORKFLOW_AGENT_STATUS_LABEL as AGENT_STATUS_LABEL } from "@t3tools/client-runtime/workflow-run";
-
-export const RUN_STATUS_LABEL: Record<WorkflowRunStatus, string> = {
-  starting: "Starting",
-  running: "Running",
-  waiting: "Waiting",
-  completed: "Done",
-  failed: "Failed",
-  cancelled: "Cancelled",
-};
+export {
+  WORKFLOW_AGENT_STATUS_LABEL as AGENT_STATUS_LABEL,
+  WORKFLOW_RUN_STATUS_LABEL as RUN_STATUS_LABEL,
+  agentChatTarget,
+  agentTitle,
+  elapsedBetween,
+  firstLine,
+  formatElapsed,
+  isRunLive,
+  type AgentChatTarget,
+} from "@t3tools/client-runtime/workflow-run";

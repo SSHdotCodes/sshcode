@@ -1,3 +1,4 @@
+import { storedAttachmentName } from "@t3tools/shared/fileLinks";
 import { fileBasename } from "@t3tools/shared/path";
 import type { ThreadId } from "@t3tools/contracts";
 import { resolveHomeRelativeHref, resolveMarkdownLinkPresentation } from "../../lib/markdownLinks";
@@ -44,7 +45,7 @@ export function resolveFileChipTarget(
 function fileChipMetadata(target: FileChipTarget) {
   const path = target.fullPath ?? target.relativePath;
   if (!path) return null;
-  const name = fileBasename(path);
+  const name = storedAttachmentName(path) ?? fileBasename(path);
   const dot = name.lastIndexOf(".");
   const mimeType = dot < 0 ? null : hostPreviewMimeTypeFromExtension(name.slice(dot));
   return mimeType ? { path, name, mimeType } : null;

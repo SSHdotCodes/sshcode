@@ -2,10 +2,13 @@ import * as Schema from "effect/Schema";
 import { ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   conflictsWithProjectProvider,
+  assignedProjectKey,
   isModalPart,
   ProjectKey,
   ProjectKeyUsage,
+  projectProvider,
   projectProviders,
+  type ProjectProvider,
 } from "./projectKeys.ts";
 export * from "./projectKeys.ts";
 
@@ -34,6 +37,8 @@ export type KeyChat = typeof KeyChat.Type;
 export const ProjectPermission = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^[0-9a-f-]{36}$/)),
   chat: KeyChat,
+  // The name this chat asked for, when the owner answered with a key saved under another one.
+  name: Schema.optional(ApiKeyName),
   // Present only when the owner explicitly chose "All chats in this repo".
   repo: Schema.optional(KeyRepo),
   at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -54,6 +59,7 @@ export const ProjectKeyAccess = Schema.Struct({
       title: approvalText,
       endpoint: ProjectPermission.fields.endpoint,
       partnerId: Schema.optional(approvalText),
+      // Always false now: approvals cover the chat. Older apps still read the field.
       once: Schema.Boolean,
     }),
   ).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
@@ -67,6 +73,9 @@ export const ApiKeyRequest = Schema.Struct({
   suggestedScope: Schema.optional(ApiKeyScope),
   suggestedExpiresAt: Schema.optional(ApiKeyExpiry),
   access: Schema.optional(ProjectKeyAccess),
+  // The key already saved under this name that only lacks `provider`: the card asks the owner
+  // to confirm the provider. Older apps ignore it and show the paste box.
+  savedId: Schema.optional(approvalText),
 });
 /** Only non-secret MCP options specified when proposing a connection. Only their digest
  * is stored. They have to match the transport settings at launch. */
@@ -216,9 +225,9 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
       case "invalid_project":
         return "Check the provider, key and current default. Change Mac-managed keys on the Mac.";
       case "no_provider":
-        return "This key has no provider; call request_api_key again with its name and provider, e.g. OPENROUTER_API_KEY.";
+        return "This key has no provider. Call request_api_key with its name and provider, e.g. OPENROUTER_API_KEY; the user only confirms it, nothing is pasted again.";
       case "invalid_connection":
-        return "Propose the exact HTTPS base or executable and public arguments with prepare_api_key, then ask the owner to review it in Settings → API keys. Claude and Codex keep their plan sign-ins.";
+        return "Propose the exact HTTPS base or executable and public arguments with prepare_api_key, then ask the owner to review it in Settings › API keys. Claude and Codex keep their plan sign-ins.";
       case "owner_required":
         return "Open SSHCode on your computer or use a direct owner connection to manage API keys.";
       case "storage":
@@ -265,7 +274,7 @@ export function requestedKeyProvider(name: string, provider: string) {
   const named = defaultApiKeyOrigin(name);
   if (
     !found ||
-    name === "GEMINI_API_KEY_ULTRA" ||
+    name === "GEMINI_API_KEY_AUTO" ||
     conflictsWithProjectProvider(name, found) ||
     (named && named !== new URL(found.origin).origin)
   )
@@ -289,4 +298,12 @@ export function suggestedKeyProvider(name: string) {
 export function keyDestination(item: Pick<ApiKeyMetadata, "name" | "provider">) {
   if (item.provider === undefined) return defaultApiKeyOrigin(item.name);
   return requestedKeyProvider(item.name, item.provider)?.origin;
+}
+
+/** The provider a saved key belongs to: its project default, else the one its card or name set. */
+export function savedKeyProvider(key: ApiKeyMetadata): ProjectProvider | undefined {
+  const assigned = assignedProjectKey(key);
+  if (assigned) return projectProvider(assigned);
+  const origin = keyDestination(key);
+  return origin === undefined ? undefined : projectProviders.find((p) => p.origin === origin);
 }

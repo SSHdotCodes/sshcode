@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderDriverKind } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
@@ -37,9 +37,6 @@ vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.presentations }
 vi.mock("react-native", () => ({ Alert: {}, Pressable: "button", View: "div" }));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
 vi.mock("../../components/ProviderIcon", () => ({ ProviderIcon: () => null }));
-vi.mock("./usageProviders", () => ({
-  useProviderColors: () => ({ codex: "#codex", claude: "#claude", antigravity: "#8c7bd1" }),
-}));
 vi.mock("../threads/use-visible-second-clock", () => ({ useVisibleMinuteClock: () => Date.now() }));
 vi.mock("../../state/environment-labels", () => ({
   useEnvironmentDisplayLabels: () => new Map(),
@@ -51,7 +48,7 @@ vi.mock("../../state/presentation", () => ({
 vi.mock("../../state/server", () => ({ serverEnvironment: { refreshProviders: null } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.refreshProviders }));
 
-import { usageBarColorKind, useRefreshLimits } from "./UsageLimitsSection";
+import { useRefreshLimits } from "./UsageLimitsSection";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 
 beforeEach(() => {
@@ -87,11 +84,11 @@ it("keeps a newer environment failure when an older refresh finishes", async () 
   expect(read().failedLabels).toEqual(["B"]);
   expect(state.refreshProviders).toHaveBeenCalledWith({
     environmentId: a,
-    input: { omitProviders: true, fresh: true },
+    input: { omitProviders: true, limitsOnly: true, fresh: true },
   });
   expect(state.refreshProviders).toHaveBeenCalledWith({
     environmentId: b,
-    input: { omitProviders: true },
+    input: { omitProviders: true, limitsOnly: true },
   });
   pending.resolve({ _tag: "Success" });
   await first;
@@ -133,11 +130,4 @@ it("does not let an older multi-environment batch clear a newer failure for the 
   bFirst.resolve({ _tag: "Success" });
   await older;
   expect(read(selected).failedLabels).toEqual(["A"]);
-});
-
-it("maps Antigravity, Codex, and Claude drivers to their chart series color kind", () => {
-  expect(usageBarColorKind(ProviderDriverKind.make("antigravity"))).toBe("antigravity");
-  expect(usageBarColorKind(ProviderDriverKind.make("codex"))).toBe("codex");
-  expect(usageBarColorKind(ProviderDriverKind.make("claudeAgent"))).toBe("claude");
-  expect(usageBarColorKind(ProviderDriverKind.make("cursor"))).toBeNull();
 });

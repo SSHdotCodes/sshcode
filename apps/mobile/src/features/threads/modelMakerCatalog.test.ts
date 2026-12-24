@@ -415,4 +415,123 @@ describe("mobile maker catalog", () => {
       "opencode_work",
     );
   });
+
+  it("prefers Claude Code over remembered Google Plan on mobile, falls back when all Claude accounts are tight/out, and keeps explicit pins", () => {
+    const now = Date.parse("2026-11-17T08:00:00.000Z");
+    const sonnet = "claude-sonnet-5-5";
+    const claudeUsage = (usedPercent: number, limited = false): ServerProvider["usageLimits"] => ({
+      checkedAt: "2026-11-17T08:00:00.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          ...(limited ? { limited: true } : {}),
+          resetsAt: "2026-11-19T08:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    });
+    const makeClaude = (
+      instanceId: string,
+      usageLimits?: ServerProvider["usageLimits"],
+    ): ServerProvider => ({
+      ...provider(instanceId, "claudeAgent", sonnet),
+      continuation: { groupKey: "claude:home:/synthetic/.claude" },
+      models: [{ slug: sonnet, name: "Claude Sonnet 5.5", isCustom: false, capabilities: null }],
+      ...(usageLimits ? { usageLimits } : {}),
+    });
+    const googlePlan: ServerProvider = {
+      ...provider("antigravity", "antigravity", sonnet),
+      displayName: "Google Plan",
+      continuation: { groupKey: "antigravity:instance:antigravity" },
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Plan" },
+      models: [{ slug: sonnet, name: "Claude Sonnet 5.5", isCustom: false, capabilities: null }],
+      usageLimits: {
+        checkedAt: "2026-11-17T08:00:00.000Z",
+        windows: [
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            modelIds: [sonnet],
+            usedPercent: 10,
+            resetsAt: "2026-11-22T08:00:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const build = (list: ReadonlyArray<ServerProvider>) => {
+      const allOpts = options(list);
+      const catalog = buildModelOptionMakerCatalog(allOpts, { providers: list });
+      return { allOpts, model: catalog.groups[0]!.models[0]! };
+    };
+
+    const primaryOpen = makeClaude("claudeAgent", claudeUsage(76));
+    const workUnknown = makeClaude("claudeAgent_work");
+    const normalProviders = [primaryOpen, workUnknown, googlePlan];
+    const normal = build(normalProviders);
+    const memory = {
+      [normal.model.key]: {
+        instanceId: "antigravity",
+        slug: sonnet,
+        over: { instanceId: "claudeAgent", slug: sonnet },
+      },
+    };
+
+    // Remembered Google Plan does not override Claude Code.
+    expect(
+      makerModelRoute(
+        normal.model,
+        null,
+        memory,
+        accountRouteStep(normalProviders, { now, instanceId: null, balance: true }),
+      )?.source.instanceId,
+    ).toBe("claudeAgent");
+
+    // Both Claude accounts tight/out -> Google Plan.
+    const exhaustedProviders = [
+      makeClaude("claudeAgent", claudeUsage(97)),
+      makeClaude("claudeAgent_work", claudeUsage(100, true)),
+      googlePlan,
+    ];
+    const exhausted = build(exhaustedProviders);
+    expect(
+      makerModelRoute(
+        exhausted.model,
+        null,
+        {},
+        accountRouteStep(exhaustedProviders, { now, instanceId: null, balance: true }),
+      )?.source.instanceId,
+    ).toBe("antigravity");
+
+    // One Claude account out, the other open -> Claude Code on the open one.
+    const oneOpenProviders = [
+      makeClaude("claudeAgent", claudeUsage(100, true)),
+      makeClaude("claudeAgent_work", claudeUsage(20)),
+      googlePlan,
+    ];
+    const oneOpen = build(oneOpenProviders);
+    expect(
+      makerModelRoute(
+        oneOpen.model,
+        null,
+        memory,
+        accountRouteStep(oneOpenProviders, { now, instanceId: null, balance: true }),
+      )?.source.instanceId,
+    ).toBe("claudeAgent_work");
+
+    // Explicit pin on Google Plan stays.
+    const googleOption = normal.allOpts.find((o) => o.selection.instanceId === "antigravity")!;
+    expect(
+      makerModelRoute(
+        normal.model,
+        googleOption,
+        memory,
+        accountRouteStep(normalProviders, { now, instanceId: "antigravity", balance: true }),
+      )?.source.instanceId,
+    ).toBe("antigravity");
+  });
 });

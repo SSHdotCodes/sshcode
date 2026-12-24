@@ -225,7 +225,7 @@ describe("update restart reconnect nudges", () => {
             phase: "blocked",
             lastFailure: {
               reason: "authentication",
-              detail: "The environment credential is invalid.",
+              detail: "The sign-in to this computer is no longer valid.",
             },
           },
           { phase: "blocked", lastFailure: { reason: "configuration" } },

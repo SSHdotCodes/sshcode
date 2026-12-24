@@ -8,7 +8,7 @@ import {
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useUiMode } from "../hooks/useTheme";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { useThreadShells } from "../state/entities";
+import { useTopLevelThreadShells } from "../state/entities";
 import { useEnvironments } from "../state/environments";
 import { useUiStateStore } from "../uiStateStore";
 import { filterSidebarV2VisibleThreads } from "./Sidebar.logic";
@@ -21,7 +21,7 @@ import { sidebarAttentionSourceAtom } from "./Sidebar.attention";
 
 /** Lives beside the shell controls, outside the narrow sidebar's unmounting sheet. */
 export function SidebarAttentionSource() {
-  const allThreads = useThreadShells();
+  const allThreads = useTopLevelThreadShells();
   const { environments } = useEnvironments();
   const [uiMode] = useUiMode();
   const discordMode = uiMode === "discord";
@@ -35,7 +35,8 @@ export function SidebarAttentionSource() {
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
   const threads = useMemo(() => {
     const homeThreads = withoutWorkflowRunChats(allThreads, hiddenWorkflowChats);
-    const tabs = buildChatTabs(filterSidebarV2VisibleThreads(homeThreads, null), {
+    const visible = filterSidebarV2VisibleThreads(homeThreads, null);
+    const tabs = buildChatTabs(visible, {
       threadKey: (thread) => `${thread.environmentId}:${thread.id}`,
       status: () => null,
     });
@@ -44,7 +45,7 @@ export function SidebarAttentionSource() {
       ? machineSelection
       : "all";
     // Subagents stay out of the roster in both modes, as the sidebar keeps them.
-    return filterSidebarV2VisibleThreads(homeThreads, null).filter((thread) => {
+    return visible.filter((thread) => {
       const key = `${thread.environmentId}:${thread.id}`;
       return (
         chatTabShowsThread(selectedTab, tabs, key) &&

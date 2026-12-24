@@ -154,6 +154,44 @@ describe("phoneContinueCandidates", () => {
       options: [{ id: "effort", value: "xhigh" }],
     });
   });
+
+  it("skips accounts already limited in usageLimits when provider snapshots are supplied", () => {
+    const limitedCodex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-11-14T12:00:00.000Z",
+      models: [{ slug: "gpt-6.1-sol", name: "GPT-6.1-Sol", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-11-14T12:00:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly" as const,
+            label: "Weekly",
+            usedPercent: 97,
+            limited: true,
+            resetsAt: "2026-11-16T12:00:00.000Z",
+          },
+        ],
+      },
+    };
+    const candidates = phoneContinueCandidates(
+      groups,
+      "claudeAgent",
+      [...chats("codex", "gpt-6.1-sol", 10), ...chats("grok_grok_build", "grok-4.7", 5)],
+      now,
+      null,
+      [limitedCodex],
+    );
+    expect(candidates.map((candidate) => candidate.instanceId)).toEqual(["grok_grok_build"]);
+  });
 });
 
 it("offers an unaffected model while another model on the account is limited", () => {

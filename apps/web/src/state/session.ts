@@ -30,7 +30,16 @@ export function useEnvironmentScope(
   return sessionHasScope(result, scope);
 }
 
-function sessionHasScope(
+/**
+ * Whether the environment has yet to say what this client may do, as after a start until it first
+ * connects. Not a refusal, so an action can wait for the answer.
+ */
+export function useEnvironmentScopesPending(environmentId: EnvironmentId): boolean {
+  return AsyncResult.isInitial(useAtomValue(environmentSession.sessionStateAtom(environmentId)));
+}
+
+/** The scope check for an atom that reads session states itself. */
+export function sessionHasScope(
   result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
   scope: AuthEnvironmentScope,
 ): boolean {

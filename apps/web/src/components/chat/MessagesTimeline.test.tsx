@@ -127,6 +127,8 @@ beforeEach(() => {
 const legendListTestState = vi.hoisted(() => ({
   data: undefined as unknown,
   onScroll: undefined as (() => void) | undefined,
+  onLoad: undefined as (() => void) | undefined,
+  initialScrollAtEnd: undefined as boolean | undefined,
 }));
 
 vi.mock("@legendapp/list/react", async () => {
@@ -165,10 +167,14 @@ vi.mock("@legendapp/list/react", async () => {
     className?: string;
     contentInsetEndAdjustment?: number;
     onScroll?: () => void;
+    onLoad?: () => void;
+    initialScrollAtEnd?: boolean;
     ref?: Ref<LegendListRef>;
   }) => {
     legendListTestState.data = props.data;
     legendListTestState.onScroll = props.onScroll;
+    legendListTestState.onLoad = props.onLoad;
+    legendListTestState.initialScrollAtEnd = props.initialScrollAtEnd;
     if (props.anchoredEndSpace) {
       props.anchoredEndSpace.onSizeChanged?.(240);
       props.anchoredEndSpace.onReady?.({ anchorIndex: props.anchoredEndSpace.anchorIndex });
@@ -568,6 +574,13 @@ function buildSnapShotTimelineEntry(previewUrl?: string) {
   };
 }
 
+/** What the user wrote first, so an agent's message after it is not the chat's brief. */
+const EARLIER_PROMPT = {
+  ...buildUserTimelineEntry("Start here"),
+  id: "entry-0",
+  message: { ...buildUserTimelineEntry("Start here").message, id: MessageId.make("message-0") },
+};
+
 describe("MessagesTimeline", () => {
   it("seeds rows added while a kept chat was out of view without animating them", async () => {
     vi.unstubAllGlobals();
@@ -687,6 +700,49 @@ describe("MessagesTimeline", () => {
     } finally {
       await act(() => root.unmount());
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("opens a chat at its end, and does not open it again for the first new message", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const root = createRoot(document.createElement("div"));
+    const props = buildProps();
+    const message = (id: string): TimelineEntry => {
+      const entry = buildUserTimelineEntry(id);
+      return { ...entry, id, message: { ...entry.message, id: MessageId.make(id) } };
+    };
+    const show = async (chat: string, ...ids: string[]) => {
+      await act(() =>
+        root.render(
+          <MessagesTimeline
+            {...props}
+            routeThreadKey={`environment-local:${chat}`}
+            timelineEntries={ids.map(message)}
+          />,
+        ),
+      );
+      return legendListTestState.initialScrollAtEnd;
+    };
+    try {
+      // Messages can still arrive while the list is opening.
+      expect(await show("a", "one")).toBe(true);
+      expect(await show("a", "one", "two")).toBe(true);
+      await act(() => legendListTestState.onLoad?.());
+      expect(await show("a", "one", "two")).toBe(true);
+      expect(await show("a", "one", "two", "sent")).toBe(false);
+
+      // Another chat in the same timeline, and one that was emptied, open at the end again.
+      expect(await show("b", "one")).toBe(true);
+      await act(() => legendListTestState.onLoad?.());
+      expect(await show("b", "one", "sent")).toBe(false);
+      await show("b");
+      expect(await show("b", "one")).toBe(true);
+    } finally {
+      await act(() => root.unmount());
       vi.unstubAllGlobals();
     }
   });
@@ -1341,7 +1397,9 @@ describe("MessagesTimeline", () => {
         for (const scrollHeight of [1300, 900]) {
           await act(() => toggle.props.onClick());
           // Only the clicked row holds its place while rows re-measure.
-          const { shouldRestorePosition } = findList().props.maintainVisibleContentPosition;
+          const { shouldRestorePosition, size } = findList().props.maintainVisibleContentPosition;
+          // What opens grows down from its row, also when the top of that row is above the view.
+          expect(size).toBe(scrollHeight === 900);
           expect(shouldRestorePosition(toolRow)).toBe(true);
           expect(shouldRestorePosition({ ...toolRow, id: "another-row" })).toBe(false);
           viewport.scrollHeight = scrollHeight;
@@ -1352,6 +1410,7 @@ describe("MessagesTimeline", () => {
           await flushFrame();
           await flushFrame();
           expect(viewport.scrollTop).toBe(400);
+          expect(findList().props.maintainVisibleContentPosition.size).toBe(true);
         }
       } finally {
         await act(() => renderer?.unmount());
@@ -1400,6 +1459,52 @@ describe("MessagesTimeline", () => {
     } as unknown as LegendListRef;
     return timeline;
   }
+
+  it.each([
+    { below: "more than a screen", scrollTop: 700, stops: true },
+    { below: "less than a screen", scrollTop: 900, stops: false },
+  ])(
+    "stops following after opening output that leaves $below below",
+    async ({ scrollTop, stops }) => {
+      const timeline = stubFollowTimeline(`environment-local:tall-output-${scrollTop}`);
+      const onManualNavigation = vi.fn();
+      let renderer: ReactTestRenderer | undefined;
+      try {
+        await act(() => {
+          renderer = create(
+            <MessagesTimeline
+              {...timeline.props}
+              onManualNavigation={onManualNavigation}
+              timelineEntries={[
+                {
+                  id: "tall-output",
+                  kind: "work",
+                  createdAt: MESSAGE_CREATED_AT,
+                  entry: {
+                    id: "tall-output",
+                    createdAt: MESSAGE_CREATED_AT,
+                    label: "Run command",
+                    tone: "tool",
+                    toolLifecycleStatus: "completed",
+                    detail: "Command output",
+                  },
+                },
+              ]}
+            />,
+          );
+        });
+        await timeline.flushFrame();
+        expect(onManualNavigation).not.toHaveBeenCalled();
+        await act(() => renderer!.root.findByProps({ "aria-expanded": false }).props.onClick());
+        timeline.scrollTop = scrollTop;
+        await timeline.flushFrame();
+        await timeline.flushFrame();
+        expect(onManualNavigation).toHaveBeenCalledTimes(stops ? 1 : 0);
+      } finally {
+        await act(() => renderer?.unmount());
+      }
+    },
+  );
 
   it("remembers a manual reading position when the chat closes before the next frame", async () => {
     const { readTimelinePosition } = await import("./timelineScrollAnchoring");
@@ -2322,6 +2427,7 @@ describe("MessagesTimeline", () => {
       <MessagesTimeline
         {...buildProps()}
         timelineEntries={[
+          EARLIER_PROMPT,
           {
             ...entry,
             message: { ...entry.message, createdBy: "agent", creationSource: "provider" },
@@ -2348,6 +2454,7 @@ describe("MessagesTimeline", () => {
       <MessagesTimeline
         {...buildProps()}
         timelineEntries={[
+          EARLIER_PROMPT,
           {
             ...entry,
             message: {
@@ -2375,7 +2482,28 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain('data-user-message-intent="steer"');
   });
 
-  it("keeps a subagent parent-thread link at the top of an empty timeline", async () => {
+  it("opens a chat an agent started on its brief instead of a folded row", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const brief = buildUserTimelineEntry("Check every card state.\n".repeat(8));
+    const later = buildUserTimelineEntry("Also check light mode");
+    const fromAgent = (entry: typeof brief, id: string) => ({
+      ...entry,
+      id,
+      message: { ...entry.message, id: MessageId.make(id), createdBy: "agent" as const },
+    });
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[fromAgent(brief, "brief"), fromAgent(later, "later")]}
+      />,
+    );
+
+    expect(markup).toContain('aria-label="Brief"');
+    expect(markup).toContain("Show all");
+    expect(markup.match(/data-agent-message-row/g)).toHaveLength(1);
+  });
+
+  it("does not ask for a first message in a subagent's empty chat", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderToStaticMarkup(
       <MessagesTimeline
@@ -2388,9 +2516,6 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain('aria-label="Open parent chat"');
-    expect(markup).toContain("Subagent of");
-    expect(markup).toContain("Architecture audit");
     expect(markup).not.toContain("Send a message to start the conversation");
   });
 
@@ -2965,7 +3090,7 @@ describe("MessagesTimeline", () => {
     },
   );
 
-  it("announces mixed group counts and keeps question and failure cards reachable while folded", async () => {
+  it("announces mixed group counts and keeps question and failure lines reachable while folded", async () => {
     activityTestState.expandedRuns = true;
     activityTestState.subagentTooltips = true;
     entityTestState.childThreadInputs = [
@@ -3048,7 +3173,7 @@ describe("MessagesTimeline", () => {
         "Open Package audit 1",
         "Open Package audit 2",
       ]);
-      expect(memberButtons()[0]?.props["aria-description"]).toBe("Waiting");
+      expect(memberButtons()[0]?.props["aria-description"]).toBe("Needs your answer");
       expect(memberButtons()[1]?.props["aria-description"]).toBe("Failed");
 
       await act(() => group().props.onClick({ nativeEvent: new Event("click") }));

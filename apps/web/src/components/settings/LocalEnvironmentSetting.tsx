@@ -43,15 +43,15 @@ export function LocalEnvironmentSetting() {
         {...searchableSetting("local-environment")}
         description={
           enabled
-            ? "Run agents on this computer. Turn off to use SSHCode only with remote environments."
-            : "Turned off. Agents only run in remote environments."
+            ? "Run agents on this computer. Turn off to run agents only on other computers."
+            : "Turned off. Agents only run on other computers."
         }
         control={
           <Switch
             checked={enabled}
             disabled={isUpdating}
             onCheckedChange={() => setConfirmOpen(true)}
-            aria-label="Local environment"
+            aria-label="Run agents on this computer"
           />
         }
       />
@@ -66,11 +66,11 @@ export function LocalEnvironmentSetting() {
         <AlertDialogPopup>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {enabled ? "Turn off local environment?" : "Turn on local environment?"}
+              {enabled ? "Stop running agents on this computer?" : "Run agents on this computer?"}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {enabled
-                ? "SSHCode will restart without running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected."
+                ? "SSHCode will restart without running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and other computers are unaffected."
                 : "SSHCode will restart and start running a server on this computer again."}
             </AlertDialogDescription>
           </AlertDialogHeader>

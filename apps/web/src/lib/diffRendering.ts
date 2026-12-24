@@ -1,4 +1,4 @@
-import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
+import { parsePatchFiles, processFile } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
 
@@ -84,6 +84,44 @@ interface RenderablePatchOptions {
   compactPartialHunkOffsets?: boolean;
 }
 
+// A diff costs lines times edits, so a rewritten file would freeze the app. A line that only one
+// side has never matches: leaving those lines out and putting them back gives the same rows.
+function diffStrippedText(oldText: string, newText: string) {
+  const oldLines = oldText.split("\n").slice(0, -1);
+  const newLines = newText.split("\n").slice(0, -1);
+  const inOld = new Set(oldLines);
+  const inNew = new Set(newLines);
+  const oldShared = [...oldLines.keys()].filter((index) => inNew.has(oldLines[index]!));
+  const newShared = [...newLines.keys()].filter((index) => inOld.has(newLines[index]!));
+  const shared = parseDiffFromFile(
+    { name: "a", contents: oldShared.map((index) => `${oldLines[index]}\n`).join("") },
+    { name: "b", contents: newShared.map((index) => `${newLines[index]}\n`).join("") },
+    { context: Infinity },
+  ).hunks[0]?.hunkContent ?? [
+    { type: "context", lines: oldShared.length, additionLineIndex: 0, deletionLineIndex: 0 },
+  ];
+  let patch = `--- a\n+++ b\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n`;
+  let oldIndex = 0;
+  let newIndex = 0;
+  const addChanges = (oldEnd = oldLines.length, newEnd = newLines.length) => {
+    while (oldIndex < oldEnd) patch += `-${oldLines[oldIndex++]}\n`;
+    while (newIndex < newEnd) patch += `+${newLines[newIndex++]}\n`;
+  };
+  for (const block of shared) {
+    if (block.type === "change") continue;
+    for (let line = 0; line < block.lines; line += 1) {
+      addChanges(
+        oldShared[block.deletionLineIndex + line],
+        newShared[block.additionLineIndex + line],
+      );
+      patch += ` ${oldLines[oldIndex++]}\n`;
+      newIndex += 1;
+    }
+  }
+  addChanges();
+  return processFile(patch)?.hunks[0];
+}
+
 function hideWhitespaceChanges(file: FileDiffMetadata): FileDiffMetadata {
   let splitDelta = 0;
   let unifiedDelta = 0;
@@ -96,11 +134,8 @@ function hideWhitespaceChanges(file: FileDiffMetadata): FileDiffMetadata {
       .slice(hunk.additionLineIndex, hunk.additionLineIndex + hunk.additionCount)
       .map((line) => `${line.replace(/\s/g, "")}\n`)
       .join("");
-    const filtered = parseDiffFromFile(
-      { name: file.name, contents: oldContents },
-      { name: file.name, contents: newContents },
-      { context: Infinity },
-    ).hunks[0];
+    const filtered =
+      oldContents === newContents ? undefined : diffStrippedText(oldContents, newContents);
     const next = {
       ...hunk,
       additionLines: filtered?.additionLines ?? 0,

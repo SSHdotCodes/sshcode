@@ -4,6 +4,7 @@ import * as Electron from "electron";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { focusedMainWindow, hasOwnWindow, isChatWindow } from "../../electron/chatWindows.ts";
 import * as ElectronApp from "../../electron/ElectronApp.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
@@ -42,6 +43,8 @@ export const installNotifications = Effect.fn("desktop.ipc.installNotifications"
   const focus = (window: Electron.BrowserWindow) => {
     if (window.isMinimized()) window.restore();
     window.show();
+    // Answering in the alert itself leaves whichever app was in front there.
+    if (platform === "darwin") Electron.app.focus({ steal: true });
     window.focus();
   };
 
@@ -54,7 +57,7 @@ export const installNotifications = Effect.fn("desktop.ipc.installNotifications"
         Effect.promise(async () => {
           if (platform !== "darwin" || !Electron.Notification.isSupported() || !event) return false;
           const window = senderWindow(event);
-          if (!window || Electron.BrowserWindow.getFocusedWindow()) return false;
+          if (!window || focusedMainWindow()) return false;
           const tag = `${event.sender.id}:${input.tag}`;
           pending.get(tag)?.close();
           return new Promise<boolean>((resolve) => {
@@ -62,6 +65,7 @@ export const installNotifications = Effect.fn("desktop.ipc.installNotifications"
               const notification = new Electron.Notification({
                 id: tag,
                 title: input.title,
+                ...(input.subtitle === undefined ? {} : { subtitle: input.subtitle }),
                 body: input.body,
                 // Electron 44's UNNotification backend supports buttons with hasReply;
                 // the NotificationAction docs still describe the older macOS backend.
@@ -82,7 +86,7 @@ export const installNotifications = Effect.fn("desktop.ipc.installNotifications"
               const respond = (response: DesktopNotificationResponse) => {
                 if (pending.get(tag)?.id !== input.id || window.isDestroyed()) return;
                 window.webContents.send(NOTIFICATION_RESPONSE_CHANNEL, response);
-                if (response.type === "click") focus(window);
+                if (response.type === "click" && !hasOwnWindow(input.tag)) focus(window);
                 close();
               };
               pending.set(tag, { id: input.id, senderId: event.sender.id, close });
@@ -139,7 +143,10 @@ export const installNotifications = Effect.fn("desktop.ipc.installNotifications"
   const clear = () => {
     for (const notification of pending.values()) notification.close();
   };
-  yield* app.on("browser-window-focus", clear);
+  yield* app.on("browser-window-focus", (_event: unknown, window?: Electron.BrowserWindow) => {
+    // The main window closes the one about a chat whose own window got the focus.
+    if (!isChatWindow(window)) clear();
+  });
   yield* app.on("before-quit", clear);
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {

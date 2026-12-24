@@ -478,6 +478,7 @@ const make = (options?: StartupOptions) =>
             cause: "Server runtime is shutting down.",
           }),
         );
+        yield* providerRuntimeRecovery.beginShutdown;
         const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
         if (workerFiber !== null) {
           yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);

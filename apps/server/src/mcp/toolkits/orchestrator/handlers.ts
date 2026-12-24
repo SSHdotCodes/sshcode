@@ -17,6 +17,8 @@ import {
   type OrchestratorMcpThreadSendResult,
   ThreadId,
 } from "@t3tools/contracts";
+import { routerActive } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { autoUnlessNamed } from "../../../modelRouting/AutoModel.ts";
 import * as RemoteLinkService from "../../../orchestration-v2/RemoteLinkService.ts";
 import {
   formatLinkFileResult,
@@ -31,6 +33,7 @@ import {
   LINK_SUBAGENT_DENIED,
   linkById,
   linksOf,
+  remoteLinkAddress,
   remoteLinkIdOf,
 } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -40,14 +43,25 @@ import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { commandDenied } from "../../../secrets/ChatKeyScope.ts";
 import type { ProjectCaller } from "../../../secrets/ProjectCommands.ts";
-import { inScope } from "../../../secrets/ProjectAccess.ts";
-import { projectChoice, projectListing, projectTarget } from "../../../secrets/ProjectKeys.ts";
+import { choiceUnderName, inScope } from "../../../secrets/ProjectAccess.ts";
+import {
+  lacksOnlyProvider,
+  projectChoice,
+  projectListing,
+  projectTarget,
+} from "../../../secrets/ProjectKeys.ts";
 import { requireThreadScope } from "../../McpInvocationContext.ts";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 
+import {
+  agentCapabilities,
+  agentThreadRead,
+  agentThreadSend,
+  agentUsageLimits,
+} from "../../agentAnswers.ts";
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
 import { assertFullAccess, readCaller, callerThreadAccess } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -154,9 +168,7 @@ const askAccess = (
     if (caller.peerGrants) return yield* commandDenied();
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const otherRoot =
-      access.repo && access.keys.some((k) => !k.once) && caller.peerRoot
-        ? yield* Effect.promise(caller.peerRoot)
-        : undefined;
+      access.repo && caller.peerRoot ? yield* Effect.promise(caller.peerRoot) : undefined;
     const result = yield* service.requestSecret(scope, {
       label: "Key access · " + access.keys.map((k) => k.title).join(", "),
       reason: "Use saved keys in commands.",
@@ -299,25 +311,33 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.capabilities(scope, input);
+      const result = yield* service.capabilities(scope, input);
+      return scope.thread === undefined || input.includeOptions === true
+        ? result
+        : agentCapabilities(result);
     }),
   ),
-  usage_limits: McpToolAccess.reads((input) =>
+  usage_limits: McpToolAccess.reads(({ includeDetails, ...input }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.usageLimits(scope, input);
+      const result = yield* service.usageLimits(scope, input);
+      return scope.thread === undefined || includeDetails === true
+        ? result
+        : agentUsageLimits(result);
     }),
   ),
   delegate_task: McpToolAccess.actsAsCaller(({ grades, ...input }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const objection = routerActive() ? yield* service.autoObjection(scope, input) : undefined;
+      if (objection !== undefined)
+        return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: objection });
       const feedback = yield* service.gradeTasks(scope, grades);
-      const result = yield* withBoardCompletion(
-        scope,
-        compactDelegateTaskResult(yield* service.delegateTask(scope, input)),
-      );
+      const started = yield* service.delegateTask(scope, autoUnlessNamed(routerActive(), input));
+      if (routerActive()) yield* service.noteOverruledAuto(scope, input, started.taskId);
+      const result = yield* withBoardCompletion(scope, compactDelegateTaskResult(started));
       return feedback.skipped.length ? { ...result, grades: feedback } : result;
     }),
   ),
@@ -329,8 +349,12 @@ const handlers = {
     }),
   ),
   task_status: McpToolAccess.actsAsCaller(
-    ({ taskId, team, grades, summaryOffset, waitForChangeMs }) =>
+    ({ taskId, team: asked, grades, summaryOffset, waitForChangeMs }) =>
       Effect.gen(function* () {
+        // Naming nothing asks about every child.
+        const team =
+          asked ??
+          (taskId === undefined && summaryOffset === undefined && waitForChangeMs === undefined);
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const invalid = (message: string) =>
@@ -489,14 +513,14 @@ const handlers = {
       const session = keyStore.projectCommands ? yield* commandCaller(scope) : undefined;
       const caller = session ? { threadId: session.thread } : yield* privateKeyCaller(scope);
       const available = yield* keyStore.list(caller.threadId);
-      const found = projectChoice(available, input.name);
-      // A key saved without a provider has nowhere to go. A new card records one.
+      const device = session?.chat.device ?? keyStore.peer?.machine;
+      const found =
+        projectChoice(available, input.name) ??
+        (session && choiceUnderName(available, session, input.name));
+      // A key saved without a provider has nowhere to go. A card asks the owner to name it.
       const match =
-        found &&
-        (provider === undefined ||
-          projectTarget(found, session?.chat.device ?? keyStore.peer?.machine))
-          ? found
-          : undefined;
+        found && (provider === undefined || projectTarget(found, device)) ? found : undefined;
+      const unnamed = found && !match && provider && lacksOnlyProvider(found, provider, device);
       if (session && match && keyStore.projectCommands) {
         const permission = yield* explainNoProvider(
           keyStore.projectCommands.request(session, [input.name], false),
@@ -545,6 +569,7 @@ const handlers = {
           ...(syncSupported ? { syncSupported: true as const } : {}),
           name: input.name,
           ...(provider === undefined ? {} : { provider }),
+          ...(unnamed ? { savedId: found.id } : {}),
           ...(input.suggestedScope === undefined ? {} : { suggestedScope: input.suggestedScope }),
           ...(input.suggestedExpiresAt === undefined
             ? {}
@@ -626,7 +651,7 @@ const handlers = {
               : `${installedCli} --kind ${kind} --tool ${tool} -- <command> [args...]`;
         return {
           proposed: { device, tool },
-          launch: "Pending in Settings → API keys. After approval, " + launch,
+          launch: "Pending in Settings › API keys. After approval, " + launch,
         };
       }
       if (store.projectCommands) {
@@ -731,11 +756,16 @@ const handlers = {
   // Reading a child's finished result also acknowledges its delivery to the
   // reader's own thread. That is bookkeeping on the caller's own subagent, not
   // a change to anything it reads, so this stays a read.
-  t3_thread_read: McpToolAccess.reads((input) =>
+  t3_thread_read: McpToolAccess.reads(({ includeDetails, ...input }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.readThread(scope, input);
+      if (scope.thread === undefined || includeDetails === true)
+        return yield* service.readThread(scope, input);
+      return agentThreadRead(
+        yield* service.readThread(scope, { ...input, runLimit: input.runLimit ?? 0 }),
+        input,
+      );
     }),
   ),
   t3_thread_update: McpToolAccess.either(
@@ -755,7 +785,8 @@ const handlers = {
           remoteLinkId === undefined
             ? yield* service.sendToThread(scope, input)
             : yield* sendToRemoteLink(scope, remoteLinkId, input);
-        return feedback.skipped.length ? { ...result, grades: feedback } : result;
+        const answer = scope.thread === undefined ? result : agentThreadSend(result);
+        return feedback.skipped.length ? { ...answer, grades: feedback } : answer;
       }),
     { linkedPeerSend: true },
   ),
@@ -815,6 +846,15 @@ const handlers = {
         );
       }
       if (selected === undefined) {
+        if (links.length > 0) {
+          const known = links.map((link) =>
+            link.remote === undefined ? link.id : remoteLinkAddress(link.id),
+          );
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Unknown link. This chat's: ${known.join(", ")}.`,
+          });
+        }
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
           message: LINK_SUBAGENT_DENIED,

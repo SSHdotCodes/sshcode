@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   type AuthEnvironmentScope,
   type AuthSessionState,
+  type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -26,6 +27,7 @@ const state = vi.hoisted(() => ({
       settings: typeof DEFAULT_SERVER_SETTINGS;
     };
   }>,
+  settings: null as Atom.Atom<ServerSettings | null> | null,
   persist: vi.fn(),
   toast: vi.fn(),
 }));
@@ -47,7 +49,10 @@ vi.mock("~/state/environments", () => ({
     state.environments.find((environment) => environment.environmentId === primaryId) ?? null,
 }));
 vi.mock("~/state/server", () => ({
-  serverEnvironment: { updateSettings: Symbol("updateSettings") },
+  serverEnvironment: {
+    updateSettings: Symbol("updateSettings"),
+    settingsValueAtom: () => state.settings,
+  },
   primaryServerSettingsAtom: undefined,
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => state.persist }));
@@ -94,6 +99,7 @@ async function mountEditor() {
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.registry = AtomRegistry.make();
+  state.settings = Atom.make<ServerSettings | null>(DEFAULT_SERVER_SETTINGS);
   state.sessions.clear();
   state.sessions.set(
     primaryId,
@@ -137,7 +143,7 @@ describe("shared settings writes", () => {
     await act(async () => finishRemote());
     expect(state.toast).toHaveBeenCalledExactlyOnceWith({
       type: "error",
-      title: "Setting saved on some environments",
+      title: "Setting saved on some computers",
       description: "Could not save on primary: Permission denied\nSaved on remote.",
     });
   });
@@ -165,7 +171,7 @@ describe("shared settings writes", () => {
     await act(async () => saveSharedSettings());
     expect(state.toast).toHaveBeenCalledExactlyOnceWith({
       type: "error",
-      title: "Setting saved on some environments",
+      title: "Setting saved on some computers",
       description: "Could not save on remote: Permission denied\nSaved on primary.",
     });
   });

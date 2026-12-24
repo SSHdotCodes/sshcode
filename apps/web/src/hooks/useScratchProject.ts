@@ -14,7 +14,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useEnvironments, usePrimaryEnvironmentPending } from "~/state/environments";
 import { environmentPresentations } from "~/state/presentation";
 import { readProjects } from "~/state/entities";
-import { projectEnvironment } from "~/state/projects";
+import { environmentProjects, projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import {
@@ -48,9 +48,16 @@ function isStarting(
   );
 }
 
-/** Waits until the machine offers its scratch folder; false if it stops starting or takes a minute. */
-function waitForScratchFolder(environmentId: EnvironmentId): Promise<boolean> {
+/**
+ * Waits until the machine offers its scratch folder; false if it stops starting or takes a minute.
+ * `orKnown` ends the wait early once this client knows the folder from its last run.
+ */
+export function waitForScratchFolder(
+  environmentId: EnvironmentId,
+  orKnown = false,
+): Promise<boolean> {
   const check = () => {
+    if (orKnown && knownScratchProject(environmentId) !== undefined) return "ready";
     const presentation = appAtomRegistry
       .get(environmentPresentations.presentationsAtom)
       .get(environmentId);
@@ -67,17 +74,19 @@ function waitForScratchFolder(environmentId: EnvironmentId): Promise<boolean> {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      unsubscribe();
+      for (const stop of stops) stop();
       resolve(ready);
     };
     const timer = setTimeout(() => finish(false), 60_000);
-    const unsubscribe = appAtomRegistry.subscribe(
-      environmentPresentations.presentationsAtom,
-      () => {
-        const state = check();
-        if (state !== "starting") finish(state === "ready");
-      },
-    );
+    const look = () => {
+      const state = check();
+      if (state !== "starting") finish(state === "ready");
+    };
+    const stops = [
+      appAtomRegistry.subscribe(environmentPresentations.presentationsAtom, look),
+      // The saved list arrives on its own, and nothing about the connection changes with it.
+      ...(orKnown ? [appAtomRegistry.subscribe(environmentProjects.projectsAtom, look)] : []),
+    ];
   });
 }
 
@@ -207,21 +216,28 @@ export function useScratchProject() {
       // After its first use the folder is already in the store. Waiting on the
       // server again made New chat hang on a busy server, sometimes minutes.
       // It still re-makes a deleted folder, well before the first send.
-      const known = knownScratchProject(environmentId);
-      if (known !== undefined) {
-        void openScratch({ environmentId, input: {} });
+      const openKnown = () => {
+        const known = knownScratchProject(environmentId);
+        if (known === undefined) return null;
+        const ready =
+          scratchWorkspaceRootFor(environmentId) !== null || waitForScratchFolder(environmentId);
+        void Promise.resolve(ready).then((up) => {
+          if (up) void openScratch({ environmentId, input: {} });
+        });
         return known;
-      }
+      };
+      const known = openKnown();
+      if (known !== null) return known;
       // Right after a restart the machine may still be starting: wait for it.
       if (scratchWorkspaceRootFor(environmentId) === null) {
         const label =
           environments.find((entry) => entry.environmentId === environmentId)?.label ??
-          "this machine";
+          "this computer";
         let waitingToast: string | undefined;
         const waiting = setTimeout(() => {
           waitingToast = toastManager.add({ type: "loading", title: `Waiting for ${label}…` });
         }, 1_000);
-        const ready = await waitForScratchFolder(environmentId);
+        const ready = await waitForScratchFolder(environmentId, true);
         clearTimeout(waiting);
         if (waitingToast !== undefined) toastManager.close(waitingToast);
         if (!ready) {
@@ -231,6 +247,9 @@ export function useScratchProject() {
           );
           return null;
         }
+        // Right after the app starts, the saved list names the folder before the server is up.
+        const saved = openKnown();
+        if (saved !== null) return saved;
       }
       const result = await openScratch({ environmentId, input: {} });
       if (result._tag === "Success") return result.value;

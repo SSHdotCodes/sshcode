@@ -10,6 +10,7 @@ import {
   identifyInstalledHarness,
   maintenanceForInstalled,
 } from "./InstalledHarness.ts";
+import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
@@ -53,7 +54,7 @@ it("requires a managed path and driver, including patched local Kimi and Vibe co
   const home = "/Users/demo";
   const remote = (driver: string, name: string) =>
     identifyInstalledHarness("Remote", home, driver, {
-      binaryPath: home + "/.local/share/rtx-pro-apps/sshcode/providers/" + name,
+      binaryPath: home + "/.local/share/sshcode/providers/" + name,
     });
   expect(remote("stepCode", "stepcode/step")?.tool).toBe("stepCode");
   expect(remote("claudeAgent", "node_modules/.bin/claude")?.tool).toBe("@anthropic-ai/claude-code");
@@ -144,7 +145,7 @@ it("manages Qwen directly only at the remote providers launcher, never on the Ma
   const qwen = (machine: "Mac" | "Remote", commandPath: string) =>
     identifyInstalledHarness(machine, home, "acpRegistry", { agentId: "qwen-code", commandPath });
   // AcpRegistrySupport pins chat launches of exactly this command on an enrolled remote host.
-  const managed = home + "/.local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin/qwen";
+  const managed = home + "/.local/share/sshcode/providers/node_modules/.bin/qwen";
   expect(qwen("Remote", managed)?.tool).toBe("@qwen-code/qwen-code");
   for (const other of [
     managed,

@@ -12,7 +12,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
-// Settings → Install `sshcode` command, like VS Code's "Install 'code' command".
+// Settings › Install `sshcode` command, like VS Code's "Install 'code' command".
 // The app's launcher (see DesktopCliShim) lives in the SSHCode home and is off PATH
 // by default. Installing links it into a folder on the user's PATH, or on
 // Windows adds the launcher's folder to the user's PATH. Removing undoes only

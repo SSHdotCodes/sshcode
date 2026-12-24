@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as P from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
@@ -106,7 +107,44 @@ export class OpenCode2Client extends Context.Service<
 const SUBSCRIPTION_TIMEOUT = "10 seconds";
 const SILENT_STREAM_TIMEOUT = "45 seconds";
 
-const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
+const decodeEvent = Schema.decodeUnknownResult(OpenCodeEvent);
+const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
+
+// Since 2.1 OpenCode no longer sends a compaction's `recent`, which this build's schema still
+// requires. Without it a compaction never shows, and one in the history makes all of it unreadable.
+const withRecent = (compaction: unknown) =>
+  P.isReadonlyObject(compaction) ? { recent: "", ...compaction } : compaction;
+
+const readableEvent = (event: unknown) =>
+  P.isReadonlyObject(event) &&
+  (event.type === "session.compaction.started" || event.type === "session.compaction.ended")
+    ? { ...event, data: withRecent(event.data) }
+    : event;
+
+const readableMessages = (body: unknown) =>
+  P.isReadonlyObject(body) && Array.isArray(body.data)
+    ? {
+        ...body,
+        data: body.data.map((message: unknown) =>
+          P.isReadonlyObject(message) && message.type === "compaction"
+            ? withRecent(message)
+            : message,
+        ),
+      }
+    : body;
+
+/** Answers a session's message list with every message readable. */
+const readHistory = Effect.fnUntraced(function* (response: HttpClientResponse.HttpClientResponse) {
+  if (response.status !== 200 || !/\/session\/[^/]+\/message$/u.test(response.request.url)) {
+    return response;
+  }
+  const body = readableMessages(yield* response.json);
+  return HttpClientResponse.fromWeb(
+    response.request,
+    Response.json(body, { status: response.status }),
+  );
+});
+
 // Just enough of an event to route it, for frames the full schema rejects.
 const decodeEnvelope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
@@ -165,7 +203,9 @@ const readEvents = HttpClient.HttpClient.pipe(
       Stream.decodeText,
       Stream.pipeThroughChannel(Sse.decode()),
       Stream.filterMapEffect((frame) => {
-        const decoded = decodeEvent(frame.data);
+        const decoded = Result.flatMap(decodeJson(frame.data), (event) =>
+          decodeEvent(readableEvent(event)),
+        );
         return Result.isSuccess(decoded)
           ? Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success))
           : undecodable(frame.data);
@@ -193,7 +233,10 @@ export const make = Effect.gen(function* () {
         HttpClientRequest.setHeader("Authorization", basicAuthorization(password)),
       );
       return OpenCode.make({ baseUrl }).pipe(
-        Effect.provideService(HttpClient.HttpClient, authenticated),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.transformResponse(authenticated, Effect.flatMap(readHistory)),
+        ),
         Effect.map((client) => ({
           client,
           usageLimits: (directory) =>

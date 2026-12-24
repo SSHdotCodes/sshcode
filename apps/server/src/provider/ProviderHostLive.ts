@@ -6,12 +6,15 @@
  */
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 
 import { ServerActivation } from "../serverActivation.ts";
 import * as ChatTemp from "./ChatTemp.ts";
@@ -24,6 +27,60 @@ import { harnessEnvironment } from "../secrets/ConnectedTools.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
+
+/** The first agent check waits this long after a start, and each further one a little longer. */
+const STARTUP_CHECK_DELAY_MS = 2_000;
+const STARTUP_CHECK_GAP_MS = 400;
+/** At most this many background provider probes run at once; explicit user refreshes bypass this. */
+export const MAX_CONCURRENT_BACKGROUND_PROBES = 3;
+const GOLDEN_RATIO_CONJUGATE = 0.618033988749895;
+
+/**
+ * Caps concurrent background provider checks/probes so startup and periodic
+ * refreshes never launch 10+ agent processes simultaneously.
+ */
+export const makeBackgroundProbeLimiter = (
+  maxConcurrent: number = MAX_CONCURRENT_BACKGROUND_PROBES,
+) => {
+  const semaphore = Semaphore.makeUnsafe(maxConcurrent);
+  return <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    semaphore.withPermit(effect);
+};
+
+/**
+ * Assigns each provider a deterministic phase offset in `[0, 1)` using the
+ * golden ratio sequence so any number of providers spread evenly across the
+ * refresh interval instead of waking up in synchronized waves.
+ */
+export const makePeriodicProbeOffsetAssigner = () => {
+  let slot = 0;
+  return () => (slot++ * GOLDEN_RATIO_CONJUGATE) % 1;
+};
+
+/**
+ * Releases each waiting provider's first check one after another, once the turns a start
+ * continues and the message the user sends first had time to begin: ten agent programs
+ * launched in one moment hold those up. The saved statuses show meanwhile. An install without
+ * any (its first start) has nothing to show and checks at once, as does a provider added later.
+ */
+export const spreadStartupChecks = Effect.fnUntraced(function* (
+  activation: Effect.Effect<void>,
+  hasSavedStatuses: Effect.Effect<boolean>,
+) {
+  let turn = 0;
+  const activated = yield* Effect.cached(
+    activation.pipe(
+      Effect.andThen(Effect.all({ at: Clock.currentTimeMillis, wait: hasSavedStatuses })),
+    ),
+  );
+  return Effect.gen(function* () {
+    const { at, wait } = yield* activated;
+    if (!wait) return;
+    const due = at + STARTUP_CHECK_DELAY_MS + turn++ * STARTUP_CHECK_GAP_MS;
+    const left = due - (yield* Clock.currentTimeMillis);
+    if (left > 0) yield* Effect.sleep(Duration.millis(left));
+  });
+});
 
 export const layer = Layer.effect(
   ProviderHost.ProviderHost,
@@ -38,6 +95,17 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const chatTemp = yield* ChatTemp.ChatTemp;
+    const initialProbeReady = activation
+      ? yield* spreadStartupChecks(
+          activation,
+          fileSystem.readDirectory(config.providerStatusCacheDir).pipe(
+            Effect.map((names) => names.length > 0),
+            Effect.orElseSucceed(() => false),
+          ),
+        )
+      : undefined;
+    const withBackgroundProbePermit = makeBackgroundProbeLimiter();
+    const nextPeriodicProbeOffsetFraction = makePeriodicProbeOffsetAssigner();
     return ProviderHost.ProviderHost.of({
       prepareChatEnvironment: (input) =>
         chatTemp.environment(input).pipe(
@@ -61,7 +129,9 @@ export const layer = Layer.effect(
         changes: serverSettings.streamChanges,
         subscribe: serverSettings.subscribeChanges,
       },
-      ...(activation ? { initialProbeReady: activation } : {}),
+      ...(initialProbeReady ? { initialProbeReady } : {}),
+      withBackgroundProbePermit,
+      nextPeriodicProbeOffsetFraction,
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       savedApiKey: (name) =>
         apiKeys?.shared(name, { forProvider: true }).pipe(Effect.orElseSucceed(() => undefined)) ??

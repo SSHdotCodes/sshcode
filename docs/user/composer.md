@@ -109,7 +109,9 @@ only one to three emoji appear larger.
 
 Attach up to 100 files per message. Each image can be up to 10 MiB, with at most
 80 MiB of images in one message. Other files, including videos, can be up to
-50 MiB each, subject to the environment's upload support and limit. The agent
+50 MiB each, subject to the environment's upload support and limit. The mobile app
+can send files up to 2 GiB when the environment is up to date and the connection is
+end-to-end encrypted or goes straight to the machine over LAN or Tailscale. The agent
 receives them on the environment's machine. Provider and model limits still
 apply, including images already in the conversation. In Antigravity, Gemini can
 open attached videos and hear their sound. It can also listen to WAV, M4A,
@@ -122,7 +124,9 @@ the same environment, up to 50 MiB total per handoff.
 
 Uploads begin when you add an attachment. On web and desktop, you can send while
 uploads finish; the message appears as sending until its attachments are ready.
-If an upload fails, recover the message and retry or remove the failed attachment.
+If the connection drops during an upload, the mobile app continues it after
+reconnecting. If an upload fails, recover the message and retry or remove the failed
+attachment.
 Question answers and messages redirecting a pending approval wait for uploads
 before sending. On web and desktop, reloading before an upload finishes requires
 you to attach that file again.
@@ -407,6 +411,12 @@ composer; a multi-selection drops together. The chip shows the thread's current 
 opens it when selected. Your prompt only carries a reference: the agent reads the thread's
 history on demand, so attaching a long thread costs nothing until the agent looks. Attaching a
 thread does not change it, and the agent cannot send messages to it unless you ask.
+
+An agent in a chat linked to another chat or another person's computer reaches only its own subagents and the linked chat.
+To let it message one more chat, attach that chat to your message with `@` and ask for it. This works for
+that turn only, sends text only, and the other chat's answer does not come back to the linked chat.
+Messages from the linked chat wait until that turn ends.
+The attached chat must not be linked itself.
 
 Dropping a thread from another environment attaches a saved transcript file. The source
 environment must be connected and up to date. The transcript includes the visible history and

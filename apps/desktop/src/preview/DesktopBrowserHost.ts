@@ -90,6 +90,8 @@ export class DesktopBrowserHost extends Context.Service<
     readonly events: Stream.Stream<Uint8Array>;
     /** One line from the backend's browser control fd. */
     readonly handleCommandLine: (line: string) => Effect.Effect<void>;
+    /** Tells the server a tab's `<webview>` is on its way, before it can be driven. */
+    readonly announce: (key: DesktopBrowserTabKey) => void;
     /** Offers a server tab's `<webview>` to the server. */
     readonly attach: (key: DesktopBrowserTabKey, debuggee: DesktopBrowserTabDebugger) => void;
     /** Withdraws it: closed, swapped, crashed, or devtools needs the debugger. */
@@ -360,6 +362,7 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(Stream.map((event) => lineEncoder.encode(`${encodeEvent(event)}\n`))),
     handleCommandLine,
+    announce: ({ threadId, tabId }) => emit({ type: "mounting", threadId, tabId }),
     attach,
     detach,
     placeDownload,

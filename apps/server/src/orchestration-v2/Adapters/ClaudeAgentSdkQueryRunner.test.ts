@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the fake CLI and its leftover child are real processes.
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -9,10 +10,13 @@ import * as NodeStream from "node:stream";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import { vi } from "vite-plus/test";
@@ -22,6 +26,7 @@ import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEven
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  claudeQueryMessageStream,
   awaitClaudeAiConnectors,
   CLAUDE_AGENT_SDK_QUERY_PROTOCOL,
   claudeAiConnectorsAnswered,
@@ -31,6 +36,8 @@ import {
   layerQueryRunner,
   spawnClaudeProcessGroup,
 } from "./ClaudeAdapterV2.ts";
+import * as ServerConfig from "../../config.ts";
+import * as ClaudeConnectorMemory from "../ClaudeConnectorMemory.ts";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
@@ -432,6 +439,76 @@ it.effect("delivers a resumed prompt only after the claude.ai connectors answere
   ),
 );
 
+it.effect("holds a login without connectors once, also across restarts, until one appears", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-connectors-" });
+      let servers: ReadonlyArray<ReturnType<typeof docs>> = [];
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+        () =>
+          ({
+            initializationResult: async () => ({}),
+            setMcpServers: async () => ({ added: ["t3-code"], removed: [], errors: {} }),
+            mcpServerStatus: async () => servers,
+            close: () => {},
+            [Symbol.asyncDispose]: async () => {},
+          }) as unknown as ClaudeSdk.Query,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+      const { providerStatusCacheDir } = yield* ServerConfig.ServerConfig.pipe(
+        Effect.provide(ServerConfig.layerTest("/tmp", baseDir)),
+      );
+      const savedLogins = fileSystem
+        .readFileString(`${providerStatusCacheDir}/claude-logins-without-connectors.json`)
+        .pipe(Effect.orElseSucceed(() => "[]"));
+      /**
+       * Milliseconds the first message is held by a server that has just started, once it has
+       * saved whether the login has no connectors.
+       */
+      const heldAfterRestart = Effect.fnUntraced(
+        function* (savesNone: boolean) {
+          const runner = yield* ClaudeAgentSdkQueryRunner;
+          const startedAt = yield* Clock.currentTimeMillis;
+          const opening = yield* runner.open(resumedMcpQueryInput).pipe(
+            Effect.flatMap((session) =>
+              session.close.pipe(Effect.andThen(Clock.currentTimeMillis)),
+            ),
+            Effect.forkChild,
+          );
+          // Also gives the look after an unheld launch its time.
+          for (let step = 0; step < 60; step += 1) {
+            yield* Effect.promise(() => new Promise((resolve) => setImmediate(resolve)));
+            yield* TestClock.adjust("100 millis");
+          }
+          for (let wait = 0; wait < 500; wait += 1) {
+            if (((yield* savedLogins) !== "[]") === savesNone) break;
+            // @effect-diagnostics-next-line globalTimers:off -- The file is written in real time.
+            yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+          }
+          return (yield* Fiber.join(opening).pipe(Effect.orDie)) - startedAt;
+        },
+        Effect.provide(
+          layerQueryRunner.pipe(
+            Layer.provide(ClaudeConnectorMemory.layer),
+            Layer.provide(ServerConfig.layerTest("/tmp", baseDir)),
+            Layer.provide(
+              Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
+            ),
+          ),
+        ),
+      );
+      assert.isAtLeast(yield* heldAfterRestart(true), 2_500);
+      assert.isBelow(yield* heldAfterRestart(true), 500);
+      // A connector added since is noticed in the background; the next launch waits for it.
+      servers = [docs("connected")];
+      assert.isBelow(yield* heldAfterRestart(false), 500);
+      servers = [docs("pending")];
+      assert.isAtLeast(yield* heldAfterRestart(false), 2_500);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   { exits: true, fresh: true },
   { exits: false, fresh: true },
@@ -681,6 +758,35 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }).pipe(Effect.scoped),
   );
 
+  // The SDK passes options an older CLI does not know, and only the CLI's stderr says so.
+  it.effect.each([
+    [
+      "says that a CLI which does not know an option is too old",
+      "echo \"error: unknown option '--private-value'\" >&2; exit 1",
+      "This version of Claude is too old, so update it in Settings › Providers.",
+    ],
+    [
+      "keeps another reason to end at once out of the message",
+      'echo "could not read /home/private" >&2; exit 1',
+      "Claude exited unexpectedly with code 1.",
+    ],
+    [
+      "does not take what a running CLI quotes for its own complaint",
+      `echo '{"type":"system"}'; echo "error: unknown option '--x'" >&2; exit 1`,
+      "Claude exited unexpectedly with code 1.",
+    ],
+  ] as const)("%s", ([, script, message]) =>
+    Effect.gen(function* () {
+      const cli = fakeClaudeCli(script);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
+      );
+      const session = yield* openFakeCli(cli);
+      const cause = yield* session.messages.pipe(Stream.runDrain, Effect.flip);
+      assert.equal(makeProviderFailure({ cause, class: "provider_error" }).message, message);
+    }).pipe(Effect.scoped, Effect.provide(realQueryRunner)),
+  );
+
   // The CLI stops the MCP servers it started, but not their children: a
   // plugin's `bun server.ts` outlives its `bun run` wrapper (#3089). The fake
   // CLI leaves a child running the same way. The child holds a FIFO open, so
@@ -733,3 +839,59 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }),
   );
 });
+
+it.effect("hands on every message in order, then the error that ended them", () =>
+  Effect.gen(function* () {
+    const sent = Array.from({ length: 200 }, (_, index) => ({ index }) as unknown as SDKMessage);
+    const failure = new Error("the CLI went away");
+    async function* messages() {
+      for (const [index, message] of sent.entries()) {
+        if (index % 40 === 0) await new Promise((resolve) => setImmediate(resolve));
+        yield message;
+      }
+      throw failure;
+    }
+    const seen: Array<SDKMessage> = [];
+    const error = yield* claudeQueryMessageStream(messages(), (cause) => cause as Error).pipe(
+      Stream.runForEach((message) =>
+        Effect.andThen(
+          Effect.yieldNow,
+          Effect.sync(() => void seen.push(message)),
+        ),
+      ),
+      Effect.flip,
+    );
+    assert.deepEqual(seen, sent);
+    assert.strictEqual(error, failure);
+  }),
+);
+
+it.effect("returns the message iterator when its reader stops early", () =>
+  Effect.gen(function* () {
+    let returned = 0;
+    const first = { index: 0 } as unknown as SDKMessage;
+    const messages: AsyncIterable<SDKMessage, void> = {
+      [Symbol.asyncIterator]: () => {
+        let sent = false;
+        return {
+          // The next message never comes, as with an idle CLI.
+          next: () => {
+            if (sent) return new Promise<never>(() => {});
+            sent = true;
+            return Promise.resolve({ done: false as const, value: first });
+          },
+          return: () => {
+            returned += 1;
+            return Promise.resolve({ done: true as const, value: undefined });
+          },
+        };
+      },
+    };
+    const seen = yield* claudeQueryMessageStream(messages, (cause) => cause as Error).pipe(
+      Stream.take(1),
+      Stream.runCollect,
+    );
+    assert.deepEqual(seen, [first]);
+    assert.strictEqual(returned, 1);
+  }),
+);

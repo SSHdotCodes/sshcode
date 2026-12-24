@@ -3,24 +3,19 @@ import {
   scheduledMessagePickerValue,
 } from "../../lib/scheduledMessagePicker";
 import { displayBaseUrl } from "@t3tools/client-runtime/connection";
-import { scheduledMessageUnavailableReason } from "@t3tools/client-runtime/scheduled-message";
-import { scheduledMessageLocalDateTime } from "@t3tools/client-runtime/scheduled-message";
+import {
+  scheduledMessageLocalDateTime,
+  scheduledTaskRunAction,
+  splitScheduledTasks,
+} from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { readEnvironmentScope } from "../../state/session";
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScheduledTask,
-  ScheduledTaskUpsertInput,
-} from "@t3tools/contracts";
-import {
-  MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
-  resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ScheduledTask } from "@t3tools/contracts";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import {
@@ -28,10 +23,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  DEFAULT_WEBHOOK_PROMPT,
-  parseMaxDeliveryAge,
-} from "@t3tools/client-runtime/scheduled-task-webhook";
+import { DEFAULT_WEBHOOK_PROMPT } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   useCallback,
   useEffect,
@@ -80,7 +72,7 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 import {
   editDraft,
   scheduledTaskDefaultModel,
-  scheduleFromDraft,
+  scheduledTaskInput,
   type ScheduledTaskDraft as Draft,
 } from "./scheduledTaskDraft";
 import { settingsTargetsForProject } from "./settings-environment-filter.logic";
@@ -88,8 +80,10 @@ import { useScheduledTaskEditor } from "./scheduled-task-editor";
 import { scheduledTaskEditorSessionAtom } from "./scheduled-task-editor-state";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
-  formatNextScheduledTaskRun,
-  formatScheduledTaskInterval,
+  describeScheduledTask,
+  formatTime,
+  repeatLabel,
+  WEEKDAYS,
 } from "./scheduledTaskPresentation";
 
 type ScheduledTaskRoutes = {
@@ -98,33 +92,6 @@ type ScheduledTaskRoutes = {
   SettingsScheduledTaskModel: undefined;
   SettingsScheduledTaskBranch: undefined;
 };
-
-const DAYS = [
-  { index: 1, label: "Mon" },
-  { index: 2, label: "Tue" },
-  { index: 3, label: "Wed" },
-  { index: 4, label: "Thu" },
-  { index: 5, label: "Fri" },
-  { index: 6, label: "Sat" },
-  { index: 0, label: "Sun" },
-] as const;
-
-function describeSchedule(task: ScheduledTask): string {
-  if (task.schedule.type === "webhook") return "On webhook";
-  if (task.schedule.type === "once")
-    return `Once · ${new Date(task.schedule.runAt).toLocaleString()}`;
-  if (task.schedule.type === "interval") return formatScheduledTaskInterval(task.schedule.everyMs);
-  const days = task.schedule.weekdays?.length ? repeatLabel(task.schedule.weekdays) : "Every day";
-  return `${days} at ${formatTime(task.schedule.timeOfDay)}`;
-}
-
-function formatTime(value: string): string {
-  const [hours, minutes] = value.split(":").map(Number);
-  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return value;
-  const time = new Date();
-  time.setHours(hours ?? 9, minutes ?? 0, 0, 0);
-  return time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
 
 function timePickerValue(value: string): Date {
   const [hours, minutes] = value.split(":").map(Number);
@@ -136,17 +103,6 @@ function timePickerValue(value: string): Date {
     0,
   );
   return time;
-}
-
-function repeatLabel(weekdays: ReadonlyArray<number>): string {
-  const days = new Set(weekdays);
-  if (days.size === 7) return "Every day";
-  if (days.size === 5 && [1, 2, 3, 4, 5].every((day) => days.has(day))) return "Weekdays";
-  return (
-    DAYS.filter((day) => days.has(day.index))
-      .map((day) => day.label)
-      .join(", ") || "Choose days"
-  );
 }
 
 function FormField(props: {
@@ -652,72 +608,16 @@ function TaskForm({
       environmentUnavailable
     )
       return;
-    if (draft.schedule.mode === "once") {
-      const unavailable = scheduledMessageUnavailableReason(config);
-      if (unavailable) {
-        Alert.alert("Update required", unavailable);
-        return;
-      }
-    }
-    // Signatures are edited on desktop and web; send the task's current one,
-    // not the copy taken when this form opened, so a newer edit survives.
-    const liveTask = tasks.data?.tasks.find((task) => task.id === draft.task?.id);
-    const schedule = scheduleFromDraft(
-      draft.schedule.mode === "webhook" && liveTask?.schedule.type === "webhook"
-        ? { ...draft.schedule, signature: liveTask.schedule.signature }
-        : draft.schedule,
-    );
-    if (
-      draft.schedule.mode === "webhook" &&
-      parseMaxDeliveryAge(draft.schedule.maxDeliveryAgeMinutes) === undefined
-    ) {
-      Alert.alert(
-        "Invalid age limit",
-        `Enter whole minutes from 1 to ${MAX_WEBHOOK_DELIVERY_AGE_MINUTES}, or leave it blank.`,
-      );
+    const request = scheduledTaskInput(draft, {
+      config,
+      task: tasks.data?.tasks.find((task) => task.id === draft.task?.id),
+      projects,
+    });
+    if ("problem" in request) {
+      Alert.alert(request.problem.title, request.problem.message);
       return;
     }
-    if (
-      !draft.title.trim() ||
-      !draft.prompt.trim() ||
-      !draft.projectId ||
-      !draft.modelSelection ||
-      !schedule ||
-      (draft.workspace === "existing_worktree" && !draft.checkoutPath.trim())
-    ) {
-      Alert.alert(
-        "Incomplete task",
-        "Add a name, prompt, project, model, valid schedule, and checkout path if needed.",
-      );
-      return;
-    }
-    if (!projects.some((project) => project.id === draft.projectId)) {
-      Alert.alert("Project unavailable", "Choose a project in this environment.");
-      return;
-    }
-    const input: ScheduledTaskUpsertInput = {
-      ...(draft.task ? { id: draft.task.id, requireExisting: true } : {}),
-      title: draft.title.trim(),
-      prompt: draft.prompt.trim(),
-      projectId: draft.projectId,
-      modelSelection: draft.modelSelection,
-      schedule,
-      enabled: draft.enabled,
-      threadId: draft.task?.threadId ?? null,
-      workspaceStrategy:
-        draft.workspace === "root"
-          ? { type: "root" }
-          : draft.workspace === "existing_worktree"
-            ? { type: "existing_worktree", worktreePath: draft.checkoutPath.trim() }
-            : {
-                type: "worktree",
-                baseRef: draft.baseRef.trim() || "main",
-                startFromOrigin: draft.startFromOrigin,
-              },
-      runtimeMode: draft.runtimeMode,
-      interactionMode: draft.task?.interactionMode ?? "default",
-      creationSource: draft.task?.creationSource ?? "mobile",
-    };
+    const { input } = request;
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
     setSaving(true);
@@ -1028,7 +928,7 @@ function TaskForm({
                   title: "Weekdays",
                   state: repeatLabel(draft.schedule.weekdays) === "Weekdays" ? "on" : undefined,
                 },
-                ...DAYS.map((day) => ({
+                ...WEEKDAYS.map((day) => ({
                   id: String(day.index),
                   title: day.label,
                   attributes: { keepsMenuPresented: true },
@@ -1039,11 +939,11 @@ function TaskForm({
                 setDraft((current) => {
                   const weekdays =
                     id === "every_day"
-                      ? DAYS.map((day) => day.index)
+                      ? WEEKDAYS.map((day) => day.index)
                       : id === "weekdays"
                         ? [1, 2, 3, 4, 5]
                         : (() => {
-                            const day = DAYS.find((item) => String(item.index) === id);
+                            const day = WEEKDAYS.find((item) => String(item.index) === id);
                             if (!day) return current.schedule.weekdays;
                             return current.schedule.weekdays.includes(day.index)
                               ? current.schedule.weekdays.filter((index) => index !== day.index)
@@ -1256,6 +1156,12 @@ function EnvironmentTasks({
   const visibleTasks = tasks.data?.tasks.filter(
     (task) => projectIds === null || projectIds.includes(task.projectId),
   );
+  const { scheduled, finished } = splitScheduledTasks(visibleTasks ?? [], now);
+  const [showFinished, setShowFinished] = useState(false);
+  const shownTasks = (showFinished ? [...scheduled, ...finished] : scheduled).map((task) => ({
+    task,
+    runAction: scheduledTaskRunAction(task),
+  }));
   const canOperate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(environmentId),
   );
@@ -1310,109 +1216,111 @@ function EnvironmentTasks({
           {projectIds === null ? "No scheduled tasks yet." : "No tasks in this project."}
         </Text>
       ) : (
-        visibleTasks?.map((task, index) => (
-          <View
-            key={task.id}
-            className={
-              index === 0
-                ? "flex-row items-start gap-1 px-4 py-4"
-                : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-4"
-            }
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Edit ${task.title}`}
-              onPress={() => {
-                onEdit(task);
-              }}
-              className="min-w-0 flex-1 gap-1 active:opacity-70"
-            >
-              <Text className="text-base font-t3-medium text-foreground" numberOfLines={1}>
-                {task.title}
-              </Text>
-              <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                {describeSchedule(task)}
-                {!task.enabled
-                  ? " · Paused"
-                  : task.nextRunAt
-                    ? ` · ${formatNextScheduledTaskRun(task.nextRunAt, now)}`
-                    : ""}
-              </Text>
-              {task.lastRunError ? (
-                <Text className="text-sm text-danger-foreground" numberOfLines={2}>
-                  Last run failed: {task.lastRunError}
-                </Text>
-              ) : null}
-            </Pressable>
-            <ControlPillMenu
-              actions={[
-                { id: "edit", title: "Edit" },
-                {
-                  id: "toggle",
-                  title: task.enabled ? "Pause" : "Resume",
-                  attributes: { disabled: !canOperate },
-                },
-                ...(task.schedule.type === "webhook"
-                  ? []
-                  : [
-                      {
-                        id: "run",
-                        title:
-                          task.schedule.type === "once"
-                            ? task.lastRunStatus === "succeeded" && task.nextRunAt === null
-                              ? "Delivered"
-                              : task.lastRunStatus === "failed"
-                                ? "Retry delivery"
-                                : "Send now"
-                            : "Run now",
-                        attributes: {
-                          disabled:
-                            !canOperate ||
-                            (task.schedule.type === "once" &&
-                              task.lastRunStatus === "succeeded" &&
-                              task.nextRunAt === null),
-                        },
-                      },
-                    ]),
-                {
-                  id: "delete",
-                  title: "Delete",
-                  attributes: { destructive: true, disabled: !canOperate },
-                },
-              ]}
-              onPressAction={({ nativeEvent }) => {
-                const action = nativeEvent.event;
-                if (action === "edit") {
-                  onEdit(task);
-                } else if (action === "delete") {
-                  Alert.alert("Delete task?", task.title, [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Delete",
-                      style: "destructive",
-                      onPress: () => void act(task, "delete"),
-                    },
-                  ]);
-                } else if (action === "toggle" || action === "run") {
-                  void act(task, action);
-                }
-              }}
+        <>
+          {shownTasks.map(({ task, runAction }, index) => (
+            <View
+              key={task.id}
+              className={
+                index === 0
+                  ? "flex-row items-start gap-1 px-4 py-4"
+                  : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-4"
+              }
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`Actions for ${task.title}`}
-                className="h-11 w-11 items-center justify-center"
+                accessibilityLabel={`Edit ${task.title}`}
+                onPress={() => {
+                  onEdit(task);
+                }}
+                className="min-w-0 flex-1 gap-1 active:opacity-70"
               >
-                <SymbolView
-                  name="ellipsis"
-                  size={18}
-                  tintColorClassName="accent-icon"
-                  type="monochrome"
-                />
+                <Text className="text-base font-t3-medium text-foreground" numberOfLines={1}>
+                  {task.title}
+                </Text>
+                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                  {describeScheduledTask(task, now)}
+                </Text>
+                {task.lastRunError ? (
+                  <Text className="text-sm text-danger-foreground" numberOfLines={2}>
+                    Last run failed: {task.lastRunError}
+                  </Text>
+                ) : null}
               </Pressable>
-            </ControlPillMenu>
-          </View>
-        ))
+              <ControlPillMenu
+                actions={[
+                  { id: "edit", title: "Edit" },
+                  {
+                    id: "toggle",
+                    title: task.enabled ? "Pause" : "Resume",
+                    attributes: { disabled: !canOperate },
+                  },
+                  ...(runAction === null
+                    ? []
+                    : [
+                        {
+                          id: "run",
+                          title: runAction.label,
+                          attributes: { disabled: !canOperate || runAction.done },
+                        },
+                      ]),
+                  {
+                    id: "delete",
+                    title: "Delete",
+                    attributes: { destructive: true, disabled: !canOperate },
+                  },
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  const action = nativeEvent.event;
+                  if (action === "edit") {
+                    onEdit(task);
+                  } else if (action === "delete") {
+                    Alert.alert("Delete task?", task.title, [
+                      { text: "Cancel", style: "cancel" },
+                      {
+                        text: "Delete",
+                        style: "destructive",
+                        onPress: () => void act(task, "delete"),
+                      },
+                    ]);
+                  } else if (action === "toggle" || action === "run") {
+                    void act(task, action);
+                  }
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Actions for ${task.title}`}
+                  className="h-11 w-11 items-center justify-center"
+                >
+                  <SymbolView
+                    name="ellipsis"
+                    size={18}
+                    tintColorClassName="accent-icon"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </ControlPillMenu>
+            </View>
+          ))}
+          {finished.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showFinished }}
+              onPress={() => setShowFinished(!showFinished)}
+              className={`min-h-11 flex-row items-center justify-between px-4 active:opacity-70 ${shownTasks.length > 0 ? "border-t border-border-subtle" : ""}`}
+            >
+              <Text className="text-base text-foreground-muted">
+                {showFinished ? "Hide finished" : `Finished (${finished.length})`}
+              </Text>
+              <SymbolView
+                name={showFinished ? "chevron.up" : "chevron.down"}
+                size={14}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            </Pressable>
+          ) : null}
+        </>
       )}
     </SettingsSection>
   );

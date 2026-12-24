@@ -392,8 +392,18 @@ export function commandLabel(command: KeybindingCommand): string {
   if (raw.startsWith("script.") && raw.endsWith(".run")) {
     return `Run Script: ${titleCaseCommandSegment(raw.slice("script.".length, -".run".length))}`;
   }
-  return raw.split(".").map(titleCaseCommandSegment).join(": ");
+  const [area = "", ...rest] = raw.split(".");
+  return [
+    COMMAND_AREA_LABELS[area] ?? titleCaseCommandSegment(area),
+    ...rest.map(titleCaseCommandSegment),
+  ].join(": ");
 }
+
+// Command ids keep the code's "thread"; the app calls them chats everywhere a user reads.
+const COMMAND_AREA_LABELS: Readonly<Record<string, string>> = {
+  thread: "Chat",
+  threadPanel: "Chat Details",
+};
 
 function titleCaseCommandSegment(segment: string): string {
   const words: Array<string> = [];

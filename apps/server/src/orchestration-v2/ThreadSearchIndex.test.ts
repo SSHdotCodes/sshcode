@@ -536,6 +536,26 @@ it.effect("splits long messages with overlap and returns a bounded matching snip
   }).pipe(Effect.scoped),
 );
 
+it.effect("a snippet names the message's chips instead of showing their links", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc(
+        "a",
+        "one",
+        "Compare ![shot.png](t3-context://v1/image/shot) with [app.ts](t3-context://v1/mention/path). " +
+          `Then read [Release plan](t3-context://v1/thread/plan), ${"and so on ".repeat(30)}`,
+      ),
+    ]);
+    const result = yield* index.keyword("release plan");
+    assert.match(
+      result.matches[0]?.snippet ?? "",
+      /^…app\.ts\. Then read Release plan, and so on /u,
+    );
+  }).pipe(Effect.scoped),
+);
+
 it.effect(
   "handles limit 0 cleanly and pages identical-timestamp tiers without drops or duplicates",
   () =>

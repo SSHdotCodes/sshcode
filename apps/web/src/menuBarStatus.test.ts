@@ -63,4 +63,22 @@ describe("buildMenuBarStatus", () => {
       "Codex · Weekly: 68% used",
     ]);
   });
+
+  it("does not round 99.6% to 100% and treats limited: true below 100% as full", () => {
+    const status = buildMenuBarStatus({
+      chats: [],
+      limits: [
+        {
+          accountLabel: "Claude",
+          label: "Weekly",
+          usedPercent: 99.6,
+          limited: false,
+          resets: null,
+        },
+        { accountLabel: "Codex", label: "Weekly", usedPercent: 97, limited: true, resets: null },
+      ],
+      hideTitles: false,
+    });
+    expect(status.limits).toEqual(["Claude · Weekly: <1% left", "Codex · Weekly: 100% used"]);
+  });
 });

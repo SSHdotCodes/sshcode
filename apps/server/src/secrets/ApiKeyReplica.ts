@@ -19,6 +19,8 @@ import {
   type Peer,
   type StoredKey,
   type Writer,
+  sameDestination,
+  syncsApprovals,
 } from "./ApiKeyLedger.ts";
 
 import { allowedProjectKey } from "./ProjectKeys.ts";
@@ -126,7 +128,8 @@ export function replica(input: {
         let items = yield* sweep;
         // Retry the handoff after a local card finishes. Skipping the
         // incoming change now would acknowledge an uncommitted version.
-        if (items.some((row) => row.staged && names.has(row.name))) return yield* storageError();
+        if (items.some((row) => row.staged && row.scope === "all" && names.has(row.name)))
+          return yield* storageError();
         for (const { item: other, value } of changes) {
           const local = items.find(
             (row) => row.scope === "all" && !row.staged && row.name === other.name,
@@ -160,9 +163,19 @@ export function replica(input: {
             existing &&
             !sameRevision(existing.revision, revision) &&
             !sameRevision(other.revision, revision);
+          // Approvals that stay here outlive an unrelated edit from the other computer.
+          const kept =
+            local &&
+            local.id === winner.id &&
+            !revision.deleted &&
+            !syncsApprovals(winner) &&
+            sameDestination(local, winner)
+              ? local.projectPermissions
+              : undefined;
           const combined: StoredKey = {
             ...winner,
-            ...(concurrent
+            ...(kept?.length ? { projectPermissions: kept } : {}),
+            ...(concurrent && !kept
               ? {
                   projectPermissions: existing?.projectPermissions?.filter((p) =>
                     other.projectPermissions?.some((q) => Equal.equals(p, q)),

@@ -1,8 +1,13 @@
-import type { ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  authScopeRequiredResponse,
+  EnvironmentAuthorizationError,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import {
   WS_METHODS,
   type EnvironmentId,
@@ -12,7 +17,9 @@ import {
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import * as DateTime from "effect/DateTime";
 
+import { createEnvironmentSessionAtoms, sessionDeniesScope } from "./session.ts";
 import {
+  type AtomCommand,
   createAtomCommandScheduler,
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
@@ -461,6 +468,30 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
   };
   const optimistic = createOptimisticThreadLifecycle(snapshotAtom);
+  const { sessionStateAtom } = createEnvironmentSessionAtoms(runtime);
+  /**
+   * For what a screen sends by itself. Where the host has said this client may not operate its
+   * chats, nothing is sent or shown: a refusal would be taken back on screen and tried again.
+   */
+  const whereAllowed = <W extends { readonly environmentId: EnvironmentId }, A, Failed>(
+    command: AtomCommand<W, A, Failed>,
+  ): AtomCommand<W, A, Failed | EnvironmentAuthorizationError> => ({
+    label: command.label,
+    run: (registry, target) =>
+      sessionDeniesScope(
+        registry.get(sessionStateAtom(target.environmentId)),
+        AuthOrchestrationOperateScope,
+      )
+        ? Promise.resolve(
+            AsyncResult.fail(
+              new EnvironmentAuthorizationError({
+                ...authScopeRequiredResponse(AuthOrchestrationOperateScope),
+                message: `This connection requires ${AuthOrchestrationOperateScope}.`,
+              }),
+            ),
+          )
+        : command.run(registry, target),
+  });
   return {
     ...commands,
     snapshotAtom: optimistic.snapshotAtom,
@@ -469,6 +500,10 @@ export function createThreadEnvironmentAtoms<R, E>(
     updateMetadata: optimistic.wrap(commands.updateMetadata, (thread, input) => ({
       ...thread,
       ...(input.accountTipDismissed === true ? { accountTipDismissed: true } : {}),
+      ...(input.notificationsMuted === undefined
+        ? {}
+        : { notificationsMuted: input.notificationsMuted }),
+      ...(input.title === undefined ? {} : { title: input.title }),
       ...(input.modelSelection === undefined
         ? {}
         : {
@@ -580,6 +615,44 @@ export function createThreadEnvironmentAtoms<R, E>(
     reorderActive: optimistic.wrap(commands.reorderActive, (thread, input) => ({
       ...thread,
       activeOrderKey: input.orderKey,
+    })),
+    // The open chat records its visit when a reply lands; showing it at once keeps
+    // that chat out of the Unread count while the receipt round-trips.
+    visit: whereAllowed(
+      optimistic.wrap(commands.visit, (thread, input) => {
+        const visitedAt = Date.parse(input.visitedAt);
+        return Number.isNaN(visitedAt) ||
+          (thread.lastVisitedAt != null &&
+            DateTime.toEpochMillis(thread.lastVisitedAt) >= visitedAt)
+          ? thread
+          : { ...thread, lastVisitedAt: DateTime.makeUnsafe(visitedAt) };
+      }),
+    ),
+    // As the server does it: seen just before the latest completion, and a snooze that is over ends.
+    markUnread: optimistic.wrap(commands.markUnread, (thread, _input, now) =>
+      thread.lastVisitedAt === undefined || thread.latestRunCompletedAt == null
+        ? thread
+        : {
+            ...thread,
+            lastVisitedAt: DateTime.subtract(thread.latestRunCompletedAt, { milliseconds: 1 }),
+            ...(thread.snoozedUntil != null &&
+            DateTime.isLessThanOrEqualTo(thread.snoozedUntil, now)
+              ? { snoozedUntil: null, snoozedAt: null }
+              : {}),
+          },
+    ),
+    // Lists leave archived rows out. Until accepted, a thread with tasks at work stays: the server
+    // refuses it.
+    archive: optimistic.wrap(commands.archive, (thread, _input, now, accepted) =>
+      !accepted && (thread.longRunningWork?.runningSubagentCount ?? 0) > 0
+        ? thread
+        : { ...thread, archivedAt: now },
+    ),
+    // Hides the row as an archive does: `deletedAt` would also close the open thread, before the
+    // server can refuse.
+    delete: optimistic.wrap(commands.delete, (thread, _input, now) => ({
+      ...thread,
+      archivedAt: now,
     })),
   };
 }

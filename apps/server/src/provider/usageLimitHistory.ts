@@ -3,6 +3,7 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -20,6 +21,8 @@ interface WindowHistory {
   /** Points the reading rose per day, across resets, and the reading that count stands at. */
   readonly rise: DailyRise;
   readonly counted: UsageSample;
+  /** When the counter last started over inside its current window. */
+  readonly restartedAt: number | undefined;
 }
 
 /** What a saved snapshot knows about a window this process has not read yet. */
@@ -28,6 +31,7 @@ export interface WindowSeed {
   readonly usedPercent: number;
   readonly checkedAt: number;
   readonly rise: DailyRise | undefined;
+  readonly restartedAt?: number | undefined;
 }
 
 const DAY = 24 * HOUR;
@@ -68,7 +72,7 @@ function countRise(
   from: { readonly resetsAt: string | undefined; readonly counted: UsageSample },
   window: ServerProviderUsageWindow,
   checkedAt: number,
-): { readonly rise: number; readonly counted: number } {
+): { readonly rise: number; readonly counted: number; readonly restarted?: "window" | "early" } {
   const usedPercent = window.usedPercent;
   if (checkedAt - from.counted.checkedAt > MAX_COUNTED_GAP)
     return { rise: 0, counted: usedPercent };
@@ -76,7 +80,11 @@ function countRise(
   const rolledOver = !sameReset(from.resetsAt, window.resetsAt) && end <= checkedAt + 10 * MINUTE;
   const before = from.counted.usedPercent;
   if (rolledOver || usedPercent < before - RESTART_DROP) {
-    return { rise: usedPercent, counted: usedPercent };
+    return {
+      rise: usedPercent,
+      counted: usedPercent,
+      restarted: rolledOver ? "window" : "early",
+    };
   }
   if (usedPercent >= before) return { rise: usedPercent - before, counted: usedPercent };
   // One point down is rounding; more is a sliding window easing off. Neither is a rise.
@@ -137,11 +145,12 @@ export function recordUsageSample(
       ? {
           resetsAt: seed.resetsAt,
           rise: seed.rise ?? [],
+          restartedAt: seed.restartedAt,
           counted: { checkedAt: seed.checkedAt, usedPercent: seed.usedPercent },
         }
       : undefined);
   // The first reading ever seen is only a starting point: when it accrued is unknown.
-  const moved = from
+  const moved: ReturnType<typeof countRise> = from
     ? countRise(from, window, checkedAt)
     : { rise: 0, counted: window.usedPercent };
   return {
@@ -154,6 +163,12 @@ export function recordUsageSample(
     ].slice(-64),
     rise: addRise(from?.rise ?? [], moved.rise, checkedAt, dayOf),
     counted: { checkedAt, usedPercent: moved.counted },
+    restartedAt:
+      moved.restarted === "early"
+        ? checkedAt
+        : moved.restarted === "window"
+          ? undefined
+          : from?.restartedAt,
   };
 }
 
@@ -260,6 +275,8 @@ export function makeUsageLimitHistory(dayOf: (instant: number) => string = local
               usedPercent: saved.usedPercent,
               checkedAt: carriedAt,
               rise: saved.dailyRise,
+              restartedAt:
+                saved.restartedAt === undefined ? undefined : Date.parse(saved.restartedAt),
             };
       };
       const windows = limits.windows.map((window) => {
@@ -279,6 +296,7 @@ export function makeUsageLimitHistory(dayOf: (instant: number) => string = local
           recentUsageFlat: _previousFlat,
           recentPaceComparison: _previousComparison,
           dailyRise: _savedRise,
+          restartedAt: _savedRestart,
           ...reading
         } = window;
         return {
@@ -291,6 +309,9 @@ export function makeUsageLimitHistory(dayOf: (instant: number) => string = local
               : { recentPercentPerHour }),
           // Always present, so a client can tell this server counts.
           dailyRise: history.rise,
+          ...(history.restartedAt === undefined
+            ? {}
+            : { restartedAt: DateTime.formatIso(DateTime.makeUnsafe(history.restartedAt)) }),
         };
       });
       return { ...limits, windows };

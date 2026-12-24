@@ -6,6 +6,7 @@ import { useState } from "react";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  SCHEDULE_PAUSE_QUESTION,
   type ScheduledTask,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -25,6 +26,7 @@ import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { groupThreadAutomations, threadAutomationStatus } from "./threadAutomations.logic";
 import { useThreadDetailsFold } from "./threadDetailsFolds";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { usePrimarySettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -72,6 +74,7 @@ export function ThreadAutomationsPanel(props: {
     label: "thread automation run now",
   });
   const navigate = useNavigate();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   // Minute ticks let a paused one-time task leave once its time passes.
   const nowMs = Date.parse(`${useNowMinute()}:00Z`);
@@ -135,7 +138,7 @@ export function ThreadAutomationsPanel(props: {
 
   const row = (task: ScheduledTask) => {
     const status = threadAutomationStatus(task, nowMs);
-    const schedule = scheduleLabel(task.schedule);
+    const schedule = scheduleLabel(task.schedule, timestampFormat);
     return (
       <li
         key={task.id}
@@ -185,6 +188,9 @@ export function ThreadAutomationsPanel(props: {
                     : `Last run ${task.lastRunStatus}${task.lastRunAt ? ` · ${relativeLabel(task.lastRunAt, nowMs)}` : ""}`}
                 </span>
               )}
+              {task.enabled && task.pauseQuestion && !task.pauseQuestion.keepsRunning ? (
+                <span className="text-muted-foreground">{SCHEDULE_PAUSE_QUESTION}</span>
+              ) : null}
               {task.lastRunStatus === "failed" && task.lastRunError ? (
                 <span className="text-warning-foreground">{task.lastRunError}</span>
               ) : null}

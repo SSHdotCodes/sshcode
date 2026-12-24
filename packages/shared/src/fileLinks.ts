@@ -168,13 +168,28 @@ export function buildFileLinkParentSuffixByPath(
 }
 
 /** Visible text of a file chip, shared by Markdown rendering and thread search. */
+const STORED_ATTACHMENT =
+  /\/attachments\/[a-z0-9_-]*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[a-z0-9]+)?(\.[a-z0-9]+)?$/i;
+
+/**
+ * The name to show for a file SSHCode stored for a chat, whose own file name is the chat's id and
+ * a random one: what the agent called it, or just its kind. Undefined for any other file.
+ */
+export function storedAttachmentName(path: string, calledBy = ""): string | undefined {
+  const match = STORED_ATTACHMENT.exec(path.replaceAll("\\", "/"));
+  if (!match) return undefined;
+  const called = calledBy.trim();
+  return called !== "" && !/[\\/]/.test(called) ? called : `attachment${match[1] ?? ""}`;
+}
+
 export function fileLinkLabel(
   file: FilePathPosition,
   parentSuffixByPath: ReadonlyMap<string, string>,
+  calledBy?: string,
 ): string {
   const suffix = parentSuffixByPath.get(file.path.replaceAll("\\", "/"));
   return [
-    fileBasename(file.path),
+    storedAttachmentName(file.path, calledBy) ?? fileBasename(file.path),
     suffix,
     file.line ? `L${file.line}${file.column ? `:C${file.column}` : ""}` : undefined,
   ]

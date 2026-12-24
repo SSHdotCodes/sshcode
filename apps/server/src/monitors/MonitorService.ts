@@ -6,6 +6,7 @@ import {
   type OrchestrationV2Notification,
   ThreadId,
 } from "@t3tools/contracts";
+import { plainLogLine } from "@t3tools/shared/logLine";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -40,7 +41,9 @@ import { markJobLogDelivered, sweepCompletedJobLogs } from "./CompletedJobLogs.t
 import * as WakeMatcher from "./WakeMatcher.ts";
 
 import * as ServerConfig from "../config.ts";
+import { loadStateFile } from "../persistence/stateFile.ts";
 import { darwinAgentCommand } from "../process/agentScope.ts";
+import { endLeftoverGroup, identifyGroup, ProcessGroup } from "../process/processGroup.ts";
 
 export interface MonitorEvent {
   readonly monitorId: string;
@@ -133,6 +136,8 @@ const MonitorJournalEntry = Schema.Struct({
     Schema.Struct({ lastEventAt: Schema.String, lastEventSummary: Schema.String }),
   ),
   job: Schema.optional(DurableJobProcess.DurableJob),
+  /** The command of a watcher that ends with its server, unless that one is killed. */
+  shell: Schema.optional(ProcessGroup),
   wakeOn: Schema.optional(Schema.Union([Schema.String, Schema.Literal(false)])),
   requestKey: Schema.optional(Schema.String),
   fingerprint: Schema.optional(Schema.String),
@@ -198,6 +203,7 @@ const MonitorJournalFile = Schema.fromJsonString(
   Schema.Struct({ version: Schema.Literal(1), monitors: Schema.Array(MonitorJournalEntry) }),
 );
 const decodeJournal = Schema.decodeUnknownOption(MonitorJournalFile);
+const loadJournal = Schema.decodeUnknownEffect(MonitorJournalFile);
 const encodeJournal = Schema.encodeSync(MonitorJournalFile);
 
 const requestPart = (part: string) => `${part.length}:${part}`;
@@ -385,27 +391,30 @@ const make = Effect.gen(function* () {
         });
   // Monitors the previous server left running, until `recover` takes them back.
   const recoverable = new Map<string, MonitorJournalEntry>();
+  /** The journal cannot be read or moved aside, so nothing may be written over it. */
   let journalUnavailable = false;
+  /** Jobs of an earlier server may be running that no journal names. */
+  let unknownJobs = false;
   if (journalPath !== undefined && Option.isSome(fileSystem)) {
-    const saved = yield* fileSystem.value.readFileString(journalPath).pipe(
-      Effect.map((text) => {
-        const decoded = decodeJournal(text);
-        journalUnavailable = Option.isNone(decoded);
-        return decoded;
-      }),
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed(Option.none()),
-      ),
-      Effect.catch(() =>
-        Effect.sync(() => {
+    const saved = yield* loadStateFile({
+      filePath: journalPath,
+      decode: loadJournal,
+      empty: undefined,
+      onSetAside: () => {
+        unknownJobs = true;
+      },
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+      Effect.catch((cause) =>
+        Effect.suspend(() => {
           journalUnavailable = true;
-          return Option.none();
+          unknownJobs = true;
+          return Effect.logError("The monitor journal cannot be read", { journalPath, cause });
         }),
       ),
     );
-    if (Option.isSome(saved)) {
-      for (const savedEntry of saved.value.monitors) {
+    if (saved !== undefined) {
+      for (const savedEntry of saved.monitors) {
         const entry = restoreReceipt(
           savedEntry.restartable && !savedEntry.job && savedEntry.pendingMatches
             ? { ...savedEntry, pendingMatches: recentMatches(savedEntry.pendingMatches) }
@@ -433,7 +442,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         // An unreadable journal cannot authorize deleting unknown recovery state.
         if (
-          journalUnavailable ||
+          unknownJobs ||
           stateDir === undefined ||
           journalPath === undefined ||
           Option.isNone(fileSystem)
@@ -515,7 +524,9 @@ const make = Effect.gen(function* () {
 
   const progressEvent = (description: string, summary: string, detail: string) => {
     const line =
-      summary === "output" ? detail.trimEnd().split("\n").at(-1)?.trim() || summary : summary;
+      summary === "output"
+        ? plainLogLine(detail.trimEnd().split("\n").at(-1)?.trim() || summary)
+        : summary;
     const prefix = description.length < 64 ? `${description}: ` : "";
     return Effect.map(DateTime.now, (at) => ({
       lastEventAt: DateTime.formatIso(at),
@@ -1018,6 +1029,8 @@ const make = Effect.gen(function* () {
             Effect.onError(() => Scope.close(childScope, Exit.void)),
             Effect.mapError((cause) => new MonitorError({ reason: "spawn", cause })),
           );
+          const watcherShell =
+            journalPath === undefined ? undefined : yield* identifyGroup(child.pid);
           const stop = yield* Deferred.make<EndReason>();
           const done = yield* Deferred.make<void, MonitorError>();
           let lastEvent = input.resume?.lastEvent;
@@ -1066,6 +1079,7 @@ const make = Effect.gen(function* () {
             persistent: info.persistent,
             restartable: info.restartable === true,
             silenceMs: info.silenceMs ?? null,
+            ...(watcherShell === undefined ? {} : { shell: watcherShell }),
             ...(input.wakeOn === undefined ? {} : { wakeOn: input.wakeOn }),
             ...(info.restartable === true ? receipt : undefined),
             sequence,
@@ -1269,8 +1283,13 @@ const make = Effect.gen(function* () {
               }
               lastFlush = now;
               yield* emit("output", detail, "updated", false, hashes);
-              savingOutput = false;
-            });
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  savingOutput = false;
+                }),
+              ),
+            );
             const isNewLine = (line: string, stream: "stdout" | "stderr") => {
               if (info.restartable !== true) return true;
               if (input.wakeOn !== undefined && replayed.size === 0) return true;
@@ -1630,6 +1649,9 @@ const make = Effect.gen(function* () {
         const recoverEntry = Effect.gen(function* () {
           // Stop or a start with the same id may have taken it since.
           if (!recoverable.has(saved.monitorId)) return;
+          // Nobody reads its output any more, and the chat is told that it ended or gets it
+          // started again.
+          if (saved.shell !== undefined) yield* endLeftoverGroup(saved.shell, saved.description);
           const allowed = yield* access(saved.threadId);
           if (allowed === "retry" || recoverable.get(saved.monitorId) !== saved) return;
           const now = yield* Clock.currentTimeMillis;
@@ -1771,7 +1793,7 @@ const make = Effect.gen(function* () {
     query: (query) =>
       Effect.suspend(() => {
         // Cleanup can't trust an unreadable journal, but Stop still stops what is known.
-        if (journalUnavailable && query.pinsOnly === true)
+        if (unknownJobs && query.pinsOnly === true)
           return Effect.fail(new MonitorError({ reason: "storage" }));
         const resource = (
           monitorId: string,

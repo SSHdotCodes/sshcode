@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   decodePairingServerKey,
+  normalizeHostedPairingHost,
   RemoteBackendUrlInvalidError,
   RemoteBackendUrlMissingError,
   RemotePairingTokenMissingError,
@@ -344,6 +345,62 @@ describe("remote", () => {
           SERVER_KEY,
         ).toString(),
       ).toBe(`https://studio.lan.example.test/pair#token=t&sk=${SERVER_KEY}`);
+    });
+  });
+
+  describe("hosted pairing host normalization", () => {
+    it("normalizes hosts to origins and preserves non-default ports", () => {
+      expect(normalizeHostedPairingHost("https://Backend.Example.com:443/path?x=1#y")).toEqual({
+        ok: true,
+        origin: "https://backend.example.com",
+        isPrivateNetwork: false,
+      });
+      expect(normalizeHostedPairingHost("https://backend.example.com:8443/pair")).toEqual({
+        ok: true,
+        origin: "https://backend.example.com:8443",
+        isPrivateNetwork: false,
+      });
+      expect(normalizeHostedPairingHost("100.64.1.2:3773")).toEqual({
+        ok: true,
+        origin: "https://100.64.1.2:3773",
+        isPrivateNetwork: true,
+      });
+      expect(normalizeHostedPairingHost("http://127.0.0.1:3773/anything")).toEqual({
+        ok: true,
+        origin: "http://127.0.0.1:3773",
+        isPrivateNetwork: true,
+      });
+      expect(normalizeHostedPairingHost("http://192.168.1.5:3773")).toEqual({
+        ok: true,
+        origin: "http://192.168.1.5:3773",
+        isPrivateNetwork: true,
+      });
+    });
+
+    it.each([
+      "user@evil.example",
+      "user:pass@evil.example",
+      "https://trusted.example@evil.example",
+      "https://:pass@evil.example",
+      "https://@evil.example",
+    ])("refuses userinfo in hosted pairing host: %s", (rawHost) => {
+      expect(normalizeHostedPairingHost(rawHost)).toEqual({ ok: false, reason: "credentials" });
+      expect(() =>
+        resolveRemotePairingTarget({
+          pairingUrl: `https://app.t3.codes/pair?host=${encodeURIComponent(rawHost)}#token=t`,
+        }),
+      ).toThrow(RemoteBackendUrlInvalidError);
+    });
+
+    it("refuses non-https hosts outside loopback and private networks", () => {
+      expect(normalizeHostedPairingHost("http://public.example.com:3773")).toEqual({
+        ok: false,
+        reason: "insecure",
+      });
+      expect(normalizeHostedPairingHost("ws://8.8.8.8:3773")).toEqual({
+        ok: false,
+        reason: "insecure",
+      });
     });
   });
 });

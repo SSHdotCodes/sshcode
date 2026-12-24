@@ -1,3 +1,4 @@
+import { npmNativeAddonScript } from "@t3tools/provider-core/server/HarnessNativeAddon";
 import { npmTrustScript } from "@t3tools/provider-core/server/HarnessNpmTrust";
 
 /** These registry entries participate in unattended updates. Registry data
@@ -25,6 +26,20 @@ export const npmRuntimes: Readonly<
  * disabled. The executable isn't launched until the normal ACP handshake. A
  * populated destination is never replaced, so the caller removes the copy it
  * published when that handshake fails. */
+/**
+ * Whether a release starts with the arguments of the one before it, at most without some of them.
+ * A maker retires flags (Qwen Code 0.31 dropped `--experimental-skills`), but an added or changed
+ * one could make the checked package run something else.
+ */
+export function onlyDropsArguments(
+  next: ReadonlyArray<string>,
+  prior: ReadonlyArray<string>,
+): boolean {
+  let kept = 0;
+  for (const argument of prior) if (argument === next[kept]) kept += 1;
+  return kept === next.length;
+}
+
 export function verifiedNpmStage(verify = npmTrustScript) {
   return String.raw`
 import fs from "node:fs/promises";
@@ -71,6 +86,7 @@ for(const pkgName of runtime?[name,runtime.name]:[name]){
  const pkg=await read(path.join(dir,"node_modules",pkgName,"package.json"));
  requireTrue(pkg.name===pkgName&&pkg.version===version);
 }
+if(runtime)run(process.execPath,["--input-type=module","-e",${JSON.stringify(npmNativeAddonScript)},path.join(dir,"node_modules"),runtime.name]);
 const pkgDir=path.join(dir,"node_modules",runtime?runtime.name:name);
 const command=path.join(dir,"node_modules/.bin",runtime?runtime.bin:bin);
 const selected=await fs.realpath(command);

@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 
 import * as Electron from "electron";
 
+import { isChatWindow } from "./chatWindows.ts";
 import {
   activateWindowsForeground,
   isWindowsShellHostedForeground,
@@ -113,12 +114,15 @@ export class ElectronWindow extends Context.Service<
       options: Electron.BrowserWindowConstructorOptions,
     ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
     readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+    /** The main window, or any other window except a chat's own when there is no main one. */
     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+    /** The focused window, which can be a chat's own, or else the main one. */
     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly setMain: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly clearMain: (window: Option.Option<Electron.BrowserWindow>) => Effect.Effect<void>;
     readonly prepareReveal: (window: Electron.BrowserWindow) => Effect.Effect<boolean>;
     readonly reveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
+    /** Reaches every window except chats' own: what it carries is shown by the main window. */
     readonly sendAll: (channel: string, ...args: readonly unknown[]) => Effect.Effect<void>;
     readonly destroyAll: Effect.Effect<void>;
     readonly syncAllAppearance: <E, R>(
@@ -183,7 +187,9 @@ export const make = Effect.gen(function* () {
       return main;
     }
 
-    const first = Option.fromNullishOr((yield* listWindows)[0] ?? null);
+    const first = Option.fromNullishOr(
+      (yield* listWindows).find((window) => !isChatWindow(window)) ?? null,
+    );
     if (Option.isNone(first) || (yield* isWindowDestroyed(first.value))) {
       return Option.none<Electron.BrowserWindow>();
     }
@@ -330,7 +336,7 @@ export const make = Effect.gen(function* () {
     sendAll: (channel, ...args) =>
       Effect.gen(function* () {
         for (const window of yield* listWindows) {
-          if (yield* isWindowDestroyed(window)) {
+          if (isChatWindow(window) || (yield* isWindowDestroyed(window))) {
             continue;
           }
           yield* Effect.try({

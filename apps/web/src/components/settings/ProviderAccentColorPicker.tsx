@@ -90,9 +90,7 @@ function ProviderCustomColorPicker(props: {
                   {normalized ? (
                     <span className="sr-only">Change accent color</span>
                   ) : (
-                    <span className="flex size-5 items-center justify-center rounded-sm bg-primary/12 text-primary ring-1 ring-inset ring-primary/25">
-                      <PaletteIcon className="size-3.5" aria-hidden />
-                    </span>
+                    <PaletteIcon aria-hidden />
                   )}
                 </Button>
               }

@@ -1,5 +1,5 @@
 import {
-  clampFileAttachmentUploadBytes,
+  streamedFileUploadBytes,
   fileAttachmentTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
 import {
@@ -134,7 +134,7 @@ export function selectIncomingShareAttachments(input: {
       warnings.push(`'${attachment.name}' was skipped because this server does not support files.`);
       continue;
     }
-    const maxFileAttachmentBytes = clampFileAttachmentUploadBytes(input.maxFileAttachmentBytes);
+    const maxFileAttachmentBytes = streamedFileUploadBytes(input.maxFileAttachmentBytes);
     if (attachment.sizeBytes > maxFileAttachmentBytes) {
       warnings.push(
         fileAttachmentTooLargeMessage(

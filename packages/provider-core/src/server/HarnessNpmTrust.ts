@@ -42,6 +42,11 @@ interface NpmTrustPolicy {
   readonly workflows: ReadonlyArray<string> | null;
   /** Prefix of the vendor's platform installation names, before alias expansion. */
   readonly platformPrefix: string | null;
+  /**
+   * Companion launcher package that declares `repo` at the exact same version.
+   * Only a paired runtime with this set may omit `repository` in its own manifest.
+   */
+  readonly pairedLauncher?: string;
 }
 
 const TRUSTED_GITHUB = "trusted:github";
@@ -171,6 +176,7 @@ export const NPM_TRUST_POLICY: Readonly<Record<string, NpmTrustPolicy>> = {
     publishers: ["npm:zhangyxy"],
     workflows: null,
     platformPrefix: null,
+    pairedLauncher: "@minimax-ai/code-acp",
   },
   "@qwen-code/qwen-code": {
     repo: "QwenLM/qwen-code",
@@ -649,10 +655,45 @@ async function main() {
   if (baseline) checkContinuity(release, baseline, policy);
   // The Claude packument calls its official GitHub repository "homepage".
   // A trusted-publisher flag alone never identifies a repository. A legacy
-  // package without a repository must use its separately verified native path.
+  // package without a repository must use its separately verified native path,
+  // except a paired companion runtime whose lockfile pins its verified launcher
+  // at the exact same version and that launcher declares the expected repository.
   if (!release.attested) {
     const declared = releaseRepo(release.manifest);
-    if (!policy.repo || !sameRepo(declared, policy.repo)) refuse("repository not verified");
+    if (!policy.repo) refuse("repository not verified");
+    if (declared === undefined) {
+      if (!policy.pairedLauncher || mode === "preflight") refuse("repository not verified");
+      const lock = readLock();
+      const packages = own(lock, "packages");
+      const rootDeps = own(own(packages, ""), "dependencies");
+      const launcherPolicy = own(POLICY, policy.pairedLauncher);
+      if (
+        !launcherPolicy ||
+        !sameRepo(launcherPolicy.repo, policy.repo) ||
+        own(rootDeps, policy.pairedLauncher) !== version
+      ) {
+        refuse("repository not verified");
+      }
+      const launcherManifest = await fetchManifest(policy.pairedLauncher, version);
+      const launcher = await verifyRelease(launcherManifest, launcherPolicy, provenance, false);
+      if (
+        launcher.publisher !== release.publisher ||
+        !sameRepo(releaseRepo(launcher.manifest), policy.repo)
+      ) {
+        refuse("repository not verified");
+      }
+      const launcherEntry = own(packages, "node_modules/" + policy.pairedLauncher);
+      if (!launcherEntry) refuse("lockfile does not match the release");
+      bindLockEntry(
+        policy.pairedLauncher,
+        launcherEntry,
+        policy.pairedLauncher,
+        version,
+        launcher.manifest.dist.integrity,
+      );
+    } else if (!sameRepo(declared, policy.repo)) {
+      refuse("repository not verified");
+    }
   }
   await verifyPlatforms(release, baseline, policy, provenance, mode === "preflight");
   // The commit provenance attests the build came from; otherwise the registry's gitHead.

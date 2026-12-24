@@ -101,12 +101,14 @@ export function LimitPaceWarning() {
       const text = (window: ServerProviderUsageWindow) =>
         warningText(name, window, resetCredits, now, timestampFormat, openLimits);
       for (const window of windows) {
+        const resetsAt = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
+        if (Number.isFinite(resetsAt) && resetsAt <= now) continue;
         const windowKey = `${prefix}${window.id}`;
         const open = shown.get(windowKey);
         if (
           open &&
           open.resetKey === limitPeriodKey(window) &&
-          window.usedPercent >= LIMIT_WARNING_MIN_USED_PERCENT
+          (isUsageWindowLimited(window) || window.usedPercent >= LIMIT_WARNING_MIN_USED_PERCENT)
         ) {
           kept.add(windowKey);
           toastManager.update(open.toastId, text(window));

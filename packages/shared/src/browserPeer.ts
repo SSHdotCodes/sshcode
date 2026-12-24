@@ -11,6 +11,10 @@ import { parse } from "tldts";
 export const browserPeerAccount = "sshcode.peer.preview.v1";
 export const vaultServiceName = (stateDir: string) =>
   "codes.ssh.api-keys." + NodeCrypto.createHash("sha256").update(stateDir).digest("hex");
+/** Where the installed app keeps saved keys. Commands that open the credential store use this fixed
+ * place, never a folder their caller names. */
+export const installedStateDir = (homeDirectory: string) =>
+  NodePath.join(homeDirectory, ".sshcode", "userdata");
 export const browserPeerKey = (pair: Uint8Array) =>
   Buffer.from(NodeCrypto.hkdfSync("sha256", pair, "", browserPeerAccount, 32)).toString(
     "base64url",

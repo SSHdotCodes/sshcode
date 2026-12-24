@@ -1,4 +1,4 @@
-import { ORCHESTRATION_V2_WS_METHODS, type ThreadId } from "@t3tools/contracts";
+import { type EnvironmentId, ORCHESTRATION_V2_WS_METHODS, type ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -23,6 +23,10 @@ import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
 
 export function createOrchestrationEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
+  options: {
+    /** From `createArchiveChangesAtomFamily`: re-reads the archive when a chat leaves the list. */
+    readonly archiveChangesAtom?: (environmentId: EnvironmentId) => Atom.Atom<unknown>;
+  } = {},
 ) {
   return {
     threadTranscript: createEnvironmentCommand(runtime, {
@@ -34,7 +38,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
           if (Option.isNone(prepared)) {
             return yield* new EnvironmentRpcUnavailableError({
               environmentId: supervisor.target.environmentId,
-              message: "The source environment is not connected.",
+              message: "The source computer is not connected.",
             });
           }
           return yield* fetchEnvironmentThreadTranscript({
@@ -180,6 +184,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     archivedShellSnapshot: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:archived-shell-snapshot",
       tag: ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
+      refreshTrigger: ({ environmentId }) => options.archiveChangesAtom?.(environmentId),
     }),
     // Read right before deleting a worktree, so never served from cache.
     worktreeThreadIds: createEnvironmentRpcQueryAtomFamily(runtime, {

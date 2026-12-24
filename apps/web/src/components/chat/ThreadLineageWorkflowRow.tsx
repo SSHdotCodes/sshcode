@@ -122,6 +122,7 @@ function WorkflowMemberRow({
 }
 
 export function ThreadLineageWorkflowRow({
+  rowKey,
   group,
   header,
   providerInstanceId,
@@ -134,6 +135,8 @@ export function ThreadLineageWorkflowRow({
   stopping,
   stopDisabled,
 }: {
+  /** Names the row for a windowed list, which follows its height as it opens. */
+  readonly rowKey?: string | undefined;
   readonly group: SubagentWorkflowGroup;
   readonly header: ReactNode;
   readonly providerInstanceId: ProviderInstanceId;
@@ -153,7 +156,7 @@ export function ThreadLineageWorkflowRow({
   const phases = group.phases.filter((phase) => phase.members.length > 0);
   return (
     // The flag lets the lineage list trade its compact height for the open tree.
-    <li className="group" data-workflow-expanded={expanded ? "" : undefined}>
+    <li className="group" data-row-key={rowKey} data-workflow-expanded={expanded ? "" : undefined}>
       <div className={cn("relative", THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS)}>
         {header}
         {onStop ? (
@@ -187,6 +190,7 @@ export function ThreadLineageWorkflowRow({
           size="sm"
           variant="ghost"
           part="secondary"
+          className="h-10"
           aria-expanded={expanded}
           aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`}
           onClick={() => setExpanded((value) => !value)}
@@ -220,7 +224,7 @@ export function ThreadLineageWorkflowRow({
                       ) : null}
                       <span className="shrink-0 text-2xs font-normal tabular-nums">
                         {phase.settledCount}/{phase.members.length}{" "}
-                        {phase.members.length === 1 ? "agent" : "agents"}
+                        {phase.members.length === 1 ? "subagent" : "subagents"}
                       </span>
                       <span className="shrink-0 text-2xs font-normal tabular-nums empty:hidden">
                         <AgentElapsed agent={phaseElapsed(phase)} />
@@ -262,7 +266,7 @@ export function ThreadLineageWorkflowRow({
             />
           ))}
           {phases.length === 0 && group.unphasedMembers.length === 0 ? (
-            <li className="px-2.5 py-1.5 text-2xs text-muted-foreground/70">No agents yet</li>
+            <li className="px-2.5 py-1.5 text-2xs text-muted-foreground">No subagents yet</li>
           ) : null}
         </ul>
       ) : null}

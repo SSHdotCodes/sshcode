@@ -6,6 +6,8 @@ import {
 import {
   formatSubagentDisplayTitle,
   subagentDetailPreview,
+  subagentStatusLabel,
+  subagentUsageLimitStatusLine,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
@@ -22,6 +24,7 @@ export interface SubagentRowPresentation {
   readonly statusLabel: string;
   readonly tone: SubagentRowTone;
   readonly live: boolean;
+  readonly usageLimitPaused?: true;
   /** Provider-native tasks have no thread of their own to open. */
   readonly canOpenThread: boolean;
 }
@@ -41,34 +44,25 @@ function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
   return "stopped";
 }
 
-function rowStatusLabel(status: OrchestrationV2Subagent["status"]): string {
-  switch (status) {
-    case "pending":
-      return "Queued";
-    case "running":
-      return "Running";
-    case "waiting":
-      return "Waiting";
-    case "idle":
-      return "Idle · resumable";
-    case "completed":
-      return "Completed";
-    case "failed":
-      return "Failed";
-    case "cancelled":
-    case "interrupted":
-      return "Stopped";
-  }
-}
-
 export function resolveSubagentRowPresentation(
   subagent: Pick<
     OrchestrationV2Subagent,
-    "title" | "prompt" | "status" | "progress" | "result" | "childThreadId"
-  >,
+    "title" | "prompt" | "status" | "progress" | "result" | "childThreadId" | "usageLimitPause"
+  > & { readonly remote?: OrchestrationV2Subagent["remote"] | undefined },
   phase?: EnvironmentConnectionPhase,
   needsYou = false,
 ): SubagentRowPresentation {
+  if (subagent.usageLimitPause !== undefined) {
+    return {
+      title: rowTitle(subagent),
+      detail: null,
+      statusLabel: subagentUsageLimitStatusLine(subagent.usageLimitPause),
+      tone: "stopped",
+      live: false,
+      usageLimitPaused: true,
+      canOpenThread: subagent.childThreadId !== null,
+    };
+  }
   const live = isActiveSubagentStatus(subagent.status);
   const connection = live ? connectionWorkStatus(phase) : null;
   if (connection !== null)
@@ -84,7 +78,7 @@ export function resolveSubagentRowPresentation(
   return {
     title: rowTitle(subagent),
     detail: subagentDetailPreview(subagent),
-    statusLabel: waitingForOwner ? "Needs you" : rowStatusLabel(subagent.status),
+    statusLabel: waitingForOwner ? "Needs you" : subagentStatusLabel(subagent.status),
     tone: waitingForOwner ? "needs-you" : rowTone(subagent.status),
     live,
     canOpenThread: subagent.childThreadId !== null,

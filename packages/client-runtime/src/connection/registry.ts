@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -145,8 +146,15 @@ export class EnvironmentRegistry extends Context.Service<
     readonly reconcilePlatform: (
       registrations: ReadonlyArray<PlatformConnectionRegistration>,
     ) => Effect.Effect<void>;
+    /**
+     * Forgets a saved environment and its remembered server key. `forgetPin` also forgets its
+     * E2E enrollment pin, so a computer that was reset can enroll again. Only the user's own
+     * Remove passes it: automatic removals act on what a server reports, and a server that
+     * could make this device drop a pin could get a swapped key accepted as a first use.
+     */
     readonly remove: (
       environmentId: EnvironmentId,
+      options?: { readonly forgetPin?: boolean },
     ) => Effect.Effect<
       void,
       | Persistence.ConnectionPersistenceError
@@ -417,10 +425,11 @@ export const make = Effect.gen(function* () {
    * itself leaves this device: that is how a server whose identity was reset on purpose is
    * accepted again (remove it and add it back). A computer that stays saved keeps its key, so
    * signing out of T3 Connect and back in can add its T3 Connect route again under rule K.
+   * `forgetPin` also drops its enrollment pin; only the user's own Remove asks for that.
    */
   const forgetSessionMode = (
     environmentId: EnvironmentId,
-    { forgetKey }: { readonly forgetKey: boolean },
+    { forgetKey, forgetPin = false }: { readonly forgetKey: boolean; readonly forgetPin?: boolean },
   ) =>
     Option.isNone(e2e)
       ? Effect.void
@@ -428,6 +437,7 @@ export const make = Effect.gen(function* () {
           Effect.andThen(
             Effect.tryPromise(async () => {
               if (forgetKey) await e2e.value.platform.trust.forgetServerKey(environmentId);
+              if (forgetPin) await e2e.value.platform.trust.removePin(environmentId);
               // The choice to connect without encryption was made on the route that left.
               await e2e.value.platform.trust.clearPlaintextChoice(environmentId);
             }),
@@ -445,14 +455,15 @@ export const make = Effect.gen(function* () {
   const closeServiceScope = Effect.fn("EnvironmentRegistry.closeServiceScope")(function* (
     environmentId: EnvironmentId,
   ) {
-    const current = yield* SubscriptionRef.get(serviceScopes);
-    const lease = current.get(environmentId);
+    const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
     if (lease === undefined) {
       return;
     }
-    const next = new Map(current);
-    next.delete(environmentId);
-    yield* SubscriptionRef.set(serviceScopes, next);
+    yield* SubscriptionRef.update(serviceScopes, (current) => {
+      const next = new Map(current);
+      next.delete(environmentId);
+      return next;
+    });
     yield* Scope.close(lease.scope, Exit.void);
   });
 
@@ -558,34 +569,31 @@ export const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     stream: Stream.Stream<A, E, R>,
   ) =>
-    Stream.concat(
-      Stream.fromEffect(SubscriptionRef.get(entries)),
-      SubscriptionRef.changes(entries),
+    // Start a saved environment on demand. A missing one can still be registered later.
+    Stream.unwrap(
+      acquireSupervisor(environmentId).pipe(
+        Effect.ignore,
+        Effect.as(SubscriptionRef.changes(serviceScopes)),
+      ),
     ).pipe(
-      Stream.map((current) => Option.fromUndefinedOr(current.get(environmentId))),
-      // Re-pairing can replace the supervisor while its catalog details stay unchanged.
-      Stream.changesWith(
-        (previous, current) => Option.getOrNull(previous) === Option.getOrNull(current),
-      ),
-      Stream.switchMap(
-        Option.match({
-          onNone: () => Stream.empty,
-          onSome: () =>
-            Stream.unwrap(
-              acquireSupervisor(environmentId).pipe(
-                Effect.match({
-                  onFailure: () => Stream.empty,
-                  onSuccess: (supervisor) =>
-                    Stream.provideService(
-                      stream,
-                      EnvironmentSupervisor.EnvironmentSupervisor,
-                      supervisor,
-                    ),
-                }),
-              ),
-            ),
-        }),
-      ),
+      Stream.map((current) => current.get(environmentId)),
+      // Re-pairing can replace the supervisor without changing the catalog details.
+      Stream.changesWith((previous, current) => previous?.supervisor === current?.supervisor),
+      Stream.switchMap((lease) => {
+        if (lease === undefined) return Stream.empty;
+        return Stream.provideService(
+          stream,
+          EnvironmentSupervisor.EnvironmentSupervisor,
+          lease.supervisor,
+        ).pipe(
+          // RPC shutdown can interrupt the old stream before switchMap sees the change.
+          // End just that inner stream so the consumer keeps following replacements.
+          Stream.catchCauseIf(
+            (cause) => lease.scope.state._tag === "Closed" && Cause.hasInterruptsOnly(cause),
+            () => Stream.empty,
+          ),
+        );
+      }),
     );
 
   const start = Effect.gen(function* () {
@@ -872,6 +880,18 @@ export const make = Effect.gen(function* () {
 
           yield* installEntryLocked(entry, { retainEquivalentRuntime: true });
 
+          // Reported anew under the same address: it answers now, also when tries made while it
+          // was starting have the next one far off.
+          if (registration._tag === "PrimaryConnectionRegistration") {
+            const scope = (yield* SubscriptionRef.get(serviceScopes)).get(target.environmentId);
+            if (
+              scope !== undefined &&
+              (yield* SubscriptionRef.get(scope.supervisor.state)).phase === "backoff"
+            ) {
+              yield* scope.supervisor.retryNow;
+            }
+          }
+
           // The catalog entry carries no credential, so a fresh bearer keeps
           // the equivalent runtime. Anything not yet connected may be using the
           // old bearer: an attempt in flight would fail with it and then wait
@@ -1014,6 +1034,7 @@ export const make = Effect.gen(function* () {
   /** Forgets a user-saved environment. Callers hold its lease lock. */
   const removeLocked = Effect.fn("EnvironmentRegistry.removeLocked")(function* (
     environmentId: EnvironmentId,
+    { forgetPin = false }: { readonly forgetPin?: boolean } = {},
   ) {
     if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
       return yield* new PlatformEnvironmentRemovalError({
@@ -1032,7 +1053,7 @@ export const make = Effect.gen(function* () {
     yield* closeServiceScope(environmentId);
     // Frees its pseudo-origin label and fails requests still waiting for its session.
     if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
-    yield* forgetSessionMode(environmentId, { forgetKey: true });
+    yield* forgetSessionMode(environmentId, { forgetKey: true, forgetPin });
     // What it vouched for leaves with it.
     yield* forgetIntroductions(introductionServices, environmentId);
     yield* SubscriptionRef.update(entries, (current) => {
@@ -1063,8 +1084,11 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const remove = Effect.fn("EnvironmentRegistry.remove")(function* (environmentId: EnvironmentId) {
-    return yield* withLeaseLock(environmentId, removeLocked(environmentId));
+  const remove = Effect.fn("EnvironmentRegistry.remove")(function* (
+    environmentId: EnvironmentId,
+    options?: { readonly forgetPin?: boolean },
+  ) {
+    return yield* withLeaseLock(environmentId, removeLocked(environmentId, options));
   });
 
   const disconnectSsh = (environmentId: EnvironmentId, profile: SshConnectionProfile) =>
@@ -1079,8 +1103,8 @@ export const make = Effect.gen(function* () {
     );
 
   // Plain HTTP routes are unusable from an HTTPS page, which blocks mixed content.
-  const allowInsecureRoutes =
-    typeof globalThis.location === "undefined" || globalThis.location.protocol !== "https:";
+  const page = (globalThis as { readonly location?: { readonly protocol: string } }).location;
+  const allowInsecureRoutes = page?.protocol !== "https:";
 
   /**
    * Saves the direct addresses a connected server reports as learned routes,

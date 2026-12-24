@@ -8,6 +8,7 @@
  * maker names and icons, and which harness each family runs best in.
  */
 import { officialAcpRegistryIconUrlForAgentId } from "@t3tools/contracts";
+import { memoizeText } from "@t3tools/shared/memoizeText";
 import { modelRankingFamily } from "@t3tools/shared/modelRankings";
 import {
   comparePickerReleases,
@@ -128,6 +129,18 @@ const MINIMAX_LOGO: ModelMakerLogo = {
   path: "M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z",
   evenOdd: true,
 };
+
+const MINIMAX_REGISTRY_ICON_URL = officialAcpRegistryIconUrlForAgentId("minimax-code");
+
+/**
+ * The maker logo a registry agent wears instead of its registry glyph, when that glyph is
+ * only a letter (MiniMax Code's is a plain "M"). Undefined keeps the registry glyph.
+ */
+export function registryIconMakerLogo(
+  iconUrl: string | null | undefined,
+): ModelMakerLogo | undefined {
+  return iconUrl != null && iconUrl === MINIMAX_REGISTRY_ICON_URL ? MINIMAX_LOGO : undefined;
+}
 
 /** One way to run a model: an instance, plus every slug it lists the model under. */
 export interface ModelRoute<T extends ModelRouteSource> {
@@ -340,7 +353,7 @@ const PREFERRED_HARNESSES: Readonly<Record<string, ReadonlyArray<string>>> = {
   swe: ["devin"],
 };
 
-const isDevinRoute = (source: ModelRouteSource) =>
+export const isDevinRoute = (source: ModelRouteSource) =>
   source.driver === "acpRegistry" && /\bdevin\b/i.test(source.instanceName);
 
 const HARNESS_MATCHERS: Readonly<Record<string, (route: ModelRouteSource) => boolean>> = {
@@ -365,12 +378,12 @@ const providerKeyOf = (source: ModelRouteSource) =>
   source.driver === "acpRegistry" ? source.instanceId : source.driver;
 
 /** No provider fallback: only what the text itself says. */
-const textFamily = (text: string) => {
+const textFamily = memoizeText((text) => {
   const family = modelRankingFamily({ slug: text }, { driver: "" });
   if (!family.startsWith("provider:")) return vendorOf(family);
   const lower = text.toLowerCase();
   return EXTRA_FAMILIES.find(([, pattern]) => pattern.test(lower))?.[0] ?? null;
-};
+});
 
 /**
  * A harness's own default model, which names no model; it stays one row per instance.
@@ -495,7 +508,7 @@ function unpackModelId(slug: string): string {
 }
 
 /** The model part of a route-specific slug: no gateway, org, tags or punctuation. */
-function bareModelId(slug: string): string {
+const bareModelId = memoizeText((slug) => {
   const id = unpackModelId(slug)
     .toLowerCase()
     .replace(/\([^)]*\)\s*$/, "");
@@ -506,7 +519,7 @@ function bareModelId(slug: string): string {
     .at(-1)!
     .replace(/[._\s]+/g, "-")
     .replace(/^-+|-+$/g, "");
-}
+});
 
 /** Drops org tokens before the family's own (`zai-glm-5-3-flash` → `glm-5-3-flash`). */
 function withoutOrgPrefix(id: string, family: string | null): string {
@@ -1133,6 +1146,20 @@ export function orderMakerModelsByUse<T extends ModelRouteSource>(
 }
 
 /** The maker list, without the `MakerModel` ids: for rails and filters. */
+/** The groups the user reaches for most first, and each group's models the same way. */
+export function orderMakerGroupsByUse<T extends ModelRouteSource>(
+  groups: ReadonlyArray<MakerGroup<T>>,
+  uses: ReadonlyArray<ModelMakerUse>,
+  sources: ReadonlyArray<ModelRouteSource>,
+  now: number,
+): ReadonlyArray<MakerGroup<T>> {
+  const ordered = orderMakerModelsByUse(groups, uses, sources, now);
+  const byMaker = new Map(ordered.map((group) => [group.maker, group]));
+  return orderMakersByUse([...byMaker.keys()], uses, sources, now).map((maker) =>
+    byMaker.get(maker)!,
+  );
+}
+
 export function modelMakerById(makerId: string): ModelMaker {
   const { families: _families, ...maker } = MAKERS.find((entry) => entry.id === makerId) ?? {
     ...OTHER_MAKER,
@@ -1171,7 +1198,7 @@ export interface ModelRouteChoice extends ModelRouteRef {
  * for Muse, Codex for GPT), which is where that maker's plan is spent; open families rank
  * several harnesses and have none.
  */
-function runsOnMakersOwnHarness<T extends ModelRouteSource>(
+export function runsOnMakersOwnHarness<T extends ModelRouteSource>(
   model: MakerModel<T>,
   route: ModelRoute<T>,
 ): boolean {
@@ -1185,7 +1212,7 @@ function runsOnMakersOwnHarness<T extends ModelRouteSource>(
  * (OpenCode, Pi, Hermes), so the work is billed per token. A second harness set up for one
  * maker's models (Qwen4 in Claude Code) or another plan (Cursor) is a choice, not a gateway.
  */
-function isGatewayRoute(route: ModelRoute<ModelRouteSource>): boolean {
+export function isGatewayRoute(route: ModelRoute<ModelRouteSource>): boolean {
   return (
     route.source.driver === "opencode" ||
     HARNESS_MATCHERS.pi!(route.source) ||
@@ -1198,13 +1225,9 @@ function isGatewayRoute(route: ModelRoute<ModelRouteSource>): boolean {
  * family's best harness, else the first. Routes that can't run now are
  * passed over while another can.
  *
- * A pick from before picks recorded what they were made over still counts, except a
- * gateway route against the maker's own harness: remembered from before the plan's harness
- * offered the model, it would keep billing per token for work the plan covers.
- *
- * `account` has the last word between the user's accounts of one provider: given the route
- * chosen so far and the routes that can run, it returns the same model on another of those
- * accounts, or nothing to keep the route (see `accountRouteStep`).
+ * `account` has the last word between the user's accounts (and may move off a native
+ * harness when every native account that can start the model is tight or out; see
+ * `accountRouteStep`).
  */
 export function defaultModelRoute<T extends ModelRouteSource>(
   model: MakerModel<T>,
@@ -1217,6 +1240,7 @@ export function defaultModelRoute<T extends ModelRouteSource>(
           candidates: ReadonlyArray<ModelRoute<T>>,
           allRoutes?: ReadonlyArray<ModelRoute<T>>,
           preferredInstanceId?: string | null | undefined,
+          model?: MakerModel<T> | undefined,
         ) => ModelRoute<T> | null | undefined)
       | undefined;
   } = {},
@@ -1225,7 +1249,8 @@ export function defaultModelRoute<T extends ModelRouteSource>(
   const candidates = available.length > 0 ? available : model.routes;
   const onAccount = (route: ModelRoute<T> | null | undefined) =>
     route
-      ? (input.account?.(route, candidates, model.routes, input.lastUsed?.instanceId) ?? route)
+      ? (input.account?.(route, candidates, model.routes, input.lastUsed?.instanceId, model) ??
+        route)
       : (route ?? null);
   const ranked = (routes: ReadonlyArray<ModelRoute<T>>) => {
     for (const harness of PREFERRED_HARNESSES[model.family] ?? []) {
@@ -1246,9 +1271,13 @@ export function defaultModelRoute<T extends ModelRouteSource>(
     ? candidates.find((route) => modelRouteHasSlug(route, lastUsed))
     : undefined;
   if (!used || !lastUsed || !best) return onAccount(used ?? best);
-  const stands = lastUsed.over
-    ? modelRouteHasSlug(best, lastUsed.over)
-    : !(runsOnMakersOwnHarness(model, best) && isGatewayRoute(used));
+  const nativeBest = runsOnMakersOwnHarness(model, best);
+  const stands =
+    nativeBest && !runsOnMakersOwnHarness(model, used)
+      ? false
+      : lastUsed.over
+        ? modelRouteHasSlug(best, lastUsed.over)
+        : true;
   return onAccount(stands ? used : best);
 }
 
@@ -1385,11 +1414,13 @@ export interface RoutedProvider {
 const groupsOfProviders = new WeakMap<object, ReadonlyArray<MakerGroup<ModelRouteSource>>>();
 
 /**
- * Where a model remembered on a gateway should run now, or null to leave it. Device history
- * names one route, but it is the model that was chosen: when the maker's own harness offers
- * that model (a plan now covers it), a new chat starts there instead of billing the gateway
- * per token. A gateway picked over that harness on this device still wins, and a chat
- * remembered on anything but a gateway (another harness, another plan) is left alone.
+ * Where a remembered model should run for a new, unpinned chat, or null to leave it.
+ * For a family with a preferred native harness (Claude -> Claude Code, Codex -> Codex,
+ * Muse -> Muse Code, ...), new chats start on the native harness rather than staying on
+ * another harness (Antigravity, OpenCode, Devin, ...), unless every startable native
+ * account is tight or out and `account` moves to a roomier harness. Multi-harness
+ * families (GLM, DeepSeek, Flint) and models with no available
+ * native harness are left alone.
  */
 export function ownHarnessRouteForRememberedModel(
   providers: ReadonlyArray<RoutedProvider>,
@@ -1397,6 +1428,10 @@ export function ownHarnessRouteForRememberedModel(
   options: {
     readonly memory?: ModelRouteMemory | undefined;
     readonly isHidden?: ((ref: ModelRouteRef) => boolean) | undefined;
+    readonly isAvailable?: ((route: ModelRoute<ModelRouteSource>) => boolean) | undefined;
+    readonly account?:
+      | NonNullable<Parameters<typeof defaultModelRoute<ModelRouteSource>>[1]>["account"]
+      | undefined;
   } = {},
 ): ModelRouteRef | null {
   let groups = groupsOfProviders.get(providers);
@@ -1419,13 +1454,25 @@ export function ownHarnessRouteForRememberedModel(
   }
   const model = findMakerModel(groups, ref);
   const current = model?.routes.find((route) => modelRouteHasSlug(route, ref));
-  if (!model || !current || !isGatewayRoute(current)) return null;
+  if (!model || !current) {
+    return null;
+  }
+  const isAvailable = (candidate: ModelRoute<ModelRouteSource>) =>
+    !options.isHidden?.({
+      instanceId: candidate.source.instanceId,
+      slug: candidate.source.slug,
+    }) &&
+    (options.isAvailable?.(candidate) ?? true);
+  const hasAvailableNative = model.routes.some(
+    (candidate) => isAvailable(candidate) && runsOnMakersOwnHarness(model, candidate),
+  );
+  if (!hasAvailableNative) return null;
   const route = defaultModelRoute(model, {
     lastUsed: options.memory?.[model.key],
-    isAvailable: (candidate) =>
-      !options.isHidden?.({ instanceId: candidate.source.instanceId, slug: candidate.source.slug }),
+    isAvailable,
+    account: options.account,
   });
-  if (!route || route === current || !runsOnMakersOwnHarness(model, route)) return null;
+  if (!route || route === current) return null;
   return { instanceId: route.source.instanceId, slug: route.source.slug };
 }
 

@@ -665,9 +665,9 @@ it.layer(driverLayer, { excludeTestServices: true })(
         }).pipe(Effect.scoped),
     );
 
-    it.effect(
-      "discovers models, writes isolated QWEN_HOME, caches results, and reads magicube balance",
-      () =>
+    it.effect.each([undefined, "48000"])(
+      "discovers models in isolated QWEN_HOME with inherited output limit %s and reads magicube balance",
+      (override) =>
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
@@ -728,7 +728,9 @@ it.layer(driverLayer, { excludeTestServices: true })(
             ],
             config: decodeSettings({ agentId: "qwen-code" }),
           }).pipe(
-            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(HostProcess.Environment, {
+              QWEN_CODE_MAX_OUTPUT_TOKENS: override,
+            }),
             Effect.provideService(ModelScopeEndpoints, {
               inferenceBaseUrl: `${fake.baseUrl}/v1`,
               balanceUrl: `${fake.baseUrl}/openapi/v1/magicubes/balance`,
@@ -762,6 +764,7 @@ it.layer(driverLayer, { excludeTestServices: true })(
           const snapshot = yield* Fiber.join(readyWithBalanceFiber);
 
           expect(capturedEnv?.QWEN_HOME).toBe(appOwnedHome);
+          expect(capturedEnv?.QWEN_CODE_MAX_OUTPUT_TOKENS).toBe(override ?? "262144");
           expect(capturedEnv?.[MODELSCOPE_API_KEY_ENV]).toBe(TEST_CREDENTIAL);
           expect(yield* fs.exists(ignoredHome)).toBe(false);
           expect(snapshot.models.map((model) => [model.slug, model.name])).toEqual([
@@ -844,6 +847,192 @@ it.layer(driverLayer, { excludeTestServices: true })(
           const snapshot = yield* Fiber.join(rejectedFiber);
           expect(snapshot.status).toBe("warning");
           expect(snapshot.models).toEqual([]);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "treats a copied ModelScope registry instance as ModelScope and excludes a plain local command",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const host = yield* ProviderHost.ProviderHost;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "modelscope-copy-" });
+          const agentScript = path.join(dir, "fake-qwen.mjs");
+          const copiedInstanceHome = path.join(dir, "instances", "qwen_modelscope", ".qwen");
+          const appOwnedHome = path.join(host.paths.stateDir, "qwen-modelscope");
+          yield* fs.writeFileString(agentScript, fakeQwenAcpAgentSource);
+
+          let modelsCalls = 0;
+          let balanceCalls = 0;
+          const fake = yield* startFakeModelScopeServer((req, res) => {
+            if (req.url === "/v1/models") {
+              modelsCalls++;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  object: "list",
+                  data: [
+                    {
+                      id: "Qwen/Qwen3.5-397B-A17B",
+                      object: "model",
+                      input_modalities: ["text", "image"],
+                    },
+                  ],
+                }),
+              );
+              return;
+            }
+            if (req.url === "/openapi/v1/magicubes/balance") {
+              balanceCalls++;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  success: true,
+                  data: { total_balance: 3000, available_balance: 2500, frozen_amount: 0 },
+                  request_id: "fixture-copy-req",
+                }),
+              );
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          });
+
+          let capturedEnv: NodeJS.ProcessEnv | undefined;
+          const copiedConfig = decodeSettings({
+            source: "local",
+            agentId: "qwen-code",
+            copyOfRegistryAgent: true,
+            commandPath: "/home/user/.local/share/sshcode/providers/node_modules/.bin/qwen",
+            commandArgs: ["--acp"],
+          });
+          expect(copiedConfig.copyOfRegistryAgent).toBe(true);
+
+          const instance = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID),
+            displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+            enabled: true,
+            environment: [
+              { name: "QWEN_HOME", value: copiedInstanceHome, sensitive: false },
+              { name: MODELSCOPE_API_KEY_ENV, value: TEST_CREDENTIAL, sensitive: true },
+            ],
+            config: copiedConfig,
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(ModelScopeEndpoints, {
+              inferenceBaseUrl: `${fake.baseUrl}/v1`,
+              balanceUrl: `${fake.baseUrl}/openapi/v1/magicubes/balance`,
+            }),
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              makeQwenCatalog((_settings, _cwd, env) => {
+                capturedEnv = env;
+                return Effect.succeed({
+                  distribution: "local" as const,
+                  spawn: {
+                    command: process.execPath,
+                    args: [agentScript],
+                    ...(env === undefined ? {} : { env }),
+                  },
+                });
+              }),
+            ),
+          );
+
+          const expectedQwen4MaxSlug = `${MODELSCOPE_FIXED_QWEN4_MAX_MODEL_ID}(openai)`;
+          const readyFiber = yield* waitForSnapshot(
+            instance.snapshot.streamChanges,
+            (snapshot) =>
+              snapshot.status === "ready" &&
+              snapshot.models.some((model) => model.slug === expectedQwen4MaxSlug) &&
+              snapshot.usageLimits?.balance?.available === 2500,
+          ).pipe(Effect.forkChild);
+
+          yield* instance.snapshot.refresh;
+          const snapshot = yield* Fiber.join(readyFiber);
+
+          expect(capturedEnv?.QWEN_HOME).toBe(appOwnedHome);
+          expect(capturedEnv?.QWEN_CODE_MAX_OUTPUT_TOKENS).toBe("262144");
+          expect(capturedEnv?.[MODELSCOPE_API_KEY_ENV]).toBe(TEST_CREDENTIAL);
+          expect(yield* fs.exists(copiedInstanceHome)).toBe(false);
+          expect(snapshot.models.map((model) => [model.slug, model.name])).toEqual([
+            [expectedQwen4MaxSlug, MODELSCOPE_FIXED_QWEN4_MAX_DISPLAY_NAME],
+            ["Qwen/Qwen3.5-397B-A17B(openai)", "Qwen3.5-397B-A17B"],
+          ]);
+          expect(
+            snapshot.models.find((model) => model.slug === expectedQwen4MaxSlug)?.capabilities
+              ?.imageInput,
+          ).toBe(true);
+          expect(modelsCalls).toBe(1);
+          expect(balanceCalls).toBe(1);
+
+          // A copied ModelScope instance without the environment key must not inherit an ambient key.
+          const withoutKey = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID),
+            displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+            enabled: true,
+            environment: [{ name: "QWEN_HOME", value: copiedInstanceHome, sensitive: false }],
+            config: copiedConfig,
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              [MODELSCOPE_API_KEY_ENV]: "ambient-must-be-ignored",
+            }),
+            Effect.provideService(ModelScopeEndpoints, {
+              inferenceBaseUrl: `${fake.baseUrl}/v1`,
+              balanceUrl: `${fake.baseUrl}/openapi/v1/magicubes/balance`,
+            }),
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              makeQwenCatalog(() => Effect.die("must not spawn without configured key")),
+            ),
+          );
+          const unconfiguredSnapshot = yield* withoutKey.snapshot.refresh;
+          expect(unconfiguredSnapshot.auth.status).toBe("unauthenticated");
+          expect(unconfiguredSnapshot.models).toEqual([]);
+
+          // A user's own local command (no copyOfRegistryAgent) stays excluded from ModelScope setup.
+          let localCapturedEnv: NodeJS.ProcessEnv | undefined;
+          const plainLocal = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID),
+            displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+            enabled: true,
+            environment: [{ name: "QWEN_HOME", value: copiedInstanceHome, sensitive: false }],
+            config: decodeSettings({
+              source: "local",
+              agentId: "qwen-code",
+              commandPath: "/usr/local/bin/custom-qwen",
+            }),
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(ModelScopeEndpoints, {
+              inferenceBaseUrl: `${fake.baseUrl}/v1`,
+              balanceUrl: `${fake.baseUrl}/openapi/v1/magicubes/balance`,
+            }),
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              makeQwenCatalog((_settings, _cwd, env) => {
+                localCapturedEnv = env;
+                return Effect.succeed({
+                  distribution: "local" as const,
+                  spawn: {
+                    command: process.execPath,
+                    args: [agentScript],
+                    ...(env === undefined ? {} : { env }),
+                  },
+                });
+              }),
+            ),
+          );
+          const localReady = yield* waitForSnapshot(
+            plainLocal.snapshot.streamChanges,
+            (s) => s.status === "ready",
+          ).pipe(Effect.forkChild);
+          yield* plainLocal.snapshot.refresh;
+          yield* Fiber.join(localReady);
+          expect(localCapturedEnv?.QWEN_HOME).toBe(copiedInstanceHome);
+          expect(modelsCalls).toBe(1);
+          expect(balanceCalls).toBe(1);
         }).pipe(Effect.scoped),
     );
   },

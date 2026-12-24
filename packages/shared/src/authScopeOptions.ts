@@ -25,7 +25,7 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     scope: AuthOrchestrationReadScope,
-    title: "View environment",
+    title: "View computer",
     description: "Read threads, status, checkpoints, and configuration.",
   },
   {
@@ -35,8 +35,8 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
   },
   {
     scope: AuthSettingsWriteScope,
-    title: "Change environment settings",
-    description: "Edit environment preferences and keybindings.",
+    title: "Change computer settings",
+    description: "Edit computer preferences and keybindings.",
   },
   {
     scope: AuthProvidersManageScope,
@@ -45,8 +45,8 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
   },
   {
     scope: AuthEnvironmentMaintainScope,
-    title: "Maintain environment",
-    description: "Update the server and control environment processes.",
+    title: "Maintain computer",
+    description: "Update the server and control computer processes.",
   },
   {
     scope: AuthPreviewOperateScope,
@@ -113,9 +113,8 @@ export function sessionPermissionsUnavailableMessage(input: {
   /** The environment answered that this session is not signed in; retrying will not change that. */
   readonly rejected: boolean;
 }): string {
-  if (!input.connected) return "Connect to this environment to view this session’s permissions.";
-  if (input.rejected)
-    return "This environment did not accept your session. Reconnect to try again.";
+  if (!input.connected) return "Connect to this computer to view this session’s permissions.";
+  if (input.rejected) return "This computer did not accept your session. Reconnect to try again.";
   return input.failed
     ? "Could not verify your permissions. Retrying automatically."
     : "Checking permissions…";

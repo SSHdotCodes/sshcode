@@ -4,6 +4,7 @@ import {
   type MessageId,
   type NodeId,
   type OrchestrationV2Checkpoint,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
@@ -142,12 +143,45 @@ function snapshotBodySource(projection: OrchestrationV2ThreadProjection): Dedupe
 }
 
 /**
+ * Keeps the blanked copies made for one chat, so that deduping it again returns the same objects
+ * for whatever did not change.
+ */
+export interface DedupedBodyMemo {
+  readonly items: WeakMap<
+    OrchestrationV2TurnItem,
+    { readonly body: unknown; readonly item: OrchestrationV2TurnItem }
+  >;
+  readonly rows: WeakMap<OrchestrationV2ProjectedTurnItem, OrchestrationV2ProjectedTurnItem>;
+}
+
+export const makeDedupedBodyMemo = (): DedupedBodyMemo => ({
+  items: new WeakMap(),
+  rows: new WeakMap(),
+});
+
+/** The record field, or the record, that decides what is blanked in `item`. */
+function repeatedBody(item: OrchestrationV2TurnItem, source: DedupedBodySource): unknown {
+  switch (item.type) {
+    case "user_message":
+    case "assistant_message":
+      return source.messageText(item.messageId);
+    case "checkpoint":
+      return source.checkpointFiles(item.checkpointId);
+    case "subagent":
+      return source.subagent(item.subagentId);
+    default:
+      return undefined;
+  }
+}
+
+/**
  * Inherited rows belong to another thread, whose records this projection lacks. Maps each item
  * once, so an item shared by `visibleTurnItems` and `turnItems` stays one object.
  */
 function mapLocalTurnItems(
   projection: OrchestrationV2ThreadProjection,
   map: (item: OrchestrationV2TurnItem) => OrchestrationV2TurnItem,
+  rows?: DedupedBodyMemo["rows"],
 ): OrchestrationV2ThreadProjection {
   const mapped = new Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem>();
   let changed = false;
@@ -163,7 +197,12 @@ function mapLocalTurnItems(
   const visibleTurnItems = projection.visibleTurnItems.map((row) => {
     if (row.visibility !== "local" && row.sourceThreadId !== projection.thread.id) return row;
     const item = once(row.item);
-    return item === row.item ? row : { ...row, item };
+    if (item === row.item) return row;
+    const known = rows?.get(row);
+    if (known?.item === item) return known;
+    const next = { ...row, item };
+    rows?.set(row, next);
+    return next;
   });
   const turnItems = projection.turnItems.map(once);
   return changed ? { ...projection, visibleTurnItems, turnItems } : projection;
@@ -171,9 +210,24 @@ function mapLocalTurnItems(
 
 export function dedupeSnapshotBodies(
   projection: OrchestrationV2ThreadProjection,
+  memo?: DedupedBodyMemo,
 ): OrchestrationV2ThreadProjection {
   const source = snapshotBodySource(projection);
-  return mapLocalTurnItems(projection, (item) => dedupeTurnItemBodies(item, source));
+  if (memo === undefined)
+    return mapLocalTurnItems(projection, (item) => dedupeTurnItemBodies(item, source));
+  return mapLocalTurnItems(
+    projection,
+    (item) => {
+      const body = repeatedBody(item, source);
+      if (body === undefined) return item;
+      const known = memo.items.get(item);
+      if (known !== undefined && known.body === body) return known.item;
+      const next = dedupeTurnItemBodies(item, source);
+      memo.items.set(item, { body, item: next });
+      return next;
+    },
+    memo.rows,
+  );
 }
 
 /** Call on every decoded snapshot before reducers or caches see it. */

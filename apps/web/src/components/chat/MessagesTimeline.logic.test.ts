@@ -35,6 +35,7 @@ import {
   timelineSelectionSpanRowIds,
   timelineMessageLengthBucket,
   deriveMessagesTimelineRowsWithState,
+  openingBriefMessageId,
   shouldCollapseUserMessage,
   liveWorkEntryLabel,
   normalizeCompactToolLabel,
@@ -578,7 +579,7 @@ describe("work entry labels", () => {
 
   it.each([
     ["preview_click", "Clicked in the preview browser"],
-    ["task_status", "Got delegated task status"],
+    ["task_status", "Checked on a subagent"],
   ] as const)(
     "renders a settled legacy %s call directly with its completed presentation",
     (tool, label) => {
@@ -1439,6 +1440,63 @@ describe("deriveMessagesTimelineRows", () => {
     expect(assistantRows).toHaveLength(2);
     expect(assistantRows[0]?.showAssistantCopyButton).toBe(false);
     expect(assistantRows[1]?.showAssistantCopyButton).toBe(true);
+  });
+
+  it("ends each reply of a moved chat at the wake that follows it", () => {
+    const at = "2026-01-01T00:00:00Z";
+    const said = (id: string, role: "user" | "assistant") => ({
+      id,
+      kind: "message" as const,
+      createdAt: at,
+      message: {
+        id: MessageId.make(id),
+        role,
+        text: id,
+        runId: null,
+        createdAt: at,
+        updatedAt: at,
+        streaming: false,
+      },
+    });
+    const notice = (id: string, wokeAt?: DateTime.Utc) => ({
+      id,
+      kind: "work" as const,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        label: id,
+        tone: "info" as const,
+        itemType: "notification" as const,
+        projectedItem: {
+          item: {
+            id,
+            type: "notification",
+            source: { kind: "monitor" },
+            ...(wokeAt ? { wokeAt } : {}),
+          },
+        } as unknown as OrchestrationV2ProjectedTurnItem,
+      },
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        said("ask", "user"),
+        said("first", "assistant"),
+        notice("wake", DateTime.makeUnsafe(at)),
+        said("thought", "assistant"),
+        notice("update while it works"),
+        said("second", "assistant"),
+      ],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(
+      rows.flatMap((row) =>
+        row.kind === "message" && row.showAssistantCopyButton ? [row.message.id] : [],
+      ),
+    ).toEqual(["first", "second"]);
   });
 
   it("marks only the active assistant turn as streaming for copy controls", () => {
@@ -4810,6 +4868,45 @@ describe("v2 run and attempt history", () => {
 
     expect(rows.map((row) => row.id)).toEqual(["work-entry", "interrupt-result"]);
     expect(rows.some((row) => row.kind === "turn-fold")).toBe(false);
+    // A Stop asked for this marker: it carries the stop's own reason ("Stopping" here).
+    expect(rows.at(-1)).toMatchObject({ kind: "event", stopReason: "Stopping" });
+    expect(rows.at(-1)).not.toHaveProperty("stopForAccountMove");
+
+    // An account move's interrupt carries the work on to another account: its marker says so.
+    const moveRequest = interruptEvent("run_interrupt_request");
+    const moveRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        {
+          id: "move-request",
+          kind: "event",
+          createdAt: "2026-01-01T00:00:01Z",
+          projectedItem: {
+            ...moveRequest,
+            item: { ...moveRequest.item, forAccountMove: true },
+          } as never,
+        },
+        {
+          id: "move-result",
+          kind: "event",
+          createdAt: "2026-01-01T00:00:03Z",
+          projectedItem: interruptEvent("run_interrupt_result") as never,
+        },
+      ],
+      latestRun: {
+        runId,
+        status: "interrupted",
+        startedAt: "2026-01-01T00:00:00Z",
+        completedAt: "2026-01-01T00:00:03Z",
+      },
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(moveRows.at(-1)).toMatchObject({
+      kind: "event",
+      stopReason: "Stopping",
+      stopForAccountMove: true,
+    });
 
     // The command the interrupt cut short stays visible with its outcome.
     const stoppedRows = deriveMessagesTimelineRows({
@@ -4851,6 +4948,9 @@ describe("v2 run and attempt history", () => {
       kind: "work",
       displayLabel: "sleep 90 && echo slept",
     });
+    // No Stop asked for this one: the run was cut short some other way.
+    expect(stoppedRows[1]).toMatchObject({ kind: "event" });
+    expect(stoppedRows[1]).not.toHaveProperty("stopReason");
   });
 });
 
@@ -5481,7 +5581,7 @@ describe("linked timeline resources", () => {
           id,
           runId,
           createdAt: "2026-09-08T10:00:02Z",
-          label: "Delegated a child task",
+          label: "Started a subagent",
           tone: failed ? "error" : "tool",
           itemType: "dynamic_tool",
           toolLifecycleStatus: failed
@@ -6592,7 +6692,40 @@ describe("subagent continued by a later turn", () => {
   });
 });
 
+describe("openingBriefMessageId", () => {
+  const message = (id: string, createdBy: "agent" | "user", role: "user" | "assistant" = "user") =>
+    ({
+      id,
+      kind: "message",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      message: {
+        id,
+        role,
+        text: "Audit the sidebar",
+        runId: null,
+        streaming: false,
+        createdBy,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    }) as unknown as TimelineEntry;
+
+  it("is the agent's message a chat opens on, never one that came later", () => {
+    expect(openingBriefMessageId([message("brief", "agent"), message("more", "agent")])).toBe(
+      "brief",
+    );
+    expect(openingBriefMessageId([message("mine", "user"), message("later", "agent")])).toBeNull();
+    expect(openingBriefMessageId([])).toBeNull();
+  });
+});
+
 describe("shouldCollapseUserMessage", () => {
+  it("folds a brief sooner than a prompt", () => {
+    const text = "Check every card state.\n".repeat(6);
+    expect(shouldCollapseUserMessage(text)).toBe(false);
+    expect(shouldCollapseUserMessage(text, "brief")).toBe(true);
+  });
+
   it("measures a quote chip by its label, not its encoded link", () => {
     const quote = "A long assistant paragraph that the user quoted. ".repeat(40);
     const citation = serializeAssistantCitation({

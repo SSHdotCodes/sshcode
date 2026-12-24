@@ -50,3 +50,14 @@ export function isInsideRestingComposerControlScope(target: EventTarget | null):
       isInsideComposerFloatingLayer(target))
   );
 }
+
+/**
+ * Whether a letter typed on the right panel's launcher is one of the shortcuts it shows.
+ * Typing anywhere else, or any other letter, still goes to the composer.
+ */
+export function isSurfaceLauncherShortcut(target: EventTarget | null, key: string): boolean {
+  const launcher =
+    target instanceof Element ? target.closest("[data-surface-launcher-keys]") : null;
+  const keys = launcher?.getAttribute("data-surface-launcher-keys") ?? "";
+  return key.length === 1 && keys.toLowerCase().includes(key.toLowerCase());
+}

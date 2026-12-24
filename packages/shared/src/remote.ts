@@ -2,6 +2,8 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { isPrivateNetworkHost } from "./hostClassification.ts";
+
 const PAIRING_TOKEN_PARAM = "token";
 /**
  * The server's end-to-end static key, carried next to the token by a link the server itself
@@ -98,6 +100,65 @@ export type RemotePairingTargetError = typeof RemotePairingTargetError.Type;
 const hasSupportedRemoteBackendProtocol = (url: URL): boolean =>
   SUPPORTED_REMOTE_BACKEND_PROTOCOLS.has(url.protocol);
 
+function authorityHasUserinfo(urlWithScheme: string): boolean {
+  const schemeEnd = urlWithScheme.indexOf("://");
+  if (schemeEnd === -1) return false;
+  const rest = urlWithScheme.slice(schemeEnd + 3);
+  const authorityEnd = rest.search(/[/?#\\]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  return authority.includes("@");
+}
+
+export type HostedPairingHostValidation =
+  | { readonly ok: true; readonly origin: string; readonly isPrivateNetwork: boolean }
+  | { readonly ok: false; readonly reason: "credentials" | "insecure" | "invalid" };
+
+/**
+ * Normalizes a hosted pairing link's `host` parameter to an origin (`scheme://host[:port]`).
+ * Refuses URLs carrying userinfo (`user@host`) and non-HTTPS addresses outside loopback or
+ * private networks.
+ */
+export const normalizeHostedPairingHost = (rawValue: string): HostedPairingHostValidation => {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  const withoutLeadingSlashes = trimmed.replace(/^\/+/, "");
+  const normalizedInput = /^[a-zA-Z][a-zA-Z\d+-]*:\/\//.test(withoutLeadingSlashes)
+    ? withoutLeadingSlashes
+    : `https://${withoutLeadingSlashes}`;
+  if (authorityHasUserinfo(normalizedInput)) {
+    return { ok: false, reason: "credentials" };
+  }
+
+  let url: URL;
+  try {
+    url = new URL(normalizedInput);
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  if (url.username.length > 0 || url.password.length > 0) {
+    return { ok: false, reason: "credentials" };
+  }
+  if (!hasSupportedRemoteBackendProtocol(url)) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (url.protocol === "ws:") {
+    url.protocol = "http:";
+  } else if (url.protocol === "wss:") {
+    url.protocol = "https:";
+  }
+  if (url.origin === "null") {
+    return { ok: false, reason: "invalid" };
+  }
+  const privateNetwork = isPrivateNetworkHost(url.hostname);
+  if (url.protocol !== "https:" && !privateNetwork) {
+    return { ok: false, reason: "insecure" };
+  }
+  return { ok: true, origin: url.origin, isPrivateNetwork: privateNetwork };
+};
+
 const normalizeRemoteBaseUrl = (
   rawValue: string,
   source: RemoteBackendUrlInvalidError["source"],
@@ -111,11 +172,17 @@ const normalizeRemoteBaseUrl = (
   const normalizedInput = /^[a-zA-Z][a-zA-Z\d+-]*:\/\//.test(withoutLeadingSlashes)
     ? withoutLeadingSlashes
     : `https://${withoutLeadingSlashes}`;
+  if (source === "hosted-pairing-host" && authorityHasUserinfo(normalizedInput)) {
+    throw new RemoteBackendUrlInvalidError({ source });
+  }
   let url: URL;
   try {
     url = new URL(normalizedInput);
   } catch (cause) {
     throw new RemoteBackendUrlInvalidError({ source, cause });
+  }
+  if (source === "hosted-pairing-host" && (url.username.length > 0 || url.password.length > 0)) {
+    throw new RemoteBackendUrlInvalidError({ source });
   }
   if (!hasSupportedRemoteBackendProtocol(url)) {
     throw new RemoteBackendUrlInvalidError({

@@ -32,6 +32,7 @@ import { readManagedEndpointBaseUrl } from "../cloud/config.ts";
 import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
+import { isDiskFullError } from "../persistence/retrySqliteFull.ts";
 import type { RemoteLinkHostSeam } from "../orchestration-v2/RemoteLinkRuntime.ts";
 import { parseLinkInviteUrl, parseLinkOrigin } from "./inviteUrl.ts";
 import {
@@ -60,6 +61,7 @@ export const LINK_HOST_STATE_FILE = "link-host.json";
 export const LINK_HOST_INVITE_TTL_MS = 24 * 60 * 60 * 1_000;
 export const LINK_HOST_ENDED_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 export const LINK_HOST_CONTACT_THROTTLE_MS = 10 * 60 * 1_000;
+export const LINK_HOST_SAVE_RETRY_MS = 5_000;
 export const LINK_HOST_MAX_LIVE_SHARES = 64;
 export const LINK_HOST_MAX_ENDED = 256;
 
@@ -285,6 +287,11 @@ export const makeLinkHost = (
     let policyStamp: string | null = null;
     let failedStamp: string | null = null;
     let data: LinkHostState = emptyState;
+    /** `data` is ahead of the file, because a save failed. Checks retry after a short pause. */
+    let unsaved = false;
+    /** The file still lets in a link that has ended. */
+    let fileOutlivesLink = false;
+    let lastSaveFailureAt: number | null = null;
 
     const readStamp = fs
       .stat(statePath)
@@ -324,6 +331,9 @@ export const makeLinkHost = (
         policyStamp = nextStamp;
         failedStamp = null;
         healthy = true;
+        unsaved = false;
+        fileOutlivesLink = false;
+        lastSaveFailureAt = null;
         yield* PubSub.publish(stateChangesPub, undefined);
       });
 
@@ -360,7 +370,7 @@ export const makeLinkHost = (
         return false;
       });
 
-    const checkHealthyLocked = Effect.gen(function* () {
+    const checkFileLocked = Effect.gen(function* () {
       if (saving) return healthy;
       const current = yield* readStamp.pipe(Effect.option);
       if (!healthy) {
@@ -392,25 +402,67 @@ export const makeLinkHost = (
       (state) => !isRequireBlocked(state),
     );
 
-    const saveState = Effect.gen(function* () {
-      if (!healthy) return;
+    const writeState: Effect.Effect<"saved" | "disk-full" | "failed"> = Effect.gen(function* () {
       saving = true;
       yield* fs.makeDirectory(options.stateDir, { recursive: true }).pipe(Effect.ignore);
       const tmp = `${statePath}.${randomBase64Url(8)}.tmp`;
       const payload = encodeState(data);
-      yield* fs.writeFileString(tmp, payload, { mode: 0o600 });
-      yield* fs.chmod(tmp, 0o600).pipe(Effect.ignore);
-      yield* fs.rename(tmp, statePath);
+      yield* fs.writeFileString(tmp, payload, { mode: 0o600 }).pipe(
+        Effect.andThen(fs.chmod(tmp, 0o600).pipe(Effect.ignore)),
+        Effect.andThen(fs.rename(tmp, statePath)),
+        // A failed save must not leave a copy of the link state behind.
+        Effect.onError(() => fs.remove(tmp, { force: true }).pipe(Effect.ignore)),
+      );
       policyStamp = yield* readStamp;
-      failedStamp = null;
+      unsaved = false;
+      fileOutlivesLink = false;
+      lastSaveFailureAt = null;
+      return "saved" as const;
     }).pipe(
-      Effect.catchCause(() => lockDownLocked("save-error")),
+      Effect.catchCause((cause) =>
+        Effect.succeed(isDiskFullError(cause) ? ("disk-full" as const) : ("failed" as const)),
+      ),
       Effect.ensuring(
         Effect.sync(() => {
           saving = false;
         }),
       ),
     );
+
+    /**
+     * Saves `data`; false when the disk didn't take it (full, read-only, EMFILE). `data` stays the
+     * truth then. Pass `endsAccess` when the file would still let in what just ended: on a full
+     * disk only, that file is removed (which needs no room) so a restart before the next save lets
+     * nobody in; for any other write error the file stays so other links are not lost.
+     */
+    const saveState = Effect.fnUntraced(function* (endsAccess: boolean) {
+      if (!healthy) return false;
+      fileOutlivesLink ||= endsAccess;
+      const first = yield* writeState;
+      if (first === "saved") return true;
+      unsaved = true;
+      lastSaveFailureAt = yield* Clock.currentTimeMillis;
+      if (!fileOutlivesLink || first !== "disk-full") return false;
+      const removed = yield* fs.remove(statePath, { force: true }).pipe(Effect.option);
+      if (Option.isNone(removed)) return false;
+      policyStamp = null;
+      fileOutlivesLink = false;
+      // The old file's own room is often enough, and keeps the other links over a restart.
+      if ((yield* writeState) === "saved") return true;
+      lastSaveFailureAt = yield* Clock.currentTimeMillis;
+      return false;
+    }, Effect.uninterruptible);
+
+    const checkHealthyLocked = Effect.gen(function* () {
+      if (!(yield* checkFileLocked)) return false;
+      if (unsaved) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        if (lastSaveFailureAt === null || nowMs - lastSaveFailureAt >= LINK_HOST_SAVE_RETRY_MS) {
+          yield* saveState(false);
+        }
+      }
+      return true;
+    });
 
     // Load persisted state; a corrupt/unreadable file locks down fail-closed until repaired.
     const exists = yield* fs.exists(statePath).pipe(Effect.orElseSucceed(() => false));
@@ -464,7 +516,8 @@ export const makeLinkHost = (
             : data.ended.filter((entry) => entry.id !== share.id),
         };
         pruneEnded(nowMs);
-        yield* saveState;
+        // A share that ran out is refused by its own date, also from an older file.
+        yield* saveState(share.expiresAt > nowMs);
         if (share.device) {
           yield* PubSub.publish(sessionEventsPub, {
             shareId: share.id,
@@ -479,7 +532,7 @@ export const makeLinkHost = (
           unlinkLocally: opts.unlinkLocally,
         });
         yield* PubSub.publish(stateChangesPub, undefined);
-      });
+      }).pipe(Effect.uninterruptible);
 
     const endAllLocked = (
       reason: LinkHostEndReason,
@@ -497,7 +550,7 @@ export const makeLinkHost = (
         }
         if (opts.clearEndedHistory && data.ended.length > 0) {
           data = { ...data, ended: [] };
-          yield* saveState;
+          yield* saveState(false);
         }
       });
 
@@ -515,7 +568,7 @@ export const makeLinkHost = (
         });
         changed = false; // endShareLocked already saved
       }
-      if (changed) yield* saveState;
+      if (changed) yield* saveState(false);
     });
 
     // Startup enforcement: switch off or required encryption ends all live shares immediately.
@@ -584,6 +637,9 @@ export const makeLinkHost = (
       message:
         "Link host state file is unreadable or corrupt. Restore or repair link-host.json to recover.",
     });
+    const notSavedError = new ThreadLinkError({
+      message: "This link couldn’t be saved. Check that this computer’s disk isn’t full.",
+    });
     const changedError = new ThreadLinkError({ message: "This link has changed." });
 
     const seam: RemoteLinkHostSeam = {
@@ -634,9 +690,16 @@ export const makeLinkHost = (
               expiresAt,
               inviteHash,
             };
+            const before = data;
+            const wasUnsaved = unsaved;
+            const prevFailureAt = lastSaveFailureAt;
             data = { ...data, shares: [...data.shares, share] };
-            yield* saveState;
-            if (!healthy) return yield* stateUnreadableError;
+            if (!(yield* saveState(false))) {
+              data = before;
+              unsaved = wasUnsaved;
+              lastSaveFailureAt = prevFailureAt;
+              return yield* notSavedError;
+            }
             yield* PubSub.publish(stateChangesPub, undefined);
             return {
               shareId,
@@ -671,6 +734,9 @@ export const makeLinkHost = (
             }
             const nowMs = yield* Clock.currentTimeMillis;
             const sessionId = share.device.sessionId;
+            const before = data;
+            const wasUnsaved = unsaved;
+            const prevFailureAt = lastSaveFailureAt;
             data = {
               ...data,
               shares: data.shares.map((entry) =>
@@ -687,8 +753,12 @@ export const makeLinkHost = (
                   : entry,
               ),
             };
-            yield* saveState;
-            if (!healthy) return yield* stateUnreadableError;
+            if (!(yield* saveState(false))) {
+              data = before;
+              unsaved = wasUnsaved;
+              lastSaveFailureAt = prevFailureAt;
+              return yield* notSavedError;
+            }
             yield* PubSub.publish(sessionEventsPub, {
               shareId: share.id,
               sessionId,
@@ -763,6 +833,9 @@ export const makeLinkHost = (
           const tokenHash = sha256Hex(accessToken);
           const matchCode = String(NodeCrypto.randomInt(0, 10_000)).padStart(4, "0");
           // Consume the one-time invite secret immediately and create the pending device.
+          const before = data;
+          const wasUnsaved = unsaved;
+          const prevFailureAt = lastSaveFailureAt;
           data = {
             ...data,
             shares: data.shares.map((entry) => {
@@ -781,8 +854,12 @@ export const makeLinkHost = (
               };
             }),
           };
-          yield* saveState;
-          if (!healthy) return yield* new LinkHostRedeemError({ reason: "invalid" });
+          if (!(yield* saveState(false))) {
+            data = before;
+            unsaved = wasUnsaved;
+            lastSaveFailureAt = prevFailureAt;
+            return yield* new LinkHostRedeemError({ reason: "invalid" });
+          }
           yield* PubSub.publish(pendingPub, {
             linkId: CommandId.make(share.id),
             matchCode,
@@ -898,7 +975,7 @@ export const makeLinkHost = (
                 : entry,
             ),
           };
-          yield* saveState;
+          yield* saveState(false);
         }),
       );
 

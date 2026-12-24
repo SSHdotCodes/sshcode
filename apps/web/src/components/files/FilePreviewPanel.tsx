@@ -57,7 +57,7 @@ import { MediaActions, type MediaActionSource } from "~/components/media/MediaAc
 import { MorphIcon } from "~/components/MorphIcon";
 import { useRemoteOpenState } from "~/remoteOpen";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
@@ -96,6 +96,7 @@ import {
   formatFileCommentRange,
   nextFileCommentId,
   normalizeFileCommentRange,
+  fileCommentsAfterReload,
   remapFileCommentAnnotations,
 } from "./fileCommentAnnotations";
 import { installFileEditorDismissal } from "./fileEditorDismissal";
@@ -129,7 +130,7 @@ import {
   useProjectFileQuery,
 } from "./projectFilesQueryState";
 
-interface FilePreviewPanelProps {
+export interface FilePreviewPanelProps {
   diffForFile?: WorkspaceDiffAction | undefined;
   environmentId: EnvironmentId;
   cwd: string;
@@ -752,6 +753,9 @@ function EditableFileSurface({
   if (contents !== (editedContents ?? externalFile.contents)) {
     setExternalFile(editableFileContents(environmentId, cwd, relativePath, contents));
     setEditedContents(null);
+    setLineAnnotations(
+      fileCommentsAfterReload(lineAnnotations, editedContents ?? externalFile.contents, contents),
+    );
   }
   const { ready: editable, onPostRender: onEditablePostRender } =
     useEditableAfterHighlight(externalFile);
@@ -773,8 +777,14 @@ function EditableFileSurface({
   const handleEditChange = useCallback(
     ({
       file,
+      editor,
       lineAnnotations: nextLineAnnotations,
     }: EditorChangeEvent<"file", FileCommentAnnotationGroup, undefined>) => {
+      if (editedContents === null && file.contents === externalFile.contents) {
+        // A file reloaded from disk arrives as an undoable edit. Undoing it would save the
+        // earlier contents over an agent's change, so the reloaded file starts a new history.
+        editor.getEditState()?.document?.clearHistory();
+      }
       // Adopting an external change reports it as an edit; it is already on disk.
       if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) return;
       setEditedContents(file.contents);
@@ -801,7 +811,16 @@ function EditableFileSurface({
         }
       }
     },
-    [addReviewComment, composerDraftTarget, cwd, environmentId, relativePath, saveCoordinator],
+    [
+      addReviewComment,
+      composerDraftTarget,
+      cwd,
+      editedContents,
+      environmentId,
+      externalFile,
+      relativePath,
+      saveCoordinator,
+    ],
   );
 
   const removeAnnotationEntry = useCallback(
@@ -943,7 +962,7 @@ function EditableFileSurface({
 
   return (
     <EditProvider createEditor={createFileEditor}>
-      <div ref={surfaceRef} className="flex min-h-0 flex-1">
+      <div ref={surfaceRef} className="flex min-h-0 flex-1 bg-code">
         <Virtualizer
           className="file-preview-virtualizer min-h-0 flex-1 overflow-auto"
           config={{
@@ -1119,7 +1138,7 @@ export default function FilePreviewPanel({
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
   // A draft's composer target is its draft id; a thread the server knows is a ref.
   const draft = typeof composerDraftTarget === "string";
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const wordWrap = useClientSettings((settings) => settings.wordWrap);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -1252,6 +1271,7 @@ export default function FilePreviewPanel({
       // it notices when the path becomes a file.
       (isDirectory || (!isMedia && !isPdf)) &&
       !selectedFilePending,
+    firstLoad: file.data === null && file.isPending,
     mutationId: workspaceMutationId,
     refresh: file.refresh,
     resourceKey: `file:${environmentId}:${cwd}:${relativePath ?? ""}`,

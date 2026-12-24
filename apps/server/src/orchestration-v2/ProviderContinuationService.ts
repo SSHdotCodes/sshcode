@@ -96,14 +96,13 @@ export const layer = Layer.effectDiscard(
         const projection = yield* threads.getThreadRecords(
           request.threadId,
           ["messages", "runs", "providerTurns"],
-          {
-            messageIds:
-              request.delegatedCompletion !== undefined
-                ? [request.delegatedCompletion.messageId]
-                : checkMessage === undefined
-                  ? []
-                  : [checkMessage],
-          },
+          request.delegatedCompletion !== undefined
+            ? { messageDelivery: request.delegatedCompletion }
+            : {
+                messageIds: checkMessage === undefined ? [] : [checkMessage],
+                runIds: [],
+                providerTurnAttemptIds: [],
+              },
         );
         if (
           checkMessage !== undefined &&

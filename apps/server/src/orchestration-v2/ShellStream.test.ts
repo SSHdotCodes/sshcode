@@ -11,11 +11,14 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { isLiveStreamOverflow } from "./LiveStreamBudget.ts";
 import {
   archivedShellStreamItemFromThreadShell,
   buildActiveShellSnapshot,
@@ -23,7 +26,11 @@ import {
   coalesceStoredThreadEvents,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
+  type LiveShellDelta,
   loadShellSnapshotParts,
+  makeLiveShellBacklog,
+  newestOfProjects,
+  newestOfThreadFamily,
   omitIdleSubagentShells,
   projectIdentitiesDigest,
   shellStreamItemFromEnrichmentRefresh,
@@ -31,6 +38,7 @@ import {
   shellStreamItemsFromInitialSnapshot,
   shellStreamItemsFromResumeSnapshot,
   skipUnchangedThreadShells,
+  subagentRunsSince,
 } from "./ShellStream.ts";
 
 function project(sequence: number, id: string): ApplicationStoredEvent {
@@ -634,6 +642,131 @@ describe("skipUnchangedThreadShells", () => {
   );
 });
 
+describe("composeShellStreamWithEnrichment for a slow client", () => {
+  it.effect("takes a chunk from the tail only when asked, and keeps a read an extra overtook", () =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const tailItems = yield* Queue.unbounded<string>();
+      const extras = yield* Queue.unbounded<string>();
+      const stream = composeShellStreamWithEnrichment({
+        initial: Stream.make("list"),
+        tail: Stream.fromEffectRepeat(
+          Effect.suspend(() => {
+            reads += 1;
+            return Queue.take(tailItems);
+          }),
+        ),
+        enrichment: Stream.fromQueue(extras),
+      });
+      const pull = yield* Stream.toPull(stream);
+      expect(yield* pull).toEqual(["list"]);
+      yield* Queue.offerAll(tailItems, ["one", "two", "three"]);
+      expect(yield* pull).toEqual(["one"]);
+      yield* TestClock.adjust("1 second");
+      expect(reads).toBe(1);
+      expect(yield* pull).toEqual(["two"]);
+      expect(yield* pull).toEqual(["three"]);
+
+      // The client waits for the tail, and an extra comes first.
+      yield* Queue.offer(extras, "extra");
+      const next = yield* Effect.forkChild(pull);
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(next)).toEqual(["extra"]);
+      yield* Queue.offer(tailItems, "four");
+      expect(yield* pull).toEqual(["four"]);
+      expect(reads).toBe(4);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stops making enrichment for a client that no longer reads", () =>
+    Effect.gen(function* () {
+      let made = 0;
+      const pull = yield* Stream.toPull(
+        composeShellStreamWithEnrichment({
+          initial: Stream.empty,
+          tail: Stream.never,
+          enrichment: Stream.fromEffectRepeat(
+            Effect.sync(() => ++made).pipe(Effect.delay("250 millis")),
+          ),
+        }),
+      );
+      const first = yield* Effect.forkChild(pull);
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(first)).toEqual([1]);
+      yield* TestClock.adjust("1 minute");
+      expect(made).toBeLessThan(5);
+      expect(yield* pull).toEqual([2]);
+      expect(yield* pull).toEqual([3]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends after both, and fails with either", () =>
+    Effect.gen(function* () {
+      const both = composeShellStreamWithEnrichment({
+        initial: Stream.empty,
+        tail: Stream.make("a", "b"),
+        enrichment: Stream.make("extra"),
+      });
+      expect([...(yield* Stream.runCollect(both))].toSorted()).toEqual(["a", "b", "extra"]);
+      for (const failing of [
+        { tail: Stream.fail("tail"), enrichment: Stream.never },
+        { tail: Stream.never, enrichment: Stream.fail("enrichment") },
+      ]) {
+        const error = yield* composeShellStreamWithEnrichment({
+          initial: Stream.empty,
+          ...failing,
+        }).pipe(Stream.runDrain, Effect.flip);
+        expect(["tail", "enrichment"]).toContain(error);
+      }
+    }),
+  );
+});
+
+describe("makeLiveShellBacklog", () => {
+  const removed = (id: string, sequence: number): LiveShellDelta => ({
+    kind: "thread.removed",
+    sequence,
+    location: "active",
+    threadId: ThreadId.make(id),
+  });
+  const sequences = (items: ReadonlyArray<LiveShellDelta>) => items.map((item) => item.sequence);
+
+  it.effect("wakes a waiting client, and says when it is ready again", () =>
+    Effect.gen(function* () {
+      let waits = 0;
+      const backlog = makeLiveShellBacklog<never>({
+        onWaiting: () => {
+          waits += 1;
+        },
+      });
+      const pull = yield* Stream.toPull(backlog.stream);
+      const first = yield* Effect.forkChild(pull);
+      yield* Effect.yieldNow;
+      expect([waits, backlog.isWaiting()]).toEqual([1, true]);
+      expect(backlog.offer([removed("a", 1), removed("b", 2)])).toBe(true);
+      expect(backlog.isWaiting()).toBe(false);
+      expect(sequences(yield* Fiber.join(first))).toEqual([1, 2]);
+      // Not asked for more yet: these wait, one per chat, by when each last changed.
+      backlog.offer([removed("a", 3)]);
+      backlog.offer([removed("c", 4), removed("a", 5)]);
+      expect(waits).toBe(1);
+      expect(sequences(yield* pull)).toEqual([4, 5]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("asks for a fresh list once more chats changed than it may hold", () =>
+    Effect.gen(function* () {
+      const backlog = makeLiveShellBacklog<never>({ onWaiting: () => {}, maxItems: 2 });
+      expect(backlog.offer([removed("a", 1), removed("b", 2), removed("a", 3)])).toBe(true);
+      expect(backlog.offer([removed("c", 4)])).toBe(false);
+      expect(backlog.offer([removed("a", 5)])).toBe(false);
+      const pull = yield* Stream.toPull(backlog.stream);
+      const error = yield* Effect.flip(pull);
+      expect(isLiveStreamOverflow(error)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+});
+
 describe("omitIdleSubagentShells", () => {
   const row = (
     id: string,
@@ -710,6 +843,105 @@ describe("omitIdleSubagentShells", () => {
       "middle",
     ]);
   });
+  it("names a lead's older finished subagents instead of sending their rows", () => {
+    const at = (minute: number) => DateTime.makeUnsafe(minute * 60_000);
+    const family = [
+      row("lead", "root"),
+      row("sibling", "root", { latestRunCompletedAt: at(99) }),
+      ...Array.from({ length: 40 }, (_, index) =>
+        row(`done-${index}`, "lead", { latestRunCompletedAt: at(index) }),
+      ),
+      row("working", "lead", { activityRunStatus: "running" }),
+      row("asked-again", "lead", { status: "queued", latestRunCompletedAt: at(0) }),
+      row("grandchild", "done-39", { latestRunCompletedAt: at(98) }),
+    ];
+    const { threads, olderFinishedIds } = newestOfThreadFamily(family, ThreadId.make("lead"));
+    expect(threads.map((thread) => thread.id)).toEqual([
+      "lead",
+      ...Array.from({ length: 12 }, (_, index) => `done-${28 + index}`),
+      "working",
+      "asked-again",
+    ]);
+    // Newest first, and together with the rows exactly the lead's own subagents.
+    expect(olderFinishedIds).toEqual(
+      Array.from({ length: 28 }, (_, index) => `done-${27 - index}`),
+    );
+
+    // A subagent's own chat brings the parents above it.
+    expect(
+      newestOfThreadFamily(family, ThreadId.make("grandchild")).threads.map((thread) => thread.id),
+    ).toEqual(["lead", "done-39", "grandchild"]);
+    expect(newestOfThreadFamily(family, ThreadId.make("deleted"))).toEqual({
+      threads: [],
+      olderFinishedIds: [],
+    });
+  });
+
+  it("tells when subagents ran, from the first hour asked for", () => {
+    const at = (hour: number) => DateTime.makeUnsafe(hour * 3_600_000);
+    const ran = (id: string, start: number | null, end: number | null) =>
+      row(id, "root", {
+        latestRunRequestedAt: start === null ? null : at(start),
+        latestRunStartedAt: start === null ? null : at(start),
+        latestRunCompletedAt: end === null ? null : at(end),
+      });
+    const runs = subagentRunsSince(
+      [
+        ran("before", 1, 9),
+        ran("into-it", 1, 11),
+        ran("within", 12, 13),
+        ran("never", null, null),
+        // A run that never ended counts by its start.
+        ran("cut-off", 12, null),
+        ran("cut-off-before", 2, null),
+      ],
+      at(10),
+    );
+    expect(runs.map((run) => run.id)).toEqual(["into-it", "within", "cut-off"]);
+    expect(runs[0]).toEqual({
+      id: "into-it",
+      providerInstanceId: row("into-it", "root").providerInstanceId,
+      startedAt: at(1),
+      completedAt: at(11),
+    });
+  });
+
+  it("keeps what each project's last work can be, and leaves the rest", () => {
+    const at = (minute: number) => DateTime.makeUnsafe(minute * 60_000);
+    const work = (
+      id: string,
+      project: string,
+      minute: number,
+      worktreePath: string | null = null,
+      overrides: Partial<OrchestrationV2ThreadShell> = {},
+    ) =>
+      row(id, "root", {
+        projectId: project as never,
+        updatedAt: at(minute),
+        createdAt: at(minute),
+        latestUserMessageAt: at(minute),
+        worktreePath,
+        ...overrides,
+      });
+    const kept = newestOfProjects([
+      ...Array.from({ length: 50 }, (_, index) => work(`old-${index}`, "a", index)),
+      work("tree-1-older", "a", 60, "/tree-1"),
+      work("tree-2", "a", 61, "/tree-2"),
+      work("tree-3", "a", 62, "/tree-3"),
+      work("tree-3-newer", "a", 63, "/tree-3"),
+      work("newest", "a", 70),
+      work("written-to-last", "a", 10, null, { latestUserMessageAt: at(99) }),
+      work("only-one", "b", 1),
+    ]);
+    expect(kept.map((thread) => thread.id)).toEqual([
+      "tree-2",
+      "tree-3-newer",
+      "newest",
+      "written-to-last",
+      "only-one",
+    ]);
+  });
+
   it("keeps live ancestry and globally visible child state in the wider selection", () => {
     const threads = [
       row("root", null),

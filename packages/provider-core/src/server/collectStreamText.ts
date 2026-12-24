@@ -22,6 +22,18 @@ interface CollectState {
   readonly truncated: boolean;
 }
 
+// A byte cap can cut the last character; drop that valid incomplete tail, but still flag corrupt bytes.
+const decodeTruncatedUtf8 = (
+  bytes: Uint8Array,
+): Pick<CollectedUint8StreamText, "text" | "invalidUtf8"> => {
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    return { text: decoder.decode(bytes, { stream: true }), invalidUtf8: false };
+  } catch {
+    return decodeUtf8(bytes);
+  }
+};
+
 export const collectUint8StreamText = <E>(input: {
   readonly stream: Stream.Stream<Uint8Array, E>;
   readonly maxBytes?: number | undefined;
@@ -42,7 +54,7 @@ export const collectUint8StreamText = <E>(input: {
          * keep draining after truncation so the child process can exit normally.
          * its a know issue that on windows killing after the output cap can force an expensive taskkill operation and hurt performance
          */
-        if (state.truncated) {
+        if (state.truncated || chunk.byteLength === 0) {
           return state;
         }
 
@@ -68,7 +80,8 @@ export const collectUint8StreamText = <E>(input: {
       },
     ),
     Effect.map((state): CollectedUint8StreamText => {
-      const decoded = decodeUtf8(Buffer.concat(state.chunks, state.bytes));
+      const collected = Buffer.concat(state.chunks, state.bytes);
+      const decoded = state.truncated ? decodeTruncatedUtf8(collected) : decodeUtf8(collected);
       return {
         text:
           state.truncated && truncatedMarker.length > 0

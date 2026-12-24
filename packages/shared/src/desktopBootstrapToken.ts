@@ -30,6 +30,36 @@ export function currentDesktopBootstrapToken(secret: string, nowMs: number): str
   return deriveToken(secret, windowIndex(nowMs));
 }
 
+/** Header sent by the desktop app to challenge a local backend listener on readiness probes. */
+export const DESKTOP_BACKEND_CHALLENGE_HEADER = "x-t3-desktop-challenge";
+/** Header returned by the child backend proving it received the desktop bootstrap secret. */
+export const DESKTOP_BACKEND_PROOF_HEADER = "x-t3-desktop-proof";
+
+const DESKTOP_BACKEND_CHALLENGE_PATTERN = /^[0-9a-f]{32,128}$/i;
+
+export function isValidDesktopBackendChallenge(challenge: string): boolean {
+  return DESKTOP_BACKEND_CHALLENGE_PATTERN.test(challenge);
+}
+
+/** Proves the HTTP listener received `secret` over the private bootstrap channel. */
+export function computeDesktopBackendProof(secret: string, challenge: string): string {
+  return NodeCrypto.createHmac("sha256", secret)
+    .update(`t3-desktop-server-proof:${challenge.toLowerCase()}`)
+    .digest("hex");
+}
+
+/** Verifies the child backend's HMAC proof for a one-time challenge nonce. */
+export function isValidDesktopBackendProof(
+  secret: string,
+  challenge: string,
+  proof: string,
+): boolean {
+  if (!isValidDesktopBackendChallenge(challenge)) return false;
+  const expected = Buffer.from(computeDesktopBackendProof(secret, challenge));
+  const presented = Buffer.from(proof.trim().toLowerCase());
+  return expected.length === presented.length && NodeCrypto.timingSafeEqual(expected, presented);
+}
+
 /** Whether `token` is the previous, current or next window's token at `nowMs`. */
 export function isValidDesktopBootstrapToken(
   secret: string,

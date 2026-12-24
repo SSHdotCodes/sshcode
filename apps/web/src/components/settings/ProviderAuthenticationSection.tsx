@@ -10,7 +10,7 @@ import type {
   ProviderInstanceId,
   ServerProvider,
 } from "@t3tools/contracts";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -56,6 +56,8 @@ export function ProviderAuthenticationSection({
   const pendingRef = useRef(false);
   const terminalQueue = useRef<ProviderAuthRespondInput[]>([]);
   const terminalSending = useRef(false);
+  const openedOnboardingFlow = useRef<string | null>(null);
+  const autoOpenedUrl = useRef<string | null>(null);
   const auth = query.data;
   const interaction = auth?.interaction;
   const active =
@@ -93,6 +95,10 @@ export function ProviderAuthenticationSection({
     provider.driver === "acpRegistry" &&
     provider.status === "ready" &&
     provider.auth.status === "unknown";
+  const localAntigravitySignIn =
+    provider.driver === "antigravity" &&
+    interaction?.type === "browser" &&
+    interaction.acceptsCallback === false;
   const accountDescription = active
     ? auth?.phase === "starting"
       ? (auth.message ?? (usesCredentials ? "Connecting…" : "Starting sign-in…"))
@@ -106,7 +112,9 @@ export function ProviderAuthenticationSection({
             ? "Enter your credentials below."
             : interaction?.type === "deviceCode"
               ? "Open the link and enter this code."
-              : "Finish signing in in your browser."
+              : localAntigravitySignIn && auth?.message
+                ? auth.message
+                : "Finish signing in with your browser."
     : signedIn
       ? "Signed in."
       : readyWithoutAccount
@@ -179,12 +187,39 @@ export function ProviderAuthenticationSection({
       }
       if (pending) pending.location.href = url;
       else await ensureLocalApi().shell.openExternal(url);
+      if (localAntigravitySignIn && url.startsWith("http://127.0.0.1:")) {
+        openedOnboardingFlow.current = auth?.flowId ?? null;
+      }
       setError(null);
     } catch {
       pending?.close();
       setError("Could not open the sign-in page. Copy the link and open it in your browser.");
     }
   }
+
+  // agy's onboarding page hands over to Google through the environment, so the
+  // Google link arrives here. After Open Antigravity on this Mac, open it too
+  // rather than asking for a second trip back to Settings.
+  useEffect(() => {
+    if (
+      readOnly ||
+      !localAntigravitySignIn ||
+      !url?.startsWith("https://accounts.google.com/") ||
+      typeof window === "undefined" ||
+      !window.desktopBridge ||
+      !auth?.flowId ||
+      openedOnboardingFlow.current !== auth.flowId ||
+      autoOpenedUrl.current === url
+    ) {
+      return;
+    }
+    autoOpenedUrl.current = url;
+    void Promise.resolve()
+      .then(() => ensureLocalApi().shell.openExternal(url))
+      .catch(() => {
+        setError("Could not open Google's sign-in page. Choose Open Google.");
+      });
+  }, [readOnly, localAntigravitySignIn, url, auth?.flowId]);
 
   function updateDraft(name: string, value: string) {
     setDraft({ id: draftId, values: { ...values, [name]: value } });
@@ -249,7 +284,13 @@ export function ProviderAuthenticationSection({
                 disabled={disabled}
                 onClick={() => void openBrowser()}
               >
-                {interaction?.type === "deviceCode" ? "Open sign-in link" : "Open browser"}
+                {interaction?.type === "deviceCode"
+                  ? "Open sign-in link"
+                  : localAntigravitySignIn
+                    ? url.startsWith("http://127.0.0.1:")
+                      ? "Open Antigravity"
+                      : "Open Google"
+                    : "Open browser"}
               </Button>
               <Tooltip>
                 <TooltipTrigger

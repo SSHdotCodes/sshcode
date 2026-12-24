@@ -91,6 +91,8 @@ export function delegatedTaskRuns(
         (run.restartContinuationOfRunId !== undefined && ids.has(run.restartContinuationOfRunId)) ||
         (run.providerRetryContinuationOfRunId !== undefined &&
           ids.has(run.providerRetryContinuationOfRunId)) ||
+        (run.delegatedLimitContinuationOfRunId !== undefined &&
+          ids.has(run.delegatedLimitContinuationOfRunId)) ||
         [...(completionParents.get(run.id) ?? [])].some((id) => ids.has(id))
       ) {
         ids.add(run.id);

@@ -3,6 +3,11 @@ import { defineConfig } from "vite-plus";
 
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
+import { agentWorkerLimit } from "../../scripts/lib/vitest-max-workers.ts";
+import {
+  moduleCacheKeyPlugin,
+  persistentTestCaches,
+} from "../../scripts/lib/vitest-module-cache.ts";
 
 const repoEnv = loadRepoEnv();
 
@@ -21,6 +26,7 @@ const publicConfigDefine = {
 };
 
 export default defineConfig({
+  plugins: [moduleCacheKeyPlugin()],
   run: {
     tasks: {
       build: {
@@ -155,6 +161,8 @@ export default defineConfig({
     },
   ],
   test: {
+    ...persistentTestCaches,
+    ...agentWorkerLimit(),
     // The Windows lane runs workspace suites concurrently; filesystem-heavy
     // desktop integration tests can exceed Vitest's 5 second default there.
     testTimeout: 15_000,

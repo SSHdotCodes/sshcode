@@ -27,6 +27,7 @@ import { liveProgressFor, resetLiveProgressStoreForTest } from "./liveProgressSt
 
 const MINUTE = 60_000;
 const THREAD = ThreadId.make("thread-pace");
+const ARCHIVED = ThreadId.make("thread-archived");
 
 const testLayer = ServerConfig.layerTest(process.cwd(), { prefix: "live-progress-test-" }).pipe(
   Layer.provideMerge(NodeServices.layer),
@@ -227,6 +228,18 @@ describe("layerReactor", () => {
           occurredAt: at,
           payload: { type: "todo_list", threadId: THREAD, runId: "run-0", steps: [] },
         },
+        {
+          type: "turn-item.updated",
+          threadId: ARCHIVED,
+          occurredAt: at,
+          payload: {
+            type: "todo_list",
+            threadId: ARCHIVED,
+            runId: null,
+            steps: [{ id: "a", text: "Read", status: "running" }],
+          },
+        },
+        { type: "thread.archived", threadId: ARCHIVED, occurredAt: at, payload: {} },
       ] as unknown as ReadonlyArray<OrchestrationV2DomainEvent>;
       const dependencies = Layer.mergeAll(
         Layer.mock(Orchestrator.OrchestratorV2)({
@@ -254,6 +267,7 @@ describe("layerReactor", () => {
         ],
         percent: 50,
       });
+      expect(liveProgressFor(ARCHIVED)).toBeUndefined();
     }).pipe(Effect.scoped),
   );
 });

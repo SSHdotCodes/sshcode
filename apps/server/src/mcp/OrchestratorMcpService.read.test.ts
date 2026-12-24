@@ -6,6 +6,7 @@ import {
 } from "@t3tools/provider-core/server/handoffBudget";
 import { expandDebugCommand } from "@t3tools/shared/debugCommand";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -45,6 +46,7 @@ import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 
 const threadId = ThreadId.make("thread:mcp-read");
@@ -294,6 +296,56 @@ it.effect("the thread read tool omits private appearance from a decorated chat",
       /private-picked|private-detected|appearance|detectedPicture|#cc8899|glyphs/i,
     );
   }).pipe(Effect.provide(layerSqlite)),
+);
+
+it.effect("an item read back by id says where its pasted text is saved", () =>
+  Effect.gen(function* () {
+    const item = {
+      id: TurnItemId.make("item:mcp-read:paste"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      status: "completed" as const,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      ordinal: 100,
+      title: null,
+      type: "user_message" as const,
+      messageId: MessageId.make("message:mcp-read:paste"),
+      text: "Why does this fail?",
+      attachments: [
+        {
+          type: "file" as const,
+          id: "thread-mcp-read-00000000-0000-4000-8000-000000000001",
+          name: "pasted-text.txt",
+          mimeType: "text/plain",
+          sizeBytes: 12,
+          source: { _tag: "pasted-text" as const },
+        },
+      ],
+      inputIntent: "turn_start" as const,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    };
+    const { read } = yield* makeHarness([item]);
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const result = yield* read({ view: "activity", itemId: item.id });
+    expect(result.items[0]?.text).toContain(
+      `${attachmentsDir}/thread-mcp-read-00000000-0000-4000-8000-000000000001.txt`,
+    );
+  }).pipe(
+    Effect.provide(
+      layerSqlite.pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-paste-" })),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
 );
 
 it.effect.each(stores)(
@@ -646,7 +698,7 @@ it.effect.each(stores)(
         hasMore: true,
         nextPosition: contractMaxPage.items.at(-1)?.position,
       });
-      expect(contractMaxPage.recentRuns.map((run) => run.ordinal)).toEqual([3, 2, 1]);
+      expect(contractMaxPage.recentRuns!.map((run) => run.ordinal)).toEqual([3, 2, 1]);
 
       expect(compactToolText.length).toBeGreaterThan(4_000);
       expect(compactToolText.length).toBeLessThan(20_000);

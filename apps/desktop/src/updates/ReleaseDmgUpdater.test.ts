@@ -14,6 +14,7 @@ import {
   installTarget,
   parseReleaseFeed,
   releaseCandidate,
+  spawnDetached,
   type ReleaseDmgUpdaterDeps,
 } from "./ReleaseDmgUpdater.ts";
 
@@ -209,6 +210,15 @@ describe("createReleaseDmgUpdater", () => {
       ],
     ]);
     expect(quitCount()).toBe(1);
+  });
+
+  it("downloads again after the app ended with the disk image still open", async () => {
+    const { updater, calls, root } = await setup();
+    const mount = NodePath.join(root, "updates", "0.1.1", "mount");
+    await NodeFSP.mkdir(NodePath.join(mount, "SSHCode.app"), { recursive: true });
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    expect(calls.indexOf("hdiutil detach")).toBeLessThan(calls.indexOf("hdiutil attach"));
   });
 
   it("refuses an image that doesn't match its published checksum", async () => {
@@ -465,6 +475,91 @@ exec /bin/mv "$@"
     await expect(NodeFSP.readFile(openedLog, "utf8")).resolves.toContain(app);
   });
 
+  describe("install script", () => {
+    /** Runs it with real bundles and a fake `open`, which refuses the versions in `broken`. */
+    const install = async (pid: number, broken: ReadonlyArray<string> = []) => {
+      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "install-script-"));
+      roots.push(root);
+      const app = NodePath.join(root, "SSHCode.app");
+      const staged = NodePath.join(root, "updates", "SSHCode.app");
+      const bin = NodePath.join(root, "bin");
+      for (const [bundle, version] of [
+        [app, "old"],
+        [staged, "new"],
+      ] as const) {
+        await NodeFSP.mkdir(bundle, { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(bundle, "version"), version);
+      }
+      await NodeFSP.mkdir(bin);
+      const log = NodePath.join(root, "log");
+      const tool = (name: string, script: string) =>
+        NodeFSP.writeFile(NodePath.join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      await tool(
+        "open",
+        `for app; do :; done; v=$(cat "$app/version"); echo "open $v" >> "${log}"
+case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
+      );
+      await tool("osascript", `echo "say $*" >> "${log}"`);
+      const script = NodePath.join(root, "install.sh");
+      await NodeFSP.writeFile(script, INSTALL_SCRIPT);
+      const installer = NodeChildProcess.spawn(
+        "/bin/sh",
+        [script, String(pid), app, staged, NodePath.join(root, "updates", "previous.app")],
+        {
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            SSHCODE_QUIT_TENTHS: "5",
+          },
+          stdio: "ignore",
+        },
+      );
+      await new Promise((resolve) => installer.once("exit", resolve));
+      const lines = (await NodeFSP.readFile(log, "utf8")).trim().split("\n");
+      return {
+        installed: await NodeFSP.readFile(NodePath.join(app, "version"), "utf8"),
+        first: lines[0],
+        last: lines.at(-1),
+      };
+    };
+
+    it("ends an app that doesn't quit, then updates and opens it", async () => {
+      const stuck = NodeChildProcess.spawn(
+        "/bin/sh",
+        ["-c", "trap '' TERM; while :; do sleep 1; done"],
+        {
+          stdio: "ignore",
+        },
+      );
+      expect(await install(stuck.pid!)).toEqual({
+        installed: "new",
+        first: "open new",
+        last: "open new",
+      });
+      expect(stuck.signalCode).toBe("SIGKILL");
+    }, 20_000);
+
+    it("goes back to the old app when the new one can't be opened", async () => {
+      expect(await install(999_999, ["new"])).toEqual({
+        installed: "old",
+        first: "open new",
+        last: "open old",
+      });
+    });
+
+    it("says so when nothing can be opened", async () => {
+      const result = await install(999_999, ["new", "old"]);
+      expect(result.installed).toBe("old");
+      expect(result.last).toContain("Open it from your Applications folder.");
+    });
+  });
+
+  it("reports an installer that can't be started instead of quitting", () => {
+    expect(() => spawnDetached("/no/such/shell", [])).toThrow(
+      "Couldn't start the update installer.",
+    );
+  });
+
   it("refuses a concurrent second download without clobbering the active one", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-dup-"));
     roots.push(root);
@@ -601,5 +696,95 @@ exec /bin/mv "$@"
     } finally {
       await NodeFSP.chmod(app, 0o755);
     }
+  });
+
+  it("rejects non-HTTPS release asset URLs, symlinked DMG bundles, and symlinked install.sh", async () => {
+    expect(
+      releaseCandidate(
+        {
+          tag_name: "v0.1.1",
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: "SSHCode-0.1.1-arm64.dmg",
+              browser_download_url: "http://evil.example/SSHCode-0.1.1-arm64.dmg",
+            },
+            {
+              name: "SSHCode-0.1.1-arm64.dmg.sha256",
+              browser_download_url:
+                "https://github.com/SSHdotCodes/sshcode/releases/download/v0.1.1/SSHCode-0.1.1-arm64.dmg.sha256",
+            },
+          ],
+        },
+        "arm64",
+      ),
+    ).toBeNull();
+
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-sec-"));
+    roots.push(root);
+    const app = NodePath.join(root, "Applications", "SSHCode.app");
+    await NodeFSP.mkdir(NodePath.join(app, "Contents", "MacOS"), { recursive: true });
+    const appUpdateYml = NodePath.join(root, "app-update.yml");
+    await NodeFSP.writeFile(appUpdateYml, "owner: SSHdotCodes\nrepo: sshcode\nprovider: github\n");
+    const dmgBytes = new TextEncoder().encode("disk image bytes");
+    const checksum = NodeCrypto.createHash("sha256").update(dmgBytes).digest("hex");
+    const outsideDir = NodePath.join(root, "outside");
+    await NodeFSP.mkdir(outsideDir, { recursive: true });
+    const victim = NodePath.join(root, "victim.txt");
+    await NodeFSP.writeFile(victim, "untouched");
+    let symlinkBundle = true;
+
+    const updater = createReleaseDmgUpdater({
+      fetch: (async (url: string) => {
+        if (url.endsWith("/releases/latest")) {
+          return Response.json(
+            release("0.1.1", ["SSHCode-0.1.1-arm64.dmg", "SSHCode-0.1.1-arm64.dmg.sha256"]),
+          );
+        }
+        if (url.endsWith(".sha256")) return new Response(`${checksum}  SSHCode-0.1.1-arm64.dmg\n`);
+        return new Response(dmgBytes, { headers: { "content-length": String(dmgBytes.length) } });
+      }) as unknown as typeof globalThis.fetch,
+      run: async (command, args) => {
+        if (command === "hdiutil" && args[0] === "attach") {
+          const mount = args[args.length - 1]!;
+          if (symlinkBundle) {
+            await NodeFSP.symlink(outsideDir, NodePath.join(mount, "SSHCode.app"));
+          } else {
+            await NodeFSP.mkdir(NodePath.join(mount, "SSHCode.app", "Contents"), {
+              recursive: true,
+            });
+          }
+        }
+        if (command === "ditto") await NodeFSP.cp(args[0]!, args[1]!, { recursive: true });
+        if (command === "plutil") {
+          const [, key, , plistPath] = args;
+          if (key === "CFBundleShortVersionString")
+            return plistPath!.startsWith(app) ? "0.1.0" : "0.1.1";
+          return "com.example.sshcode";
+        }
+        return "";
+      },
+      spawnDetached: () => {},
+      quit: () => {},
+      currentVersion: () => "0.1.0",
+      arch: "arm64",
+      execPath: NodePath.join(app, "Contents", "MacOS", "SSHCode"),
+      pid: 4242,
+      appUpdateYmlPath: appUpdateYml,
+      updatesDir: () => NodePath.join(root, "updates"),
+    });
+
+    await updater.checkForUpdates();
+    await expect(updater.downloadUpdate()).rejects.toThrow("holds no app");
+
+    // A planted symlink at updates/install.sh must not overwrite its target, and script mode is 0700.
+    symlinkBundle = false;
+    await updater.downloadUpdate();
+    await NodeFSP.symlink(victim, NodePath.join(root, "updates", "install.sh"));
+    updater.quitAndInstall();
+    expect(await NodeFSP.readFile(victim, "utf8")).toBe("untouched");
+    const mode = (await NodeFSP.lstat(NodePath.join(root, "updates", "install.sh"))).mode & 0o777;
+    expect(mode).toBe(0o700);
   });
 });

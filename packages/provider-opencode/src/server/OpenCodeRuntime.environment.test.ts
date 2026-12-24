@@ -328,6 +328,41 @@ server.listen(0, "127.0.0.1", () => {
   );
 });
 
+effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "says at once that a signal killed the OpenCode server while it started",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-killed-" });
+      const binaryPath = `${root}/opencode`;
+      yield* fs.writeFileString(binaryPath, "#!/bin/sh\necho starting >&2\nkill -KILL $$\n");
+      yield* fs.chmod(binaryPath, 0o700);
+      const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+      const started = yield* runtime
+        .startOpenCodeServerProcess({
+          binaryPath,
+          directory: root,
+          port: 0,
+          // Far past the test's own limit: only the exit can end the wait.
+          timeoutMs: 600_000,
+          environment: yield* HostProcess.Environment,
+        })
+        .pipe(Effect.result);
+      expect(started._tag === "Failure" ? started.failure.detail : "started").toBe(
+        "OpenCode server exited before startup completed (killed by SIGKILL).\n\nstderr:\nstarting",
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        OpenCodeRuntime.layer.pipe(
+          Layer.provide(OpenCodeServerLedger.layerTest),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  10_000,
+);
+
 describe("OpenCode database lock startup", () => {
   effectIt.live.each([
     { mode: "transient", keepPipesOpen: false },

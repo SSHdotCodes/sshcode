@@ -85,6 +85,8 @@ export function cloneWorktreeDeps(
       ]).status !== 0
     )
       return;
+    // Folders of ignored package.json files in the source, such as tools the app keeps under .t3.
+    const ignoredPackages: string[] = [];
     for (const directory of [source, worktree]) {
       const status = git(directory, [
         "status",
@@ -108,10 +110,21 @@ export function cloneWorktreeDeps(
           "--others",
           "--ignored",
           "--exclude-standard",
+          "-z",
           "--",
           ...pathspecs,
         ]);
-        if (ignored.status !== 0 || ignored.stdout !== "") return;
+        if (ignored.status !== 0) return;
+        for (const file of ignored.stdout.split("\0").filter(Boolean)) {
+          const folder = NodePath.posix.dirname(file);
+          if (
+            directory !== source ||
+            folder === "." ||
+            NodePath.posix.basename(file) !== "package.json"
+          )
+            return;
+          ignoredPackages.push(folder);
+        }
       }
     }
 
@@ -135,12 +148,11 @@ export function cloneWorktreeDeps(
       layout.included.dependencies !== true ||
       !("optionalDependencies" in layout.included) ||
       layout.included.optionalDependencies !== true ||
-      !realDirectory(NodePath.join(modules, ".pnpm")) ||
-      !NodeFS.readFileSync(NodePath.join(modules, ".pnpm", "lock.yaml")).equals(
-        NodeFS.readFileSync(NodePath.join(worktree, "pnpm-lock.yaml")),
-      )
+      !realDirectory(NodePath.join(modules, ".pnpm"))
     )
       return;
+    const lock = NodeFS.readFileSync(NodePath.join(worktree, "pnpm-lock.yaml"), "utf8");
+    if (NodeFS.readFileSync(NodePath.join(modules, ".pnpm", "lock.yaml"), "utf8") !== lock) return;
     const state: { projects?: unknown; filteredInstall?: unknown } = JSON.parse(
       NodeFS.readFileSync(NodePath.join(modules, workspaceState), "utf8"),
     );
@@ -149,6 +161,16 @@ export function cloneWorktreeDeps(
       state.projects === null ||
       typeof state.projects !== "object" ||
       !(source in state.projects)
+    )
+      return;
+    // An install reads an ignored package.json only as a workspace package or a local dependency.
+    // Refusing for any other one made every worktree a full install, whose 300,000 new files cost
+    // macOS's file event service about 50 seconds of processor time.
+    const projects = state.projects;
+    if (
+      ignoredPackages.some(
+        (folder) => NodePath.join(source, folder) in projects || lock.includes(folder),
+      )
     )
       return;
 

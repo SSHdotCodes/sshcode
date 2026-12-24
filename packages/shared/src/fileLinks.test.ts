@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { parseFileUrlHref, splitFilePathPosition, resolvePathLinkTarget } from "./fileLinks.ts";
+import {
+  fileLinkLabel,
+  parseFileUrlHref,
+  resolvePathLinkTarget,
+  splitFilePathPosition,
+  storedAttachmentName,
+} from "./fileLinks.ts";
 
 describe("parseFileUrlHref", () => {
   it.each([
@@ -68,5 +74,24 @@ describe("resolvePathLinkTarget", () => {
     ["C:/Users/julius/project", "C:/Users/julius\\notes.md:3"],
   ])("resolves home paths against the Windows cwd %s", (cwd, expected) => {
     expect(resolvePathLinkTarget("~/notes.md:3", cwd)).toBe(expected);
+  });
+});
+
+describe("storedAttachmentName", () => {
+  const stored =
+    "/home/user/data/userdata/attachments/thread-delegated-task-command-3amcp-3af505eb10-e0fb7e49-46d4-426a-88b4-c36a4bacf211-txt.txt";
+
+  it("names a stored attachment as the agent did, never by its random id", () => {
+    expect(storedAttachmentName(stored, "script_with_times.txt")).toBe("script_with_times.txt");
+    expect(storedAttachmentName(stored, stored)).toBe("attachment.txt");
+    expect(storedAttachmentName(stored)).toBe("attachment.txt");
+    expect(fileLinkLabel({ path: stored }, new Map(), "the script")).toBe("the script");
+  });
+
+  it("leaves other files their own name", () => {
+    expect(storedAttachmentName("/repo/attachments/notes.txt", "the notes")).toBeUndefined();
+    expect(fileLinkLabel({ path: "/repo/attachments/notes.txt" }, new Map(), "the notes")).toBe(
+      "notes.txt",
+    );
   });
 });

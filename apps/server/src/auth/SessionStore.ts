@@ -23,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
@@ -448,6 +449,11 @@ export class SessionStore extends Context.Service<
 
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
+/**
+ * A browser sends the cookies of every 127.0.0.1 port to all of them. A month of sandboxes made
+ * that longer than a small local server accepts, and its pages came up blank.
+ */
+const SANDBOX_SESSION_TTL = Duration.days(1);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
 
 const SessionClaims = Schema.Struct({
@@ -530,6 +536,9 @@ export const make = Effect.gen(function* () {
     development: serverConfig.devUrl !== undefined,
   } as const;
   const cookieName = resolveSessionCookieName(cookieInput);
+  const defaultTtl = (yield* HostProcess.Environment).T3CODE_QA_SANDBOX
+    ? SANDBOX_SESSION_TTL
+    : DEFAULT_SESSION_TTL;
   const legacyCookieName = resolveLegacySessionCookieName(cookieInput);
   const devAuth = resolveReusableDevAuth(serverConfig);
   // Require mode (A-E7a.2, A-E7a.3). Absent (tests, CLI processes): off.
@@ -696,7 +705,9 @@ export const make = Effect.gen(function* () {
           cause: new PairingGrantStore.ReservedDesktopBootstrapSubjectError({}),
         });
       }
-      if (E2eRequire.refusesSubject(policy(), input?.subject ?? "browser")) {
+      if (
+        E2eRequire.refusesSubject(policy(), input?.subject ?? "browser", input?.proofKeyThumbprint)
+      ) {
         return yield* new SessionCredentialIssueError({
           cause: new Error("Refused while this Mac requires end-to-end encryption."),
         });
@@ -716,7 +727,7 @@ export const make = Effect.gen(function* () {
       );
       const issuedAt = yield* DateTime.now;
       const expiresAt = DateTime.add(issuedAt, {
-        milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),
+        milliseconds: Duration.toMillis(input?.ttl ?? defaultTtl),
       });
       const claims: SessionClaims = {
         v: 1,
@@ -934,6 +945,7 @@ export const make = Effect.gen(function* () {
             subject: claims.sub,
             issuedAt: claims.iat,
             desktopIssued: desktopIssued.has(claims.sid),
+            proofKeyThumbprint: claims.jkt,
           },
           observedAt.epochMilliseconds,
         )
@@ -1080,6 +1092,7 @@ export const make = Effect.gen(function* () {
           subject: row.value.subject,
           issuedAt: row.value.issuedAt.epochMilliseconds,
           desktopIssued: desktopIssued.has(claims.sid),
+          proofKeyThumbprint: claims.jkt,
         },
         observedAt.epochMilliseconds,
       )

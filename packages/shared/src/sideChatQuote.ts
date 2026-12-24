@@ -14,7 +14,7 @@ export function sideChatPromptAbout(quote: string | null, question: string): str
   if (excerpt.length === 0) return question;
   const cut =
     excerpt.length > SIDE_CHAT_QUOTE_MAX_CHARS
-      ? `${excerpt.slice(0, SIDE_CHAT_QUOTE_MAX_CHARS)}…`
+      ? `${excerpt.slice(0, SIDE_CHAT_QUOTE_MAX_CHARS).replace(/[\uD800-\uDBFF]$/, "")}…`
       : excerpt;
   const quoted = cut
     .split("\n")

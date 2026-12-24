@@ -151,7 +151,11 @@ import { ListState } from "../ui/list-state";
 import { AnimatedHeight } from "../AnimatedHeight";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Textarea } from "../ui/textarea";
-import { getPairingServerKeyFromUrl, RemotePairingUrlInvalidError } from "@t3tools/shared/remote";
+import {
+  getPairingServerKeyFromUrl,
+  RemoteBackendUrlInvalidError,
+  RemotePairingUrlInvalidError,
+} from "@t3tools/shared/remote";
 import { getPairingTokenFromUrl } from "../../pairingUrl";
 import { readHostedPairingRequest } from "../../hostedPairing";
 import {
@@ -197,6 +201,7 @@ import {
 } from "~/state/environments";
 import { APP_VERSION } from "~/branding";
 import { requestConfirmDialog } from "~/confirmDialog";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
 import { ConnectionStatusDot } from "../ConnectionStatusDot";
@@ -352,6 +357,9 @@ function parsePairingUrlFields(input: string): {
   // key it carried would trust whoever answers first.
   const hostedPairingRequest = readHostedPairingRequest(url);
   if (hostedPairingRequest) {
+    if (hostedPairingRequest.hostError !== undefined) {
+      throw new RemoteBackendUrlInvalidError({ source: "hosted-pairing-host" });
+    }
     if (hostedPairingRequest.serverKeyDamaged === true) {
       throw new RemotePairingUrlInvalidError({ serverKey: true });
     }
@@ -390,7 +398,7 @@ function parseRemotePairingFields(input: {
   const host = input.host.trim();
   const pairingCode = input.pairingCode.trim();
   if (!host) {
-    throw new Error("Enter a backend host.");
+    throw new Error("Enter the computer's address.");
   }
   if (!pairingCode) {
     throw new Error("Enter a pairing code.");
@@ -576,7 +584,7 @@ function endpointShareHint(endpoint: AdvertisedEndpoint, url: string): string {
     case "public":
       return "Reachable from anywhere";
     case "loopback":
-      return "Clients on this machine";
+      return "Clients on this computer";
   }
 }
 
@@ -697,7 +705,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
           kind === "hosted-link"
             ? "Open it in the browser on the device you want to connect."
             : kind === "link"
-              ? "Open it in the client you want to pair to this environment."
+              ? "Open it in the client you want to pair to this computer."
               : "Paste it into another client to finish pairing.",
       });
     },
@@ -777,11 +785,11 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
             <AccessScopeSummary scopes={pairingLink.scopes} label="Pairing link scopes" />
           </p>
           {!credential ? (
-            <p className="text-2xs text-muted-foreground/70">
+            <p className="text-2xs text-muted-foreground">
               Create a new link to share from this client.
             </p>
           ) : shareablePairingUrl === null ? (
-            <p className="text-2xs text-muted-foreground/70">
+            <p className="text-2xs text-muted-foreground">
               Copy the token and pair from another client using this backend&apos;s reachable host.
             </p>
           ) : null}
@@ -888,7 +896,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
                 role="radiogroup"
                 aria-label="Endpoint the pairing QR code and URL use"
               >
-                <p className="text-2xs text-muted-foreground/70">Reach this machine via</p>
+                <p className="text-2xs text-muted-foreground">Reach this computer via</p>
                 {endpointCopyOptions.map((option) => {
                   const isSelected = option.id === selectedQrOption?.id;
                   return (
@@ -913,7 +921,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
                       >
                         {option.label}
                       </span>
-                      <span className="min-w-0 truncate text-2xs text-muted-foreground/70">
+                      <span className="min-w-0 truncate text-2xs text-muted-foreground">
                         {option.detail}
                       </span>
                     </button>
@@ -957,9 +965,9 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
             </div>
           ) : (
             <div className="flex size-[192px] shrink-0 items-center justify-center self-center rounded-xl border border-border/50 p-4 sm:self-start">
-              <p className="text-center text-2xs text-muted-foreground/70">
-                No QR for this endpoint. Another device scanning a loopback link would dial itself;
-                copy the URL for use on this machine instead.
+              <p className="text-center text-2xs text-muted-foreground">
+                This address only works on this computer, so there is no QR code. Copy the link
+                instead.
               </p>
             </div>
           )}
@@ -1019,7 +1027,7 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
             />
             <h3 className="text-sm font-medium text-foreground">{primaryLabel}</h3>
             {clientSession.current ? (
-              <span className="text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5">
+              <span className="text-3xs text-muted-foreground rounded-md border border-border/50 bg-muted/50 px-1 py-0.5">
                 This device
               </span>
             ) : null}
@@ -1232,7 +1240,7 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
               {selectedScopes.length === 0 ? (
                 <p className="text-xs text-destructive">Select at least one permission.</p>
               ) : selectedScopes.includes(AuthAccessWriteScope) ? (
-                <p className="text-xs text-warning">
+                <p className="text-xs text-warning-foreground">
                   This client can create or revoke access for other devices.
                 </p>
               ) : null}
@@ -1497,7 +1505,15 @@ function EncryptionChoiceAction({
   const encryptAgain = useAtomCommand(environmentCatalog.stopConnectingWithoutEncryption);
   if (connection.encryption === "none-chosen") {
     return (
-      <Button size="xs" variant="outline" onClick={() => void encryptAgain(environmentId)}>
+      <Button
+        size="xs"
+        variant="outline"
+        onClick={() =>
+          void encryptAgain(environmentId).then((result) =>
+            toastCommandFailure(result, "Could not turn encryption back on"),
+          )
+        }
+      >
         Use encryption
       </Button>
     );
@@ -1525,7 +1541,9 @@ function EncryptionChoiceAction({
               variant="destructive"
               onClick={() => {
                 setConfirmOpen(false);
-                void connectUnencrypted(environmentId);
+                void connectUnencrypted(environmentId).then((result) =>
+                  toastCommandFailure(result, "Could not connect without encryption"),
+                );
               }}
             >
               <span className="[text-box:trim-both_cap_alphabetic]">Connect</span>
@@ -1898,7 +1916,7 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
   const [isUpdatingPreference, setIsUpdatingPreference] = useState(false);
 
   const disabledReason = !isSignedIn
-    ? "Sign in to T3 Connect to manage this environment."
+    ? "Sign in to T3 Connect to manage this computer."
     : !canManageRelay
       ? "Your session does not have permission to manage T3 Connect access."
       : null;
@@ -1923,10 +1941,10 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
             ? "T3 Connect tunnel disabled"
             : "T3 Connect unlinked",
         description: enabled
-          ? "This environment is available through T3 Connect."
+          ? "This computer is available through T3 Connect."
           : publishAgentActivity
             ? "The managed tunnel was removed. Agent activity publishing stays on."
-            : "This environment is no longer available through T3 Connect.",
+            : "This computer is no longer available through T3 Connect.",
       });
     }
     setIsUpdating(false);
@@ -1945,8 +1963,8 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
         type: "success",
         title: enabled ? "Agent activity enabled" : "Agent activity disabled",
         description: enabled
-          ? "This environment publishes agent activity to your mobile clients."
-          : "This environment will stop publishing agent activity.",
+          ? "This computer publishes agent activity to your mobile clients."
+          : "This computer will stop publishing agent activity.",
       });
     }
     setIsUpdatingPreference(false);
@@ -1964,8 +1982,8 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
         type: "success",
         title: enabled ? "Webhooks held while offline" : "Webhooks no longer held",
         description: enabled
-          ? "T3 Connect keeps webhook requests for up to 24 hours while this environment is offline."
-          : "Requests to an offline environment now fail. Anything already held is still delivered.",
+          ? "T3 Connect keeps webhook requests for up to 24 hours while this computer is offline."
+          : "Requests to an offline computer now fail. Anything already held is still delivered.",
       });
     }
     setIsUpdatingPreference(false);
@@ -1978,12 +1996,12 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
           title={searchableSetting("t3-connect").title}
           description={
             linkRevoked
-              ? "This environment was removed from T3 Connect. Turn it on to link it again."
+              ? "This computer was removed from T3 Connect. Turn it on to link it again."
               : managedTunnelActive
-                ? "This environment is available to your other devices through T3 Connect."
+                ? "This computer is available to your other devices through T3 Connect."
                 : managedTunnelOutOfSync
-                  ? "T3 Connect is out of sync. This environment is linked only to publish agent activity, so other devices cannot connect. Turn T3 Connect on to repair it."
-                  : "Make this environment available to your other devices through T3 Connect."
+                  ? "T3 Connect is out of sync. This computer is linked only to publish agent activity, so other devices cannot connect. Turn T3 Connect on to repair it."
+                  : "Make this computer available to your other devices through T3 Connect."
           }
           status={operationError ?? primaryCloudLinkState.error}
           control={
@@ -2004,7 +2022,7 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
       ) : linkRevoked ? (
         <SettingsRow
           title={searchableSetting("t3-connect").title}
-          description="This environment was removed from T3 Connect. Run `sshcode connect link` on the host to link it again."
+          description="This computer was removed from T3 Connect. Run `sshcode connect link` on the host to link it again."
         />
       ) : null}
       <SettingsRow
@@ -2029,10 +2047,10 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
       {managedTunnelActive ? (
         <SettingsRow
           title={searchableSetting("hold-webhooks-while-offline").title}
-          description="Keep webhook requests for up to 24 hours while this environment is offline, then deliver them. Off: T3 Connect only forwards requests and stores nothing."
+          description="Keep webhook requests for up to 24 hours while this computer is offline, then deliver them. Off: T3 Connect only forwards requests and stores nothing."
           control={
             <CloudLinkSwitch
-              ariaLabel="Hold webhook requests while this environment is offline"
+              ariaLabel="Hold webhook requests while this computer is offline"
               checked={holdWebhooksWhileOffline}
               disabled={!canManageRelay || !isSignedIn || primaryCloudLinkState.isPending || isBusy}
               disabledReason={disabledReason}
@@ -2067,11 +2085,11 @@ function CloudLinkRow({
 function EmptyRemoteEnvironments({ cloudEnabled = true }: { readonly cloudEnabled?: boolean }) {
   return (
     <ListState
-      title="No saved remote environments"
+      title="No other computers yet"
       description={
         cloudEnabled
-          ? "Choose Add environment to pair a device, or connect one from T3 Connect."
-          : "Choose Add environment to pair another device."
+          ? "Choose Add computer to pair a device, or connect one from T3 Connect."
+          : "Choose Add computer to pair another device."
       }
     />
   );
@@ -2104,7 +2122,9 @@ export function ConnectionsSettings() {
   const connectSshEnvironment = useAtomCommand(connectSshEnvironmentAtom, {
     reportFailure: false,
   });
-  const removeEnvironment = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
+  const removeEnvironment = useAtomCommand(environmentCatalog.removeByUser, {
+    reportFailure: false,
+  });
   const registerEnvironment = useAtomCommand(environmentCatalog.register, {
     reportFailure: false,
   });
@@ -2643,7 +2663,7 @@ export function ConnectionsSettings() {
       setAddBackendDialogOpen(false);
       toastManager.add({
         type: "success",
-        title: routeTarget ? "Route added" : "Environment connected",
+        title: routeTarget ? "Route added" : "Computer connected",
         description: routeTarget
           ? `${routeTarget.label} can now be reached over SSH ${target.alias}.`
           : `${target.alias} is ready over an SSH-managed tunnel.`,
@@ -2681,12 +2701,12 @@ export function ConnectionsSettings() {
         serverKey: savedBackendServerKey,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to add backend.";
+      const message = error instanceof Error ? error.message : "The computer could not be added.";
       setSavedBackendError(message);
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Could not add backend",
+          title: "Could not add computer",
           description: message,
         }),
       );
@@ -2701,12 +2721,12 @@ export function ConnectionsSettings() {
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        const message = error instanceof Error ? error.message : "Failed to add backend.";
+        const message = error instanceof Error ? error.message : "The computer could not be added.";
         setSavedBackendError(message);
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Could not add backend",
+            title: "Could not add computer",
             description: message,
           }),
         );
@@ -2731,8 +2751,8 @@ export function ConnectionsSettings() {
           }
         : {
             type: "success",
-            title: "Backend added",
-            description: "The environment is saved and will reconnect on app startup.",
+            title: "Computer added",
+            description: "It is saved and connects again when the app starts.",
           },
     );
     setIsAddingSavedBackend(false);
@@ -2844,12 +2864,12 @@ export function ConnectionsSettings() {
         const message =
           error instanceof Error
             ? error.message
-            : `Failed to switch the backend ${enabled ? "on" : "off"}.`;
+            : `The computer could not be switched ${enabled ? "on" : "off"}.`;
         setSavedBackendError(message);
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: `Could not switch backend ${enabled ? "on" : "off"}`,
+            title: `Could not switch computer ${enabled ? "on" : "off"}`,
             description: message,
           }),
         );
@@ -2867,12 +2887,13 @@ export function ConnectionsSettings() {
       setRemovingSavedEnvironmentId(null);
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        const message = error instanceof Error ? error.message : "Failed to remove backend.";
+        const message =
+          error instanceof Error ? error.message : "The computer could not be removed.";
         setSavedBackendError(message);
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Could not remove backend",
+            title: "Could not remove computer",
             description: message,
           }),
         );
@@ -3078,7 +3099,7 @@ export function ConnectionsSettings() {
       {relayRouteOffer !== null ? (
         <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
           <p className="text-xs text-muted-foreground">
-            This machine is on your T3 Connect account. Use it as a fallback route.
+            This computer is on your T3 Connect account. Use it as a fallback route.
           </p>
           <Button
             size="xs"
@@ -3099,7 +3120,7 @@ export function ConnectionsSettings() {
         onClick={() => void handleAddSavedBackend()}
       >
         <PlusIcon className="size-3.5" />
-        {isAddingSavedBackend ? "Adding…" : routeTarget ? "Add route" : "Add environment"}
+        {isAddingSavedBackend ? "Adding…" : routeTarget ? "Add route" : "Add computer"}
       </Button>
     </div>
   );
@@ -3220,7 +3241,7 @@ export function ConnectionsSettings() {
           onClick={() => void handleAddSavedBackend()}
         >
           <PlusIcon className="size-3.5" />
-          {isAddingSavedBackend ? "Adding…" : routeTarget ? "Add route" : "Add environment"}
+          {isAddingSavedBackend ? "Adding…" : routeTarget ? "Add route" : "Add computer"}
         </Button>
       </div>
     </div>
@@ -3580,8 +3601,8 @@ export function ConnectionsSettings() {
         tailscaleHttpsEndpoint
           ? tailscaleHttpsEndpoint.status === "available"
             ? tailscaleHttpsEndpoint.httpBaseUrl
-            : "Use Tailscale Serve to expose this backend through a MagicDNS HTTPS URL."
-          : "Start Tailscale to set up HTTPS access through MagicDNS."
+            : "Give this computer an https address on your Tailscale network."
+          : "Start Tailscale to give this computer an https address."
       }
       control={
         tailscaleHttpsEndpoint ? (
@@ -3639,12 +3660,12 @@ export function ConnectionsSettings() {
               desktopServerExposureState?.endpointUrl
                 ? `Reachable at ${desktopServerExposureState.endpointUrl}`
                 : desktopServerExposureState?.advertisedHost
-                  ? `Exposed on all interfaces. Pairing links use ${desktopServerExposureState.advertisedHost}.`
-                  : "Exposed on all interfaces."
+                  ? `Other devices on your network can connect. Pairing links use ${desktopServerExposureState.advertisedHost}.`
+                  : "Other devices on your network can connect."
             }
           />
         ) : desktopServerExposureState ? (
-          "Limited to this machine."
+          "Only this computer can connect."
         ) : (
           "Loading…"
         )
@@ -3662,12 +3683,12 @@ export function ConnectionsSettings() {
       title={searchableSetting("network-access").title}
       description={
         desktopBridge
-          ? "This connection cannot view or change network exposure."
+          ? "This connection can't see or change network access."
           : currentAuthPolicy === "remote-reachable"
-            ? "Remote access is already configured. Change network exposure where the server starts."
+            ? "Other devices can connect. This is set where SSHCode is started."
             : currentAuthPolicy === "loopback-browser"
-              ? "Only this machine can connect. Restart with a non-loopback host for remote pairing."
-              : "Network exposure information is unavailable."
+              ? "Only this computer can connect. To let others in, start SSHCode with an address they can reach."
+              : "Network access can't be checked right now."
       }
       control={
         !desktopBridge &&
@@ -3700,9 +3721,7 @@ export function ConnectionsSettings() {
         <>
           <SettingsSection
             {...searchableSetting("connections-environment")}
-            title={
-              primaryEnvironment?.label ?? (desktopBridge ? "This machine" : "Primary environment")
-            }
+            title={primaryEnvironment?.label ?? (desktopBridge ? "This computer" : "Main computer")}
             icon={
               <EnvironmentMachineIcon
                 aria-hidden
@@ -3723,7 +3742,7 @@ export function ConnectionsSettings() {
                         type="button"
                         variant="ghost-muted"
                         size="icon-xs"
-                        aria-label="More actions for this machine"
+                        aria-label="More actions for this computer"
                       />
                     }
                   >
@@ -4117,8 +4136,8 @@ export function ConnectionsSettings() {
       ) : (
         <SettingsSection {...searchableSetting("connections-environment")}>
           <SettingsRow
-            title="No environment selected"
-            description="Connect an environment to view its settings and access."
+            title="No computer selected"
+            description="Connect a computer to view its settings and access."
           />
           {/* A turned-off local environment leaves no primary environment, so its switch lives here too. */}
           <LocalEnvironmentSetting />
@@ -4143,7 +4162,7 @@ export function ConnectionsSettings() {
       />
       <SettingsSection
         {...searchableSetting("remote-environments")}
-        title="Environments"
+        title="Computers"
         headerAction={
           <div className="flex items-center gap-1">
             {savedServerUpdateTargets.length > 0 ? (
@@ -4164,19 +4183,19 @@ export function ConnectionsSettings() {
                 render={
                   <Button size="xs" variant="outline">
                     <PlusIcon className="size-3" />
-                    Add environment
+                    Add computer
                   </Button>
                 }
               />
               <DialogPopup className="max-h-[80dvh] sm:max-w-3xl">
                 <DialogHeader>
                   <DialogTitle>
-                    {routeTarget ? `Add a route to ${routeTarget.label}` : "Add environment"}
+                    {routeTarget ? `Add a route to ${routeTarget.label}` : "Add computer"}
                   </DialogTitle>
                   <DialogDescription>
                     {routeTarget
-                      ? "Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine."
-                      : "Pair another environment to this client."}
+                      ? "Pair this computer again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second computer."
+                      : "Pair another computer to this client."}
                   </DialogDescription>
                 </DialogHeader>
                 <DialogPanel>
@@ -4187,13 +4206,13 @@ export function ConnectionsSettings() {
                         {renderConnectionModeCard({
                           mode: "remote",
                           title: "Remote link",
-                          description: "Enter a backend host and pairing code.",
+                          description: "Enter an address and a pairing code.",
                           icon: <ChevronsLeftRightEllipsisIcon aria-hidden className="size-4" />,
                         })}
                         {renderConnectionModeCard({
                           mode: "ssh",
                           title: "SSH",
-                          description: "Use local SSH config, agent, and tunnels for the backend.",
+                          description: "Connect with the SSH setup on this computer.",
                           icon: <TerminalIcon aria-hidden className="size-4" />,
                         })}
                       </div>

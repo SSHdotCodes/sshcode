@@ -11,7 +11,7 @@ import {
   type NoiseHandshake,
   type NoiseHandshakeFinish,
 } from "../noise.ts";
-import { generateKeyPair, type NoisePrimitives } from "../primitives.ts";
+import { copyBytes, generateKeyPair, type NoisePrimitives } from "../primitives.ts";
 import { checkPaddedCiphertext } from "../records.ts";
 import { defaultTextCodec, type StreamTextCodec } from "../stream-protocol.ts";
 import { MAX_SESSION_WINDOW } from "../stream-window.ts";
@@ -261,23 +261,29 @@ export function startE2eClient(options: E2eClientOptions) {
           let login: SessionLogin | undefined;
           let remembered: Uint8Array | undefined;
           try {
-            if (version === undefined) {
-              // A hint only: it saves the first pass, and nothing trusts it.
-              // Enrollment runs version 1 whatever the store says, so it reads nothing here.
-              knownServerVersion =
-                newest > 1
-                  ? await trust.readServerVersion(environmentId).catch(() => undefined)
-                  : undefined;
-              version = newest > 1 && (knownServerVersion ?? 1) > 1 ? 2 : 1;
-            }
             if (enrollment) {
+              if (version === undefined) {
+                knownServerVersion = undefined;
+                version = 1;
+              }
               prepared ??= await trust.prepareEnrollment(environmentId, () =>
                 generateKeyPair(primitives),
               );
               pinned = prepared.pin;
               identity = new NoiseIdentity(primitives, prepared.key.privateKey);
             } else {
-              pinned = await trust.readPin(environmentId);
+              // Read the server version hint and pin concurrently to save a serial Keychain/storage hop.
+              const [versionResult, pinResult] = await Promise.all([
+                version === undefined && newest > 1
+                  ? trust.readServerVersion(environmentId).catch(() => undefined)
+                  : Promise.resolve(knownServerVersion),
+                trust.readPin(environmentId),
+              ]);
+              if (version === undefined) {
+                knownServerVersion = versionResult;
+                version = newest > 1 && (knownServerVersion ?? 1) > 1 ? 2 : 1;
+              }
+              pinned = pinResult;
               if (!pinned && options.session) {
                 // Session mode: nothing of this device is enrolled, so nothing of it is reused.
                 remembered = await trust.readServerKey(environmentId);
@@ -864,7 +870,7 @@ function connect(input: AttemptInput) {
       switch (stage) {
         case "message-2":
           message2Body(data, hybrid);
-          void readSecond(Uint8Array.from(data));
+          void readSecond(copyBytes(data));
           return;
         case "ready":
         case "checking-ready":
@@ -873,11 +879,11 @@ function connect(input: AttemptInput) {
           options.onActivity?.();
           if (isClosed()) return;
           if (stage === "open") session!.receiveCiphertext(data);
-          else if (stage === "ready") void readReady(Uint8Array.from(data));
+          else if (stage === "ready") void readReady(copyBytes(data));
           else {
             waitingBytes += data.length;
             if (waitingBytes > MAX_SESSION_WINDOW) throw new Error("E2E ready queue limit");
-            waiting.push(Uint8Array.from(data));
+            waiting.push(copyBytes(data));
           }
           return;
         default:

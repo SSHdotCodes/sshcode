@@ -4,6 +4,8 @@ import { NodeId, RunId, TeamBoardError, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -243,6 +245,61 @@ it.effect("bounds the checkpoint as members rotate through the same active push"
     ).toBeLessThanOrEqual(2 * sizes[0]!);
     yield* Effect.promise(() => writeAgentQualityArtifact("board-checkpoint-rotation", sizes));
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("notices queued together share a save, and none is reported before it is saved", () =>
+  Effect.gen(function* () {
+    const journal = yield* TeamBoardJournal.TeamBoardJournal;
+    let saved = new Set<string>();
+    let saves = 0;
+    const saving = yield* Deferred.make<void>();
+    const finishFirstSave = yield* Deferred.make<void>();
+    const mailbox = yield* TeamBoardMailbox.make({
+      ...journal,
+      saveNotices: (entries) =>
+        Effect.gen(function* () {
+          saves += 1;
+          yield* Deferred.succeed(saving, undefined);
+          yield* Deferred.await(finishFirstSave);
+          saved = new Set(entries.map((entry) => entry.id));
+        }),
+    });
+    const enqueue = (index: number) =>
+      mailbox
+        .enqueue({
+          id: `notice-${index}`,
+          threadId: ThreadId.make(`recipient-${index}`),
+          runId: neon.runId,
+          at: index,
+          durable: true,
+          pushId: "shared-save",
+          text: "Fixture notice",
+        })
+        .pipe(
+          Effect.tap(({ saved: reported }) =>
+            Effect.sync(() => {
+              expect(reported).toBe(true);
+              expect(saved.has(`notice-${index}`)).toBe(true);
+            }),
+          ),
+        );
+    const first = yield* Effect.forkChild(enqueue(0));
+    yield* Deferred.await(saving);
+    // These join while the first save runs, so they need the one after it.
+    const rest = yield* Effect.forkChild(
+      Effect.forEach(
+        Array.from({ length: 59 }, (_, index) => index + 1),
+        enqueue,
+        { concurrency: "unbounded", discard: true },
+      ),
+      { startImmediately: true },
+    );
+    yield* Deferred.succeed(finishFirstSave, undefined);
+    yield* Fiber.join(first);
+    yield* Fiber.join(rest);
+    expect(saves).toBe(2);
+    expect(saved.size).toBe(60);
+  }).pipe(Effect.provide(TeamBoardJournal.layer.pipe(Layer.provide(fixture)))),
 );
 
 it.effect("bounds the persisted mailbox across many retired recipient chats", () =>

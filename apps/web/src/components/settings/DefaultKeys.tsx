@@ -9,6 +9,7 @@ import {
 import {
   availableProjectKeys,
   activeKeyApprovals,
+  approvalHost,
   keyUsageLines,
   projectDraft,
   projectDraftKey,
@@ -120,7 +121,9 @@ function EditDefault({
     try {
       const result = await save({
         environmentId:
-          input.action === "assign" && onMac && (!remove || draft.original?.macManaged)
+          (input.action === "assign" || input.action === "modal-default") &&
+          onMac &&
+          (!remove || draft.original?.macManaged)
             ? onMac
             : environmentId,
         input,
@@ -395,10 +398,12 @@ export function ProjectActivity({ item }: { item: ApiKeyMetadata }) {
 function AccessList({
   approvals,
   environmentId,
+  mac,
   refresh,
 }: {
   approvals: ReturnType<typeof activeKeyApprovals>;
   environmentId: EnvironmentId;
+  mac: EnvironmentId | undefined;
   refresh: () => void;
 }) {
   const allowed = useAtomValue(serverEnvironment.saveApiKey.permissionAtom(environmentId));
@@ -409,15 +414,16 @@ function AccessList({
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const lock = useRef(false);
-  const remove = async (approvalId: string) => {
-    if (!allowed || lock.current) return;
+  const remove = async (approval: (typeof approvals)[number]) => {
+    const host = approvalHost(approval, environmentId, mac);
+    if (!allowed || !host || lock.current) return;
     lock.current = true;
-    setPending(approvalId);
+    setPending(approval.id);
     setFailed(false);
     try {
       const result = await revoke({
-        environmentId,
-        input: { action: "revoke-project", approvalId },
+        environmentId: host,
+        input: { action: "revoke-project", approvalId: approval.id },
       });
       if (result._tag !== "Success") setFailed(true);
       refresh();
@@ -447,15 +453,19 @@ function AccessList({
                 </p>
               ))}
             </div>
-            <Button
-              size="xs"
-              variant="outline"
-              aria-label={"Revoke " + a.keys + " for " + a.title}
-              disabled={pending !== null}
-              onClick={() => void remove(a.id)}
-            >
-              {pending === a.id ? "Revoking…" : "Revoke"}
-            </Button>
+            {approvalHost(a, environmentId, mac) ? (
+              <Button
+                size="xs"
+                variant="outline"
+                aria-label={"Revoke " + a.keys + " for " + a.title}
+                disabled={pending !== null}
+                onClick={() => void remove(a)}
+              >
+                {pending === a.id ? "Revoking…" : "Revoke"}
+              </Button>
+            ) : (
+              <span className="shrink-0 text-xs text-muted-foreground">Managed on Mac</span>
+            )}
           </div>
         ))}
       </div>
@@ -496,7 +506,9 @@ export function DefaultKeys({
                   <span className="wrap-anywhere font-mono text-xs">{projectKeyLabel(row)}</span>
                   <span
                     className={
-                      row.warning ? "text-xs text-warning" : "text-xs text-muted-foreground"
+                      row.warning
+                        ? "text-xs text-warning-foreground"
+                        : "text-xs text-muted-foreground"
                     }
                   >
                     {row.expiry}
@@ -507,7 +519,7 @@ export function DefaultKeys({
               ) : null}
             </div>
             {row.conflict ? (
-              <p role="alert" className="text-xs text-warning">
+              <p role="alert" className="text-xs text-warning-foreground">
                 Two choices match. Clear one to use this default.
               </p>
             ) : null}
@@ -515,7 +527,7 @@ export function DefaultKeys({
               <p className="text-xs text-muted-foreground">Managed on Mac</p>
             ) : null}
             {item?.proposals?.length ? (
-              <p className="text-xs text-warning">Connection requested</p>
+              <p className="text-xs text-warning-foreground">Connection requested</p>
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -573,7 +585,11 @@ export function DefaultKeys({
       </div>
       <p className="mt-1 text-xs text-muted-foreground">{projectKeyIntro}</p>
       {expiring.map((r) => (
-        <p role="status" key={r.item?.id} className="mt-2 wrap-anywhere text-xs text-warning">
+        <p
+          role="status"
+          key={r.item?.id}
+          className="mt-2 wrap-anywhere text-xs text-warning-foreground"
+        >
           {r.title} · {projectKeyLabel(r)} · {r.expiry}
         </p>
       ))}
@@ -597,6 +613,7 @@ export function DefaultKeys({
       <AccessList
         approvals={activeKeyApprovals(keys, now)}
         environmentId={environmentId}
+        mac={mac}
         refresh={refresh}
       />
       {edit && allowed ? (

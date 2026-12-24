@@ -25,6 +25,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverGetUsageContributors]: AuthDiagnosticsReadScope,
   [WS_METHODS.overviewGetSummary]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverRecordAutoModelFeedback]: AuthSettingsWriteScope,
+  [WS_METHODS.serverPrepareAutoModel]: AuthOrchestrationOperateScope,
+  [WS_METHODS.serverGetAutoModelReport]: AuthSettingsWriteScope,
   [WS_METHODS.serverDecideAutoModelTask]: AuthSettingsWriteScope,
   [WS_METHODS.toolsAgentMcpServers]: AuthProvidersManageScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
@@ -50,6 +52,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.ownerPhonesRemove]: AuthAccessWriteScope,
   [WS_METHODS.ownerPhonesStartPairing]: AuthAccessWriteScope,
   [WS_METHODS.ownerPhonesClaim]: AuthSharingWriteScope,
+  [WS_METHODS.ownerPhonesSync]: AuthAccessWriteScope,
+  [WS_METHODS.ownerPhonesEncryptedOnlyGet]: AuthSettingsWriteScope,
+  [WS_METHODS.ownerPhonesEncryptedOnlySet]: AuthAccessWriteScope,
   [WS_METHODS.harnessDefaultsUpdate]: AuthSettingsWriteScope,
   // Unsent prompts are private to trusted devices.
   [WS_METHODS.draftsSubscribe]: AuthSettingsWriteScope,
@@ -130,7 +135,7 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
-  // A contributor list includes chat titles and links alongside quota data.
+  // Usage breakdowns include chat titles and links alongside quota data.
   if (method === WS_METHODS.serverGetUsageContributors)
     return [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
   if (

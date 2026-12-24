@@ -1,6 +1,5 @@
 import { DraftSyncCoordinator } from "../state/DraftSyncCoordinator";
 import { IntroductionConflictNotice } from "../components/cloud/IntroductionConflictNotice";
-import { questPanelRole } from "../questBridge";
 import { PermissionUpdateNotice } from "../components/PermissionUpdateNotice";
 import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
@@ -9,46 +8,49 @@ import {
   Link,
   redirect,
   createRootRoute,
-  type ErrorComponentProps,
   useLocation,
   useNavigate,
-  useRouter,
 } from "@tanstack/react-router";
-import { Check, Copy } from "lucide";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL, APP_VERSION } from "../branding";
+import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "../branding";
 import { resolveServerBackedAppDisplayName } from "../branding.logic";
+import { AppearanceSync } from "../components/AppearanceSync";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
-import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
-import { CommandPalette } from "../components/CommandPalette";
-import { RemoteLinkInviteDialogHost } from "../components/chat/RemoteLinkInviteDialog";
-import { BotDialogsHost } from "../components/bots/SendToBotDialog";
+import {
+  BotDialogsHost,
+  BroadcastDialogHost,
+  ConnectOnboardingDialog,
+  CustomSnoozeDialogHost,
+  RelayClientInstallDialog,
+  RemoteLinkInviteDialogHost,
+  UseInAnotherAppDialogHost,
+} from "../components/LazyRootDialogs";
+import { ChatSurfaceHost } from "../components/chat/ChatSurfaceHost";
+import { CommandPalette } from "../components/CommandPaletteHost";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { KeybindingsConfigWarning } from "../components/KeybindingsConfigWarning";
 import { FirstRunGate } from "../components/onboarding/FirstRunGate";
-import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
-import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+import { RootRouteErrorView } from "../components/RootRouteErrorView";
 import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
 import { SnapShotCoordinator } from "../components/desktop/SnapShotCoordinator";
+import { SettingsRepairNotice } from "../components/desktop/SettingsRepairNotice";
+import { ServerTroubleNotice } from "../components/desktop/ServerTroubleNotice";
 import { DesktopAppActivationCoordinator } from "../components/desktop/DesktopAppActivationCoordinator";
 import { DesktopWebLinkCoordinator } from "../components/desktop/DesktopWebLinkCoordinator";
 import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepAlive";
-import {
-  isServerUnreachableError,
-  markServerReached,
-  nextServerRetryDelayMs,
-} from "../lib/serverRetry";
+import { markServerReached } from "../lib/serverRetry";
 import { DesktopEarlyLaunchReconnect } from "../components/desktop/DesktopEarlyLaunchReconnect";
 import { OutsideAgentPrompt } from "../components/OutsideAgentPrompt";
 import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
 import { LimitPaceWarning } from "../components/LimitPaceWarning";
 import { ModelManagerNotice } from "../components/ModelManagerNotice";
 import { DesktopUpdateLaunchNotice } from "../components/sidebar/updateEverythingRun";
-import { NightlyMobileBetaNotice } from "../components/NightlyMobileBeta";
 import { LegacyThreadMigrationToast } from "../components/LegacyThreadMigrationToast";
 import { KeepAwakeCoordinator } from "../components/KeepAwakeCoordinator";
 import { MenuBarStatusCoordinator } from "../components/MenuBarStatusCoordinator";
+import { AutoModelSwitchSeed } from "../autoModel/AutoModelSwitchSeed";
+import { SharedChoicesSync } from "../components/SharedChoicesSync";
 import { ThreadNotificationCoordinator } from "../components/ThreadNotificationCoordinator";
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
@@ -57,13 +59,10 @@ import { SlowRpcRequestToastCoordinator } from "../components/SlowRpcRequestToas
 import { ChatGptWelcomeCoordinator } from "../components/settings/ChatGptWelcomeCoordinator";
 import { ProviderAuthCallbackCoordinator } from "../components/settings/ProviderAuthCallbackCoordinator";
 import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
-import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { startHostEnvironmentLookup } from "../state/primaryEnvironment";
 import { useDefaultThemeAdoption } from "../hooks/useDefaultTheme";
 import { useEnvironmentThemeSync } from "../hooks/useEnvironmentTheme";
 import { Button } from "../components/ui/button";
-import { MorphIcon } from "~/components/MorphIcon";
-import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import {
   AnchoredToastProvider,
   stackedThreadToast,
@@ -71,9 +70,7 @@ import {
   toastManager,
 } from "../components/ui/toast";
 import { isElectron } from "../env";
-import { cn } from "../lib/utils";
-import { applyAppearanceFontVariables } from "~/appearanceFonts";
-import { applyAppearanceContrast } from "~/appearanceContrast";
+import { ChatWindowsCoordinator } from "../chatWindow/ChatWindowsCoordinator";
 import { useClientSettings } from "../hooks/useSettings";
 import { migrateFollowUpBehaviorToSteer } from "../forkMigrations";
 import {
@@ -85,7 +82,11 @@ import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
-import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
+import {
+  clearOpenedHostedPairingRequest,
+  openedHostedPairingRequest,
+  isHostedStaticApp,
+} from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { useAtomValue } from "@effect/atom-react";
@@ -107,12 +108,19 @@ import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
-    if (location.pathname === "/pair" && hasHostedPairingRequest(new URL(window.location.href))) {
+    if (
+      location.pathname === "/pair" &&
+      openedHostedPairingRequest(new URL(window.location.href)) !== null
+    ) {
       return {
         authGateState: {
           status: "hosted-pairing",
         } as const,
       };
+    }
+
+    if (location.pathname !== "/pair") {
+      clearOpenedHostedPairingRequest();
     }
 
     if (isLocalEnvironmentDisabled() || isHostedStaticApp(new URL(window.location.href))) {
@@ -124,6 +132,13 @@ export const Route = createRootRoute({
     }
 
     const authGateState = await resolveInitialServerAuthGateState();
+    if (
+      authGateState.status === "requires-auth" &&
+      authGateState.urlPairing !== undefined &&
+      location.pathname.replace(/\/+$/, "") !== "/pair"
+    ) {
+      throw redirect({ to: "/pair", replace: true });
+    }
     if (
       authGateState.status === "authenticated" &&
       getDesktopSnapShotBridge() &&
@@ -217,10 +232,9 @@ function RootRouteView() {
       <ToastProvider>
         <AnchoredToastProvider>
           <DocumentTitleSync />
-          <ContrastAppearanceSync />
+          <AppearanceSync />
           <EnvironmentThemeSync />
-          <GlassAppearanceSync />
-          <FontAppearanceSync />
+          {isElectron ? <ServerTroubleNotice /> : null}
           <ProviderAuthCallbackCoordinator />
           <CustomSnoozeDialogHost />
           <RemoteLinkInviteDialogHost />
@@ -249,6 +263,7 @@ function RootRouteView() {
   const appShell = (
     <CommandPalette>
       <AppSidebarLayout>
+        <ChatSurfaceHost />
         <Outlet />
       </AppSidebarLayout>
     </CommandPalette>
@@ -262,10 +277,9 @@ function RootRouteView() {
     <ToastProvider>
       <AnchoredToastProvider>
         <DocumentTitleSync />
-        <ContrastAppearanceSync />
+        <AppearanceSync />
         <EnvironmentThemeSync />
-        <GlassAppearanceSync />
-        <FontAppearanceSync />
+        {isElectron ? <ServerTroubleNotice /> : null}
         <ProviderAuthCallbackCoordinator />
         <ChatGptWelcomeCoordinator />
         <FirstRunGate
@@ -283,6 +297,9 @@ function RootRouteView() {
           <SshPasswordPromptDialog />
           <SnapShotCoordinator />
           <ThreadNotificationCoordinator />
+          <ChatWindowsCoordinator />
+          <AutoModelSwitchSeed />
+          <SharedChoicesSync />
           <DraftSyncCoordinator />
           <MenuBarStatusCoordinator />
           <KeepAwakeCoordinator />
@@ -290,6 +307,7 @@ function RootRouteView() {
           <ConfirmDialogHost />
           <CustomSnoozeDialogHost />
           <BotDialogsHost />
+          <BroadcastDialogHost />
           <UseInAnotherAppDialogHost />
           <IntroductionConflictNotice />
           <SlowRpcRequestToastCoordinator />
@@ -305,8 +323,7 @@ function RootRouteView() {
           {primaryEnvironmentAuthenticated ? <LimitPaceWarning /> : null}
           {primaryEnvironmentAuthenticated ? <ModelManagerNotice /> : null}
           {isElectron ? <DesktopUpdateLaunchNotice /> : null}
-          {/* Hosted Nightly is "hosted-static", not authenticated, and needs it too. */}
-          <NightlyMobileBetaNotice />
+          {isElectron ? <SettingsRepairNotice /> : null}
           {appShell}
           {/* Above the router: a theme draft is judged by walking the app, so the
               editor has to survive navigation away from settings. */}
@@ -324,91 +341,6 @@ function EnvironmentThemeSync() {
   // Ordered after the palette sync so a first-run client adopting the
   // environment's own theme finds it already in the library.
   useDefaultThemeAdoption();
-  return null;
-}
-
-function ContrastAppearanceSync() {
-  const appearanceContrast = useClientSettings((settings) => settings.appearanceContrast);
-  const diffColorScheme = useClientSettings((settings) => settings.diffColorScheme);
-
-  useEffect(() => {
-    document.documentElement.dataset.diffColorScheme = diffColorScheme;
-  }, [diffColorScheme]);
-
-  const chatWidth = useClientSettings((settings) => settings.chatWidth);
-  useEffect(() => {
-    document.documentElement.dataset.chatWidth = chatWidth;
-  }, [chatWidth]);
-
-  const redesignEnabled = useClientSettings((settings) => settings.redesignEnabled);
-  useEffect(() => {
-    document.documentElement.toggleAttribute("data-redesign", redesignEnabled);
-  }, [redesignEnabled]);
-
-  useEffect(() => {
-    applyAppearanceContrast(document.documentElement, appearanceContrast);
-  }, [appearanceContrast]);
-
-  return null;
-}
-
-function GlassAppearanceSync() {
-  const glassOpacity = useClientSettings((settings) => settings.glassOpacity);
-
-  useEffect(() => {
-    const style = document.documentElement.style;
-    style.setProperty("--glass-opacity", `${glassOpacity}%`);
-    if (glassOpacity === 100) {
-      style.setProperty("--glass-blur", "0px");
-    } else {
-      style.removeProperty("--glass-blur");
-    }
-  }, [glassOpacity]);
-
-  return null;
-}
-
-function FontAppearanceSync() {
-  const fontFamilySans = useClientSettings((settings) => settings.fontFamilySans);
-  const fontFamilyCode = useClientSettings((settings) => settings.fontFamilyCode);
-  const fontFamilyComposer = useClientSettings((settings) => settings.fontFamilyComposer);
-  const fontSizeInterface = useClientSettings((settings) => settings.fontSizeInterface);
-  const fontSizePrompt = useClientSettings((settings) => settings.fontSizePrompt);
-  const fontSizeCode = useClientSettings((settings) => settings.fontSizeCode);
-  const fontSmoothing = useClientSettings((settings) => settings.fontSmoothing);
-
-  useEffect(() => {
-    const panelMode = questPanelRole() !== null;
-    document.documentElement.toggleAttribute("data-quest-panel", panelMode);
-    applyAppearanceFontVariables(document.documentElement, {
-      sans: fontFamilySans,
-      code: fontFamilyCode,
-      composer: fontFamilyComposer,
-      sizeInterface: fontSizeInterface,
-      sizePrompt: fontSizePrompt,
-      sizeCode: fontSizeCode,
-      smoothing: fontSmoothing,
-    });
-    if (panelMode) {
-      const root = document.documentElement;
-      root.style.fontSize = `${Number.parseFloat(root.style.fontSize) * 1.25}px`;
-      for (const variable of ["--font-size-prompt", "--font-size-code", "--diffs-font-size"]) {
-        root.style.setProperty(
-          variable,
-          `${Number.parseFloat(root.style.getPropertyValue(variable)) * 1.25}px`,
-        );
-      }
-    }
-  }, [
-    fontFamilyCode,
-    fontFamilyComposer,
-    fontFamilySans,
-    fontSizeCode,
-    fontSizeInterface,
-    fontSizePrompt,
-    fontSmoothing,
-  ]);
-
   return null;
 }
 
@@ -455,131 +387,6 @@ function HostedStaticEnvironmentBootstrap() {
   }, [activeEnvironmentId, environments]);
 
   return null;
-}
-
-function RootRouteErrorView({ error }: ErrorComponentProps) {
-  const router = useRouter();
-  const message = errorMessage(error);
-  // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
-  const pathname = useLocation({ select: (location) => location.pathname });
-  const report = useMemo(() => errorReport(error, pathname), [error, pathname]);
-  const retriesOnItsOwn = isServerUnreachableError(error);
-
-  // A server that didn't answer is usually restarting or updating: keep
-  // trying, and right away when the network or the window comes back.
-  useEffect(() => {
-    if (!retriesOnItsOwn) return;
-    let stopped = false;
-    let timer: number | undefined;
-    const schedule = () => {
-      if (!stopped) timer = window.setTimeout(retry, nextServerRetryDelayMs(Date.now()));
-    };
-    const retry = () => {
-      window.clearTimeout(timer);
-      void router.invalidate().finally(schedule);
-    };
-    schedule();
-    window.addEventListener("online", retry);
-    window.addEventListener("focus", retry);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-      window.removeEventListener("online", retry);
-      window.removeEventListener("focus", retry);
-    };
-  }, [retriesOnItsOwn, router]);
-
-  return (
-    <StandalonePage tone="error">
-      <StandalonePageHeader
-        eyebrow={APP_DISPLAY_NAME}
-        title="Something went wrong."
-        description={
-          retriesOnItsOwn ? `${message} Trying again on its own until the server answers.` : message
-        }
-      />
-
-      <div className="mt-5 flex flex-wrap gap-2">
-        <Button size="sm" onClick={() => void router.invalidate()}>
-          Try again
-        </Button>
-        <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
-          Reload app
-        </Button>
-        <CopyErrorButton report={report} />
-      </div>
-
-      <div className="mt-5 overflow-hidden rounded-lg border border-border/70 bg-background/55">
-        <p className="px-3 py-1.5 text-xs font-medium text-muted-foreground">Error report</p>
-        <pre className="max-h-64 overflow-auto border-t border-border/70 bg-background/80 px-3 py-2 text-xs whitespace-pre-wrap text-foreground/85">
-          {report}
-        </pre>
-      </div>
-    </StandalonePage>
-  );
-}
-
-/** Copies the full error report and swaps to a check mark for a moment as confirmation. */
-function CopyErrorButton({ report }: { report: string }) {
-  const { copyToClipboard, isCopied } = useCopyToClipboard({ target: "error-report" });
-
-  return (
-    <Button size="sm" variant="outline" onClick={() => copyToClipboard(report)}>
-      <MorphIcon className={cn(isCopied && "text-success")} icon={isCopied ? Check : Copy} />
-      {isCopied ? "Copied" : "Copy error"}
-    </Button>
-  );
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-
-  if (typeof error === "string" && error.trim().length > 0) {
-    return error;
-  }
-
-  return "An unexpected router error occurred.";
-}
-
-function errorDetails(error: unknown): string {
-  if (error instanceof Error) {
-    return error.stack ?? error.message;
-  }
-
-  if (typeof error === "string") {
-    return error;
-  }
-
-  try {
-    return JSON.stringify(error, null, 2);
-  } catch {
-    return "No additional error details are available.";
-  }
-}
-
-const MAX_ERROR_CAUSE_DEPTH = 5;
-
-/**
- * Full error text for bug reports: app build, page path, time, then the stack
- * and any cause chain. Takes the pathname only so tokens in the query never
- * land on the clipboard.
- */
-function errorReport(error: unknown, pathname: string): string {
-  const lines = [
-    `${APP_DISPLAY_NAME} ${APP_VERSION}`,
-    `Path: ${pathname}`,
-    `Time: ${new Date().toISOString()}`,
-    "",
-    errorDetails(error),
-  ];
-  let cause = error instanceof Error ? error.cause : undefined;
-  for (let depth = 0; cause !== undefined && depth < MAX_ERROR_CAUSE_DEPTH; depth += 1) {
-    lines.push("", "Caused by:", errorDetails(cause));
-    cause = cause instanceof Error ? cause.cause : undefined;
-  }
-  return lines.join("\n");
 }
 
 function AuthenticatedTracingBootstrap() {

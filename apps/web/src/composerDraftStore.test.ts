@@ -160,6 +160,7 @@ function resetComposerDraftStore() {
     stickyModelSelectionByProvider: {},
     stickyOptionsByModelByProvider: {},
     stickyActiveProvider: null,
+    stickyAutoModel: false,
   });
 }
 
@@ -2600,6 +2601,112 @@ describe("composerDraftStore setModelSelection", () => {
     expect(
       draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],
     ).toEqual(modelSelection(CODEX_DRIVER, "gpt-5.3-codex"));
+  });
+});
+
+describe("composerDraftStore Auto", () => {
+  const firstDraft = DraftId.make("draft-auto-first");
+  const secondDraft = DraftId.make("draft-auto-second");
+  const opus = modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6", { effort: "max" });
+  const codex = modelSelection(CODEX_DRIVER, "gpt-5.4", { reasoningEffort: "high" });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetComposerDraftStore();
+    useComposerDraftStore.getState().setPrompt(firstDraft, "fix the login bug");
+    useComposerDraftStore.getState().setPrompt(secondDraft, "another task");
+  });
+  afterEach(() => {
+    resetComposerDraftStore();
+    vi.useRealTimers();
+  });
+
+  /** Everything the store holds afterwards came from what it wrote. */
+  async function reload() {
+    await vi.advanceTimersByTimeAsync(300);
+    await useComposerDraftStore.persist.rehydrate();
+  }
+
+  it("is remembered for this chat and a second new one after a reload", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setStickyModelSelection(codex);
+    store.setAutoModel(firstDraft, opus);
+    await reload();
+
+    expect(draftByKey(firstDraft)).toMatchObject({
+      modelAuto: true,
+      modelSelectionExplicit: true,
+      activeProvider: opus.instanceId,
+      modelSelectionByProvider: { [opus.instanceId]: opus },
+    });
+    useComposerDraftStore.getState().applyStickyState(secondDraft);
+    expect(draftByKey(secondDraft)).toMatchObject({
+      modelAuto: true,
+      activeProvider: codex.instanceId,
+    });
+    // The fallback is not a model the user chose for new chats.
+    expect(useComposerDraftStore.getState().stickyActiveProvider).toBe(codex.instanceId);
+  });
+
+  it("is remembered when no model was ever used", async () => {
+    useComposerDraftStore.getState().setAutoModel(firstDraft, codex);
+    await reload();
+    expect(useComposerDraftStore.getState()).toMatchObject({
+      stickyAutoModel: true,
+      stickyActiveProvider: null,
+    });
+  });
+
+  it("gives way to a model picked afterwards, here and in new chats", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setAutoModel(firstDraft, codex);
+    // The very model Auto would have fallen back to still counts as a pick.
+    store.setModelSelection(firstDraft, codex, { explicit: true, replaceOptions: true });
+    store.setStickyModelSelection(codex);
+    await reload();
+
+    expect(draftByKey(firstDraft)?.modelAuto).toBeUndefined();
+    useComposerDraftStore.getState().applyStickyState(secondDraft);
+    expect(draftByKey(secondDraft)?.modelAuto).toBeUndefined();
+    expect(draftByKey(secondDraft)?.activeProvider).toBe(codex.instanceId);
+  });
+
+  it("stays when only its fallback changes account or computer", () => {
+    const store = useComposerDraftStore.getState();
+    store.setAutoModel(firstDraft, codex);
+    store.setModelSelection(
+      firstDraft,
+      { ...codex, instanceId: CODEX_SECONDARY_INSTANCE },
+      { explicit: true, replaceOptions: true, auto: true },
+    );
+    expect(draftByKey(firstDraft)).toMatchObject({
+      modelAuto: true,
+      activeProvider: CODEX_SECONDARY_INSTANCE,
+    });
+  });
+
+  it("gives way to a model whose effort is set", () => {
+    const store = useComposerDraftStore.getState();
+    store.setAutoModel(firstDraft, codex);
+    store.setProviderModelOptions(
+      firstDraft,
+      CODEX_DRIVER,
+      toSelections({ reasoningEffort: "high" }),
+      { instanceId: CODEX_INSTANCE, model: codex.model, persistSticky: true },
+    );
+    expect(draftByKey(firstDraft)?.modelAuto).toBeUndefined();
+    expect(useComposerDraftStore.getState().stickyAutoModel).toBe(false);
+  });
+
+  it("writes nothing new for someone who never uses it", () => {
+    const store = useComposerDraftStore.getState();
+    store.setStickyModelSelection(codex);
+    store.applyStickyState(firstDraft);
+    store.setModelSelection(secondDraft, opus, { explicit: true });
+    const persisted = JSON.stringify(
+      partializeComposerDraftStoreState(useComposerDraftStore.getState()),
+    );
+    expect(persisted).not.toMatch(/modelAuto|stickyAutoModel/);
   });
 });
 

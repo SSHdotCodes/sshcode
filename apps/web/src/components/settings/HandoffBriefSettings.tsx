@@ -99,7 +99,7 @@ export function HandoffBriefSettingsRows() {
             <span className="text-xs text-muted-foreground">Model being left</span>
           ) : !hasServerTargets ? (
             <span className="text-xs text-muted-foreground">
-              Connect an environment to choose who writes handoff briefs.
+              Connect a computer to choose who writes handoff briefs.
             </span>
           ) : (
             <div className="flex flex-wrap items-center justify-end gap-2">

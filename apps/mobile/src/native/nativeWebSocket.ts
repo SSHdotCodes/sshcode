@@ -1,3 +1,4 @@
+import type { E2eWireSocket } from "@t3tools/shared/e2e/client/socket";
 import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 
@@ -150,6 +151,8 @@ export function openWithHeaders(
     send: (data) => socket.send(data),
   };
 }
+
+export const openE2eWireSocket: ((url: string) => E2eWireSocket) | undefined = undefined;
 
 export const layer: Layer.Layer<Socket.WebSocketConstructor> = Layer.succeed(
   Socket.WebSocketConstructor,

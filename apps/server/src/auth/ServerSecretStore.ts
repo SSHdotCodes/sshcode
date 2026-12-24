@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Nanosecond file times tell a replaced key from the kept one.
+import * as NodeFSP from "node:fs/promises";
+
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -11,6 +14,9 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+
+/** Signs the link of every picture shown, so it is read far more often than any other secret. */
+const PICTURE_SIGNING_KEY = "asset-access-signing-key";
 
 const secretStoreErrorContext = {
   resource: Schema.String,
@@ -151,6 +157,8 @@ export class ServerSecretStore extends Context.Service<
   {
     /** File-backed stores expose their directory for cross-process credential leases. */
     readonly directory?: string;
+    /** Monotonic counter bumped on local mutations so callers can invalidate secret caches. */
+    readonly version?: () => number;
     readonly get: (
       name: string,
       options?: { readonly privateMaxBytes: number },
@@ -192,6 +200,10 @@ export const make = Effect.gen(function* () {
       ? Effect.fail(new SecretStoreNameError())
       : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
   const emptySecretRepair = yield* Semaphore.make(1);
+  let mutationVersion = 0;
+  const bumpVersion = () => {
+    mutationVersion += 1;
+  };
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
 
@@ -250,13 +262,26 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  // Kept only while its file is unchanged, so a key replaced by any process counts at once.
+  let pictureKey: { readonly stamp: string; readonly value: Uint8Array } | undefined;
+  const fileStamp = (secretPath: string) =>
+    Effect.tryPromise(() => NodeFSP.stat(secretPath, { bigint: true })).pipe(
+      Effect.map((info) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`),
+      Effect.orElseSucceed(() => undefined),
+    );
+
   const get: ServerSecretStore["Service"]["get"] = (name, options) =>
     Effect.gen(function* () {
       const secretPath = yield* resolveSecretPath(name);
+      const stamp =
+        name === PICTURE_SIGNING_KEY && !options ? yield* fileStamp(secretPath) : undefined;
+      if (stamp !== undefined && pictureKey?.stamp === stamp) {
+        return Option.some(Uint8Array.from(pictureKey.value));
+      }
       const read = options
         ? readPrivate(secretPath, options.privateMaxBytes)
         : fileSystem.readFile(secretPath).pipe(Effect.map((bytes) => Uint8Array.from(bytes)));
-      return yield* read.pipe(
+      const secret = yield* read.pipe(
         Effect.asSome,
         Effect.catch((cause) =>
           cause.reason._tag === "NotFound"
@@ -269,6 +294,10 @@ export const make = Effect.gen(function* () {
               ),
         ),
       );
+      if (stamp !== undefined && Option.isSome(secret)) {
+        pictureKey = { stamp, value: Uint8Array.from(secret.value) };
+      }
+      return secret;
     }).pipe(Effect.withSpan("ServerSecretStore.get"));
 
   const set: ServerSecretStore["Service"]["set"] = (name, value, options) =>
@@ -295,6 +324,7 @@ export const make = Effect.gen(function* () {
                 }),
               );
               yield* fileSystem.rename(tempPath, secretPath);
+              bumpVersion();
               yield* Effect.scoped(
                 Effect.flatMap(
                   fileSystem.open(serverConfig.secretsDir, { flag: "r" }),
@@ -307,6 +337,7 @@ export const make = Effect.gen(function* () {
             yield* fileSystem.chmod(tempPath, 0o600);
             yield* fileSystem.rename(tempPath, secretPath);
             yield* fileSystem.chmod(secretPath, 0o600);
+            bumpVersion();
           }).pipe(
             Effect.catch((cause) =>
               fileSystem.remove(tempPath).pipe(
@@ -329,17 +360,43 @@ export const make = Effect.gen(function* () {
   const create: ServerSecretStore["Service"]["create"] = (name, value) =>
     Effect.gen(function* () {
       const secretPath = yield* resolveSecretPath(name);
-      return yield* Effect.scoped(
-        Effect.gen(function* () {
-          const file = yield* fileSystem.open(secretPath, {
-            flag: "wx",
-            mode: 0o600,
-          });
-          yield* file.writeAll(value);
-          yield* file.sync;
-          yield* fileSystem.chmod(secretPath, 0o600);
-        }),
-      ).pipe(
+      const uuid = yield* crypto.randomUUIDv4().pipe(
+        Effect.mapError(
+          (cause) =>
+            new SecretStoreTemporaryPathError({
+              resource: `secret ${name}`,
+              cause,
+            }),
+        ),
+      );
+      const tempPath = `${secretPath}.${uuid}.tmp`;
+      const writeNew = (path: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fileSystem.open(path, {
+              flag: "wx",
+              mode: 0o600,
+            });
+            yield* fileSystem.chmod(path, 0o600);
+            yield* file.writeAll(value);
+            yield* file.sync;
+          }),
+        );
+      return yield* Effect.gen(function* () {
+        yield* writeNew(tempPath);
+        // Publish the completed file without exposing an empty or partial secret on disk,
+        // and fail with AlreadyExists if another caller created it first. Some mounted
+        // drives have no hard links; there the secret is written in place.
+        yield* fileSystem
+          .link(tempPath, secretPath)
+          .pipe(
+            Effect.catch((cause) =>
+              cause.reason._tag === "AlreadyExists" ? Effect.fail(cause) : writeNew(secretPath),
+            ),
+          );
+        bumpVersion();
+      }).pipe(
+        Effect.ensuring(fileSystem.remove(tempPath).pipe(Effect.ignore)),
         Effect.mapError(
           (cause) =>
             new SecretStorePersistError({
@@ -409,6 +466,7 @@ export const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const secretPath = yield* resolveSecretPath(name);
       return yield* fileSystem.remove(secretPath).pipe(
+        Effect.tap(() => Effect.sync(bumpVersion)),
         Effect.catch((cause) =>
           cause.reason._tag === "NotFound"
             ? Effect.void
@@ -424,6 +482,7 @@ export const make = Effect.gen(function* () {
 
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,
+    version: () => mutationVersion,
     get,
     set,
     create,

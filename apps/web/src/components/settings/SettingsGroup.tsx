@@ -16,7 +16,8 @@ export function SettingsGroup({
     <div
       {...props}
       className={cn(
-        "relative overflow-visible text-foreground",
+        // A group whose rows all chose to show nothing leaves no empty card behind.
+        "relative overflow-visible text-foreground empty:hidden",
         variant === "grouped"
           ? "rounded-xl border border-border/60 bg-card/45 shadow-xs/5 dark:inset-shadow-card-highlight"
           : "space-y-1",

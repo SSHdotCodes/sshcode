@@ -394,14 +394,24 @@ it.effect("R3-3: a check that times out is killed with its process group and lea
     const pidFile = NodePath.join(dir, "child.pid");
     const repo = makeRepo([`sleep 600 & echo $! > '${pidFile}'; wait`]);
     const worktree = makeTask(repo);
-    const fiber = yield* Effect.forkChild(mergeEffect(repo, taskDetails("task/one", worktree)));
+    const service = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+      Effect.provide(yield* Layer.build(serviceLayer(repo))),
+    );
+    const merge = service.merge(
+      scopeFor(leadId),
+      { taskId: NodeId.make("task-1") },
+      taskDetails("task/one", worktree),
+    );
+    const fiber = yield* Effect.forkChild(merge);
     yield* waitForFile(pidFile);
     const pid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
     assert.isTrue(alive(pid));
     yield* TestClock.adjust("30 minutes");
     yield* realSleep(200);
     yield* TestClock.adjust("10 seconds");
-    const result = yield* Fiber.join(fiber);
+    assert.match((yield* Fiber.join(fiber)).text, /^Still running after /u);
+    assert.isTrue(yield* waitDead(pid));
+    const result = yield* merge;
     assert.match(result.text, /timed out after 30 minutes\. Nothing changed\./u);
     assert.isTrue(yield* waitDead(pid), "background grandchild of the check was killed");
     assert.isTrue(noTempMergeWorktrees(repo));
@@ -413,6 +423,74 @@ it.effect("R3-3: a check that times out is killed with its process group and lea
       gitSync(repo, ["worktree", "list", "--porcelain"]),
     );
     assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));
+  }),
+);
+
+it.effect("a merge with a long check answers in time, and the next call joins the same check", () =>
+  Effect.gen(function* () {
+    const dir = tempDir("merge-r3-slow-");
+    const runs = NodePath.join(dir, "runs.txt");
+    const go = NodePath.join(dir, "go");
+    const check = `echo run >> '${runs}'; while [ ! -e '${go}' ]; do sleep 0.02; done`;
+    const repo = makeRepo([check]);
+    const worktree = makeTask(repo);
+    yield* Effect.gen(function* () {
+      const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+      const merge = service.merge(
+        scopeFor(leadId),
+        { taskId: NodeId.make("task-1") },
+        taskDetails("task/one", worktree),
+      );
+      const first = yield* Effect.forkChild(merge);
+      yield* waitForFile(runs);
+      yield* TestClock.adjust("45 seconds");
+      assert.equal(
+        (yield* Fiber.join(first)).text,
+        `Still running after 45s: ${check}\nIt goes on. Do other work, then call merge_task again for the result.`,
+      );
+      // It ends while nobody waits; the next call has the result without a second run.
+      NodeFS.writeFileSync(go, "");
+      yield* waitForFile(NodePath.join(repo, ".git/refs/t3/merge-task/task-1"));
+      assert.match((yield* merge).text, /^Validated\. To apply: /u);
+      assert.equal(NodeFS.readFileSync(runs, "utf8"), "run\n");
+      // Told once: asking again checks again, as before.
+      assert.match((yield* merge).text, /^Validated\. To apply: /u);
+      assert.equal(NodeFS.readFileSync(runs, "utf8"), "run\nrun\n");
+    }).pipe(Effect.provide(serviceLayer(repo)));
+    assert.isTrue(noTempMergeWorktrees(repo));
+  }),
+);
+
+it.effect("a call after the task's branch moved checks the new commit, not the old one", () =>
+  Effect.gen(function* () {
+    const dir = tempDir("merge-r3-moved-");
+    const pidFile = NodePath.join(dir, "child.pid");
+    // Hangs on the first commit only.
+    const repo = makeRepo([
+      `grep -q better file.txt || { sleep 600 & echo $! > '${pidFile}'; wait; }`,
+    ]);
+    const worktree = makeTask(repo);
+    const result = yield* Effect.gen(function* () {
+      const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+      const merge = service.merge(
+        scopeFor(leadId),
+        { taskId: NodeId.make("task-1") },
+        taskDetails("task/one", worktree),
+      );
+      const first = yield* Effect.forkChild(merge);
+      yield* waitForFile(pidFile);
+      yield* TestClock.adjust("45 seconds");
+      assert.match((yield* Fiber.join(first)).text, /^Still running after 45s: /u);
+      NodeFS.writeFileSync(NodePath.join(worktree, "file.txt"), "better\n");
+      gitSync(worktree, ["commit", "-am", "better"]);
+      const second = yield* Effect.forkChild(merge);
+      yield* realSleep(200);
+      yield* TestClock.adjust("15 seconds");
+      return yield* Fiber.join(second);
+    }).pipe(Effect.provide(serviceLayer(repo)));
+    assert.match(result.text, /^Validated\. To apply: /u);
+    assert.isTrue(yield* waitDead(Number(NodeFS.readFileSync(pidFile, "utf8").trim())));
+    assert.isTrue(noTempMergeWorktrees(repo));
   }),
 );
 

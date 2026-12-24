@@ -2,7 +2,11 @@ import * as DateTime from "effect/DateTime";
 import { enabledDesktopPlugins } from "@t3tools/shared/harnessDefaults";
 import { codexCompaction, CodexCacheRow, withModelCompaction } from "./modelCompaction.ts";
 import { configuredCompactLimit, homeInstructions } from "./harnessProfile.ts";
-import { applyNativeModelDefaults, resolveNativeModel } from "./nativeModelDefaults.ts";
+import {
+  applyNativeModelDefaults,
+  codexNativeEffort,
+  resolveNativeModel,
+} from "./nativeModelDefaults.ts";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -39,6 +43,7 @@ import {
   codexModelFamily,
   createModelCapabilities,
   formatCodexModelName,
+  RANKED_REASONING_EFFORTS,
   reportedContextWindow,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -114,21 +119,6 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   persistent: "Persistent",
 };
 
-/**
- * Efforts the pickers draw as stops on one depth scale. Anything else (Persistent, or a level
- * Codex adds later) is a row of its own, so it keeps the catalog's line on what it does.
- */
-const RANKED_REASONING_EFFORTS: ReadonlySet<string> = new Set([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-]);
-
 const DEFAULT_SERVICE_TIER_ID = "default";
 
 /** Shorter copy for tiers whose catalog description wraps in the traits menu. */
@@ -199,14 +189,12 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
 export function mapCodexModelCapabilities(
   model: CodexSchema.V2ModelListResponse__Model,
 ): ModelCapabilities {
-  const defaultEffort =
-    codexModelFamily(model.model) === "gpt-6-astra" ? "medium" : model.defaultReasoningEffort;
   const reasoningOptions = model.supportedReasoningEfforts.map(
     ({ reasoningEffort, description }) => ({
       id: reasoningEffort,
       label: reasoningEffortLabel(reasoningEffort),
       ...(description && !RANKED_REASONING_EFFORTS.has(reasoningEffort) ? { description } : {}),
-      ...(reasoningEffort === defaultEffort ? { isDefault: true } : {}),
+      ...(reasoningEffort === model.defaultReasoningEffort ? { isDefault: true } : {}),
     }),
   );
   const defaultReasoning = reasoningOptions.find((option) => option.isDefault)?.id;
@@ -227,13 +215,15 @@ export function mapCodexModelCapabilities(
   const optionDescriptors: ProviderOptionDescriptor[] = [];
 
   if (reasoningOptions.length > 0) {
-    optionDescriptors.push({
-      id: "reasoningEffort",
-      label: "Reasoning",
-      type: "select",
-      options: reasoningOptions,
-      ...(defaultReasoning ? { currentValue: defaultReasoning } : {}),
-    });
+    optionDescriptors.push(
+      codexNativeEffort({
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: reasoningOptions,
+        ...(defaultReasoning ? { currentValue: defaultReasoning } : {}),
+      }),
+    );
   }
   if (serviceTiers.length > 0) {
     optionDescriptors.push({
@@ -979,7 +969,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         auth: { status: "unknown" },
         message: installed
           ? `Codex app-server provider probe failed: ${error.message}.`
-          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
+          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings › Providers › Codex › Binary path on the server.` +
             (codexSettings.binaryPath === "codex"
               ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
               : " Make sure the configured executable exists and can be run."),

@@ -3,7 +3,10 @@ import {
   type ModelSelection,
   type ProviderInteractionMode,
   type ServerConfig as T3ServerConfig,
+  type ServerProvider,
 } from "@t3tools/contracts";
+import { afterReset, usageWindowsForModel } from "@t3tools/shared/accountBalance";
+import { isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 import {
   CONTINUE_ON_CHOICES,
   type ContinueOnHistoryEntry,
@@ -43,8 +46,12 @@ export function phoneContinueCandidates(
   history: ReadonlyArray<ContinueOnHistoryEntry> = [],
   now: number = Date.now(),
   otherPlan: PhoneOtherPlan | null = null,
+  providerSnapshots?: ReadonlyArray<ServerProvider>,
   excludedModel: string | null = null,
 ): PhoneContinueCandidate[] {
+  const snapshotById = new Map(
+    (providerSnapshots ?? []).map((snapshot) => [snapshot.instanceId as string, snapshot]),
+  );
   const providers = groups.flatMap((group) => {
     const model = group.models.find((option) => option.isDefault) ?? group.models[0];
     if (model === undefined) return [];
@@ -53,6 +60,7 @@ export function phoneContinueCandidates(
         instanceId: group.providerKey,
         driver: model.providerDriver,
         recentFailure: group.recentFailure,
+        snapshot: snapshotById.get(group.providerKey),
         group,
         model,
       },
@@ -60,8 +68,12 @@ export function phoneContinueCandidates(
   });
   const allowed = continueOnProviders(providers, failedInstanceId);
   const limited = (provider: (typeof providers)[number] | undefined, model: string) =>
-    provider?.recentFailure?.modelIds !== undefined &&
-    activeProviderFailure(provider, now, model) !== null;
+    (provider?.recentFailure?.modelIds !== undefined &&
+      activeProviderFailure(provider, now, model) !== null) ||
+    (provider?.snapshot !== undefined &&
+      usageWindowsForModel(provider.snapshot, model).some((window) =>
+        isUsageWindowLimited(afterReset(window, now)),
+      ));
   const planOption =
     otherPlan === null
       ? undefined

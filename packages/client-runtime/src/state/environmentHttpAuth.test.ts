@@ -298,17 +298,78 @@ describe("authenticated environment HTTP requests", () => {
     }),
   );
 
-  it.effect("keeps the status of a shell snapshot error that is not a declared error", () =>
+  it.effect.each(LOADERS.filter(({ path }) => path.startsWith("/api/orchestration/")))(
+    "keeps the status of a $name error that is not a declared error",
+    (loader) =>
+      Effect.gen(function* () {
+        const harness = makeHarness(() => Response.json({ error: "bad_gateway" }, { status: 502 }));
+        const error = yield* loader
+          .load(harness.input)
+          .pipe(Effect.provide(harness.httpLayer), Effect.asVoid, Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "RemoteEnvironmentAuthUndeclaredStatusError",
+          status: 502,
+        });
+      }),
+  );
+
+  // These answers hold up to thousands of items and are read on the thread that draws. The
+  // generated client takes about four times as long, and makes a new object for every time.
+  it.effect("reads a chat and its older pages with the compiled decoder", () =>
     Effect.gen(function* () {
-      const harness = makeHarness(() => Response.json({ error: "bad_gateway" }, { status: 502 }));
-      const error = yield* fetchEnvironmentShellSnapshot(harness.input).pipe(
-        Effect.provide(harness.httpLayer),
-        Effect.flip,
+      const at = "2026-06-20T00:00:00.000Z";
+      const item = {
+        id: "item-1",
+        type: "command_execution",
+        threadId: THREAD.projection.thread.id,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        input: "ls",
+        exitCode: 0,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+      };
+      const row = {
+        position: 0,
+        visibility: "local",
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+        item,
+      };
+      const thread = { ...v2Projection, turnItems: [], visibleTurnItems: [] };
+      const bounded = encodeBoundedSnapshot({ ...BOUNDED_THREAD, projection: thread }) as {
+        readonly projection: object;
+      };
+      const request = { threadId: THREAD.projection.thread.id };
+      const chat = makeHarness(() =>
+        Response.json({
+          ...bounded,
+          projection: { ...bounded.projection, turnItems: [item], visibleTurnItems: [row] },
+        }),
       );
-      expect(error).toMatchObject({
-        _tag: "RemoteEnvironmentAuthUndeclaredStatusError",
-        status: 502,
-      });
+      const snapshot = yield* fetchEnvironmentBoundedThreadSnapshot({
+        ...chat.input,
+        ...request,
+      }).pipe(Effect.provide(chat.httpLayer));
+      const older = makeHarness(() => Response.json({ ...THREAD_HISTORY, items: [row] }));
+      const page = yield* fetchEnvironmentThreadHistoryPage({
+        ...older.input,
+        ...request,
+        cursor: "older-page",
+      }).pipe(Effect.provide(older.httpLayer));
+      for (const rows of [snapshot.projection.visibleTurnItems, page.items]) {
+        expect(rows).toHaveLength(1);
+        // Only the compiled decoder shares equal times.
+        expect(rows[0]!.item.startedAt).toBe(rows[0]!.item.updatedAt);
+      }
     }),
   );
 

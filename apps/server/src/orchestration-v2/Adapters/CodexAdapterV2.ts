@@ -7,6 +7,7 @@ import * as NodeURL from "node:url";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { CommandOutputTail } from "./CommandOutputTail.ts";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   mcpToolPresentation,
@@ -78,12 +79,7 @@ import {
   modelSelectionsEqual,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import {
-  appendTerminalOutput,
-  EMPTY_TERMINAL_OUTPUT,
-  TERMINAL_OUTPUT_TAIL_CHARS,
-  type TerminalOutputState,
-} from "@t3tools/shared/terminalOutput";
+import { TERMINAL_OUTPUT_TAIL_CHARS } from "@t3tools/shared/terminalOutput";
 import type {
   ChatAttachment,
   OrchestrationV2AppThread,
@@ -865,6 +861,7 @@ const decodeCodexTurnStartParamsWithCollaborationMode = Schema.decodeUnknownEffe
 const isProviderAdapterRuntimeRequestResponseError = Schema.is(
   ProviderAdapter.ProviderAdapterRuntimeRequestResponseError,
 );
+const isProviderAdapterV2Error = Schema.is(ProviderAdapter.ProviderAdapterV2Error);
 
 function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
   readonly approvalPolicy: CodexSchema.V2TurnStartParams__AskForApproval;
@@ -1397,6 +1394,49 @@ const decodeLateInterrupt = Schema.decodeUnknownOption(
   ),
 );
 
+/** Codex warnings that tell the user nothing they can act on in a chat. */
+const CODEX_QUIET_WARNING =
+  /^Model metadata for `|^apply_patch was requested via |^Under-development features enabled: /u;
+
+function codexMcpFailureNotice(server: CodexSchema.V2McpServerStatusUpdatedNotification): string {
+  if (server.failureReason === "reauthenticationRequired")
+    return `The MCP server “${server.name}” needs you to sign in again.`;
+  const reason = server.error
+    ?.replace(/^MCP client for `[^`]*` failed to start: /u, "")
+    .replace(/^MCP startup failed: /u, "")
+    .trim();
+  return `The MCP server “${server.name}” did not start${reason ? `: ${reason}` : "."}`;
+}
+
+/**
+ * What the automatic approval reviewer decided. Codex sends its verdict on every request, so an
+ * approval says nothing: the command simply runs.
+ */
+function codexReviewerNotice(message: string): string | null {
+  const [, verdict, reason] =
+    /^Automatic approval review (approved|denied|failed)(?: \([^)]*\))?: (.+)$/su.exec(
+      message.trim(),
+    ) ?? [];
+  if (verdict === "approved") return null;
+  if (verdict === "denied") return `Codex’s reviewer did not allow this step: ${reason}`;
+  if (verdict === "failed")
+    return `Codex’s reviewer could not check this step, so it did not run: ${reason}`;
+  return message;
+}
+
+/** What a hook run did to the turn, when Codex's items do not show it. */
+function codexHookNotice(run: CodexSchema.V2HookCompletedNotification["run"]): string | null {
+  const reason = run.entries
+    .flatMap(({ text }) => (text.trim() === "" ? [] : [text.trim()]))
+    .join("\n");
+  const because = reason === "" ? "." : `: ${reason}`;
+  if (run.status === "stopped") return `Your hook stopped Codex here${because}`;
+  // A blocked tool call reports its own failure; a blocked prompt just ends the turn.
+  return run.status === "blocked" && run.eventName === "userPromptSubmit"
+    ? `Your hook blocked this message${because}`
+    : null;
+}
+
 function codexErrorInfoFailureClass(
   code: string | null,
   status: number | undefined,
@@ -1413,6 +1453,8 @@ function codexErrorInfoFailureClass(
     code === "sessionBudgetExceeded"
   )
     return "usage_limit";
+  // apiKey, project, organization and gateway each have their own spend limit.
+  if (code?.endsWith("SpendLimitExceeded")) return "billing_error";
   if (code === "unauthorized") return "authentication_error";
   if (code === "badRequest" || code === "contextWindowExceeded") return "validation_error";
   if (status === 401) return "authentication_error";
@@ -1536,7 +1578,7 @@ function ambiguousCodexLimit(retry: ActiveCodexProviderRetry) {
 interface TrackedRunningCommandItem {
   readonly id: string;
   readonly command: string;
-  readonly output: TerminalOutputState;
+  readonly output: CommandOutputTail;
   readonly startedAtMs: number;
   readonly nativeThreadId: string;
   readonly processId?: string;
@@ -1604,6 +1646,20 @@ const approvalOwnerCodexTurn = (
     owner = owner.subagent.parentContext;
   }
   return { owner, subagent };
+};
+
+const isSubagentOfProviderThread = (
+  candidate: ActiveCodexTurnContext,
+  providerThreadId: OrchestrationV2ProviderThread["id"],
+): boolean => {
+  let parent = candidate.subagent?.parentContext;
+  while (parent !== undefined) {
+    if (parent.providerThread.id === providerThreadId) {
+      return true;
+    }
+    parent = parent.subagent?.parentContext;
+  }
+  return false;
 };
 
 const isDescendantCodexTurn = (
@@ -1748,8 +1804,8 @@ const CODEX_BACKGROUND_COMPACTION_CONFIG = {
 // that limit so the server's own wait timeout ends a long call.
 const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
 
-/** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
-export function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
+/** Names of the MCP servers in a `config/read` config that are reached by `field`. */
+function codexMcpServerNamesWith(mcpServers: unknown, field: "command" | "url") {
   if (mcpServers === null || typeof mcpServers !== "object") return [];
   return Object.entries(mcpServers)
     .filter(
@@ -1758,10 +1814,35 @@ export function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<str
         !name.includes(".") &&
         server !== null &&
         typeof server === "object" &&
-        typeof Reflect.get(server, "command") === "string",
+        typeof Reflect.get(server, field) === "string",
     )
     .map(([name]) => name);
 }
+
+/** The stdio ones, which Codex starts per thread. */
+export function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
+  return codexMcpServerNamesWith(mcpServers, "command");
+}
+
+export function codexUrlMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
+  return codexMcpServerNamesWith(mcpServers, "url");
+}
+
+const readCodexConfigMcpServers = (
+  client: CodexClient.CodexAppServerClient["Service"],
+  cwd: string | null | undefined,
+) =>
+  client.request("config/read", { ...(cwd == null ? {} : { cwd }), includeLayers: false }).pipe(
+    Effect.map((response) => ({
+      stdioMcpServers: codexStdioMcpServerNames(response.config.mcp_servers),
+      urlMcpServers: codexUrlMcpServerNames(response.config.mcp_servers),
+    })),
+    Effect.catch(() =>
+      Effect.logDebug("Codex config read failed.").pipe(
+        Effect.as({ stdioMcpServers: [], urlMcpServers: [] }),
+      ),
+    ),
+  );
 
 export function codexThreadRuntimeParams(input: {
   readonly backgroundCompaction?: boolean;
@@ -1771,6 +1852,8 @@ export function codexThreadRuntimeParams(input: {
   readonly chatId: string | null | undefined;
   /** The user's stdio MCP servers, which Codex starts per thread outside the shell policy. */
   readonly stdioMcpServers?: ReadonlyArray<string>;
+  /** The user's MCP servers in Codex's config that have a URL. */
+  readonly urlMcpServers?: ReadonlyArray<string>;
   readonly chatTempDir?: string | undefined;
   readonly cliPath?: string | undefined;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
@@ -1787,7 +1870,15 @@ export function codexThreadRuntimeParams(input: {
     "reasoningEffort",
   );
   const tools = mcpSession?.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
-  const userServers = codexUserMcpServers(tools.servers, input.chatId);
+  // Codex merges an entry into its own of that name and then refuses the thread if it has
+  // both a command and a URL, so there its own entry is left alone.
+  const userServers = codexUserMcpServers(
+    tools.servers.filter(
+      ({ name, transport }) =>
+        !(transport.type === "stdio" ? input.urlMcpServers : input.stdioMcpServers)?.includes(name),
+    ),
+    input.chatId,
+  );
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
@@ -1969,7 +2060,9 @@ const layerCodexAppServerClientFactoryCommand = (
                   }),
               ),
             );
-            const context = yield* Layer.build(CodexClient.layerChildProcess(handle, options));
+            const context = yield* Layer.build(
+              CodexClient.layerChildProcess(handle, { ...options, bufferNotifications: false }),
+            );
             return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
               Effect.provide(context),
             );
@@ -2018,9 +2111,15 @@ export function makeCodexAppServerProtocolLogger(input: {
   };
 }
 
-function redactCodexProtocolValue(value: unknown): unknown {
+/** Copies only what holds a secret: nearly every frame is returned as it came. */
+export function redactCodexProtocolValue(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return value.map(redactCodexProtocolValue);
+    let redacted: Array<unknown> | undefined;
+    for (let index = 0; index < value.length; index += 1) {
+      const item = redactCodexProtocolValue(value[index]);
+      if (item !== value[index]) (redacted ??= [...value])[index] = item;
+    }
+    return redacted ?? value;
   }
   if (value === null || typeof value !== "object") {
     if (typeof value !== "string") {
@@ -2046,16 +2145,18 @@ function redactCodexProtocolValue(value: unknown): unknown {
       return value;
     }
   }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, nested]) => [
-      key,
-      isSensitiveCodexProtocolKey(key)
-        ? "[REDACTED]"
-        : isVariableMap(key, nested)
-          ? Object.fromEntries(Object.keys(nested).map((name) => [name, "[REDACTED]"]))
-          : redactCodexProtocolValue(nested),
-    ]),
-  );
+  const record = value as Record<string, unknown>;
+  let redacted: Record<string, unknown> | undefined;
+  for (const key of Object.keys(record)) {
+    const nested = record[key];
+    const next = isSensitiveCodexProtocolKey(key)
+      ? "[REDACTED]"
+      : isVariableMap(key, nested)
+        ? Object.fromEntries(Object.keys(nested).map((name) => [name, "[REDACTED]"]))
+        : redactCodexProtocolValue(nested);
+    if (next !== nested) (redacted ??= { ...record })[key] = next;
+  }
+  return redacted ?? value;
 }
 
 // Any value in an MCP server's env or headers may be a secret, whatever its name.
@@ -2134,8 +2235,9 @@ export const layerAppServerClientFactory: Layer.Layer<
           });
           const clientOptions: CodexClient.CodexAppServerClientOptions =
             protocolLogger === undefined
-              ? {}
+              ? { bufferNotifications: false }
               : {
+                  bufferNotifications: false,
                   logIncoming: true,
                   logOutgoing: true,
                   logger: protocolLogger,
@@ -2301,6 +2403,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     threadId === null ? Effect.succeed(undefined) : mcpSessions.read(threadId);
   const { clientFactory, crypto, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  // Problems in this account's Codex settings, which every chat's Codex reports again.
+  const configWarnings = new Set<string>();
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -2456,14 +2560,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ProviderAdapter.ProviderAdapterV2Event,
           ProviderAdapter.ProviderAdapterEventStreamError
         >();
+        // Set once the text buffers exist.
+        let closeOpenText: Effect.Effect<void> = Effect.void;
         const retireAppServer = (cause: unknown) =>
-          Queue.fail(
-            events,
-            new ProviderAdapter.ProviderAdapterEventStreamError({
-              driver: CODEX_PROVIDER,
-              providerSessionId: input.providerSessionId,
-              cause,
-            }),
+          Effect.suspend(() => closeOpenText).pipe(
+            Effect.andThen(
+              Queue.fail(
+                events,
+                new ProviderAdapter.ProviderAdapterEventStreamError({
+                  driver: CODEX_PROVIDER,
+                  providerSessionId: input.providerSessionId,
+                  cause,
+                }),
+              ),
+            ),
           );
         const initialized = yield* Ref.make(false);
         // After a timed-out handshake the session is retiring; waiters must not
@@ -2523,21 +2633,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
         // Read per thread: a workspace's project config can add its own servers.
-        const readStdioMcpServers = (cwd: string | null | undefined) =>
-          ensureInitialized.pipe(
-            Effect.andThen(
-              client
-                .request("config/read", { ...(cwd == null ? {} : { cwd }), includeLayers: false })
-                .pipe(
-                  Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
-                  Effect.catch(() =>
-                    Effect.logDebug("Codex config read failed.").pipe(
-                      Effect.as<ReadonlyArray<string>>([]),
-                    ),
-                  ),
-                ),
-            ),
-          );
+        const readMcpServers = (cwd: string | null | undefined) =>
+          ensureInitialized.pipe(Effect.andThen(readCodexConfigMcpServers(client, cwd)));
         const threadParams = Effect.fnUntraced(function* (
           chatId: ThreadId | null,
           options: Pick<
@@ -2552,9 +2649,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             mcpSession: yield* readMcpSession(chatId),
             chatTempDir: yield* prepareChatTempDir(chatId),
             cliPath: adapterOptions.cliPath,
-            ...(chatId === null
-              ? {}
-              : { stdioMcpServers: yield* readStdioMcpServers(options.runtimePolicy?.cwd) }),
+            ...(chatId === null ? {} : yield* readMcpServers(options.runtimePolicy?.cwd)),
           });
         });
         const now = yield* DateTime.now;
@@ -2622,6 +2717,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             {
               readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
               readonly hasPrompt?: boolean;
+              readonly startSent?: boolean;
             }
           >(),
         );
@@ -2724,7 +2820,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           goalRuns.get(providerTurnId)?.at(-1)?.providerTurnId ?? providerTurnId;
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
-          Queue.offer(events, event).pipe(Effect.asVoid);
+          Effect.sync(() => void Queue.offerUnsafe(events, event));
 
         const markSteerRecorded = (
           context: ActiveCodexTurnContext,
@@ -2825,7 +2921,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         // Call only for new model-output activity. A local item/completed can
         // arrive while the upstream response stream is still retrying.
-        const completeProviderRetry = Effect.fn("CodexAdapterV2.completeProviderRetry")(function* (
+        // Asked for every streamed word; hardly any turn has a retry to complete.
+        const completeProviderRetry = (context: ActiveCodexTurnContext, updatedAt: DateTime.Utc) =>
+          Ref.getUnsafe(providerRetries).has(context.providerTurnId)
+            ? settleProviderRetry(context, updatedAt)
+            : Effect.void;
+        const settleProviderRetry = Effect.fn("CodexAdapterV2.completeProviderRetry")(function* (
           context: ActiveCodexTurnContext,
           updatedAt: DateTime.Utc,
         ) {
@@ -2860,6 +2961,59 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updatedAt,
             }),
           });
+        });
+
+        // Codex sends most warnings while a thread loads, before the turn that can show them.
+        const heldNotices: Array<string> = [];
+        const shownNotices = new Set<string>();
+        const emitNotice = Effect.fn("CodexAdapterV2.emitNotice")(function* (
+          context: ActiveCodexTurnContext,
+          message: string,
+        ) {
+          const nativeItemId = `${context.nativeTurnId}:notice:${message}`;
+          const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId);
+          const now = yield* DateTime.now;
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CODEX_PROVIDER,
+            turnItem: {
+              id: idAllocator.derive.turnItemFromProviderItem({
+                driver: CODEX_PROVIDER,
+                nativeItemId,
+              }),
+              threadId: context.projectionThreadId,
+              runId: context.projectionRunId,
+              nodeId: context.providerNodeId,
+              providerThreadId: context.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { ...codexNativeItemRef(nativeItemId), strength: "weak" },
+              parentItemId: null,
+              ordinal,
+              type: "system_notice",
+              status: "completed",
+              title: message,
+              message,
+              startedAt,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+        /** Shows a warning in its thread's turn, or in the chat's next one. */
+        const showNotice = Effect.fnUntraced(function* (
+          nativeThreadId: string | null | undefined,
+          message: string,
+        ) {
+          const text = message.trim();
+          // Codex repeats a thread's warnings on every turn.
+          if (text === "" || CODEX_QUIET_WARNING.test(text) || shownNotices.has(text)) return;
+          shownNotices.add(text);
+          const context =
+            nativeThreadId == null
+              ? undefined
+              : yield* findActiveTurnByNativeThreadId(nativeThreadId);
+          if (context === undefined) heldNotices.push(text);
+          else yield* emitNotice(context, text);
         });
 
         const registerRootTurn = (input: {
@@ -2938,6 +3092,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               },
             });
             yield* rememberRootProviderThread(input.turnInput.providerThread);
+            const held = heldNotices.splice(0);
+            yield* Effect.forEach(held, (message) => emitNotice(context, message), {
+              discard: true,
+            });
             return context;
           });
 
@@ -2963,25 +3121,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         });
 
         // Streaming updates repeatedly await this context; avoid a span for each update.
-        const awaitActiveTurn = (nativeTurnId: string) =>
-          awaitRegisteredTurn(
-            Ref.get(activeTurns).pipe(Effect.map((turns) => turns.get(nativeTurnId))),
-          );
+        const awaitActiveTurn = (
+          nativeTurnId: string,
+        ): Effect.Effect<ActiveCodexTurnContext | undefined> => {
+          const registered = Ref.getUnsafe(activeTurns).get(nativeTurnId);
+          return registered !== undefined
+            ? Effect.succeed(registered)
+            : awaitRegisteredTurn(
+                Ref.get(activeTurns).pipe(Effect.map((turns) => turns.get(nativeTurnId))),
+              );
+        };
 
         /**
          * Like awaitActiveTurn, but item lifecycle events for a turn that
          * already settled (background command completions) resolve the
          * retained settled context instead of dropping.
          */
-        const resolveItemEventContext = (nativeTurnId: string) =>
-          Effect.gen(function* () {
-            const settled = (yield* Ref.get(settledTurns)).get(nativeTurnId);
-            if (settled !== undefined) {
-              return { context: settled, settled: true } as const;
-            }
-            const context = yield* awaitActiveTurn(nativeTurnId);
-            return context === undefined ? undefined : ({ context, settled: false } as const);
-          });
+        const resolveItemEventContext = Effect.fnUntraced(function* (nativeTurnId: string) {
+          const settled = Ref.getUnsafe(settledTurns).get(nativeTurnId);
+          if (settled !== undefined) {
+            return { context: settled, settled: true } as const;
+          }
+          const context = yield* awaitActiveTurn(nativeTurnId);
+          return context === undefined ? undefined : ({ context, settled: false } as const);
+        });
 
         const trackRunningCommandItem = (nativeTurnId: string, item: TrackedRunningCommandItem) =>
           Ref.update(runningCommandItemsByTurn, (current) => {
@@ -3142,6 +3305,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeItemId: tracked.id,
               });
               const { ordinal, startedAt } = yield* resolveItemPosition(context, tracked.id);
+              const output = tracked.output.read().text;
               const node: OrchestrationV2ExecutionNode = {
                 id: nodeId,
                 threadId: context.projectionThreadId,
@@ -3176,7 +3340,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 updatedAt: completedAt,
                 type: "command_execution",
                 input: tracked.command,
-                ...(tracked.output.text.length === 0 ? {} : { output: tracked.output.text }),
+                ...(output.length === 0 ? {} : { output }),
               };
               yield* emitProviderEvent({
                 type: "node.updated",
@@ -3314,19 +3478,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           nativeItemId: string,
           startedAt?: DateTime.Utc,
         ) =>
-          Effect.gen(function* () {
-            // Read the clock first so the lookup and the insert run without yielding.
-            const now = startedAt ?? (yield* DateTime.now);
+          // One step, so nothing runs between the lookup and the insert.
+          Effect.clockWith((clock) => {
             const existing = context.itemPositions.get(nativeItemId);
             if (existing !== undefined) {
-              return existing;
+              return Effect.succeed(existing);
             }
             const position = {
               ordinal: context.providerTurnOrdinal * 100 + context.itemPositions.size + 1,
-              startedAt: now,
+              startedAt: startedAt ?? DateTime.makeUnsafe(clock.currentTimeMillisUnsafe()),
             };
             context.itemPositions.set(nativeItemId, position);
-            return position;
+            return Effect.succeed(position);
           });
 
         const resolveItemOrdinal = (context: ActiveCodexTurnContext, nativeItemId: string) =>
@@ -4129,81 +4292,80 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return inputItems;
           });
 
-        const buildAgentMessageArtifacts = (
+        const buildAgentMessageArtifacts = Effect.fnUntraced(function* (
           context: ActiveCodexTurnContext,
           item: { readonly id: string; readonly text: string },
           status: "running" | "completed" | "interrupted" | "cancelled",
-        ) =>
-          Effect.gen(function* () {
-            const updatedAt = yield* DateTime.now;
-            const completed = status !== "running";
-            const completedAt = completed ? updatedAt : null;
-            const nodeId = idAllocator.derive.nodeFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
-            const messageId = idAllocator.derive.messageFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const node: OrchestrationV2ExecutionNode = {
-              id: nodeId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              parentNodeId: context.itemParentNodeId,
-              rootNodeId: context.rootNodeId,
-              kind: "assistant_message",
-              status,
-              countsForRun: false,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt,
-              completedAt,
-            };
-            const message: OrchestrationV2ConversationMessage = {
-              createdBy: "agent",
-              creationSource: "provider",
-              id: messageId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              nodeId,
-              role: "assistant",
-              text: item.text,
-              attachments: [],
-              streaming: !completed,
-              createdAt: startedAt,
-              updatedAt,
-            };
-            const turnItem: OrchestrationV2TurnItem = {
-              id: turnItemId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              nodeId,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              parentItemId: null,
-              ordinal,
-              status,
-              title: null,
-              startedAt,
-              completedAt,
-              updatedAt,
-              type: "assistant_message",
-              messageId,
-              text: item.text,
-              streaming: !completed,
-            };
-            return { node, message, turnItem };
+        ) {
+          const updatedAt = yield* ProviderAdapter.utcNow;
+          const completed = status !== "running";
+          const completedAt = completed ? updatedAt : null;
+          const nodeId = idAllocator.derive.nodeFromProviderItem({
+            driver: CODEX_PROVIDER,
+            nativeItemId: item.id,
           });
+          const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
+          const messageId = idAllocator.derive.messageFromProviderItem({
+            driver: CODEX_PROVIDER,
+            nativeItemId: item.id,
+          });
+          const turnItemId = idAllocator.derive.turnItemFromProviderItem({
+            driver: CODEX_PROVIDER,
+            nativeItemId: item.id,
+          });
+          const node: OrchestrationV2ExecutionNode = {
+            id: nodeId,
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            parentNodeId: context.itemParentNodeId,
+            rootNodeId: context.rootNodeId,
+            kind: "assistant_message",
+            status,
+            countsForRun: false,
+            providerThreadId: context.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: codexNativeItemRef(item.id),
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt,
+            completedAt,
+          };
+          const message: OrchestrationV2ConversationMessage = {
+            createdBy: "agent",
+            creationSource: "provider",
+            id: messageId,
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            nodeId,
+            role: "assistant",
+            text: item.text,
+            attachments: [],
+            streaming: !completed,
+            createdAt: startedAt,
+            updatedAt,
+          };
+          const turnItem: OrchestrationV2TurnItem = {
+            id: turnItemId,
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            nodeId,
+            providerThreadId: context.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: codexNativeItemRef(item.id),
+            parentItemId: null,
+            ordinal,
+            status,
+            title: null,
+            startedAt,
+            completedAt,
+            updatedAt,
+            type: "assistant_message",
+            messageId,
+            text: item.text,
+            streaming: !completed,
+          };
+          return { node, message, turnItem };
+        });
 
         // Summary and raw reasoning are separate streams, with independently indexed parts.
         // Reuse the text coalescer so token bursts do not create one database write per token.
@@ -4213,43 +4375,42 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         >();
         const reasoningDeltas = yield* makeProviderTextDeltaCoalescer({
           flushIntervalMs: CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS,
-          emit: (update) =>
-            Effect.gen(function* () {
-              const part = reasoningParts.get(update.itemId);
-              if (part === undefined) return;
-              const context = yield* awaitActiveTurn(update.turnId);
-              if (context === undefined) return;
-              const artifacts = yield* buildAgentMessageArtifacts(
-                context,
-                { id: update.itemId, text: update.text },
-                update.completed ? "completed" : "running",
-              );
-              const interrupted = (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(
-                update.turnId,
-              );
-              const { messageId: _messageId, ...item } = artifacts.turnItem;
-              const nativeItemRef = codexNativeItemRef(part.nativeItemId);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: {
-                  ...artifacts.node,
-                  kind: "reasoning",
-                  nativeItemRef,
-                  ...(interrupted ? { status: "interrupted" as const } : {}),
-                },
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: {
-                  ...item,
-                  type: "reasoning",
-                  nativeItemRef,
-                  ...(interrupted ? { status: "interrupted" as const } : {}),
-                },
-              });
-            }),
+          emit: Effect.fnUntraced(function* (update) {
+            const part = reasoningParts.get(update.itemId);
+            if (part === undefined) return;
+            const context = yield* awaitActiveTurn(update.turnId);
+            if (context === undefined) return;
+            const artifacts = yield* buildAgentMessageArtifacts(
+              context,
+              { id: update.itemId, text: update.text },
+              update.completed ? "completed" : "running",
+            );
+            const interrupted = (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(
+              update.turnId,
+            );
+            const { messageId: _messageId, ...item } = artifacts.turnItem;
+            const nativeItemRef = codexNativeItemRef(part.nativeItemId);
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver: CODEX_PROVIDER,
+              node: {
+                ...artifacts.node,
+                kind: "reasoning",
+                nativeItemRef,
+                ...(interrupted ? { status: "interrupted" as const } : {}),
+              },
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CODEX_PROVIDER,
+              turnItem: {
+                ...item,
+                type: "reasoning",
+                nativeItemRef,
+                ...(interrupted ? { status: "interrupted" as const } : {}),
+              },
+            });
+          }),
         });
         const reasoningPartKey = (
           turnId: string,
@@ -4261,14 +4422,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           reasoningParts.set(key, { turnId, nativeItemId, stream, index });
           return key;
         };
-        const appendReasoning = Effect.fn("CodexAdapterV2.appendReasoning")(function* (
+        // Runs for every streamed word of a thought; a span for each would only cost time.
+        const appendReasoning = Effect.fnUntraced(function* (
           payload: { turnId: string; itemId: string; delta: string },
           stream: "summary" | "content",
           index: number,
         ) {
           const context = yield* awaitActiveTurn(payload.turnId);
           if (context === undefined || payload.delta.length === 0) return;
-          const now = yield* DateTime.now;
+          const now = yield* ProviderAdapter.utcNow;
           // Raw reasoning streams from the first token; a summary trails the reasoning it sums up.
           if (stream === "content") observeCodexOutput(context.generation, now, "reasoning");
           yield* completeProviderRetry(context, now);
@@ -4301,72 +4463,71 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         const agentMessageDeltas = yield* makeProviderTextDeltaCoalescer({
           flushIntervalMs: CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS,
-          emit: (update) =>
-            Effect.gen(function* () {
-              const context = yield* awaitActiveTurn(update.turnId);
-              if (context === undefined) {
+          emit: Effect.fnUntraced(function* (update) {
+            const context = yield* awaitActiveTurn(update.turnId);
+            if (context === undefined) {
+              return;
+            }
+            const finalAnswerItem = context.streamingFinalAnswers.has(update.itemId);
+            if (finalAnswerItem && !update.discarded) {
+              const completedTexts =
+                (yield* Ref.get(completedFinalAnswerTextsByTurn)).get(update.turnId) ??
+                new Set<string>();
+              // Some models leave every reply untagged, including distinct replies with identical text.
+              const tagged = context.streamingFinalAnswers.get(update.itemId) === "final_answer";
+              const firstFinalAnswerItemId = context.streamingFinalAnswers.keys().next().value;
+              const duplicateCompletion =
+                update.completed &&
+                completedTexts.size > 0 &&
+                (update.text.length === 0 || (tagged && completedTexts.has(update.text)));
+              const deferredStreamingUpdate =
+                tagged &&
+                !update.completed &&
+                (completedTexts.size > 0 || firstFinalAnswerItemId !== update.itemId);
+              if (deferredStreamingUpdate || duplicateCompletion) {
                 return;
               }
-              const finalAnswerItem = context.streamingFinalAnswers.has(update.itemId);
-              if (finalAnswerItem && !update.discarded) {
-                const completedTexts =
-                  (yield* Ref.get(completedFinalAnswerTextsByTurn)).get(update.turnId) ??
-                  new Set<string>();
-                // Some models leave every reply untagged, including distinct replies with identical text.
-                const tagged = context.streamingFinalAnswers.get(update.itemId) === "final_answer";
-                const firstFinalAnswerItemId = context.streamingFinalAnswers.keys().next().value;
-                const duplicateCompletion =
-                  update.completed &&
-                  completedTexts.size > 0 &&
-                  (update.text.length === 0 || (tagged && completedTexts.has(update.text)));
-                const deferredStreamingUpdate =
-                  tagged &&
-                  !update.completed &&
-                  (completedTexts.size > 0 || firstFinalAnswerItemId !== update.itemId);
-                if (deferredStreamingUpdate || duplicateCompletion) {
-                  return;
-                }
-              }
-              const artifacts = yield* buildAgentMessageArtifacts(
-                context,
-                { id: update.itemId, text: update.text },
-                update.discarded
-                  ? "cancelled"
-                  : !update.completed
-                    ? "running"
-                    : (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId)
-                      ? "interrupted"
-                      : "completed",
-              );
+            }
+            const artifacts = yield* buildAgentMessageArtifacts(
+              context,
+              { id: update.itemId, text: update.text },
+              update.discarded
+                ? "cancelled"
+                : !update.completed
+                  ? "running"
+                  : (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(update.turnId)
+                    ? "interrupted"
+                    : "completed",
+            );
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver: CODEX_PROVIDER,
+              node: artifacts.node,
+            });
+            // Clients render streaming text from the turn item, so the
+            // conversation message only carries text retained at completion.
+            if (update.completed && !update.discarded) {
               yield* emitProviderEvent({
-                type: "node.updated",
+                type: "message.updated",
                 driver: CODEX_PROVIDER,
-                node: artifacts.node,
+                message: artifacts.message,
               });
-              // Clients render streaming text from the turn item, so the
-              // conversation message only carries text retained at completion.
-              if (update.completed && !update.discarded) {
-                yield* emitProviderEvent({
-                  type: "message.updated",
-                  driver: CODEX_PROVIDER,
-                  message: artifacts.message,
-                });
-              }
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
+            }
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CODEX_PROVIDER,
+              turnItem: artifacts.turnItem,
+            });
+            if (finalAnswerItem && update.completed && !update.discarded) {
+              yield* Ref.update(completedFinalAnswerTextsByTurn, (current) => {
+                const updated = new Map(current);
+                const texts = new Set(updated.get(update.turnId) ?? []);
+                texts.add(update.text);
+                updated.set(update.turnId, texts);
+                return updated;
               });
-              if (finalAnswerItem && update.completed && !update.discarded) {
-                yield* Ref.update(completedFinalAnswerTextsByTurn, (current) => {
-                  const updated = new Map(current);
-                  const texts = new Set(updated.get(update.turnId) ?? []);
-                  texts.add(update.text);
-                  updated.set(update.turnId, texts);
-                  return updated;
-                });
-              }
-            }),
+            }
+          }),
         });
 
         const emitSubagentUserMessage = (
@@ -4424,70 +4585,69 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return true;
           });
 
-        const buildCommandExecutionArtifacts = (
+        const buildCommandExecutionArtifacts = Effect.fnUntraced(function* (
           context: ActiveCodexTurnContext,
           item: Extract<
             | CodexSchema.V2ItemStartedNotification__ThreadItem
             | CodexSchema.V2ItemCompletedNotification__ThreadItem,
             { type: "commandExecution" }
           >,
-        ) =>
-          Effect.gen(function* () {
-            const updatedAt = yield* DateTime.now;
-            const status = codexItemStatus(item.status);
-            const completedAt = status.completed ? updatedAt : null;
-            const nodeId = idAllocator.derive.nodeFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
-            const node: OrchestrationV2ExecutionNode = {
-              id: nodeId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              parentNodeId: context.itemParentNodeId,
-              rootNodeId: context.rootNodeId,
-              kind: "tool_call",
-              status: status.node,
-              countsForRun: false,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt,
-              completedAt,
-            };
-            const turnItem: OrchestrationV2TurnItem = {
-              id: turnItemId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              nodeId,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              parentItemId: null,
-              ordinal,
-              status: status.turnItem,
-              title: null,
-              startedAt,
-              completedAt,
-              updatedAt,
-              type: "command_execution",
-              input: item.command,
-              ...(item.aggregatedOutput === null || item.aggregatedOutput === undefined
-                ? {}
-                : { output: item.aggregatedOutput }),
-              ...(item.exitCode === null || item.exitCode === undefined
-                ? {}
-                : { exitCode: item.exitCode }),
-            };
-            return { node, turnItem };
+        ) {
+          const updatedAt = yield* DateTime.now;
+          const status = codexItemStatus(item.status);
+          const completedAt = status.completed ? updatedAt : null;
+          const nodeId = idAllocator.derive.nodeFromProviderItem({
+            driver: CODEX_PROVIDER,
+            nativeItemId: item.id,
           });
+          const turnItemId = idAllocator.derive.turnItemFromProviderItem({
+            driver: CODEX_PROVIDER,
+            nativeItemId: item.id,
+          });
+          const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
+          const node: OrchestrationV2ExecutionNode = {
+            id: nodeId,
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            parentNodeId: context.itemParentNodeId,
+            rootNodeId: context.rootNodeId,
+            kind: "tool_call",
+            status: status.node,
+            countsForRun: false,
+            providerThreadId: context.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: codexNativeItemRef(item.id),
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt,
+            completedAt,
+          };
+          const turnItem: OrchestrationV2TurnItem = {
+            id: turnItemId,
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            nodeId,
+            providerThreadId: context.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: codexNativeItemRef(item.id),
+            parentItemId: null,
+            ordinal,
+            status: status.turnItem,
+            title: null,
+            startedAt,
+            completedAt,
+            updatedAt,
+            type: "command_execution",
+            input: item.command,
+            ...(item.aggregatedOutput === null || item.aggregatedOutput === undefined
+              ? {}
+              : { output: item.aggregatedOutput }),
+            ...(item.exitCode === null || item.exitCode === undefined
+              ? {}
+              : { exitCode: item.exitCode }),
+          };
+          return { node, turnItem };
+        });
 
         const buildFileChangeArtifacts = (
           context: ActiveCodexTurnContext,
@@ -5138,6 +5298,45 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }).pipe(Effect.orDie),
         });
 
+        // The app-server is gone, so what its turns wrote so far is all there will be.
+        closeOpenText = Effect.gen(function* () {
+          const open = [...(yield* Ref.get(activeTurns)).keys()];
+          yield* Ref.update(
+            terminalizedNonCompletedNativeTurns,
+            (current) => new Set([...current, ...open]),
+          );
+          for (const nativeTurnId of open) {
+            yield* agentMessageDeltas.flushTurn(nativeTurnId);
+            yield* reasoningDeltas.flushTurn(nativeTurnId);
+            yield* planDeltas.flushTurn(nativeTurnId);
+          }
+        });
+
+        /**
+         * Codex drops a reply it is writing when a steer arrives and never completes it. Its
+         * text ends there, and the answer to the steer is not a second copy of it.
+         */
+        const closeRepliesBeforeSteer = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          nativeTurnId: string,
+        ) {
+          for (const itemId of [
+            ...context.streamingFinalAnswers.keys(),
+            ...context.streamingOtherMessages,
+          ]) {
+            yield* agentMessageDeltas.complete({ turnId: nativeTurnId, itemId, emitEmpty: false });
+            context.completedMessageIds.add(itemId);
+          }
+          context.streamingFinalAnswers.clear();
+          context.streamingOtherMessages.clear();
+          yield* Ref.update(completedFinalAnswerTextsByTurn, (current) => {
+            if (!current.has(nativeTurnId)) return current;
+            const updated = new Map(current);
+            updated.delete(nativeTurnId);
+            return updated;
+          });
+        });
+
         const buildTodoListArtifacts = (input: {
           readonly context: ActiveCodexTurnContext;
           readonly nativeItemId: string;
@@ -5310,6 +5509,52 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return { node, request, turnItem };
           });
 
+        /** Codex takes an unanswered request back when its turn ends. The card then closes too. */
+        const awaitApprovalDecision = (
+          artifacts: Effect.Success<ReturnType<typeof buildApprovalRequestArtifacts>>,
+          decision: Deferred.Deferred<ProviderApprovalDecision, never>,
+        ) =>
+          Deferred.await(decision).pipe(
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                if (yield* Deferred.isDone(decision)) return;
+                const completedAt = yield* DateTime.now;
+                yield* emitProviderEvent({
+                  type: "runtime_request.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: artifacts.node.threadId,
+                  runtimeRequest: {
+                    ...artifacts.request,
+                    status: "cancelled",
+                    resolvedAt: completedAt,
+                  },
+                });
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: { ...artifacts.node, status: "cancelled", completedAt },
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: {
+                    ...artifacts.turnItem,
+                    status: "cancelled",
+                    completedAt,
+                    updatedAt: completedAt,
+                  },
+                });
+              }),
+            ),
+            Effect.ensuring(
+              Ref.update(pendingRuntimeRequests, (current) => {
+                const updated = new Map(current);
+                updated.delete(String(artifacts.request.id));
+                return updated;
+              }),
+            ),
+          );
+
         const buildUserInputRequestArtifacts = (input: {
           readonly context: ActiveCodexTurnContext;
           readonly nativeItemId: string;
@@ -5415,11 +5660,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return { node, request, turnItem, nativeQuestionIds };
           });
 
-        yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>
-          Effect.gen(function* () {
-            const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
+        yield* client.handleServerNotification(
+          "item/agentMessage/delta",
+          Effect.fnUntraced(function* (payload) {
+            const context = Ref.getUnsafe(activeTurns).get(payload.turnId);
             if (context !== undefined) {
-              const now = yield* DateTime.now;
+              const now = yield* ProviderAdapter.utcNow;
               observeCodexOutput(context.generation, now, "text");
               yield* completeProviderRetry(context, now);
             }
@@ -5437,22 +5683,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             // A delta always follows its item/started, so the turn is already
             // known; background commands keep printing after it settles.
             const context =
-              (yield* Ref.get(activeTurns)).get(payload.turnId) ??
-              (yield* Ref.get(settledTurns)).get(payload.turnId);
+              Ref.getUnsafe(activeTurns).get(payload.turnId) ??
+              Ref.getUnsafe(settledTurns).get(payload.turnId);
             if (context === undefined) return;
-            yield* Ref.update(runningCommandItemsByTurn, (current) => {
-              const items = current.get(payload.turnId);
-              const tracked = items?.get(payload.itemId);
-              if (tracked === undefined) return current;
-              const updated = new Map(current);
-              const nextItems = new Map(items);
-              nextItems.set(payload.itemId, {
-                ...tracked,
-                output: appendTerminalOutput(tracked.output, payload.delta),
-              });
-              updated.set(payload.turnId, nextItems);
-              return updated;
-            });
+            Ref.getUnsafe(runningCommandItemsByTurn)
+              .get(payload.turnId)
+              ?.get(payload.itemId)
+              ?.output.append(payload.delta);
             yield* emitProviderEvent({
               type: "command_output.delta",
               driver: CODEX_PROVIDER,
@@ -5577,8 +5814,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
-        yield* client.handleServerNotification("thread/tokenUsage/updated", (payload) =>
-          Effect.gen(function* () {
+        yield* client.handleServerNotification(
+          "thread/tokenUsage/updated",
+          Effect.fnUntraced(function* (payload) {
             const receivedAt = yield* DateTime.now;
             const usageState = usageStateForThread(payload.threadId);
             // Codex repeats the last report (on rate-limit updates); only a moved total is a new response.
@@ -5623,7 +5861,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               },
             });
-          }).pipe(Effect.orDie),
+          }, Effect.orDie),
         );
 
         // Codex reports a response's moderation metadata as the response finishes.
@@ -5645,7 +5883,65 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         );
         yield* client.handleServerNotification("model/rerouted", (payload) =>
-          updateSubagentSelection(payload.threadId, payload.toModel),
+          updateSubagentSelection(payload.threadId, payload.toModel).pipe(
+            Effect.andThen(
+              showNotice(
+                payload.threadId,
+                `OpenAI flagged this request as possible high-risk cyber activity, so ${payload.toModel} answered instead of ${payload.fromModel}.`,
+              ),
+            ),
+          ),
+        );
+        yield* client.handleServerNotification("warning", (payload) =>
+          // Codex sends a config problem to the thread too; the handler below shows it.
+          configWarnings.has(payload.message.trim())
+            ? Effect.void
+            : showNotice(payload.threadId, payload.message),
+        );
+        yield* client.handleServerNotification("guardianWarning", (payload) => {
+          const notice = codexReviewerNotice(payload.message);
+          return notice === null ? Effect.void : showNotice(payload.threadId, notice);
+        });
+        yield* client.handleServerNotification(
+          "autoApprovalReview/strictReviewRequired",
+          (payload) =>
+            showNotice(
+              payload.threadId,
+              "OpenAI asked for extra safety checks on this request, so some steps may take longer.",
+            ),
+        );
+        yield* client.handleServerNotification("model/verification", (payload) =>
+          payload.verifications.includes("trustedAccessForCyber")
+            ? showNotice(
+                payload.threadId,
+                "OpenAI flagged this account’s chats as possible cybersecurity risk, so replies may take longer while it runs extra safety checks. For security work, apply at https://chatgpt.com/cyber.",
+              )
+            : Effect.void,
+        );
+        yield* client.handleServerNotification("configWarning", (payload) => {
+          const summary = payload.summary.trim();
+          // Every chat starts its own Codex, so one chat speaks for the account's settings.
+          if (configWarnings.has(summary)) return Effect.void;
+          configWarnings.add(summary);
+          // Codex carries its own copy of this Linux tool and uses it by itself.
+          if (summary.includes("will use the bundled bubblewrap")) return Effect.void;
+          const details = payload.details?.trim();
+          return showNotice(null, details ? `${summary}\n${details}` : summary);
+        });
+        yield* client.handleServerNotification("mcpServer/startupStatus/updated", (payload) =>
+          payload.status === "failed"
+            ? showNotice(payload.threadId, codexMcpFailureNotice(payload))
+            : Effect.void,
+        );
+        yield* client.handleServerNotification("hook/completed", (payload) =>
+          Effect.gen(function* () {
+            const notice = codexHookNotice(payload.run);
+            if (notice === null) return;
+            const context =
+              payload.turnId == null ? undefined : yield* awaitActiveTurn(payload.turnId);
+            // Unlike a warning, each turn a hook ends needs its own line.
+            if (context !== undefined) yield* emitNotice(context, notice);
+          }),
         );
 
         yield* client.handleServerNotification("turn/started", (payload) =>
@@ -6022,127 +6318,173 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
         );
 
-        yield* client.handleServerNotification("item/started", (payload) =>
-          Effect.gen(function* () {
-            const context = yield* awaitActiveTurn(payload.turnId);
-            if (context === undefined) {
-              return;
-            }
-            observeCodexItemStarted(context.generation, payload.item.type, yield* DateTime.now);
+        yield* client.handleServerNotification(
+          "item/started",
+          Effect.fnUntraced(
+            function* (payload) {
+              const context = yield* awaitActiveTurn(payload.turnId);
+              if (context === undefined) {
+                return;
+              }
+              observeCodexItemStarted(context.generation, payload.item.type, yield* DateTime.now);
 
-            if (payload.item.type === "contextCompaction") {
-              yield* emitCompactionItem(
-                context,
-                payload.item.id,
-                "running",
-                DateTime.makeUnsafe(payload.startedAtMs),
-              );
-              return;
-            }
+              if (payload.item.type === "contextCompaction") {
+                yield* emitCompactionItem(
+                  context,
+                  payload.item.id,
+                  "running",
+                  DateTime.makeUnsafe(payload.startedAtMs),
+                );
+                return;
+              }
 
-            if (payload.item.type === "userMessage") {
-              context.promptPending = false;
-              yield* markSteerRecorded(context, payload.item);
-              yield* emitSubagentUserMessage(
-                context,
-                payload.item,
-                DateTime.makeUnsafe(payload.startedAtMs),
-              );
-              return;
-            }
+              if (payload.item.type === "userMessage") {
+                context.promptPending = false;
+                yield* closeRepliesBeforeSteer(context, payload.turnId);
+                yield* markSteerRecorded(context, payload.item);
+                yield* emitSubagentUserMessage(
+                  context,
+                  payload.item,
+                  DateTime.makeUnsafe(payload.startedAtMs),
+                );
+                return;
+              }
 
-            if (payload.item.type === "subAgentActivity") {
-              markSubagentUsage(context);
-              yield* registerSubagentActivity({
+              if (payload.item.type === "subAgentActivity") {
+                markSubagentUsage(context);
+                yield* registerSubagentActivity({
+                  context,
+                  item: payload.item,
+                });
+                return;
+              }
+
+              yield* completeProviderRetry(context, yield* DateTime.now);
+              // Reasoning streams per part, so its parts take their own first-seen times.
+              if (payload.item.type !== "reasoning") {
+                yield* resolveItemPosition(
+                  context,
+                  payload.item.id,
+                  DateTime.makeUnsafe(payload.startedAtMs),
+                );
+              }
+
+              if (payload.item.type === "agentMessage") {
+                const id = payload.item.id;
+                if (context.completedMessageIds.has(id)) return;
+                const wasFinal = context.streamingFinalAnswers.delete(id);
+                const wasOther = context.streamingOtherMessages.delete(id);
+                if (wasFinal || wasOther) yield* agentMessageDeltas.reset(payload.turnId, id);
+                context.retriedMessages?.delete(id);
+                if (payload.item.phase == null || payload.item.phase === "final_answer") {
+                  context.streamingFinalAnswers.set(id, payload.item.phase ?? null);
+                } else {
+                  context.streamingOtherMessages.add(payload.item.id);
+                }
+                return;
+              }
+
+              if (payload.item.type === "imageGeneration") {
+                const images = runningImagesByTurn.get(payload.turnId) ?? new Map();
+                images.set(payload.item.id, payload.item);
+                runningImagesByTurn.set(payload.turnId, images);
+                yield* emitImageGeneration(context, payload.item, "running");
+                return;
+              }
+
+              if (
+                payload.item.type === "sleep" ||
+                (payload.item.type === "collabAgentToolCall" && payload.item.tool === "wait")
+              ) {
+                const wait: CodexWait =
+                  payload.item.type === "sleep"
+                    ? { durationMs: payload.item.durationMs }
+                    : { agents: payload.item.receiverThreadIds.length };
+                const waits =
+                  runningWaitsByTurn.get(payload.turnId) ?? new Map<string, CodexWait>();
+                waits.set(payload.item.id, wait);
+                runningWaitsByTurn.set(payload.turnId, waits);
+                yield* emitWaitItem(
+                  context,
+                  payload.item.id,
+                  wait,
+                  "running",
+                  DateTime.makeUnsafe(payload.startedAtMs),
+                );
+                return;
+              }
+
+              // V2 sends the paths on item/started, separately from the approval request.
+              if (
+                payload.item.type === "fileChange" &&
+                context.input.runtimePolicy.runtimeMode !== "full-access"
+              ) {
+                (context.approvalChanges ??= new Map()).set(
+                  payload.item.id,
+                  payload.item.changes.map(({ path, kind }) => ({ path, kind })),
+                );
+                return;
+              }
+
+              if (payload.item.type === "commandExecution") {
+                if (!codexItemStatus(payload.item.status).completed) {
+                  yield* trackRunningCommandItem(payload.turnId, {
+                    id: payload.item.id,
+                    startedAtMs: payload.startedAtMs,
+                    nativeThreadId: payload.threadId,
+                    command: payload.item.command,
+                    output: new CommandOutputTail(
+                      (payload.item.aggregatedOutput ?? "").slice(-TERMINAL_OUTPUT_TAIL_CHARS * 4),
+                    ),
+                    ...(typeof payload.item.processId === "string"
+                      ? { processId: payload.item.processId }
+                      : {}),
+                  });
+                }
+                const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                return;
+              }
+
+              if (payload.item.type === "mcpToolCall" || payload.item.type === "dynamicToolCall") {
+                if (!codexItemStatus(payload.item.status).completed) {
+                  yield* trackRunningDynamicTool(payload.turnId, payload.item);
+                }
+                const artifacts = yield* buildDynamicToolArtifacts(context, payload.item);
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                return;
+              }
+
+              if (payload.item.type !== "webSearch") {
+                return;
+              }
+
+              const searches = runningWebSearchesByTurn.get(payload.turnId) ?? new Map();
+              searches.set(payload.item.id, payload.item);
+              runningWebSearchesByTurn.set(payload.turnId, searches);
+              const artifacts = yield* buildWebSearchArtifacts({
                 context,
                 item: payload.item,
+                status: "running",
               });
-              return;
-            }
-
-            yield* completeProviderRetry(context, yield* DateTime.now);
-            // Reasoning streams per part, so its parts take their own first-seen times.
-            if (payload.item.type !== "reasoning") {
-              yield* resolveItemPosition(
-                context,
-                payload.item.id,
-                DateTime.makeUnsafe(payload.startedAtMs),
-              );
-            }
-
-            if (payload.item.type === "agentMessage") {
-              const id = payload.item.id;
-              if (context.completedMessageIds.has(id)) return;
-              const wasFinal = context.streamingFinalAnswers.delete(id);
-              const wasOther = context.streamingOtherMessages.delete(id);
-              if (wasFinal || wasOther) yield* agentMessageDeltas.reset(payload.turnId, id);
-              context.retriedMessages?.delete(id);
-              if (payload.item.phase == null || payload.item.phase === "final_answer") {
-                context.streamingFinalAnswers.set(id, payload.item.phase ?? null);
-              } else {
-                context.streamingOtherMessages.add(payload.item.id);
-              }
-              return;
-            }
-
-            if (payload.item.type === "imageGeneration") {
-              const images = runningImagesByTurn.get(payload.turnId) ?? new Map();
-              images.set(payload.item.id, payload.item);
-              runningImagesByTurn.set(payload.turnId, images);
-              yield* emitImageGeneration(context, payload.item, "running");
-              return;
-            }
-
-            if (
-              payload.item.type === "sleep" ||
-              (payload.item.type === "collabAgentToolCall" && payload.item.tool === "wait")
-            ) {
-              const wait: CodexWait =
-                payload.item.type === "sleep"
-                  ? { durationMs: payload.item.durationMs }
-                  : { agents: payload.item.receiverThreadIds.length };
-              const waits = runningWaitsByTurn.get(payload.turnId) ?? new Map<string, CodexWait>();
-              waits.set(payload.item.id, wait);
-              runningWaitsByTurn.set(payload.turnId, waits);
-              yield* emitWaitItem(
-                context,
-                payload.item.id,
-                wait,
-                "running",
-                DateTime.makeUnsafe(payload.startedAtMs),
-              );
-              return;
-            }
-
-            // V2 sends the paths on item/started, separately from the approval request.
-            if (
-              payload.item.type === "fileChange" &&
-              context.input.runtimePolicy.runtimeMode !== "full-access"
-            ) {
-              (context.approvalChanges ??= new Map()).set(
-                payload.item.id,
-                payload.item.changes.map(({ path, kind }) => ({ path, kind })),
-              );
-              return;
-            }
-
-            if (payload.item.type === "commandExecution") {
-              if (!codexItemStatus(payload.item.status).completed) {
-                yield* trackRunningCommandItem(payload.turnId, {
-                  id: payload.item.id,
-                  startedAtMs: payload.startedAtMs,
-                  nativeThreadId: payload.threadId,
-                  command: payload.item.command,
-                  output: appendTerminalOutput(
-                    EMPTY_TERMINAL_OUTPUT,
-                    (payload.item.aggregatedOutput ?? "").slice(-TERMINAL_OUTPUT_TAIL_CHARS * 4),
-                  ),
-                  ...(typeof payload.item.processId === "string"
-                    ? { processId: payload.item.processId }
-                    : {}),
-                });
-              }
-              const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
               yield* emitProviderEvent({
                 type: "node.updated",
                 driver: CODEX_PROVIDER,
@@ -6153,50 +6495,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 driver: CODEX_PROVIDER,
                 turnItem: artifacts.turnItem,
               });
-              return;
-            }
-
-            if (payload.item.type === "mcpToolCall" || payload.item.type === "dynamicToolCall") {
-              if (!codexItemStatus(payload.item.status).completed) {
-                yield* trackRunningDynamicTool(payload.turnId, payload.item);
-              }
-              const artifacts = yield* buildDynamicToolArtifacts(context, payload.item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              return;
-            }
-
-            if (payload.item.type !== "webSearch") {
-              return;
-            }
-
-            const searches = runningWebSearchesByTurn.get(payload.turnId) ?? new Map();
-            searches.set(payload.item.id, payload.item);
-            runningWebSearchesByTurn.set(payload.turnId, searches);
-            const artifacts = yield* buildWebSearchArtifacts({
-              context,
-              item: payload.item,
-              status: "running",
-            });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-          }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
+            },
+            Effect.orDie,
+            turnTerminalizationPermit.withPermits(1),
+          ),
         );
 
         const completeAgentMessage = Effect.fnUntraced(function* (
@@ -6242,322 +6544,330 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
         });
 
-        yield* client.handleServerNotification("item/completed", (payload) =>
-          Effect.gen(function* () {
-            if (payload.item.type === "contextCompaction") {
-              // Invalidate now so a session lost before turn/completed resends the context.
-              yield* invalidateAdditionalContext(payload.threadId);
-              threadsAwaitingContextRestore.add(payload.threadId);
-            }
-            if (
-              (payload.item.type === "subAgentActivity" ||
-                payload.item.type === "collabAgentToolCall") &&
-              (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(payload.turnId)
-            )
-              return;
-            // Child lifecycle notifications outlive the parent's turn context. An unknown
-            // interacted child still needs it, to register on this session.
-            if (
-              payload.item.type === "subAgentActivity" &&
-              payload.item.kind !== "started" &&
-              (payload.item.kind !== "interacted" ||
-                (yield* Ref.get(subagentThreads)).has(payload.item.agentThreadId))
-            ) {
-              yield* registerSubagentActivity({ item: payload.item });
-              return;
-            }
-            if (payload.item.type === "collabAgentToolCall" && payload.item.tool !== "spawnAgent") {
-              yield* updateSubagentStates({ item: payload.item });
-              const wait = runningWaitsByTurn.get(payload.turnId)?.get(payload.item.id);
-              if (wait !== undefined) {
+        yield* client.handleServerNotification(
+          "item/completed",
+          Effect.fnUntraced(
+            function* (payload) {
+              if (payload.item.type === "contextCompaction") {
+                // Invalidate now so a session lost before turn/completed resends the context.
+                yield* invalidateAdditionalContext(payload.threadId);
+                threadsAwaitingContextRestore.add(payload.threadId);
+              }
+              if (
+                (payload.item.type === "subAgentActivity" ||
+                  payload.item.type === "collabAgentToolCall") &&
+                (yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(payload.turnId)
+              )
+                return;
+              // Child lifecycle notifications outlive the parent's turn context. An unknown
+              // interacted child still needs it, to register on this session.
+              if (
+                payload.item.type === "subAgentActivity" &&
+                payload.item.kind !== "started" &&
+                (payload.item.kind !== "interacted" ||
+                  (yield* Ref.get(subagentThreads)).has(payload.item.agentThreadId))
+              ) {
+                yield* registerSubagentActivity({ item: payload.item });
+                return;
+              }
+              if (
+                payload.item.type === "collabAgentToolCall" &&
+                payload.item.tool !== "spawnAgent"
+              ) {
+                yield* updateSubagentStates({ item: payload.item });
+                const wait = runningWaitsByTurn.get(payload.turnId)?.get(payload.item.id);
+                if (wait !== undefined) {
+                  runningWaitsByTurn.get(payload.turnId)?.delete(payload.item.id);
+                  if (runningWaitsByTurn.get(payload.turnId)?.size === 0)
+                    runningWaitsByTurn.delete(payload.turnId);
+                  const waited = yield* resolveItemEventContext(payload.turnId);
+                  if (waited !== undefined) {
+                    yield* emitWaitItem(
+                      waited.context,
+                      payload.item.id,
+                      wait,
+                      payload.item.status === "failed" ? "failed" : "completed",
+                    );
+                  }
+                }
+                return;
+              }
+              const resolved = yield* resolveItemEventContext(payload.turnId);
+              if (resolved === undefined) {
+                return;
+              }
+              const { context, settled } = resolved;
+
+              if (payload.item.type === "imageGeneration") {
+                runningImagesByTurn.get(payload.turnId)?.delete(payload.item.id);
+                if (runningImagesByTurn.get(payload.turnId)?.size === 0) {
+                  runningImagesByTurn.delete(payload.turnId);
+                }
+                yield* emitImageGeneration(
+                  context,
+                  payload.item,
+                  payload.item.status === "failed" || payload.item.failure != null
+                    ? "failed"
+                    : "completed",
+                );
+                return;
+              }
+
+              if (payload.item.type === "sleep") {
                 runningWaitsByTurn.get(payload.turnId)?.delete(payload.item.id);
                 if (runningWaitsByTurn.get(payload.turnId)?.size === 0)
                   runningWaitsByTurn.delete(payload.turnId);
-                const waited = yield* resolveItemEventContext(payload.turnId);
-                if (waited !== undefined) {
-                  yield* emitWaitItem(
-                    waited.context,
-                    payload.item.id,
-                    wait,
-                    payload.item.status === "failed" ? "failed" : "completed",
-                  );
-                }
-              }
-              return;
-            }
-            const resolved = yield* resolveItemEventContext(payload.turnId);
-            if (resolved === undefined) {
-              return;
-            }
-            const { context, settled } = resolved;
-
-            if (payload.item.type === "imageGeneration") {
-              runningImagesByTurn.get(payload.turnId)?.delete(payload.item.id);
-              if (runningImagesByTurn.get(payload.turnId)?.size === 0) {
-                runningImagesByTurn.delete(payload.turnId);
-              }
-              yield* emitImageGeneration(
-                context,
-                payload.item,
-                payload.item.status === "failed" || payload.item.failure != null
-                  ? "failed"
-                  : "completed",
-              );
-              return;
-            }
-
-            if (payload.item.type === "sleep") {
-              runningWaitsByTurn.get(payload.turnId)?.delete(payload.item.id);
-              if (runningWaitsByTurn.get(payload.turnId)?.size === 0)
-                runningWaitsByTurn.delete(payload.turnId);
-              yield* emitWaitItem(
-                context,
-                payload.item.id,
-                { durationMs: payload.item.durationMs },
-                "completed",
-              );
-              return;
-            }
-
-            if (payload.item.type === "reasoning") {
-              yield* completeReasoning(payload.turnId, payload.item);
-              return;
-            }
-
-            if (payload.item.type === "contextCompaction") {
-              yield* emitCompactionItem(context, payload.item.id, "completed");
-              return;
-            }
-
-            if (payload.item.type === "userMessage") {
-              context.promptPending = false;
-              yield* markSteerRecorded(context, payload.item);
-              if (yield* emitSubagentUserMessage(context, payload.item)) {
+                yield* emitWaitItem(
+                  context,
+                  payload.item.id,
+                  { durationMs: payload.item.durationMs },
+                  "completed",
+                );
                 return;
               }
-            }
 
-            if (payload.item.type === "commandExecution") {
-              // Other tools can retain the context after thread closure.
-              if (context.closedCommandItemIds?.has(payload.item.id)) return;
-              const turnDrained = yield* clearRunningCommandItem(payload.turnId, payload.item.id);
-              const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              if (settled) {
-                if (
-                  context.subagent === null &&
-                  continuationRequests !== undefined &&
-                  !(yield* Ref.get(interruptingNativeTurns)).has(payload.turnId)
-                ) {
-                  const alreadyOffered = yield* Ref.modify(
-                    offeredContinuationItemsByTurn,
-                    (current) => {
-                      const items = current.get(payload.turnId);
-                      if (items !== undefined && items.has(payload.item.id)) {
-                        return [true, current] as const;
-                      }
-                      const updated = new Map(current);
-                      const updatedItems = new Set(items ?? []);
-                      updatedItems.add(payload.item.id);
-                      updated.set(payload.turnId, updatedItems);
-                      return [false, updated] as const;
-                    },
-                  );
-                  if (!alreadyOffered) {
-                    yield* continuationRequests.offer({
-                      threadId: context.projectionThreadId,
-                      providerThreadId: context.providerThread.id,
-                      driver: CODEX_PROVIDER,
-                      detail: codexBackgroundCommandDetail(payload.item),
-                      delivery: "message_text",
-                      notification: {
-                        ...backgroundWorkNotification([
-                          {
-                            kind: "command",
-                            label: payload.item.command,
-                            outcome:
-                              payload.item.exitCode === 0
-                                ? "completed"
-                                : payload.item.exitCode == null
-                                  ? "unknown"
-                                  : "failed",
-                            exitCode: payload.item.exitCode ?? undefined,
-                          },
-                        ]),
-                        detail: payload.item.command,
+              if (payload.item.type === "reasoning") {
+                yield* completeReasoning(payload.turnId, payload.item);
+                return;
+              }
+
+              if (payload.item.type === "contextCompaction") {
+                yield* emitCompactionItem(context, payload.item.id, "completed");
+                return;
+              }
+
+              if (payload.item.type === "userMessage") {
+                context.promptPending = false;
+                yield* markSteerRecorded(context, payload.item);
+                if (yield* emitSubagentUserMessage(context, payload.item)) {
+                  return;
+                }
+              }
+
+              if (payload.item.type === "commandExecution") {
+                // Other tools can retain the context after thread closure.
+                if (context.closedCommandItemIds?.has(payload.item.id)) return;
+                const turnDrained = yield* clearRunningCommandItem(payload.turnId, payload.item.id);
+                const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                if (settled) {
+                  if (
+                    context.subagent === null &&
+                    continuationRequests !== undefined &&
+                    !(yield* Ref.get(interruptingNativeTurns)).has(payload.turnId)
+                  ) {
+                    const alreadyOffered = yield* Ref.modify(
+                      offeredContinuationItemsByTurn,
+                      (current) => {
+                        const items = current.get(payload.turnId);
+                        if (items !== undefined && items.has(payload.item.id)) {
+                          return [true, current] as const;
+                        }
+                        const updated = new Map(current);
+                        const updatedItems = new Set(items ?? []);
+                        updatedItems.add(payload.item.id);
+                        updated.set(payload.turnId, updatedItems);
+                        return [false, updated] as const;
                       },
-                    });
+                    );
+                    if (!alreadyOffered) {
+                      yield* continuationRequests.offer({
+                        threadId: context.projectionThreadId,
+                        providerThreadId: context.providerThread.id,
+                        driver: CODEX_PROVIDER,
+                        detail: codexBackgroundCommandDetail(payload.item),
+                        delivery: "message_text",
+                        notification: {
+                          ...backgroundWorkNotification([
+                            {
+                              kind: "command",
+                              label: payload.item.command,
+                              outcome:
+                                payload.item.exitCode === 0
+                                  ? "completed"
+                                  : payload.item.exitCode == null
+                                    ? "unknown"
+                                    : "failed",
+                              exitCode: payload.item.exitCode ?? undefined,
+                            },
+                          ]),
+                          detail: payload.item.command,
+                        },
+                      });
+                    }
+                  }
+                  if (turnDrained) {
+                    yield* releaseSettledTurnIfIdle(payload.turnId);
                   }
                 }
-                if (turnDrained) {
+                return;
+              }
+
+              if (payload.item.type === "mcpToolCall" || payload.item.type === "dynamicToolCall") {
+                yield* clearRunningDynamicTool(payload.turnId, payload.item.id);
+                const appResourceUri = codexMcpAppResourceUri(payload.item);
+                if (appResourceUri !== undefined && payload.item.type === "mcpToolCall") {
+                  yield* captureMcpApp(context, payload.turnId, payload.item, appResourceUri);
+                  return;
+                }
+                const artifacts = yield* buildDynamicToolArtifacts(context, payload.item);
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                if (settled) {
                   yield* releaseSettledTurnIfIdle(payload.turnId);
                 }
-              }
-              return;
-            }
-
-            if (payload.item.type === "mcpToolCall" || payload.item.type === "dynamicToolCall") {
-              yield* clearRunningDynamicTool(payload.turnId, payload.item.id);
-              const appResourceUri = codexMcpAppResourceUri(payload.item);
-              if (appResourceUri !== undefined && payload.item.type === "mcpToolCall") {
-                yield* captureMcpApp(context, payload.turnId, payload.item, appResourceUri);
                 return;
               }
-              const artifacts = yield* buildDynamicToolArtifacts(context, payload.item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              if (settled) {
-                yield* releaseSettledTurnIfIdle(payload.turnId);
-              }
-              return;
-            }
 
-            if (payload.item.type === "fileChange") {
-              context.approvalChanges?.delete(payload.item.id);
-              const artifacts = yield* buildFileChangeArtifacts(context, payload.item);
-              if (artifacts === null) {
+              if (payload.item.type === "fileChange") {
+                context.approvalChanges?.delete(payload.item.id);
+                const artifacts = yield* buildFileChangeArtifacts(context, payload.item);
+                if (artifacts === null) {
+                  return;
+                }
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
                 return;
               }
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              return;
-            }
 
-            if (payload.item.type === "webSearch") {
-              runningWebSearchesByTurn.get(payload.turnId)?.delete(payload.item.id);
-              if (runningWebSearchesByTurn.get(payload.turnId)?.size === 0) {
-                runningWebSearchesByTurn.delete(payload.turnId);
+              if (payload.item.type === "webSearch") {
+                runningWebSearchesByTurn.get(payload.turnId)?.delete(payload.item.id);
+                if (runningWebSearchesByTurn.get(payload.turnId)?.size === 0) {
+                  runningWebSearchesByTurn.delete(payload.turnId);
+                }
+                const artifacts = yield* buildWebSearchArtifacts({
+                  context,
+                  item: payload.item,
+                  status: "completed",
+                });
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                return;
               }
-              const artifacts = yield* buildWebSearchArtifacts({
-                context,
-                item: payload.item,
-                status: "completed",
-              });
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              return;
-            }
 
-            if (payload.item.type === "plan") {
-              yield* planDeltas.complete({
-                turnId: payload.turnId,
-                itemId: payload.item.id,
-                ...(payload.item.text.length > 0 ? { finalText: payload.item.text } : {}),
-              });
-              return;
-            }
+              if (payload.item.type === "plan") {
+                yield* planDeltas.complete({
+                  turnId: payload.turnId,
+                  itemId: payload.item.id,
+                  ...(payload.item.text.length > 0 ? { finalText: payload.item.text } : {}),
+                });
+                return;
+              }
 
-            if (payload.item.type === "collabAgentToolCall") {
-              if (payload.item.tool === "spawnAgent") markSubagentUsage(context);
-              yield* registerSubagentThreads({
-                context,
-                item: payload.item,
-              });
-              yield* updateSubagentStates({
-                item: payload.item,
-              });
-              return;
-            }
+              if (payload.item.type === "collabAgentToolCall") {
+                if (payload.item.tool === "spawnAgent") markSubagentUsage(context);
+                yield* registerSubagentThreads({
+                  context,
+                  item: payload.item,
+                });
+                yield* updateSubagentStates({
+                  item: payload.item,
+                });
+                return;
+              }
 
-            if (payload.item.type === "subAgentActivity") {
-              markSubagentUsage(context);
-              yield* registerSubagentActivity({
-                context,
-                item: payload.item,
-              });
-              return;
-            }
+              if (payload.item.type === "subAgentActivity") {
+                markSubagentUsage(context);
+                yield* registerSubagentActivity({
+                  context,
+                  item: payload.item,
+                });
+                return;
+              }
 
-            if (payload.item.type === "imageView") {
-              const imagePath = codexViewedImagePath(payload.item.path);
-              if (imagePath === undefined) return;
-              const artifacts = yield* buildImageViewArtifacts(context, payload.item, imagePath);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              return;
-            }
+              if (payload.item.type === "imageView") {
+                const imagePath = codexViewedImagePath(payload.item.path);
+                if (imagePath === undefined) return;
+                const artifacts = yield* buildImageViewArtifacts(context, payload.item, imagePath);
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                return;
+              }
 
-            if (payload.item.type !== "agentMessage") {
-              return;
-            }
+              if (payload.item.type !== "agentMessage") {
+                return;
+              }
 
-            if (payload.item.delivery === "async" && payload.item.questions?.length) {
-              const artifacts = yield* buildUserInputRequestArtifacts({
-                context,
-                nativeItemId: payload.item.id,
-                nativeRequestId: `async:${payload.item.id}`,
-                responseMode: "message",
-                questions: payload.item.questions.map((question, index) => ({
-                  id: String(index),
-                  header: "Question",
-                  question: question.title,
-                  options: (question.options ?? []).map((label) => ({ label, description: "" })),
-                })),
-              });
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
-              yield* emitProviderEvent({
-                type: "runtime_request.updated",
-                driver: CODEX_PROVIDER,
-                threadId: artifacts.node.threadId,
-                runtimeRequest: artifacts.request,
-              });
-              context.streamingFinalAnswers.delete(payload.item.id);
-              context.streamingOtherMessages.delete(payload.item.id);
-              return;
-            }
+              if (payload.item.delivery === "async" && payload.item.questions?.length) {
+                const artifacts = yield* buildUserInputRequestArtifacts({
+                  context,
+                  nativeItemId: payload.item.id,
+                  nativeRequestId: `async:${payload.item.id}`,
+                  responseMode: "message",
+                  questions: payload.item.questions.map((question, index) => ({
+                    id: String(index),
+                    header: "Question",
+                    question: question.title,
+                    options: (question.options ?? []).map((label) => ({ label, description: "" })),
+                  })),
+                });
+                yield* emitProviderEvent({
+                  type: "node.updated",
+                  driver: CODEX_PROVIDER,
+                  node: artifacts.node,
+                });
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver: CODEX_PROVIDER,
+                  turnItem: artifacts.turnItem,
+                });
+                yield* emitProviderEvent({
+                  type: "runtime_request.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: artifacts.node.threadId,
+                  runtimeRequest: artifacts.request,
+                });
+                context.streamingFinalAnswers.delete(payload.item.id);
+                context.streamingOtherMessages.delete(payload.item.id);
+                return;
+              }
 
-            yield* completeAgentMessage(context, payload.turnId, payload.item);
-          }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
+              yield* completeAgentMessage(context, payload.turnId, payload.item);
+            },
+            Effect.orDie,
+            turnTerminalizationPermit.withPermits(1),
+          ),
         );
 
         yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
@@ -6626,15 +6936,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             if (detail === undefined)
               return {
                 decision: "decline",
@@ -6709,15 +7011,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("file-change");
             }
@@ -6781,15 +7075,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             return permissionsResponseFromDecision({
               decision: detail === undefined ? "decline" : resolved,
               permissions: payload.permissions,
@@ -6871,15 +7157,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             return toMcpElicitationResponse(payload, resolved);
           }).pipe(Effect.orDie),
         );
@@ -6936,15 +7214,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("command");
             }
@@ -7005,15 +7275,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimeRequest: artifacts.request,
             });
 
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
+            const resolved = yield* awaitApprovalDecision(artifacts, decision);
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("file-change");
             }
@@ -8050,7 +8312,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               threadId: turnInput.threadId,
             });
-            const pending = { turnInput, hasPrompt: codexInput.length > 0 };
+            const pending = { turnInput, hasPrompt: codexInput.length > 0, startSent: false };
             yield* Ref.update(pendingRootTurns, (current) =>
               new Map(current).set(threadId, pending),
             );
@@ -8074,6 +8336,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const deliveredDigest = deliveredContextDigests.has(threadId)
               ? deliveredContextDigests.get(threadId)
               : turnInput.providerThread.nativeMetadata?.codexAdditionalContextDigest;
+            pending.startSent = true;
             const started = yield* client
               .request(
                 "turn/start",
@@ -8117,10 +8380,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               waitForNativeStart: started.turn.startedAt === null,
             });
           }).pipe(
-            Effect.ensuring(
+            Effect.onExit((exit) =>
               Effect.flatMap(getNativeThreadId(turnInput.providerThread), (threadId) =>
                 Ref.update(pendingRootTurns, (current) => {
-                  if (current.get(threadId)?.turnInput !== turnInput) return current;
+                  const pending = current.get(threadId);
+                  if (pending?.turnInput !== turnInput) return current;
+                  // Codex may have accepted an interrupted turn/start; its late turn/started
+                  // must still register as this root turn so Stop can reach it.
+                  if (pending.startSent === true && Exit.hasInterrupts(exit)) return current;
                   const updated = new Map(current);
                   updated.delete(threadId);
                   return updated;
@@ -8396,11 +8663,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ...(yield* Ref.get(activeTurns)).values(),
                 ...(yield* Ref.get(settledTurns)).values(),
               ];
-              const roots = contexts.filter(
-                (context) => context.providerThread.id === providerThread.id,
-              );
               for (const context of contexts) {
-                if (!roots.some((root) => context === root || isDescendantCodexTurn(context, root)))
+                // A parent turn that ended is in neither list while its subagent still runs.
+                if (
+                  context.providerThread.id !== providerThread.id &&
+                  !isSubagentOfProviderThread(context, providerThread.id)
+                )
                   continue;
                 if (yield* turnHasRetainedBackgroundWork(context.nativeTurnId)) return true;
                 if (
@@ -8411,6 +8679,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
               return false;
             }),
+          releaseOnNetworkChange: Effect.succeed(true),
           ensureThread: (threadInput) =>
             ensureInitialized.pipe(
               Effect.andThen(
@@ -8521,8 +8790,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 withCurrentContextDigest(threadId, turnInput.providerThread),
               );
               yield* invalidateAdditionalContext(threadId);
-              // Cleared on interrupt too, as startTurn does: an interrupted start
-              // must not adopt the native turn that a late turn/started reports.
+              // Cleared on interrupt too: an interrupted compaction must not adopt
+              // the native turn that a late turn/started reports.
               yield* client.request("thread/compact/start", { threadId }).pipe(
                 Effect.onError(() =>
                   Ref.update(pendingRootTurns, (current) => {
@@ -9602,6 +9871,7 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
         developerInstructions: CODEX_SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS,
         ...codexThreadRuntimeParams({
           chatId: sideInput.threadId,
+          ...(yield* readCodexConfigMcpServers(client, sideInput.runtimePolicy.cwd)),
           chatTempDir,
           cliPath: adapterOptions.cliPath,
           mcpSession,
@@ -9716,7 +9986,7 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
   (effect) =>
     effect.pipe(
       Effect.mapError((cause) =>
-        Schema.is(ProviderAdapter.ProviderAdapterV2Error)(cause)
+        isProviderAdapterV2Error(cause)
           ? cause
           : new ProviderAdapter.ProviderAdapterProtocolError({
               driver: CODEX_PROVIDER,

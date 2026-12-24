@@ -20,6 +20,13 @@ export interface ContributorTurn {
   readonly tokens: number;
   readonly cached: number;
   readonly output: number;
+  readonly model?: string | null;
+  /** The chat this work was done for, across every level of subagents. */
+  readonly rootId?: string | null;
+  readonly rootTitle?: string | null;
+  /** Set when that chat is itself a subagent: the chat that sent it runs on another computer. */
+  readonly awayParentId?: string | null;
+  readonly deleted?: number;
 }
 
 interface Observations {
@@ -146,14 +153,125 @@ interface Mix {
 const byWeight = (a: Mix & { threadId: string }, b: Mix & { threadId: string }) =>
   usagePlanWeight(b) - usagePlanWeight(a) || a.threadId.localeCompare(b.threadId);
 
+/** Chats sent to a client, and subagents within one. Everything past them still counts in the totals. */
+const MAX_WORK_ITEMS = 40;
+const MAX_WORK_SUBAGENTS = 12;
+
+type Work = NonNullable<UsageContributors["work"]>;
+type WorkAmount = Work["total"];
+
+/** Adds `more` in place. One unpriced part leaves the whole without a price. */
+function addAmount(into: { -readonly [K in keyof WorkAmount]: WorkAmount[K] }, more: WorkAmount) {
+  into.tokens += more.tokens;
+  into.cachedTokens += more.cachedTokens;
+  into.outputTokens += more.outputTokens;
+  into.costUsd =
+    into.costUsd === undefined || more.costUsd === undefined
+      ? undefined
+      : into.costUsd + more.costUsd;
+}
+
+const NOTHING = { tokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0 };
+
+/** Rolls turns up to the chat they were done for, by price where every model has one. */
+function rollUpWork() {
+  interface Member {
+    readonly amount: Parameters<typeof addAmount>[0];
+    readonly title: string;
+    readonly models: Map<string, Parameters<typeof addAmount>[0]>;
+    lastAt: string;
+  }
+  interface Group {
+    readonly title: string;
+    readonly away: boolean;
+    readonly members: Map<string, Member>;
+  }
+  const total = { ...NOTHING };
+  const groups = new Map<string, Group>();
+  return {
+    add(turn: ContributorTurn, amount: WorkAmount, at: string) {
+      addAmount(total, amount);
+      if (turn.deleted || isHelperThreadId(turn.threadId)) return;
+      const away = Boolean(turn.awayParentId);
+      const chatId = turn.awayParentId || turn.rootId || turn.threadId;
+      const group = groups.get(chatId) ?? {
+        title: away ? "" : turn.rootTitle || turn.title || "Chat",
+        away,
+        members: new Map<string, Member>(),
+      };
+      const member = group.members.get(turn.threadId) ?? {
+        amount: { ...NOTHING },
+        title: turn.title || "Chat",
+        models: new Map(),
+        lastAt: at,
+      };
+      addAmount(member.amount, amount);
+      if (at > member.lastAt) member.lastAt = at;
+      if (turn.model) {
+        const model = member.models.get(turn.model) ?? { ...NOTHING };
+        addAmount(model, amount);
+        member.models.set(turn.model, model);
+      }
+      group.members.set(turn.threadId, member);
+      groups.set(chatId, group);
+    },
+    result(): Work {
+      // Prices and token weights are different scales, so one of them ranks everything.
+      const weigh = (amount: WorkAmount) =>
+        total.costUsd === undefined ? usagePlanWeight(amount) : (amount.costUsd ?? 0);
+      const heaviest = <A extends WorkAmount>(list: readonly A[]) =>
+        [...list].sort((a, b) => weigh(b) - weigh(a));
+      const items = [...groups].map(([chatId, group]) => {
+        const amount = { ...NOTHING };
+        const models = new Map<string, Parameters<typeof addAmount>[0]>();
+        let lastAt = "";
+        for (const member of group.members.values()) {
+          addAmount(amount, member.amount);
+          if (member.lastAt > lastAt) lastAt = member.lastAt;
+          for (const [model, used] of member.models) {
+            const sum = models.get(model) ?? { ...NOTHING };
+            addAmount(sum, used);
+            models.set(model, sum);
+          }
+        }
+        const subagents = [...group.members].filter(([threadId]) => threadId !== chatId);
+        return {
+          threadId: ThreadId.make(chatId),
+          title: group.title,
+          ...(group.away ? { away: true as const } : {}),
+          ...amount,
+          lastAt,
+          models: heaviest([...models].map(([model, used]) => ({ model, ...used }))),
+          subagentCount: subagents.length,
+          subagents: heaviest(
+            subagents.map(([threadId, member]) => ({
+              threadId: ThreadId.make(threadId),
+              title: member.title,
+              ...member.amount,
+              lastAt: member.lastAt,
+              models: heaviest([...member.models].map(([model, used]) => ({ model, ...used }))).map(
+                ({ model }) => model,
+              ),
+            })),
+          ).slice(0, MAX_WORK_SUBAGENTS),
+        };
+      });
+      return { total, count: items.length, items: heaviest(items).slice(0, MAX_WORK_ITEMS) };
+    },
+  };
+}
+
 export function aggregateContributors(
   turns: readonly ContributorTurn[],
   { samples, recent, recentFrom }: Activity,
   since: string,
   readAt: string,
+  /** List price of an amount on the turn's model, or undefined when it has none. */
+  priceOf: (turn: ContributorTurn, mix: Mix) => number | undefined = () => undefined,
 ): UsageContributors {
   type Chat = UsageContributors["chats"][number] & Mix;
   const byThread = new Map<string, Chat>();
+  const work = rollUpWork();
   let volume = 0,
     cachedTokens = 0,
     outputTokens = 0,
@@ -178,9 +296,11 @@ export function aggregateContributors(
     cachedTokens += cached;
     outputTokens += output;
     if (turn.subagent) subagentTokens += tokens;
-    if (isHelperThreadId(turn.threadId)) continue;
-    const previous = byThread.get(turn.threadId);
     const at = turn.end ?? readAt;
+    const mix = { tokens, cachedTokens: cached, outputTokens: output };
+    work.add(turn, { ...mix, costUsd: priceOf(turn, mix) }, at);
+    if (turn.deleted || isHelperThreadId(turn.threadId)) continue;
+    const previous = byThread.get(turn.threadId);
     byThread.set(turn.threadId, {
       threadId: ThreadId.make(turn.threadId),
       title: turn.title || "Chat",
@@ -233,6 +353,7 @@ export function aggregateContributors(
     subagentTokens,
     incompleteTurns,
     chats,
+    work: work.result(),
     recent: {
       since: iso(recentFrom),
       ...(recentLast ? { lastSampleAt: iso(recentLast) } : {}),

@@ -132,4 +132,62 @@ describe("plan contributors", () => {
       chats: [],
     });
   });
+
+  it("rolls subagents into the chat they worked for, by price when every model has one", () => {
+    const done = (tokens: number, output = 0) => ({ tokens, output, cached: 0 });
+    const turns: ContributorTurn[] = [
+      { ...turn("lead", "01:00", "02:00", done(1_000)), model: "big" },
+      {
+        ...turn("sub-a", "02:00", "03:00", done(2_000)),
+        model: "small",
+        rootId: "lead",
+        rootTitle: "Lead",
+      },
+      // Sent by a chat on another computer: this server only knows its id.
+      { ...turn("sub-far", "03:00", "04:00", done(300)), model: "big", awayParentId: "elsewhere" },
+      {
+        ...turn("sub-of-far", "03:00", "04:00", done(200)),
+        model: "big",
+        rootId: "sub-far",
+        awayParentId: "elsewhere",
+      },
+      { ...turn("gone", "03:00", "04:00", done(4_000)), model: "small", deleted: 1 },
+    ];
+    const priced = (prices: Record<string, number>) =>
+      aggregateContributors(
+        turns,
+        contributorSamples(turns, from, now, providers),
+        iso("00:00"),
+        iso("12:00"),
+        ({ model }, mix) =>
+          prices[model!] === undefined ? undefined : mix.tokens * prices[model!]!,
+      ).work!;
+    const work = priced({ big: 10, small: 1 });
+    expect(work.total).toMatchObject({ tokens: 7_500, costUsd: 21_000 });
+    expect(work.count).toBe(2);
+    expect(work.items[0]).toMatchObject({
+      threadId: "lead",
+      tokens: 3_000,
+      costUsd: 12_000,
+      lastAt: iso("03:00"),
+      subagentCount: 1,
+      models: [
+        { model: "big", tokens: 1_000 },
+        { model: "small", tokens: 2_000 },
+      ],
+      subagents: [{ threadId: "sub-a", tokens: 2_000, models: ["small"] }],
+    });
+    expect(work.items[1]).toMatchObject({
+      threadId: "elsewhere",
+      away: true,
+      title: "",
+      tokens: 500,
+      subagentCount: 2,
+      subagents: [{ threadId: "sub-far" }, { threadId: "sub-of-far" }],
+    });
+    // One model without a price leaves the amounts it is part of without one.
+    const partly = priced({ big: 10 });
+    expect(partly.total.costUsd).toBeUndefined();
+    expect(partly.items.find((item) => item.threadId === "lead")?.costUsd).toBeUndefined();
+  });
 });

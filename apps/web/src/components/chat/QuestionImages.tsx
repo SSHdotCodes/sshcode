@@ -101,7 +101,9 @@ export function QuestionImageTile({
       >
         <span
           className={cn(
-            "flex w-full items-center justify-center border-b border-border/50 bg-muted/40",
+            // min-h-0 holds the shared ratio: a tall picture would otherwise stretch its own
+            // frame, and the titles in a row would no longer line up.
+            "flex min-h-0 w-full items-center justify-center overflow-hidden border-b border-border/50 bg-muted/40",
             QUESTION_TILE_FRAME_MAX_HEIGHT,
           )}
           style={{ aspectRatio: frameAspectRatio }}
@@ -109,7 +111,7 @@ export function QuestionImageTile({
           {image ? (
             <ImageFrameContent image={image} url={url} />
           ) : (
-            <span className="text-3xs text-muted-foreground/70">No picture</span>
+            <span className="text-3xs text-muted-foreground">No picture</span>
           )}
         </span>
         <span className="flex w-full items-start gap-2 px-2.5 py-2">

@@ -56,6 +56,13 @@ export interface ConnectionRecovery {
   readonly detail: string | null;
 }
 
+/** For a link to a chat on a computer this app has no connection to. */
+export const UNKNOWN_COMPUTER = {
+  title: "This chat is on a computer that isn't connected here",
+  detail: "Add the computer to open the chat.",
+  action: "Open Connections",
+};
+
 /**
  * Shared words for web and mobile connection notices, so a reconnect, an offline
  * device, and a stopped connection read the same on every surface.
@@ -133,6 +140,8 @@ export interface EnvironmentConnectionPresentation {
 export interface EnvironmentPresentation {
   readonly entry: ConnectionCatalogEntry;
   readonly connection: EnvironmentConnectionPresentation;
+  /** True once this environment has connected at least once in this runtime. */
+  readonly hasConnected?: true;
   readonly serverConfig: ServerConfig | null;
 }
 

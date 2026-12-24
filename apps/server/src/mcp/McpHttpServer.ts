@@ -11,7 +11,10 @@ import { WorkflowToolkit } from "./toolkits/workflows/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflows/handlers.ts";
 import * as DebugHandlers from "./toolkits/debug/handlers.ts";
 import { ModelPreferencesToolkit } from "./toolkits/modelPreferences/tools.ts";
+import * as ModelRoutingHook from "../modelRouting/ModelRoutingHook.ts";
 import * as ModelPreferencesHandlers from "./toolkits/modelPreferences/handlers.ts";
+import { ModelRoutingExtensionToolkit } from "./toolkits/modelRoutingExtension/tools.ts";
+import * as ModelRoutingExtensionHandlers from "./toolkits/modelRoutingExtension/handlers.ts";
 import * as ModelPreferences from "../provider/ModelPreferences.ts";
 import * as LiveProgress from "../liveProgress/LiveProgress.ts";
 import { ProgressToolkit } from "./toolkits/progress/tools.ts";
@@ -36,6 +39,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -50,10 +54,12 @@ import {
   ComputerUseError,
   DeviceToolError,
   OrchestratorMcpFailure,
+  OrchestratorMcpTarget,
   PreviewAutomationError,
   type PreviewAutomationSnapshot,
   type ThreadId,
 } from "@t3tools/contracts";
+import { routerActive } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import packageJson from "../../package.json" with { type: "json" };
@@ -63,6 +69,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import { attachBoardToolResults, settleBoardReads } from "./teamBoardToolResults.ts";
+import { toolInputRepairer } from "./repairToolInput.ts";
+import { withoutDeleteBytes } from "../utils/deleteCharacters.ts";
 import {
   agentToolListForScope,
   callerIsClaudeBot,
@@ -75,6 +83,7 @@ import {
   withTeamBoardToolMeta,
   withTeamBoardHandOffs,
   withoutGrades,
+  withAutoTarget,
   toolsListRequestIds,
 } from "./AgentToolCatalog.ts";
 import {
@@ -215,9 +224,34 @@ type McpAuthMiddleware = (
   HttpServerRequest.HttpServerRequest
 >;
 
-export const normalizeMcpHttpResponse = (
+const withoutDeleteCharactersInBody = (
   response: HttpServerResponse.HttpServerResponse,
 ): HttpServerResponse.HttpServerResponse => {
+  const body = response.body;
+  if (body._tag === "Uint8Array") {
+    const bytes = withoutDeleteBytes(body.body);
+    return bytes === body.body
+      ? response
+      : HttpServerResponse.setBody(response, HttpBody.uint8Array(bytes, body.contentType));
+  }
+  if (body._tag === "Stream") {
+    return HttpServerResponse.setBody(
+      response,
+      HttpBody.stream(
+        Stream.map(body.stream, withoutDeleteBytes),
+        body.contentType,
+        body.contentLength,
+      ),
+    );
+  }
+  return response;
+};
+
+export const normalizeMcpHttpResponse = (
+  sent: HttpServerResponse.HttpServerResponse,
+): HttpServerResponse.HttpServerResponse => {
+  // Tool results carry command output and other chats' text into an agent's context.
+  const response = withoutDeleteCharactersInBody(sent);
   const bodyIsEmpty =
     response.body._tag === "Empty" ||
     (response.body._tag === "Uint8Array" && response.body.contentLength === 0) ||
@@ -284,6 +318,8 @@ export const agentToolsListRewrite = (
     // Claude Code otherwise defers a bot's everyday tools behind ToolSearch.
     ...(callerIsClaudeBot(current.providerInstances, scope) ? [withBotAlwaysLoad] : []),
     withTeamBoardHandOffs(current.teamBoardHandOffs),
+    // Last, so compaction cannot restore the wording.
+    withAutoTarget(routerActive()),
   ];
   const transform: ToolsListTransform | undefined =
     transforms.length === 0
@@ -579,7 +615,9 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
  */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
+const isInvalidParams = Schema.is(McpSchema.InvalidParams);
 const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const cutText = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}…` : text;
 
@@ -773,6 +811,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
   const built = yield* PreviewSnapshotToolkit;
   const observations = yield* BrowserObservations.BrowserObservations;
   const tool = PreviewSnapshotTool;
+  const repairInput = toolInputRepairer(tool);
   yield* server.addTool({
     tool: new McpSchema.Tool({
       name: tool.name,
@@ -792,8 +831,9 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     annotations: tool.annotations,
     // preview_snapshot is registered by hand, so the policy gate has to sit here
     // rather than in registerImageTool. A denial returns before the broker.
-    handle: (payload) =>
-      AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
+    handle: (sent) => {
+      const payload = repairInput(sent) as Tool.Parameters<typeof tool>;
+      return AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
         Effect.flatMap((denied) => {
           if (denied !== undefined) return Effect.succeed(denied);
           return Effect.withFiber((fiber) => {
@@ -870,7 +910,8 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
           });
         }),
         Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, payload, result)),
-      ),
+      );
+    },
   });
 });
 
@@ -957,6 +998,7 @@ const registerImageTool = <T extends Tool.Any, E, R>(
     const mcpSessions = Option.getOrUndefined(
       yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions),
     );
+    const repairInput = toolInputRepairer(tool);
     yield* server.addTool({
       tool: new McpSchema.Tool({
         name: tool.name,
@@ -974,8 +1016,9 @@ const registerImageTool = <T extends Tool.Any, E, R>(
         },
       }),
       annotations: tool.annotations,
-      handle: (payload) =>
-        AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
+      handle: (sent) => {
+        const payload = repairInput(sent);
+        return AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
           Effect.flatMap((denied) => {
             if (denied !== undefined) return Effect.succeed(denied);
             return Effect.withFiber((fiber) => {
@@ -1024,7 +1067,8 @@ const registerImageTool = <T extends Tool.Any, E, R>(
             });
           }),
           Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, payload, result)),
-        ),
+        );
+      },
     });
   });
 
@@ -1107,6 +1151,52 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
   );
 });
 
+const TARGET_KEYS: ReadonlySet<string> = new Set(Object.keys(OrchestratorMcpTarget.fields));
+
+/**
+ * Decoding drops a key it does not know, so a mistyped one inside `target` would
+ * start a child on a fallback provider or model without saying so. Refuse it by name.
+ */
+const refuseUnknownTargetKeys = (toolName: string, payload: unknown) => {
+  if (toolName !== "delegate_task" && toolName !== "create_threads") return undefined;
+  if (!Predicate.isObject(payload)) return undefined;
+  const requests = Array.isArray(payload.threads) ? payload.threads : [payload];
+  const unknown = requests.flatMap((request) => {
+    if (!Predicate.isObject(request)) return [];
+    // Some providers send the whole target object as JSON text.
+    const target =
+      typeof request.target === "string"
+        ? Option.getOrUndefined(decodeJsonText(request.target))
+        : request.target;
+    return Predicate.isObject(target)
+      ? Object.keys(target).filter((key) => !TARGET_KEYS.has(key))
+      : [];
+  });
+  return unknown.length === 0
+    ? undefined
+    : new McpSchema.CallToolResult({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Unknown key ${unknown.map((key) => `"${key}"`).join(", ")} in target. Accepted keys: ${[...TARGET_KEYS].join(", ")}.`,
+          },
+        ],
+      });
+};
+
+/**
+ * Some objects may also arrive as JSON text, which no tool advertises. A plain word sent for one,
+ * such as a model's name for `target`, must not be answered by asking for JSON text.
+ */
+const withoutJsonTextAdvice = <E>(error: E) =>
+  isInvalidParams(error) && error.message.includes("Expected a valid JSON string")
+    ? new McpSchema.InvalidParams({
+        ...error,
+        message: error.message.replaceAll("Expected a valid JSON string", "Expected object"),
+      })
+    : error;
+
 /**
  * Register handlers that declared their access (see `McpToolAccess`), using
  * Effect's normal schemas and failure serialization with optional result presentation.
@@ -1136,6 +1226,8 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
           ...server,
           addTool: (entry) => {
             const source = toolkit.tools[entry.tool.name];
+            const repairInput =
+              source === undefined ? (input: unknown) => input : toolInputRepairer(source);
             return server.addTool({
               ...entry,
               tool: new McpSchema.Tool({
@@ -1151,16 +1243,20 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                           : advertisedToolOutputSchema(source),
                     }),
               }),
-              handle: (payload) =>
-                AgentToolPolicy.refuseUnavailableAgentTool(entry.tool.name).pipe(
+              handle: (sent) => {
+                // Repaired first, so the guards below judge the call that runs.
+                const payload = repairInput(sent);
+                return AgentToolPolicy.refuseUnavailableAgentTool(entry.tool.name).pipe(
                   Effect.flatMap((denied) =>
                     denied !== undefined
                       ? Effect.succeed(denied)
                       : refuseBotToolCall(entry.tool.name, payload),
                   ),
                   Effect.flatMap((denied) => {
-                    if (denied !== undefined) return Effect.succeed(denied);
+                    const refused = denied ?? refuseUnknownTargetKeys(entry.tool.name, payload);
+                    if (refused !== undefined) return Effect.succeed(refused);
                     return entry.handle(payload).pipe(
+                      Effect.mapError(withoutJsonTextAdvice),
                       Effect.map((result) => {
                         if (
                           presentResult === undefined ||
@@ -1183,7 +1279,8 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                   Effect.tap((result) =>
                     recordMcpToolCallResult(mcpSessions, entry.tool.name, payload, result),
                   ),
-                ),
+                );
+              },
             });
           },
         }),
@@ -1371,6 +1468,21 @@ export const layerXPostToolkit = toolkitRegistration(
 ).pipe(Layer.provide(XSearch.layer), Layer.provide(XPostReader.layer));
 
 /**
+ * Optional local model-routing extension tool (present only when an extension package
+ * is installed; omitted in public builds so budgets and catalogs stay unchanged).
+ */
+const layerModelRoutingExtensionToolkit =
+  ModelRoutingExtensionToolkit === null || ModelRoutingHook.extensionMcpTools === null
+    ? Layer.empty
+    : toolkitRegistration(
+        ModelRoutingExtensionToolkit,
+        ModelRoutingExtensionHandlers.layer(
+          ModelRoutingExtensionToolkit,
+          ModelRoutingHook.extensionMcpTools.toolName,
+        ),
+      );
+
+/**
  * Settings > Bots. Outside `layerAgentTools` on purpose: these tools are listed only while
  * Bots are on with a bot, so every chat's catalog and budget stay the same while they're off.
  */
@@ -1405,8 +1517,6 @@ export const layerAllTools = Layer.mergeAll(
   layerComputerToolkit,
   layerHtmlToolkit,
 );
-
-export const layerAllToolkits = layerAllTools.pipe(Layer.provideMerge(layerMcpTransport));
 
 /**
  * Share the built-in browser and native-device verification across providers,
@@ -1522,6 +1632,7 @@ export const layer = layerAgentToolListNotifications.pipe(
       layerAgentTools,
       layerMergeTaskToolkit,
       layerBotToolkit,
+      layerModelRoutingExtensionToolkit,
       layerDeferredMcpDispatcher,
     ).pipe(Layer.provideMerge(layerMcpTransport)),
   ),

@@ -1,12 +1,16 @@
 import type { ProviderDriverKind, ProviderInstanceEnvironment } from "@t3tools/contracts";
 import type * as AcpSchema from "effect-acp/compat";
 import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import type { AcpRegistrySettings } from "../settings.ts";
+import { followLogLines } from "./followLog.ts";
 
 /** MiniMax Code (`mcode`), MiniMax's own agent, as the ACP registry names it. */
 export const MINIMAX_CODE_AGENT_ID = "minimax-code";
@@ -114,6 +118,87 @@ export function miniMaxKeySignIn(
     Boolean(environment?.[MINIMAX_API_KEY_ENV]?.trim())
     ? { authenticateEagerly: true }
     : {};
+}
+
+const decodeMiniMaxRetry = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      session_id: Schema.String,
+      status: Schema.String,
+      retry_attempt: Schema.Int,
+      delay_ms: Schema.optional(Schema.Number),
+      reason: Schema.optional(Schema.String),
+    }),
+  ),
+);
+
+/** What mcode's reason for a retry means. It keeps the provider's own words out of its log. */
+const MINIMAX_RETRY_REASON: Readonly<Record<string, string>> = {
+  network: "Connection error.",
+  timeout: "The provider did not answer in time.",
+  overloaded: "The provider is overloaded.",
+  server_error: "The provider had an error.",
+  rate_limited: "Rate limit or quota reached (HTTP 429).",
+  tpm_rate_limited: "Rate limit reached (tokens per minute).",
+  usage_limit: "Usage limit reached.",
+  credits_exhausted: "No credits left.",
+  not_found: "Model not found (HTTP 404).",
+  empty_response: "The model sent an empty answer.",
+};
+
+/**
+ * MiniMax Code (0.8.9) tells an ACP client nothing about a failed model request, which it tries
+ * again for minutes, a missing model included. It writes each retry to the hour's log in its data
+ * folder, as `[llm-retry] {"session_id":…,"status":"waiting","retry_attempt":2,…}`.
+ */
+export function makeMiniMaxRetryWatcher(input: {
+  readonly dataDir: string;
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+}): NonNullable<AcpAdapterV2Flavor["watchProviderRetries"]> {
+  const logs = input.path.join(input.dataDir, "v2", "observability", "logs");
+  const newest = input.fileSystem.readDirectory(logs).pipe(
+    Effect.map((names) =>
+      input.path.join(
+        logs,
+        names
+          .filter((name) => /^runtime-\d+\.log$/u.test(name))
+          .toSorted()
+          .at(-1) ?? "runtime.log",
+      ),
+    ),
+  );
+  return Effect.fnUntraced(function* (sessionId: string) {
+    const newLines = yield* followLogLines(input.fileSystem, newest);
+    return newLines.pipe(
+      Effect.map((lines) => {
+        const last = lines
+          .flatMap((line) => {
+            const [, entry] = line.split(" [llm-retry] ");
+            const retry =
+              entry === undefined ? undefined : Option.getOrUndefined(decodeMiniMaxRetry(entry));
+            return retry?.session_id === sessionId && retry.status === "waiting" ? [retry] : [];
+          })
+          .at(-1);
+        return last === undefined
+          ? undefined
+          : {
+              attempt: Math.max(1, last.retry_attempt),
+              ...(last.delay_ms === undefined ? {} : { retryDelayMs: Math.round(last.delay_ms) }),
+              failure: makeProviderFailure({
+                message: MINIMAX_RETRY_REASON[last.reason ?? ""] ?? "The request failed.",
+                // mcode calls both a rate limit and a used-up quota "rate_limited".
+                ...(last.reason === "rate_limited"
+                  ? { summary: "Wait for the limit to reset or choose another provider." }
+                  : {}),
+                class: "provider_error",
+                retryable: true,
+              }),
+            };
+      }),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
 }
 
 type MiniMaxSteerInput = Parameters<NonNullable<AcpAdapterV2Flavor["steer"]>>[0] & {

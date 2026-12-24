@@ -16,15 +16,16 @@ const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCdpReply = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ id: Schema.Number })),
 );
+const decodeCdpOutcomeReply = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      id: Schema.Number,
+      error: Schema.optional(Schema.Struct({ message: Schema.String })),
+    }),
+  ),
+);
 const decodeCdpOutcome = (message: string) => {
-  const reply = Schema.decodeUnknownSync(
-    Schema.fromJsonString(
-      Schema.Struct({
-        id: Schema.Number,
-        error: Schema.optional(Schema.Struct({ message: Schema.String })),
-      }),
-    ),
-  )(message);
+  const reply = decodeCdpOutcomeReply(message);
   return reply.error ? { id: reply.id, error: reply.error.message } : { id: reply.id };
 };
 const key = { threadId: "thread-1", tabId: "tab-1" };

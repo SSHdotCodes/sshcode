@@ -80,9 +80,12 @@ function hasChosenPicture(shell: Shell): boolean {
   return chosen !== undefined && chosen.kind !== "auto";
 }
 
-function isEligibleForBulkScan(shell: Shell, now: number): boolean {
+function isEligibleForBulkScan(
+  shell: Shell,
+  now: number,
+  pictureExists: (assetId: string) => boolean,
+): boolean {
   if (shell.deletedAt != null || shell.archivedAt != null) return false;
-  if (shell.detectedPicture != null) return false;
   if (shell.lineage?.relationshipToParent === "subagent") {
     const isLive =
       shell.status !== undefined &&
@@ -99,7 +102,7 @@ function isEligibleForBulkScan(shell: Shell, now: number): boolean {
   if (activity != null && now - DateTime.toEpochMillis(activity) > ACTIVE_SCAN_WINDOW_MS) {
     return false;
   }
-  return true;
+  return shell.detectedPicture == null || !pictureExists(shell.detectedPicture.assetId);
 }
 
 function revisionPrefix(bytes: Buffer) {
@@ -170,6 +173,20 @@ export const layer = Layer.effect(
       timeToLive: "1 hour",
       lookup: (root: string) => Effect.tryPromise(() => listThreadPictureCandidates(root)),
     });
+    // A picture whose file is gone is looked for again, so the chat gets its logo back.
+    const knownPictures = new Set<string>();
+    const pictureExists = (assetId: string) => {
+      if (knownPictures.has(assetId)) return true;
+      if (
+        !resolveAttachmentPathById({
+          attachmentsDir: config.attachmentsDir,
+          attachmentId: assetId,
+        })
+      )
+        return false;
+      knownPictures.add(assetId);
+      return true;
+    };
     const wake = yield* Queue.sliding<void>(1);
     const urgentIds: ThreadId[] = [];
     const backgroundIds: ThreadId[] = [];
@@ -188,7 +205,7 @@ export const layer = Layer.effect(
       const onDemand = options?.onDemand === true;
       if (shell.deletedAt != null) return;
       if (!force && hasChosenPicture(shell)) return;
-      if (!force && !onDemand && !isEligibleForBulkScan(shell, now)) return;
+      if (!force && !onDemand && !isEligibleForBulkScan(shell, now, pictureExists)) return;
 
       // Promote an already-queued background job to urgent BEFORE applying the 1h throttle.
       const already = pending.get(shell.id);
@@ -277,7 +294,11 @@ export const layer = Layer.effect(
       if (!force && hasChosenPicture(shell)) return;
       // A queued bulk job is checked again as it runs: the chat may have been archived, gone
       // idle or found its picture since.
-      if (!force && !onDemand && !isEligibleForBulkScan(shell, yield* Clock.currentTimeMillis))
+      if (
+        !force &&
+        !onDemand &&
+        !isEligibleForBulkScan(shell, yield* Clock.currentTimeMillis, pictureExists)
+      )
         return;
       const root =
         shell.worktreePath ??

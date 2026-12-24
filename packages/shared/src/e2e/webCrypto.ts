@@ -1,6 +1,7 @@
 import { nobleMlKem768 } from "./kem.ts";
 import {
   checkedAeadKeyImporter,
+  copyBytes,
   noblePrimitives,
   TAG_BYTES,
   type NoisePrimitives,
@@ -29,11 +30,11 @@ export function webCryptoNoisePrimitives(crypto: Crypto = globalThis.crypto): No
         return async (nonce: Uint8Array, aad: Uint8Array, input: Uint8Array) => {
           const algorithm = {
             name: "AES-GCM",
-            iv: Uint8Array.from(nonce),
-            additionalData: Uint8Array.from(aad),
+            iv: copyBytes(nonce),
+            additionalData: copyBytes(aad),
             tagLength: TAG_BYTES * 8,
           };
-          const bytes = Uint8Array.from(input);
+          const bytes = copyBytes(input);
           try {
             const result = writing
               ? await subtle.encrypt(algorithm, key, bytes)

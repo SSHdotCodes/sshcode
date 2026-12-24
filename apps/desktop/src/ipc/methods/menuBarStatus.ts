@@ -3,6 +3,7 @@ import * as Electron from "electron";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { hasOwnWindow, isChatWindow } from "../../electron/chatWindows.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import { MENU_BAR_OPEN_CHAT_CHANNEL, SET_MENU_BAR_STATUS_CHANNEL } from "../channels.ts";
 import { MENU_BAR_ICON_1X, MENU_BAR_ICON_2X } from "./menuBarIcon.ts";
@@ -70,7 +71,9 @@ export const installMenuBarStatus = Effect.fn("desktop.ipc.installMenuBarStatus"
   const targetWindow = () =>
     owner && !owner.isDestroyed()
       ? owner
-      : Electron.BrowserWindow.getAllWindows().find((window) => !window.isDestroyed());
+      : Electron.BrowserWindow.getAllWindows().find(
+          (window) => !window.isDestroyed() && !isChatWindow(window),
+        );
   const focus = (window: Electron.BrowserWindow) => {
     if (window.isMinimized()) window.restore();
     window.show();
@@ -89,7 +92,7 @@ export const installMenuBarStatus = Effect.fn("desktop.ipc.installMenuBarStatus"
       Electron.app.emit("activate");
       return;
     }
-    focus(window);
+    if (!hasOwnWindow(`${chat.environmentId}:${chat.threadId}`)) focus(window);
     window.webContents.send(MENU_BAR_OPEN_CHAT_CHANNEL, {
       environmentId: chat.environmentId,
       threadId: chat.threadId,

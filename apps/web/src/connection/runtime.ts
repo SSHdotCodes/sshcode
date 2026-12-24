@@ -25,11 +25,14 @@ export const WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS = {
 /**
  * Desktop/web connection timings. Hedging to the next saved route after 1.5s of
  * receive silence prevents a blackholed LAN/Tailscale/SSH route from stalling
- * remote failover for the full 15s establishment timeout.
+ * remote failover for the full 15s establishment timeout. A computer that was off
+ * is found again within seconds of its return (`redialAfterMs`, `lookAgainAfterMs`).
  */
 export const WEB_CONNECTION_TIMINGS: ConnectionTimings.ConnectionTimingsShape = {
   ...ConnectionTimings.DEFAULT_CONNECTION_TIMINGS,
   routeFallbackDelayMs: 1_500,
+  redialAfterMs: 3_000,
+  lookAgainAfterMs: 5_000,
 };
 
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));

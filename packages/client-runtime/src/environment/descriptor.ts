@@ -1,4 +1,4 @@
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import type { ClientConnectionMethod, ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -7,21 +7,46 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import { environmentEndpointUrl } from "./endpoint.ts";
-import { executeEnvironmentHttpRequest, makeEnvironmentHttpApiGroupClient } from "../rpc/http.ts";
+import {
+  executeEnvironmentHttpRequest,
+  hedgeIdempotentRequest,
+  makeEnvironmentHttpApiGroupClient,
+} from "../rpc/http.ts";
 
 const DEFAULT_REMOTE_REQUEST_TIMEOUT_MS = 10_000;
+
+// iOS can send the first request after a wake on a kept connection that died meanwhile. A second
+// one beside it opens a new connection, and a slow first answer still counts.
+const DEAD_CONNECTION_HEDGE_MS = 500;
+// Over T3 Connect on cellular an answer can take longer than that.
+const DEAD_RELAY_CONNECTION_HEDGE_MS = 1_500;
 
 /** How long a descriptor answered by an address stands in for asking it again. */
 export const RECENT_DESCRIPTOR_TTL_MS = 10_000;
 
 export const fetchRemoteEnvironmentDescriptor = Effect.fn(
   "clientRuntime.environment.fetchRemoteEnvironmentDescriptor",
-)(function* (input: { readonly httpBaseUrl: string; readonly timeoutMs?: number }) {
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly timeoutMs?: number;
+  /** For a connect, where a kept connection may have died: a second request starts early. */
+  readonly connecting?: ClientConnectionMethod;
+}) {
   const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "metadata");
+  const request = client.descriptor();
+  const hedged = hedgeIdempotentRequest(request);
   return yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, "/.well-known/t3/environment"),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
-    client.descriptor(),
+    input.connecting === undefined
+      ? hedged
+      : hedgeIdempotentRequest(request, {
+          after:
+            input.connecting === "relay"
+              ? DEAD_RELAY_CONNECTION_HEDGE_MS
+              : DEAD_CONNECTION_HEDGE_MS,
+          second: hedged,
+        }),
   );
 });
 

@@ -3,6 +3,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
@@ -369,7 +370,7 @@ it.effect("covers a deep Grok search with a last-week search and an archive sear
   }),
 );
 
-it("finds each distinct post link in a Grok answer", () => {
+it("finds each distinct post link in a Grok answer and bounds fan-out", () => {
   expect(
     XSearch.xPostLinks(
       [
@@ -382,6 +383,11 @@ it("finds each distinct post link in a Grok answer", () => {
     { id: "2123181195538128898", url: "https://x.com/aitrackerbot/status/2123181195538128898" },
     { id: "2122876371604996462", url: "https://twitter.com/i/web/status/2122876371604996462" },
   ]);
+  const many = Array.from(
+    { length: 60 },
+    (_, i) => `https://x.com/a/status/${2000000000 + i}`,
+  ).join("\n");
+  expect(XSearch.xPostLinks(many).length).toBeLessThanOrEqual(25);
 });
 
 it.effect("reads the posts Grok links to, keeping the link of one it can't read", () =>
@@ -555,5 +561,60 @@ it.effect("tries every account and preserves each reason when none can serve a s
       detail:
         "First: Grok could not retrieve posts. Second: Account is at its weekly limit until Fri 6:51 PM EST. Third: Grok could not retrieve posts.",
     });
+  }),
+);
+
+it.effect("asks the next account when one is stuck, and starts with the one that answered", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const stopped: Array<string> = [];
+    const accounts = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+      listInstances: Effect.succeed(
+        ["first", "second"].map(
+          (name) =>
+            ({
+              enabled: true,
+              instanceId: name,
+              xSearch: () =>
+                Effect.suspend(() => {
+                  calls.push(name);
+                  return name === "first"
+                    ? Effect.never.pipe(
+                        Effect.onInterrupt(() => Effect.sync(() => stopped.push(name))),
+                      )
+                    : Effect.succeed("@a · post");
+                }),
+            }) as unknown as ProviderInstance,
+        ),
+      ),
+    });
+    const posts = yield* Effect.gen(function* () {
+      const xSearch = yield* XSearch.XSearch;
+      const stuck = yield* Effect.forkChild(xSearch.search("from:a"));
+      yield* TestClock.adjust("44 seconds");
+      expect(calls).toEqual(["first"]);
+      yield* TestClock.adjust("2 seconds");
+      const answer = yield* Fiber.join(stuck);
+      yield* xSearch.search("from:a");
+      yield* xSearch.search("from:a");
+      return answer;
+    }).pipe(
+      Effect.provide(
+        XSearch.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              key(undefined),
+              accounts,
+              unreadable,
+              ServerSettings.layerTest({ balanceAccounts: true }),
+            ),
+          ),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, async () => new Response("", { status: 500 })),
+    );
+    expect(posts).toContain("@a · post");
+    expect(stopped).toEqual(["first"]);
+    expect(calls).toEqual(["first", "second", "second", "second"]);
   }),
 );

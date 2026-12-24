@@ -843,6 +843,36 @@ describe("app-owned subagents with their own chat", () => {
     ]);
   });
 
+  it.each([
+    ["pending", false, true],
+    ["claimed", false, true],
+    ["pending", true, false],
+    ["delivered", false, false],
+    ["acknowledged", false, false],
+    ["disposed", false, false],
+  ] as const)(
+    "holds a %s result (withNextTurn=%s) only if it will wake the lead",
+    (state, withNextTurn, holds) => {
+      const task = {
+        ...row("a", "run-cut", childA, "completed"),
+        completionDelivery: { state, withNextTurn, observedByRunId: null },
+      };
+      for (const status of ["completed", "queued"] as const) {
+        const latestRun = { id: RunId.make("wake"), ordinal: 2, status };
+        const derive = (rolledBack: boolean) =>
+          derivePendingBackgroundWork({
+            latestRun,
+            runs: [{ ...runs[0]!, status: rolledBack ? "rolled_back" : "completed" }, latestRun],
+            subagents: [task],
+            providerThreads: [],
+            turnItems: [],
+          });
+        expect(backgroundWorkHoldsCompletion(derive(false))).toBe(holds);
+        expect(derive(true)).toEqual([]);
+      }
+    },
+  );
+
   it("leaves rolled-back children out", () => {
     expect(
       deriveBackgroundWorkDuringRun({

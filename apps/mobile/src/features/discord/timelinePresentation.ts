@@ -1,4 +1,5 @@
 import { isSingleRowReplacement } from "@t3tools/client-runtime/state/orchestration-v2-projection";
+import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { threadFeedRevision } from "../../lib/threadFeedProjection";
 import type { ThreadFeedEntry } from "../../lib/threadActivity";
 
@@ -22,6 +23,30 @@ export function timelineDayLabel(timestamp: string, now: Date): string {
     day: "numeric",
     ...(date.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
   });
+}
+
+/**
+ * Who a message row names: the chat's own agent, another agent, or the person. An agent's message
+ * whose chat has no name here (deleted, or left behind by a move) still reads as an agent's.
+ */
+export function messageAuthor(
+  message: Extract<ThreadFeedEntry, { readonly type: "message" }>["message"],
+  agentLabel: string,
+  privateLabel: (kind: "Chat", id: string, name: string) => string,
+): { readonly name: string; readonly assistant: boolean } {
+  if (message.role === "assistant") return { name: agentLabel, assistant: true };
+  if (resolveUserMessagePresentation(message).attribution !== "agent")
+    return { name: "You", assistant: false };
+  const { linkedPeer: peer, senderLabel } = message;
+  return {
+    name: peer
+      ? // Never the bare title: a chat renamed "You" must not read as the person.
+        `From “${privateLabel("Chat", message.senderThreadId ?? peer.linkId, peer.title)}”`
+      : senderLabel
+        ? privateLabel("Chat", senderLabel, senderLabel)
+        : "Agent",
+    assistant: true,
+  };
 }
 
 /** Computed from the open-time watermark, never the visit acknowledgement. */

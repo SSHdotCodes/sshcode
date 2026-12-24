@@ -1,5 +1,11 @@
-import type { ProviderInteractionMode, RuntimeMode, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestratorMcpFailure,
+  ProviderInteractionMode,
+  RuntimeMode,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
 import type * as Ref from "effect/Ref";
 
 export interface DispatchModes {
@@ -27,6 +33,12 @@ export interface DispatchModeLimitValue extends DispatchModes {
   readonly callerThreadId?: ThreadId;
   readonly linkedPeerSend?: true;
   readonly refused?: Ref.Ref<DispatchModeRefusal | undefined>;
+  /**
+   * What the sender checked before dispatching and the lock does not hold still, such as its own
+   * links, shares and modes. Asked again before the send touches the target's workspace and once
+   * more under the target's lock.
+   */
+  readonly recheck?: Effect.Effect<void, OrchestratorMcpFailure>;
 }
 
 export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | undefined>(

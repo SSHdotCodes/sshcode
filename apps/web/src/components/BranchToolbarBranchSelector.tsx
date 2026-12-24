@@ -1,3 +1,4 @@
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { ComposerContextLabel } from "./ComposerContextLabel";
@@ -36,7 +37,7 @@ import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
 import { usePaginatedBranches } from "../state/queries";
-import { useProject, useThreadShell } from "../state/entities";
+import { useProject, useThreadShellPart } from "../state/entities";
 import { useEnvironmentQuery } from "../state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { threadEnvironment } from "../state/threads";
@@ -45,7 +46,7 @@ import { vcsEnvironment } from "../state/vcs";
 import { cn } from "../lib/utils";
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./chat/threadDetailsPanelStyles";
 import { ThreadDetailsPrRows } from "./chat/ThreadDetailsPrRows";
-import { parsePullRequestReference } from "../pullRequestReference";
+import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-reference";
 import { getSourceControlPresentation } from "../sourceControlPresentation";
 import { useComposerMenuProps } from "./chat/composerEventScope";
 import {
@@ -98,6 +99,18 @@ function toBranchActionErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "An error occurred.";
 }
 
+const threadBranchDetails = (thread: EnvironmentThreadShell) => ({
+  id: thread.id,
+  environmentId: thread.environmentId,
+  projectId: thread.projectId,
+  branch: thread.branch,
+  worktreePath: thread.worktreePath,
+  hasSession: thread.runtime !== null,
+  linkedPullRequest: thread.linkedPullRequest,
+  pullRequests: thread.pullRequests,
+  branchPullRequest: thread.branchPullRequest,
+});
+
 export function BranchToolbarBranchSelector({
   forceNewWorktree = false,
   ref,
@@ -141,8 +154,8 @@ export function BranchToolbarBranchSelector({
     () => scopeThreadRef(environmentId, threadId),
     [environmentId, threadId],
   );
-  const serverThread = useThreadShell(threadRef);
-  const serverSession = serverThread?.runtime ?? null;
+  const serverThread = useThreadShellPart(threadRef, threadBranchDetails);
+  const hasServerSession = serverThread?.hasSession === true;
   const draftThread = useComposerDraftStore((store) =>
     draftId ? store.getDraftSession(draftId) : store.getDraftThreadByRef(threadRef),
   );
@@ -187,7 +200,7 @@ export function BranchToolbarBranchSelector({
         (hasServerThread && !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
       )
         return;
-      if (serverSession && worktreePath !== activeWorktreePath) {
+      if (hasServerSession && worktreePath !== activeWorktreePath) {
         void stopThreadSession({
           environmentId,
           input: { threadId: activeThreadId },
@@ -225,7 +238,7 @@ export function BranchToolbarBranchSelector({
     [
       activeThreadId,
       activeProject,
-      serverSession,
+      hasServerSession,
       activeWorktreePath,
       hasServerThread,
       onActiveThreadBranchOverrideChange,
@@ -250,7 +263,7 @@ export function BranchToolbarBranchSelector({
   // A started thread's server is creating its worktree and records the branch
   // itself; defaulting it here would reset the thread to the base checkout and
   // detach the agent that just started.
-  const threadStarted = serverSession !== null;
+  const threadStarted = hasServerSession;
   const needsDefaultWorktreeBaseBranch =
     !threadStarted && effectiveEnvMode === "worktree" && !activeWorktreePath && !activeThreadBranch;
   const shouldLoadBranches = isBranchMenuOpen || needsDefaultWorktreeBaseBranch;
@@ -382,9 +395,9 @@ export function BranchToolbarBranchSelector({
   const [isBranchActionPending, startBranchActionTransition] = useTransition();
   const totalBranchCount = branchRefState.data?.totalCount ?? 0;
   const branchStatusText = isInitialBranchesLoadPending
-    ? "Loading refs…"
+    ? "Loading branches…"
     : isFetchingNextPage
-      ? "Loading more refs…"
+      ? "Loading more branches…"
       : hasNextPage
         ? `Showing ${refs.length} of ${totalBranchCount} refs`
         : null;
@@ -506,7 +519,7 @@ export function BranchToolbarBranchSelector({
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to switch ref.",
+            title: "Failed to switch branch.",
             description: toBranchActionErrorMessage(squashAtomCommandFailure(checkoutResult)),
           }),
         );
@@ -543,7 +556,7 @@ export function BranchToolbarBranchSelector({
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Failed to create and switch ref.",
+            title: "Failed to create and switch branch.",
             description: toBranchActionErrorMessage(squashAtomCommandFailure(createBranchResult)),
           }),
         );
@@ -690,7 +703,7 @@ export function BranchToolbarBranchSelector({
           value={itemValue}
           onClick={() => selectPickerItem(itemValue)}
         >
-          <span className="truncate">Create new ref &quot;{newRefName}&quot;</span>
+          <span className="truncate">Create new branch &quot;{newRefName}&quot;</span>
         </ComboboxItem>
       );
     }

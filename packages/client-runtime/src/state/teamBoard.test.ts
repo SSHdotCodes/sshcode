@@ -51,6 +51,7 @@ import {
   teamBoardKind,
   teamBoardListItems,
   teamBoardOverlapLabel,
+  teamBoardOpens,
   teamBoardPill,
   teamBoardAddressee,
   teamBoardAddressedMember,
@@ -668,6 +669,15 @@ describe("team board presentation", () => {
     for (let index = 1; index <= 8; index++)
       seen = markTeamBoardSeen(seen, { latestPostId: `b${index}`, repo: "b" });
     expect(teamBoardPill(multi, seen)?.unread).toBe(false);
+  });
+
+  it("opens the running board, then its past pushes, or the one board an older server keeps", () => {
+    expect(teamBoardOpens(null)).toBeNull();
+    expect(teamBoardOpens(active)).toBe("board");
+    expect(teamBoardOpens(ended)).toBe("history");
+    expect(teamBoardOpens({ ...ended, history: [] })).toBeNull();
+    const { history: _history, ...single } = ended;
+    expect(teamBoardOpens(single)).toBe("board");
   });
 
   it("lists past pushes for the header, even while a new push runs", () => {

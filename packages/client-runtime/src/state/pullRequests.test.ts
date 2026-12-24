@@ -12,11 +12,13 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -242,6 +244,76 @@ for (const scenario of [
     ),
   );
 }
+
+it.effect("sends a post without an answer again only to the computer that may have posted it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const asked: string[] = [];
+      let answers = false;
+      const clientFor = (local: boolean) =>
+        ({
+          [local ? WS_METHODS.pullRequestsRoutingIdentity : WS_METHODS.pullRequestsRouting]: () =>
+            Effect.succeed({
+              host: "github.com",
+              provider: "github",
+              viewer: "maria",
+              accountId: "123",
+            }),
+          [WS_METHODS.pullRequestsComment]: (input: { clientRequestId: string }) =>
+            Effect.suspend(() => {
+              asked.push(`${local ? "local" : "origin"}:${input.clientRequestId}`);
+              return answers ? Effect.void : Effect.interrupt;
+            }),
+          [WS_METHODS.pullRequestsInvalidate]: () => Effect.void,
+        }) as unknown as WsRpcProtocolClient;
+      const { environmentRegistry, supervisor } = yield* makeTestRuntime(
+        clientFor(false),
+        clientFor(true),
+      );
+      const local = EnvironmentId.make("local-environment");
+      const enableLocal = (enabled: boolean) =>
+        SubscriptionRef.update(
+          environmentRegistry.entries,
+          (entries) =>
+            new Map(
+              [...entries].map(([id, entry]) => [id, id === local ? { ...entry, enabled } : entry]),
+            ),
+        );
+      const route = createPullRequestRouter();
+      const comment = (clientRequestId: string) =>
+        route(WS_METHODS.pullRequestsComment, {
+          projectId: ProjectId.make("project-1"),
+          repository: "acme/web",
+          number: 7,
+          body: "Looks good.",
+          clientRequestId,
+        }).pipe(
+          Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(GitHubRoutingPermissions, trustedRouting),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+          Effect.exit,
+        );
+
+      expect((yield* comment("a"))._tag).toBe("Failure");
+      // Its computer is away: the other one would post it a second time.
+      yield* enableLocal(false);
+      const refused = yield* comment("a");
+      expect(Exit.isFailure(refused) && Cause.squash(refused.cause)).toMatchObject({
+        _tag: "EnvironmentRpcUnavailableError",
+        environmentId: local,
+      });
+      expect(asked).toEqual(["local:a"]);
+      // Another post has nothing to do with it. Cut off as well, it stays with the origin.
+      yield* comment("b");
+      yield* enableLocal(true);
+      answers = true;
+      expect((yield* comment("b"))._tag).toBe("Success");
+      expect((yield* comment("a"))._tag).toBe("Success");
+      expect(asked).toEqual(["local:a", "origin:b", "origin:b", "local:a"]);
+    }),
+  ),
+);
 
 it.effect("shares active read identity probes while keeping later reads and mutations fresh", () =>
   Effect.scoped(
@@ -1197,7 +1269,13 @@ it.effect("queues merge preparation with actions without restarting it on refres
             return {
               state: "open",
               isDraft: false,
-              capabilities: { actions: ["merge"], stackActions: true },
+              mergeability: "mergeable",
+              mergeCapabilities: { merge: true, squash: true, rebase: true },
+              capabilities: {
+                actions: ["merge"],
+                mergeMethods: ["merge", "squash", "rebase"],
+                stackActions: true,
+              },
               viewerPermissions: { actions: ["merge"] },
             };
           }),

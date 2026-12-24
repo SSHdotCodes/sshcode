@@ -135,11 +135,7 @@ function StageRow({ stage }: { stage: LiveProgressCardStage }) {
       <span
         className={cn(
           "min-w-0 flex-1 truncate",
-          stage.status === "active"
-            ? "font-medium text-foreground"
-            : stage.status === "done"
-              ? "text-muted-foreground"
-              : "text-muted-foreground/80",
+          stage.status === "active" ? "font-medium text-foreground" : "text-muted-foreground",
         )}
       >
         {stage.title}
@@ -155,7 +151,7 @@ function StageRow({ stage }: { stage: LiveProgressCardStage }) {
       {stage.label ? (
         <TimeWithFinish
           finish={stage.finishLabel}
-          className="shrink-0 text-muted-foreground/85 tabular-nums"
+          className="shrink-0 text-muted-foreground tabular-nums"
         >
           {stage.label}
         </TimeWithFinish>
@@ -210,7 +206,7 @@ export function LiveProgressPanel(props: {
               type="button"
               aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
-              className="-ms-0.5 flex h-5 items-center gap-1.5 rounded-md ps-0.5 pe-1.5 text-2xs text-muted-foreground/85 transition-colors duration-120 ease-out hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 motion-reduce:transition-none"
+              className="-ms-0.5 flex h-5 items-center gap-1.5 rounded-md ps-0.5 pe-1.5 text-2xs text-muted-foreground transition-colors duration-120 ease-out hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 motion-reduce:transition-none"
             >
               <ChevronDownIcon
                 aria-hidden
@@ -236,7 +232,7 @@ export function LiveProgressPanel(props: {
               >
                 {update.text}
               </span>
-              <span className="shrink-0 text-muted-foreground/70 tabular-nums">{update.age}</span>
+              <span className="shrink-0 text-muted-foreground tabular-nums">{update.age}</span>
             </li>
           ))}
         </ul>

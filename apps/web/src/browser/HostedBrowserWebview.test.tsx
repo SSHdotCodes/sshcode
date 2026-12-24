@@ -77,6 +77,12 @@ beforeEach(() => {
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", globalThis);
+  // Only a covered tab listens for fullscreen, and this test never goes fullscreen.
+  vi.stubGlobal("document", {
+    fullscreenElement: null,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
   vi.stubGlobal("navigator", { platform: "Linux" });
   vi.stubGlobal(
     "requestAnimationFrame",

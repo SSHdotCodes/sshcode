@@ -99,6 +99,7 @@ describe("createAssetEnvironmentAtoms", () => {
         const calls: string[] = [];
         const session = (generation: number) =>
           ({
+            initialConfig: Effect.succeed({}),
             client: {
               [WS_METHODS.assetsCreateUrl]: ({ resource }: { resource: { path: string } }) =>
                 Effect.gen(function* () {
@@ -233,7 +234,7 @@ describe("createAssetEnvironmentAtoms", () => {
                 });
           },
         } as unknown as WsRpcProtocolClient;
-        const session = { client } as RpcSession;
+        const session = { client, initialConfig: Effect.never } as unknown as RpcSession;
         supervisors.set(
           environmentId,
           EnvironmentSupervisor.EnvironmentSupervisor.of({

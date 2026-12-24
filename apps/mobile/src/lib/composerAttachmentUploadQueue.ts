@@ -1,5 +1,5 @@
 import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
+import { streamedFileUploadBytes } from "@t3tools/client-runtime/state/attachments";
 
 import { parseLegacyNewTaskDraftKey } from "../state/new-task-draft-key";
 import type { DraftComposerAttachment } from "./composerImages";
@@ -82,7 +82,7 @@ export function canUploadComposerAttachment(
     (attachment.type === "image" ||
       (capabilities.fileAttachments !== undefined &&
         attachment.sizeBytes <=
-          clampFileAttachmentUploadBytes(capabilities.fileAttachments.maxUploadBytes)))
+          streamedFileUploadBytes(capabilities.fileAttachments.maxUploadBytes)))
   );
 }
 

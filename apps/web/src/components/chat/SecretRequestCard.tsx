@@ -3,8 +3,11 @@ import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
 import {
   apiKeyProviderLabel,
+  savedKeyAction,
+  savedKeyOffers,
+  secretRequestApproval,
   secretRequestInputs,
-  accessDetails,
+  takesSavedKey,
   type AccessScope,
   secretRequestPrivacyNote,
   secretRequestAnswerInput,
@@ -20,6 +23,7 @@ import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/c
 import { CheckIcon, LockIcon, MinusIcon, ShieldCheckIcon } from "lucide-react";
 import { useId, useRef, useState, type FormEvent } from "react";
 
+import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -61,6 +65,43 @@ export function SecretRequestCard(props: {
   return <PendingSecretRequestForm environmentId={props.environmentId} item={item} />;
 }
 
+function SavedKeyOffers(props: {
+  readonly offers: ReturnType<typeof savedKeyOffers>;
+  readonly action: ReturnType<typeof savedKeyAction>;
+  readonly disabled: boolean;
+  readonly onUse: (keyId: string) => void;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <p className="text-xs text-muted-foreground">Use a saved key</p>
+      {props.action.note ? (
+        <p className="text-xs text-muted-foreground">{props.action.note}</p>
+      ) : null}
+      <div className="divide-y divide-border/60">
+        {props.offers.map((key) => (
+          <div key={key.id} className="flex min-w-0 items-center gap-3 py-1.5">
+            <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3 text-sm">
+              <span className="wrap-anywhere">{key.label}</span>
+              <span className="wrap-anywhere text-xs text-muted-foreground">{key.detail}</span>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              aria-label={`${props.action.label} ${key.label}`}
+              disabled={props.disabled}
+              onClick={() => props.onUse(key.id)}
+            >
+              {props.action.label}
+            </Button>
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">or paste one</p>
+    </div>
+  );
+}
+
 function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
@@ -90,6 +131,16 @@ function PendingSecretRequestForm(props: {
   const [accessChoice, setChoice] = useState<{ card: string; scope: AccessScope } | null>(null);
   const accessScope = accessChoice?.card === item.id ? accessChoice.scope : "chat";
   const [openedAt] = useState(Date.now);
+  // Names and expiries only, and only an owner connection is told them.
+  const savedKeys = useEnvironmentQuery(
+    allowed && takesSavedKey(item)
+      ? serverEnvironment.apiKeys({
+          environmentId: props.environmentId,
+          input: { action: "list" },
+        })
+      : null,
+  );
+  const offers = savedKeyOffers(item, savedKeys.data ?? [], openedAt);
   const [revealed, setRevealed] = useState(false);
   const [scope, setScope] = useState<ApiKeyScope>(item.apiKey?.suggestedScope ?? "all");
   const [expiresAt, setExpiresAt] = useState<number | null>(
@@ -105,6 +156,7 @@ function PendingSecretRequestForm(props: {
     reply:
       | { readonly type: "save" }
       | { readonly type: "decline" }
+      | { readonly type: "use-saved"; readonly keyId: string }
       | { readonly type: "approve-project"; readonly scope: AccessScope },
   ) => {
     const input = secretRequestAnswerInput(
@@ -143,10 +195,16 @@ function PendingSecretRequestForm(props: {
     }
   };
 
-  if (item.apiKey?.access) {
-    const info = accessDetails(item.apiKey.access, accessScope);
+  const info = secretRequestApproval(item, accessScope);
+  if (info) {
     const disabled = !allowed || submitting;
-    const approve = () => void send({ type: "approve-project", scope: accessScope });
+    const savedId = item.apiKey?.savedId;
+    const approve = () =>
+      void send(
+        savedId === undefined
+          ? { type: "approve-project", scope: accessScope }
+          : { type: "use-saved", keyId: savedId },
+      );
     const decline = () => void send({ type: "decline" });
     const choose = (scope: AccessScope) => setChoice({ card: item.id, scope });
     return (
@@ -170,7 +228,7 @@ function PendingSecretRequestForm(props: {
         </div>
         {info.repo ? (
           <fieldset className="space-y-1.5 text-sm" disabled={disabled}>
-            <legend className="sr-only">Access for default keys</legend>
+            <legend className="sr-only">Where these keys may be used</legend>
             <label className="flex items-center gap-2">
               <input
                 type="radio"
@@ -200,7 +258,6 @@ function PendingSecretRequestForm(props: {
         ) : null}
         <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
           <p>{info.summary}</p>
-          {info.onceNote ? <p>{info.onceNote}</p> : null}
           {info.notice ? <p>{info.notice}</p> : null}
         </div>
         {error || !allowed ? (
@@ -245,7 +302,8 @@ function PendingSecretRequestForm(props: {
       placeholder={inputs[index]!.placeholder}
       value={values[index] ?? ""}
       disabled={submitting || !allowed}
-      aria-invalid={error !== null || undefined}
+      // A saved key that failed says nothing about an empty box.
+      aria-invalid={(error !== null && values[index] !== "") || undefined}
       aria-describedby={error !== null ? `${privacyId} ${errorId}` : privacyId}
       onChange={(event) => {
         const value = event.currentTarget.value;
@@ -338,6 +396,14 @@ function PendingSecretRequestForm(props: {
         {provider ? <p className="text-xs text-muted-foreground">Sent only to {provider}</p> : null}
         {item.reason.trim() ? <p className="text-sm text-muted-foreground">{item.reason}</p> : null}
       </div>
+      {offers.length > 0 ? (
+        <SavedKeyOffers
+          offers={offers}
+          action={savedKeyAction(item)}
+          disabled={submitting || !allowed}
+          onUse={(keyId) => void send({ type: "use-saved", keyId })}
+        />
+      ) : null}
       {inParts ? (
         <>
           <div className="flex min-w-0 flex-col gap-3">

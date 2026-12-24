@@ -30,6 +30,7 @@ import { ModelCapabilities } from "./model.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
+  ServerProviderAccountLoad,
   ServerProviderUsageLimits,
   StorageUsageSnapshot,
   UsageLimitSourceSnapshots,
@@ -351,6 +352,8 @@ export const ServerProvider = Schema.Struct({
   trainsOnContent: Schema.optional(Schema.Boolean),
   /** The instance stays out of compact usage rows by default (see `ProviderInstanceConfig`). */
   hideLimitRing: Schema.optional(Schema.Boolean),
+  /** Subagents use this account only after that one runs out (see `ProviderInstanceConfig`). */
+  backupFor: Schema.optional(ProviderInstanceId),
   badgeLabel: Schema.optional(TrimmedNonEmptyString),
   continuation: Schema.optional(ServerProviderContinuation),
   showInteractionModeToggle: Schema.optional(Schema.Boolean),
@@ -426,6 +429,8 @@ export const ServerProvider = Schema.Struct({
    * counting half as much a day on. Clients order plans by it.
    */
   recentUse: Schema.optionalKey(Schema.Finite),
+  /** What runs on the account now, rounded and sent at most about once a minute. */
+  accountLoad: Schema.optionalKey(ServerProviderAccountLoad),
   /**
    * Stands for the models, skills and slash commands. Sent only to subscribers
    * that report `heldCatalogs`, which keep it with the catalogs it describes.
@@ -899,6 +904,8 @@ export const ServerConfig = Schema.Struct({
   threadSnapshotPagination: Schema.optionalKey(Schema.Boolean),
   /** Whether thread reads accept the reasoningMessages opt-in. */
   reasoningMessages: Schema.optionalKey(Schema.Boolean),
+  /** The server signs several files in one `assets.createUrls` call. */
+  assetUrlBatches: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   threadSearchProgressive: Schema.optionalKey(Schema.Boolean),

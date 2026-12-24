@@ -24,6 +24,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useId, useState } from "react";
 
 import { cn } from "../../lib/utils";
+import { readThreadShell } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { Button } from "../ui/button";
 import {
@@ -76,7 +77,9 @@ function initialDraft(environmentId: EnvironmentId, bot: Bot | null): Draft {
     return {
       name: bot.name,
       color: botColor(bot.color),
-      target: bot.target,
+      // The composer can switch the chat's model too, so the chat's own is the one in use.
+      target:
+        readThreadShell(scopeThreadRef(environmentId, bot.threadId))?.modelSelection ?? bot.target,
       personality: bot.personality ?? "",
       permissions: bot.permissions,
     };
@@ -95,7 +98,8 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
   const id = useId();
   const router = useRouter();
   const runBotCommand = useBotCommand();
-  const [draft, setDraft] = useState(() => initialDraft(environmentId, bot));
+  const [opened] = useState(() => initialDraft(environmentId, bot));
+  const [draft, setDraft] = useState(opened);
   const [saving, setSaving] = useState(false);
   const name = cleanBotName(draft.name);
   const canSave = name.length > 0 && draft.target !== null && !saving;
@@ -137,11 +141,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
         botId: bot.id,
         ...(name !== bot.name ? { name } : {}),
         ...(draft.color !== botColor(bot.color) ? { color: draft.color } : {}),
-        ...(draft.target.instanceId !== bot.target.instanceId ||
-        draft.target.model !== bot.target.model ||
-        draft.target.options !== bot.target.options
-          ? { target: draft.target }
-          : {}),
+        ...(draft.target !== opened.target ? { target: draft.target } : {}),
         ...(personality !== (bot.personality ?? "") ? { personality } : {}),
         permissions: draft.permissions,
       },

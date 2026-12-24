@@ -80,15 +80,15 @@ export function SharedSkillsSettings(props: {
         title="Shared library"
         description={
           props.showMachineNote
-            ? `Skills are stored on each machine. This list is from ${props.environmentLabel ?? "the first selected machine"}.`
+            ? `Skills are stored on each computer. This list is from ${props.environmentLabel ?? "the first selected computer"}.`
             : "Installed once, then shared with the agents SSHCode runs."
         }
       />
       {props.environmentId === null ? (
         <ListState
           size="compact"
-          title="No machine connected"
-          description="Connect a machine to manage skills."
+          title="No computer connected"
+          description="Connect a computer to manage skills."
         />
       ) : catalog === null ? (
         <ListState
@@ -168,7 +168,7 @@ export function SharedSkillsSettings(props: {
           title="Add a skill"
           description="A local folder is copied in. A Git URL is cloned."
         >
-          <div className="mt-2.5 flex flex-col gap-2 pb-1">
+          <div className="mt-2.5 flex flex-col gap-2 pb-2">
             {isElectron ? (
               <Button
                 size="sm"
@@ -192,7 +192,7 @@ export function SharedSkillsSettings(props: {
                   size="sm"
                   variant="outline"
                   className="w-28 shrink-0"
-                  disabled={busy}
+                  disabled={busy || folderPath.trim().length === 0}
                   onClick={() => void addFolder()}
                 >
                   Add folder

@@ -239,6 +239,51 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
         ),
     );
 
+    it.effect("rechecks a root created before it joins an existing ancestor watcher", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const parentDir = yield* makeTempDir();
+          const firstRoot = path.join(parentDir, "first-chat-root");
+          const secondRoot = path.join(parentDir, "second-chat-root");
+          const watchEvents = yield* PubSub.unbounded<FileSystem.WatchEvent>();
+          let raced = false;
+
+          const racingFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            stat: (filePath) =>
+              Effect.gen(function* () {
+                const result = yield* baseFs.stat(filePath).pipe(Effect.result);
+                if (!raced && path.resolve(filePath) === secondRoot) {
+                  raced = true;
+                  // The folder appears, and the shared watcher handles its event, after this
+                  // ENOENT stat but before the root joins that watcher.
+                  yield* baseFs.makeDirectory(secondRoot);
+                  yield* PubSub.publish(watchEvents, {
+                    _tag: "Create",
+                    path: path.basename(secondRoot),
+                  } satisfies FileSystem.WatchEvent);
+                  yield* Effect.yieldNow;
+                }
+                return result._tag === "Success" ? result.success : yield* result.failure;
+              }),
+            watch: () => Stream.fromPubSub(watchEvents),
+          });
+
+          const workspacePaths = yield* WorkspacePaths.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, racingFs),
+          );
+
+          // The first missing root installs the watcher on their shared parent.
+          yield* workspacePaths.normalizeWorkspaceRoot(firstRoot).pipe(Effect.flip);
+          yield* workspacePaths.normalizeWorkspaceRoot(secondRoot).pipe(Effect.result);
+          expect(raced).toBe(true);
+          expect(yield* workspacePaths.normalizeWorkspaceRoot(secondRoot)).toBe(secondRoot);
+        }),
+      ),
+    );
+
     it.effect("recovers immediately when createIfMissing recreates a cached missing root", () =>
       Effect.scoped(
         Effect.gen(function* () {

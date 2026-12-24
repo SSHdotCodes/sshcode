@@ -304,10 +304,10 @@ export function resolveAddProjectPath(input: {
     return { ok: false, error: "Enter a project path." };
   }
   if (isUnsupportedWindowsProjectPath(rawPath, input.platform)) {
-    return { ok: false, error: "Windows-style paths are only supported on Windows environments." };
+    return { ok: false, error: "Windows paths only work on Windows computers." };
   }
   if (isExplicitRelativeProjectPath(rawPath) && !input.currentProjectCwd) {
-    return { ok: false, error: "Relative paths require an active project in this environment." };
+    return { ok: false, error: "Relative paths need an active project on this computer." };
   }
   const path = resolveProjectPathForDispatch(rawPath, input.currentProjectCwd);
   return path.length === 0 ? { ok: false, error: "Enter a project path." } : { ok: true, path };

@@ -19,6 +19,7 @@ import {
   type RefObject,
 } from "react";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
 
@@ -894,8 +895,9 @@ function TooltipPopupContent({
   children,
   ...props
 }: TooltipPopupProps) {
+  const viewHidden = useKeptViewHidden();
   return (
-    <TooltipPrimitive.Portal>
+    <TooltipPrimitive.Portal hidden={viewHidden}>
       <TooltipPositioner
         align={align}
         anchor={anchor}

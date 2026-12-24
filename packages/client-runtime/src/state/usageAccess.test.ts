@@ -12,13 +12,13 @@ describe("resolveUsageAccess", () => {
       ).toEqual({
         canReadDiagnostics: false,
         isPending: false,
-        error: "This environment is not connected.",
+        error: "This computer is not connected.",
       });
     },
   );
 
   it("shows why the supervisor blocked a connection before its session check", () => {
-    const error = "The environment credential is invalid.";
+    const error = "The sign-in to this computer is no longer valid.";
     expect(
       resolveUsageAccess({
         connectionPhase: "error",

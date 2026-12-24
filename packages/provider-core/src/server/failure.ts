@@ -1,3 +1,4 @@
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 import type {
   NodeId,
   OrchestrationV2ProviderFailure,
@@ -10,7 +11,9 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 
@@ -46,6 +49,41 @@ const CODEX_PERMISSION_PROFILE_REJECTION =
   /managed requirements do not allow `(:?[A-Za-z][\w-]{0,63})`/u;
 
 const MAX_DETAIL_LENGTH = 600;
+
+/** For a program that is not where the provider's settings say, or cannot be run. */
+export const cannotStart = (program: string) =>
+  `Could not start ${program}. Check that it is installed and that its path in the provider settings is right.`;
+
+/** For a program that does not know an option or command SSHCode starts it with. */
+export const programTooOld = (program: string) =>
+  `This version of ${program} is too old, so update it in Settings › Providers.`;
+
+// Recorded from claude, codex, grok, devin, muse, agy, pi, step, qwen, kimi, vibe, hermes and
+// opencode; the others are how argparse, click and Go's flag parsers say it.
+const REJECTED_LAUNCH =
+  /\b(?:unknown|unexpected|unrecognized) (?:option|argument|flag|command|subcommand)s?\b|\bis not a `[\w-]+` command\b|\binvalid choice: |\bno such (?:option|command)\b|\bflag provided but not defined\b/iu;
+
+/**
+ * Whether a program ended because it did not understand how it was started. Only for an exit
+ * before the program answered: later, its error output can quote what its own commands said.
+ */
+export const isRejectedLaunch = (exitCode: unknown, errorOutput: unknown): boolean =>
+  (exitCode === 1 || exitCode === 2) &&
+  typeof errorOutput === "string" &&
+  REJECTED_LAUNCH.test(errorOutput);
+
+/** Whether the program took a request at its start and never answered it. */
+export function isUnansweredStart(error: unknown): boolean {
+  for (let depth = 0; depth < 16 && error != null; depth++) {
+    if (
+      field(error, "_tag") === "AcpTransportError" &&
+      / timed out waiting for RPC response/u.test(stringField(error, "detail") ?? "")
+    )
+      return true;
+    error = field(error, "cause");
+  }
+  return false;
+}
 
 function detailText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -105,6 +143,22 @@ function rpcHttpStatus(cause: Record<string, unknown>): number | undefined {
 }
 
 /** Translate known categories without exposing arbitrary provider defect text. */
+const CURSOR_ERROR_NAMES: ReadonlySet<string> = new Set([
+  "AuthenticationError",
+  "RateLimitError",
+  "ConfigurationError",
+  "NetworkError",
+]);
+
+/** The HTTP status a Cursor SDK error code stands for, when its words alone may not say it. */
+export function cursorErrorStatus(code: string | undefined): number | undefined {
+  if (code === undefined) return undefined;
+  if (/RATE_LIMIT|USAGE_LIMIT|^RESOURCE_EXHAUSTED$/iu.test(code)) return 429;
+  return /^(?:unavailable|deadline_exceeded|timeout|connection_stalled)$/iu.test(code)
+    ? 503
+    : undefined;
+}
+
 function causeDetails(
   cause: unknown,
   knownOnly = false,
@@ -116,6 +170,8 @@ function causeDetails(
   const seen = new Set<unknown>();
   let message: string | undefined;
   let summary: string | undefined;
+  let program = "the provider’s program";
+  let opening = false;
   for (let depth = 0; depth < 16 && cause != null && !seen.has(cause); depth++) {
     seen.add(cause);
     try {
@@ -125,6 +181,9 @@ function causeDetails(
       }
       if (typeof cause !== "object") break;
       const record = cause as Record<string, unknown>;
+      // Every ACP registry agent shares one driver, so its name says nothing.
+      if (typeof record.driver === "string" && record.driver !== "acpRegistry")
+        program = PROVIDER_DISPLAY_NAMES[record.driver as ProviderDriverKind] ?? program;
       switch (record._tag) {
         case "ContextHandoffBudgetError":
           return { message: new ContextHandoffBudgetError().message };
@@ -133,9 +192,12 @@ function causeDetails(
         case "ClaudeMcpRegistrationTimeoutError":
           return { message: stringField(cause, "message") };
         case "AcpModelSelectionError":
+        case "PiModelSelectionError":
         case "ProviderModelOptionError":
           return { message: stringField(cause, "message"), invalidSelection: true };
         case "CodexAppServerProcessExitedError":
+          if (record.diagnosis === "rejected_launch" && record.code === 2)
+            return { message: programTooOld("Codex") };
           if (record.diagnosis === "out_of_memory")
             return { message: "Codex stopped unexpectedly (out of memory)." };
           if (record.diagnosis === "sign_in_expired")
@@ -155,6 +217,32 @@ function causeDetails(
                 ? `Codex exited unexpectedly with code ${record.code}.`
                 : "Codex exited unexpectedly.",
           };
+        case "ClaudeAgentSdkQueryRunnerError": {
+          if (record.rejectedLaunch === true) return { message: programTooOld("Claude") };
+          // The SDK's own fixed text. What follows it is the program's private error output.
+          const exit =
+            /^Claude Code process (?:exited with code (\d{1,3})|terminated by signal (SIG[A-Z0-9]{1,8}))\b/u.exec(
+              stringField(record.cause, "message") ?? "",
+            );
+          if (exit === null) break;
+          if (exit[1] === "126" || exit[1] === "127") return { message: cannotStart("Claude") };
+          return {
+            message:
+              exit[2] === undefined
+                ? `Claude exited unexpectedly with code ${exit[1]}.`
+                : `Claude was killed by signal ${exit[2]}.`,
+          };
+        }
+        case "CursorAgentSdkRunnerError": {
+          // Cursor words these for the person. Anything else it throws may hold private text.
+          const thrown = record.cause;
+          if (!CURSOR_ERROR_NAMES.has(String(field(thrown, "name")))) break;
+          const statusCode = cursorErrorStatus(stringField(thrown, "code"));
+          return {
+            message: stringField(thrown, "message"),
+            ...(statusCode === undefined ? {} : { statusCode }),
+          };
+        }
         case "CodexAppServerInputStreamEndedError":
           return { message: "Codex stopped sending responses." };
         case "CodexAppServerRequestError":
@@ -207,12 +295,40 @@ function causeDetails(
           }
           break;
         }
+        case "AcpTransportError": {
+          if (!isUnansweredStart(cause)) break;
+          const stage = summary === undefined ? "The provider" : `${summary}: the provider`;
+          return {
+            message: `${stage} did not answer in time. Check the server logs for the provider's output, then retry the turn.`,
+          };
+        }
         case "AcpProcessExitedError": {
+          // 125 is our own launch script, which says why.
+          if (
+            record.code === 126 ||
+            record.code === 127 ||
+            (record.code === 125 &&
+              typeof record.stderr === "string" &&
+              record.stderr.trimEnd().endsWith(": not an executable file"))
+          )
+            return { message: cannotStart("the provider’s program") };
+          if (opening && isRejectedLaunch(record.code, record.stderr))
+            return { message: programTooOld(program) };
           const stage = summary === undefined ? "The provider" : `${summary}: the provider`;
           return {
             message: `${stage} process exited${processExitStatus(cause)}. Check the server logs for the provider's output, then retry the turn.`,
           };
         }
+        case "OpenCodeRuntimeError":
+          if (
+            record.operation === "startOpenCodeServerProcess" &&
+            isRejectedLaunch(field(record.cause, "exitCode"), field(record.cause, "stderr"))
+          )
+            return { message: programTooOld("OpenCode") };
+          break;
+        case "PiRpcError":
+          if (record.rejectedLaunch === true) return { message: programTooOld(program) };
+          break;
         case "ContextHandoffDeliveryUncertainError":
           return {
             message:
@@ -229,6 +345,7 @@ function causeDetails(
             "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs.";
           break;
         case "ProviderAdapterOpenSessionError":
+          opening = true;
           summary = "The provider session could not be opened";
           message =
             "The provider session could not be opened. Check that the provider is installed and signed in, then retry the turn.";
@@ -282,6 +399,11 @@ export function providerFailureRootCause(cause: unknown): {
       // A bare `Error` says less than the tagged error that wrapped it.
       else if (cause instanceof Error && cause.name.length > 0 && cause.name !== "Error")
         kind = cause.name;
+      // The agent's own explanation sits beside the title, and nothing deeper adds to it.
+      if (tag === "AcpRequestError" && typeof record.errorMessage === "string") {
+        message = acpRequestErrorMessage({ errorMessage: record.errorMessage, data: record.data });
+        break;
+      }
       const own = stringField(cause, "message");
       if (own !== undefined && own.trim().length > 0) message = own;
       cause = record.cause;
@@ -289,7 +411,8 @@ export function providerFailureRootCause(cause: unknown): {
       break;
     }
   }
-  return { kind, message };
+  const missing = /^spawn (\S[^\n]*) (?:ENOENT|EACCES)$/u.exec(message ?? "")?.[1];
+  return { kind, message: missing === undefined ? message : cannotStart(missing) };
 }
 
 // Keep process output private while exposing the structured exit status.
@@ -301,7 +424,7 @@ function processExitStatus(exited: object): string {
   return typeof code === "number" && Number.isSafeInteger(code) ? ` with code ${code}` : "";
 }
 
-function stringField(value: unknown, key: "message" | "code"): string | undefined {
+function stringField(value: unknown, key: "message" | "code" | "detail"): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {
     const candidate = (value as Record<string, unknown>)[key];
@@ -397,10 +520,18 @@ function providerHttpStatus(message: string, code: string | null): number | unde
 const CONTEXT_LIMIT =
   /\b(?:contextWindowExceeded|contextOverflowError|context(?: window| length)? (?:limit |length )?(?:exceeded|overflow)|(?:maximum|max) context length|(?:prompt|input|conversation) (?:is )?too long|prompt exceeds (?:the )?(?:model|maximum|context)|exceeds? (?:the )?(?:model'?s? )?(?:maximum |available )?context (?:window|limit|length))\b/iu;
 const CONNECTION_FAILURE =
-  /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket (?:hang up|timed out)|connection (?:failed|closed|reset|refused|timed out|error, send a message to continue retrying)|network error|(?:unable to connect to|can[’']t reach) (?:the )?API|(?:sign[ -]?in|auth(?:entication)?[ _-]refresh)(?: request)?[ _-](?:timed[ _-]out|timeout)|sent nothing for \d+ minutes?|(?:SSL|TLS)[^\n]{0,48}(?:hostname|certificate)|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|self[ -]signed certificate|certificate (?:verification failed|has expired|hostname mismatch))\b/iu;
+  /^\s*(?:\S+\s)?connection error\.?\s*$|\b(?:all connection attempts failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket (?:hang up|timed out)|connection (?:failed|closed|reset|refused|timed out|error, send a message to continue retrying)|upstream error: connection error|error sending request|network error|(?:unable to connect to|can[’']t reach) (?:the )?API|(?:sign[ -]?in|auth(?:entication)?[ _-]refresh)(?: request)?[ _-](?:timed[ _-]out|timeout)|sent nothing for \d+ minutes?|(?:SSL|TLS)[^\n]{0,48}(?:hostname|certificate)|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|self[ -]signed certificate|certificate (?:verification failed|has expired|hostname mismatch))\b/iu;
 export function isProviderConnectionFailure(message: string, code: string | null): boolean {
   return CONNECTION_FAILURE.test(`${code ?? ""} ${message}`);
 }
+
+/**
+ * How the harnesses word an answer that was cut off or fell silent once their own retries were
+ * used up. The provider was reached, so this is retried a few times, not for hours like a lost
+ * network.
+ */
+const ANSWER_CUT_OFF =
+  /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: no response from the provider\b/iu;
 
 const TECHNICAL_FAILURE =
   /[\r\n]|(?:^|[\s:])(?:\{\s*"|\[\s*\{)|^\s*(?:[\w.-]*(?:Error|Exception)\s*:|(?:HTTP|API|RPC|[45]\d{2})\b|(?:internal|unknown) error[.!]?\s*$|request (?:failed|rejected)[.!]?\s*$|[\w.-]+[.!]?\s*$)/iu;
@@ -424,6 +555,17 @@ function providerFailureTitle(failure: OrchestrationV2ProviderFailure): string {
         ? "Provider busy. Try again in a moment."
         : "Provider error")
   );
+}
+
+const MODEL_UNUSABLE =
+  /\bmodel\b[^\n]{0,200}\b(?:does not|doesn't|may not) exist,? or you (?:do not|don't|may not) have access\b/iu;
+
+/**
+ * OpenAI's and Claude's one answer for a model that is gone and for one the account may not use.
+ * It says nothing about the account's other models, nor that the model is gone for everybody.
+ */
+export function isModelUnusable(message: string): boolean {
+  return MODEL_UNUSABLE.test(message);
 }
 
 /** Classifies provider API text at the adapter boundary, before generic fallbacks hide it. */
@@ -464,6 +606,7 @@ export function classifyProviderFailure(message: string, code: string | null, st
   )
     return "authentication_error" as const;
   if (
+    !isModelUnusable(message) &&
     !/\b(?:tool|sandbox|file|directory|EACCES|EPERM)\b/iu.test(message) &&
     /permission[ _-]?(?:denied|error)|access[ _-]?denied|forbidden|not authorized|(?:do(?:es)? not|don't|doesn't) have access/iu.test(
       text,
@@ -493,6 +636,8 @@ const MODEL_GONE = new RegExp(
     String.raw`\bmodel\b${MODEL_ID}\s+(?:does not|doesn't)\s+exist\b`,
     String.raw`\bmodel\b${MODEL_ID}\s+not\s+found\b`,
     String.raw`\bmodel[_ ]not[_ ]found\b`,
+    // Gemini's API
+    String.raw`\bmodels/[\w.-]+ is not found\b`,
     String.raw`\b(?:unknown|nonexistent|non-existent|deprecated|retired|decommissioned)\s+model\b`,
   ].join("|"),
   "iu",
@@ -513,6 +658,7 @@ export function isModelGoneFailure(
   )
     return false;
   if (
+    isModelUnusable(failure.message) ||
     classifyProviderFailure(failure.message, failure.code) !== undefined ||
     isProviderBusyMessage(failure.message)
   )
@@ -528,6 +674,27 @@ export function isModelGoneFailure(
     return false;
   const status = providerHttpStatus(failure.message, failure.code);
   return status === undefined || status === 400 || status === 404 || status === 422;
+}
+
+const parseJson = Option.liftThrowable((text: string): unknown => JSON.parse(text));
+
+/**
+ * The provider's own sentence inside a JSON error body, whether the body is the
+ * whole message or follows a prefix such as "unexpected status 400 Bad Request:".
+ */
+function jsonErrorSentence(message: string): string | undefined {
+  const start = message.indexOf("{");
+  const end = message.lastIndexOf("}");
+  if (start < 0 || end < start) return undefined;
+  const body = Option.getOrUndefined(parseJson(message.slice(start, end + 1)));
+  const error = field(body, "error");
+  const sentence =
+    detailText(field(error, "message")) ??
+    detailText(error) ??
+    detailText(field(body, "message")) ??
+    detailText(field(body, "detail"));
+  // Gateways pass the upstream's JSON on as their own message.
+  return sentence === undefined ? undefined : (jsonErrorSentence(sentence) ?? sentence);
 }
 
 function providerFailureSummary(
@@ -568,6 +735,9 @@ function providerFailureSummary(
   if (CONTEXT_LIMIT.test(text)) {
     return "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.";
   }
+  if (isModelUnusable(message)) {
+    return "This model does not exist or your account cannot use it, so choose another model and retry.";
+  }
   if (isModelGoneFailure({ class: kind, message, code })) {
     return "The provider reported an unknown model, so choose another model and retry.";
   }
@@ -583,6 +753,7 @@ function providerFailureSummary(
   }
   if (
     CONNECTION_FAILURE.test(text) ||
+    ANSWER_CUT_OFF.test(message) ||
     (kind === "transport_error" && TECHNICAL_FAILURE.test(message))
   ) {
     return "The connection to the provider was interrupted, so retry the turn.";
@@ -595,7 +766,8 @@ function providerFailureSummary(
   }
   // An unrecognized failure that reads as a sentence is clearer in the provider's own words
   // than a generic line with the real cause folded away.
-  if (!TECHNICAL_FAILURE.test(message)) return message;
+  const sentence = jsonErrorSentence(message) ?? message;
+  if (!TECHNICAL_FAILURE.test(sentence)) return sentence;
   return kind === "validation_error" || (status !== undefined && status < 500 && status !== 408)
     ? "The provider rejected this request, so check the error details before retrying."
     : "The provider could not complete this turn, so retry or open the error details.";
@@ -702,6 +874,7 @@ export function makeProviderFailure(input: {
     accountFailure ||
     rejected ||
     contextLimit ||
+    isModelUnusable(rawMessage) ||
     failureClass === "validation_error" ||
     status === 404 ||
     status === 501
@@ -709,7 +882,11 @@ export function makeProviderFailure(input: {
       : network
         ? true
         : (input.retryable ??
-          (status === 408 || (status !== undefined && status >= 500) ? true : null));
+          (status === 408 ||
+          (status !== undefined && status >= 500) ||
+          (failureClass === "provider_error" && ANSWER_CUT_OFF.test(message))
+            ? true
+            : null));
   return {
     class: failureClass,
     message,
@@ -762,6 +939,26 @@ export function makeProviderFailureTurnItem(input: {
  * Claude bounds silence since its latest attempt.
  */
 export const PROVIDER_RETRY_BUDGET_MS = 10 * 60 * 1000;
+
+const AWAKE_TICK_MS = 30_000;
+const ASLEEP_TICK_OVERRUN_MS = 15_000;
+
+/**
+ * Waits for `millis` the host was awake. macOS timers count system sleep, so a
+ * plain sleep ends the moment the Mac wakes. A tick that ran far over was spent
+ * asleep and counts for nothing, which also leaves time to read what piled up.
+ */
+export const sleepWhileAwake = Effect.fn("ProviderFailure.sleepWhileAwake")(function* (
+  millis: number,
+) {
+  let awake = 0;
+  while (awake < millis) {
+    const tick = Math.min(AWAKE_TICK_MS, millis - awake);
+    const before = yield* Clock.currentTimeMillis;
+    yield* Effect.sleep(tick);
+    if ((yield* Clock.currentTimeMillis) - before <= tick + ASLEEP_TICK_OVERRUN_MS) awake += tick;
+  }
+});
 
 export function makeProviderRetryTurnItem(input: {
   readonly driver: ProviderDriverKind;

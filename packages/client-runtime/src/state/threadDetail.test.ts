@@ -3,8 +3,11 @@ import {
   EnvironmentId,
   NodeId,
   ProviderDriverKind,
+  ProviderSessionId,
+  ProviderThreadId,
   RuntimeRequestId,
   TurnItemId,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ThreadProjection,
   ThreadId,
   RunId,
@@ -18,7 +21,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import { v2Projection, v2Now } from "./orchestrationV2TestFixtures.ts";
 import { EMPTY_THREAD_HISTORY_META } from "./threadHistoryMerge.ts";
-import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
+import { createEnvironmentThreadDetailAtoms, resolveLatestForkTarget } from "./threadDetail.ts";
 import type { EnvironmentThreadState } from "./threads.ts";
 
 const ref: ScopedThreadRef = {
@@ -585,4 +588,297 @@ it("updates queue workflow when a stop interrupt request lands in turnItems with
   expect(afterStop?.canSendNow).toBe(false);
   dispose();
   registry.dispose();
+});
+
+describe("latestForkTargetAtom and resolveLatestForkTarget", () => {
+  const forkCapabilities = (input?: {
+    nativeFork?: boolean;
+    handoff?: boolean;
+  }): OrchestrationV2ProviderCapabilities =>
+    ({
+      turns: {
+        supportsQueuedMessages: false,
+        supportsInterrupt: true,
+        supportsActiveSteering: false,
+        supportsSteeringByInterruptRestart: false,
+      },
+      identity: {
+        nativeThreadIds: input?.nativeFork ? "strong" : "none",
+        nativeTurnIds: "none",
+        nativeItemIds: "none",
+        nativeRequestIds: "none",
+      },
+      threads: {
+        canCreateEmptyThread: true,
+        canReadThreadSnapshot: true,
+        canRollbackThread: false,
+        canForkThread: input?.nativeFork ?? false,
+        canForkFromTurn: input?.nativeFork ?? false,
+        canForkFromSubagentThread: false,
+        exposesNativeThreadTitle: false,
+      },
+      context: {
+        acceptsSystemContext: false,
+        acceptsDeveloperContext: false,
+        acceptsSyntheticUserContext: false,
+        canGenerateSummaries: false,
+        canConsumeHandoffSummaries: false,
+        supportsDeltaHandoff: false,
+        supportsFullThreadHandoff: input?.handoff ?? false,
+      },
+    }) as unknown as OrchestrationV2ProviderCapabilities;
+
+  const makeReply = (input: {
+    id: string;
+    threadId?: ThreadId;
+    runId: string;
+    ordinal: number;
+    providerThreadId?: ProviderThreadId | null;
+    status?: "completed" | "running";
+  }) => {
+    const threadId = input.threadId ?? ref.threadId;
+    const itemId = TurnItemId.make(input.id);
+    const item = {
+      id: itemId,
+      threadId,
+      runId: RunId.make(input.runId),
+      nodeId: null,
+      providerThreadId: input.providerThreadId ?? null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: input.ordinal,
+      status: input.status ?? "completed",
+      title: null,
+      startedAt: v2Now,
+      completedAt: input.status === "running" ? null : v2Now,
+      updatedAt: v2Now,
+      type: "assistant_message" as const,
+      messageId: MessageId.make(`msg-${input.id}`),
+      text: "Hello",
+      streaming: input.status === "running",
+    };
+    return {
+      sourceThreadId: threadId,
+      sourceItemId: itemId,
+      position: input.ordinal,
+      visibility: "local" as const,
+      item,
+    };
+  };
+
+  const makeSession = (
+    id: ProviderSessionId,
+    driver: string,
+    capabilities: OrchestrationV2ProviderCapabilities,
+  ) =>
+    ({
+      id,
+      driver: ProviderDriverKind.make(driver),
+      providerInstanceId: v2Projection.thread.providerInstanceId,
+      cwd: "/tmp/repo",
+      model: "claude-sonnet-4",
+      status: "ready" as const,
+      capabilities,
+      createdAt: v2Now,
+      updatedAt: v2Now,
+      lastError: null,
+    }) as unknown as OrchestrationV2ThreadProjection["providerSessions"][number];
+
+  const makeProviderThread = (
+    id: ProviderThreadId,
+    appThreadId: ThreadId,
+    providerSessionId: ProviderSessionId,
+  ) =>
+    ({
+      id,
+      appThreadId,
+      providerInstanceId: v2Projection.thread.providerInstanceId,
+      providerSessionId,
+      nativeThreadRef: null,
+      parentProviderThreadId: null,
+      status: "ready" as const,
+      createdAt: v2Now,
+      updatedAt: v2Now,
+    }) as unknown as OrchestrationV2ThreadProjection["providerThreads"][number];
+
+  it("returns the latest completed reply only when its provider session can fork", () => {
+    const providerSessionId = ProviderSessionId.make("sess-1");
+    const providerThreadId = ProviderThreadId.make("pt-1");
+    const oldReply = makeReply({ id: "old", runId: "run-old", ordinal: 1 });
+    const latestReply = makeReply({
+      id: "latest",
+      runId: "run-latest",
+      ordinal: 2,
+      providerThreadId,
+    });
+    const streamingReply = makeReply({
+      id: "streaming",
+      runId: "run-stream",
+      ordinal: 3,
+      status: "running",
+    });
+
+    const baseWithSession = (
+      capabilities: OrchestrationV2ProviderCapabilities,
+    ): OrchestrationV2ThreadProjection => ({
+      ...v2Projection,
+      providerSessions: [makeSession(providerSessionId, "claudeAgent", capabilities)],
+      providerThreads: [
+        makeProviderThread(providerThreadId, v2Projection.thread.id, providerSessionId),
+      ],
+      visibleTurnItems: [oldReply, latestReply, streamingReply],
+    });
+
+    const source = Atom.make(
+      AsyncResult.success(
+        threadState({
+          data: Option.some(baseWithSession(forkCapabilities({ nativeFork: true }))),
+          status: "live",
+          error: Option.none(),
+        }),
+      ),
+    );
+    const details = createEnvironmentThreadDetailAtoms(() => source);
+    const registry = AtomRegistry.make();
+
+    expect(registry.get(details.latestForkTargetAtom(ref))).toEqual({
+      kind: "fork",
+      sourceThreadId: ref.threadId,
+      runId: RunId.make("run-latest"),
+    });
+
+    // When the latest completed reply cannot fork, never fall back to an older reply.
+    registry.set(
+      source,
+      AsyncResult.success(
+        threadState({
+          data: Option.some(
+            baseWithSession(forkCapabilities({ nativeFork: false, handoff: false })),
+          ),
+          status: "live",
+          error: Option.none(),
+        }),
+      ),
+    );
+    expect(registry.get(details.latestForkTargetAtom(ref))).toBeNull();
+    registry.dispose();
+  });
+
+  it("loads earlier history pages until a forkable reply is found, and stops if stalled", async () => {
+    const reply = makeReply({ id: "earlier", runId: "run-earlier", ordinal: 1 });
+    const source = Atom.make(
+      AsyncResult.success(
+        threadState({
+          data: Option.some({ ...v2Projection, visibleTurnItems: [] }),
+          status: "live",
+          error: Option.none(),
+          history: {
+            ...EMPTY_THREAD_HISTORY_META,
+            hasMoreHistory: true,
+            historyCursor: "cursor-1",
+          },
+        }),
+      ),
+    );
+    const details = createEnvironmentThreadDetailAtoms(() => source);
+    const registry = AtomRegistry.make();
+    const targetAtom = details.latestForkTargetAtom(ref);
+
+    expect(registry.get(targetAtom)).toEqual({
+      kind: "load-earlier",
+      cursor: "cursor-1",
+      environmentId: ref.environmentId,
+      threadId: ref.threadId,
+    });
+
+    // Loading a page that reveals a completed reply resolves to that fork target.
+    const resolved = await resolveLatestForkTarget(registry, targetAtom, async () => {
+      registry.set(
+        source,
+        AsyncResult.success(
+          threadState({
+            data: Option.some({ ...v2Projection, visibleTurnItems: [reply] }),
+            status: "live",
+            error: Option.none(),
+            history: EMPTY_THREAD_HISTORY_META,
+          }),
+        ),
+      );
+      return { _tag: "loaded" };
+    });
+    expect(resolved).toEqual({
+      kind: "fork",
+      sourceThreadId: ref.threadId,
+      runId: RunId.make("run-earlier"),
+    });
+
+    // A stalled cursor terminates cleanly with null.
+    registry.set(
+      source,
+      AsyncResult.success(
+        threadState({
+          data: Option.some({ ...v2Projection, visibleTurnItems: [] }),
+          status: "live",
+          error: Option.none(),
+          history: {
+            ...EMPTY_THREAD_HISTORY_META,
+            hasMoreHistory: true,
+            historyCursor: "cursor-stalled",
+          },
+        }),
+      ),
+    );
+    const stalled = await resolveLatestForkTarget(registry, targetAtom, async () => ({
+      _tag: "loaded",
+    }));
+    expect(stalled).toBeNull();
+    registry.dispose();
+  });
+
+  it("checks provider session capabilities on the source thread for inherited replies", () => {
+    const sourceThreadId = ThreadId.make("parent-thread");
+    const providerSessionId = ProviderSessionId.make("parent-sess");
+    const providerThreadId = ProviderThreadId.make("parent-pt");
+    const inherited = makeReply({
+      id: "inherited-reply",
+      threadId: sourceThreadId,
+      runId: "run-parent",
+      ordinal: 1,
+      providerThreadId,
+    });
+    const childProjection: OrchestrationV2ThreadProjection = {
+      ...v2Projection,
+      visibleTurnItems: [{ ...inherited, visibility: "inherited" as const }],
+    };
+    const parentProjection: OrchestrationV2ThreadProjection = {
+      ...v2Projection,
+      thread: { ...v2Projection.thread, id: sourceThreadId },
+      providerSessions: [
+        makeSession(
+          providerSessionId,
+          "codex",
+          forkCapabilities({ nativeFork: false, handoff: false }),
+        ),
+      ],
+      providerThreads: [makeProviderThread(providerThreadId, sourceThreadId, providerSessionId)],
+      turnItems: [inherited.item],
+    };
+    const childAtom = Atom.make(
+      AsyncResult.success(
+        threadState({ data: Option.some(childProjection), status: "live", error: Option.none() }),
+      ),
+    );
+    const parentAtom = Atom.make(
+      AsyncResult.success(
+        threadState({ data: Option.some(parentProjection), status: "live", error: Option.none() }),
+      ),
+    );
+    const details = createEnvironmentThreadDetailAtoms((_, threadId) =>
+      threadId === sourceThreadId ? parentAtom : childAtom,
+    );
+    const registry = AtomRegistry.make();
+    expect(registry.get(details.latestForkTargetAtom(ref))).toBeNull();
+    registry.dispose();
+  });
 });

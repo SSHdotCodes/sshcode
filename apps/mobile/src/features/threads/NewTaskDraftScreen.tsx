@@ -34,7 +34,7 @@ import { MascotCompanion } from "../../components/MascotCompanion";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
+import { streamedFileUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import {
   nextPastedTextFileName,
   pastedTextDisposition,
@@ -342,7 +342,6 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const dashboardHeight = dashboardShownHeight ?? Math.min(340, dashboardRoom);
   const controlsBottomPadding = Math.max(insets.bottom, 10);
   const [newChatDashboardEnabled] = useNewChatDashboardEnabled();
-  const [autoModelEnabled] = useAutoModelEnabled();
   // The model button's left edge in the toolbar, so the suggestion above it lines up.
   const modelButtonOffsetsRef = useRef({ group: 0, button: 0 });
   const [modelButtonX, setModelButtonX] = useState(0);
@@ -439,6 +438,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const selectedEnvironmentServerConfig = useEnvironmentServerConfig(
     selectedProject?.environmentId ?? null,
   );
+  const [autoModelEnabled] = useAutoModelEnabled(selectedProject?.environmentId ?? null);
   // Which of the user's accounts this chat could start a model on: its project, hidden models.
   const acceptsAccount = useMemo(
     () =>
@@ -1666,8 +1666,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         capabilities?.attachmentUploads === true
           ? capabilities.fileAttachments?.maxUploadBytes
           : undefined;
-      const maxBytes =
-        advertisedMax === undefined ? null : clampFileAttachmentUploadBytes(advertisedMax);
+      const maxBytes = advertisedMax === undefined ? null : streamedFileUploadBytes(advertisedMax);
       const wouldExceedInputLimit =
         paste.value.length -
           Math.max(0, paste.selection.end - paste.selection.start) +
@@ -1860,7 +1859,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     );
     Alert.alert(
       "Message scheduled",
-      `${new Date(runAt).toLocaleString()}. Edit or cancel it in Settings → Scheduled tasks.`,
+      `${new Date(runAt).toLocaleString()}. Edit or cancel it in Settings › Scheduled tasks.`,
     );
   }
 
@@ -1904,7 +1903,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     ) {
       Alert.alert(
         "Usage limits",
-        "Send /usage-limits inside a chat, or open Settings → Usage → Limits.",
+        "Send /usage-limits inside a chat, or open Settings › Usage › Limits.",
       );
       return;
     }

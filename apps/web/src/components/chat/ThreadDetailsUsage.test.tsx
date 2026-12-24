@@ -126,6 +126,16 @@ it("picks the limit window that stops work first for the capacity line", () => {
     resetsAt: "2026-11-04T06:00:00.000Z",
   };
   expect(primaryUsageWindow([weekly(80), runsOut], now)?.id).toBe("session");
+  // An expired 100% session window yields to an active weekly window.
+  const expired = {
+    ...session,
+    usedPercent: 100,
+    limited: true,
+    resetsAt: "2026-11-03T19:50:00.000Z",
+  };
+  expect(
+    primaryUsageWindow([expired, weekly(30, { resetsAt: "2026-11-06T20:00:00.000Z" })], now)?.id,
+  ).toBe("weekly");
   expect(primaryUsageWindow([], now)).toBeNull();
 });
 

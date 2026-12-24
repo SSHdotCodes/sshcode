@@ -12,25 +12,16 @@ import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { keepLastGood, readSettingsFile } from "./settingsFile.ts";
 
 const ClientSettingsJson = fromLenientJson(ClientSettingsSchema);
-const decodeClientSettingsDocument = Schema.decodeEffect(
-  fromLenientJson(Schema.Record(Schema.String, Schema.Unknown)),
-);
-const decodeClientSettingsValue = Schema.decodeUnknownEffect(ClientSettingsSchema);
-const decodeClientSettingsJson = Effect.fnUntraced(function* (raw: string) {
-  const document = yield* decodeClientSettingsDocument(raw);
-  // Select the shape before validation so invalid legacy settings cannot become defaults.
-  return yield* decodeClientSettingsValue(
-    Object.hasOwn(document, "settings") ? document.settings : document,
-  );
-});
+const decodeClientSettings = Schema.decodeUnknownOption(ClientSettingsSchema);
 const encodeClientSettingsJson = Schema.encodeEffect(ClientSettingsJson);
 
 export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopClientSettingsReadError>()(
   "DesktopClientSettingsReadError",
   {
-    operation: Schema.Literals(["read-file", "decode-document"]),
+    operation: Schema.Literal("read-file"),
     path: Schema.String,
     cause: Schema.Defect(),
   },
@@ -72,52 +63,23 @@ export class DesktopClientSettings extends Context.Service<
   }
 >()("@t3tools/desktop/settings/DesktopClientSettings") {}
 
-const readClientSettings = (
-  fileSystem: FileSystem.FileSystem,
-  settingsPath: string,
-): Effect.Effect<Option.Option<ClientSettings>, DesktopClientSettingsReadError> =>
-  fileSystem.readFileString(settingsPath).pipe(
-    Effect.asSome,
-    Effect.catchTags({
-      PlatformError: (cause) =>
-        cause.reason._tag === "NotFound"
-          ? Effect.succeed(Option.none<string>())
-          : Effect.logWarning("Could not read desktop client settings.", cause).pipe(
-              Effect.annotateLogs({ settingsPath }),
-              Effect.andThen(
-                Effect.fail(
-                  new DesktopClientSettingsReadError({
-                    operation: "read-file",
-                    path: settingsPath,
-                    cause,
-                  }),
-                ),
+const readClientSettings = (settingsPath: string) =>
+  readSettingsFile({ path: settingsPath, decode: decodeClientSettings }).pipe(
+    Effect.catch((cause) =>
+      cause.reason._tag === "NotFound"
+        ? Effect.succeedNone
+        : Effect.logWarning("Could not read desktop client settings.", cause).pipe(
+            Effect.annotateLogs({ settingsPath }),
+            Effect.andThen(
+              Effect.fail(
+                new DesktopClientSettingsReadError({
+                  operation: "read-file",
+                  path: settingsPath,
+                  cause,
+                }),
               ),
             ),
-    }),
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.succeed(Option.none<ClientSettings>()),
-        onSome: (raw) =>
-          decodeClientSettingsJson(raw).pipe(
-            Effect.asSome,
-            Effect.catchTags({
-              SchemaError: (cause) =>
-                Effect.logWarning("Could not decode desktop client settings.", cause).pipe(
-                  Effect.annotateLogs({ settingsPath }),
-                  Effect.andThen(
-                    Effect.fail(
-                      new DesktopClientSettingsReadError({
-                        operation: "decode-document",
-                        path: settingsPath,
-                        cause,
-                      }),
-                    ),
-                  ),
-                ),
-            }),
           ),
-      }),
     ),
   );
 
@@ -187,6 +149,10 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
       ),
     );
   }).pipe(Effect.ensuring(input.fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)));
+  yield* keepLastGood(input.settingsPath, `${encoded}\n`).pipe(
+    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+    Effect.provideService(Path.Path, input.path),
+  );
 });
 
 export const make = Effect.gen(function* () {
@@ -196,7 +162,9 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
 
   return DesktopClientSettings.of({
-    get: readClientSettings(fileSystem, environment.clientSettingsPath).pipe(
+    get: readClientSettings(environment.clientSettingsPath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
       Effect.withSpan("desktop.clientSettings.get"),
     ),
     set: (settings) =>

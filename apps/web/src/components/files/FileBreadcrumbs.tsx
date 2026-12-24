@@ -16,7 +16,7 @@ import {
   MenuTrigger,
 } from "~/components/ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import { cn } from "~/lib/utils";
 import { isAbsolutePath } from "@t3tools/shared/path";
@@ -84,7 +84,7 @@ function BreadcrumbMenuContent(props: {
     refresh: entriesQuery.refresh,
     resourceKey: `files:${props.environmentId}:${props.cwd}`,
   });
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const entries = entriesQuery.data?.entries ?? [];
   const entriesTruncated = entriesQuery.data?.truncated ?? false;
   const children = useMemo(

@@ -25,6 +25,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { isTrustedOwnerKey } from "../auth/TrustedOwnerKeys.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -32,16 +33,22 @@ export const DESKTOP_BOOTSTRAP_SUBJECT = "desktop-bootstrap";
 
 export interface RequirePolicy {
   readonly enforced: boolean;
+  /** True when keys are unreadable and require enforcement is active; refuses all remote logins. */
+  readonly locked: boolean;
   /** Epoch ms; credentials issued earlier are refused. */
   readonly notValidBefore: number | null;
-  /** Allow-listed session ids and their expiry (epoch ms, null = none). */
-  readonly sessions: ReadonlyMap<string, number | null>;
+  /** Allow-listed session ids with their allow-list issue time and expiry (epoch ms, null = none). */
+  readonly sessions: ReadonlyMap<
+    string,
+    { readonly issuedAt: number; readonly expiresAt: number | null }
+  >;
   readonly links: ReadonlySet<string>;
   readonly guestsAllowed: boolean;
 }
 
 export const OFF: RequirePolicy = {
   enforced: false,
+  locked: false,
   notValidBefore: null,
   sessions: new Map(),
   links: new Set(),
@@ -50,6 +57,7 @@ export const OFF: RequirePolicy = {
 
 const LOCKED: RequirePolicy = {
   enforced: true,
+  locked: true,
   notValidBefore: null,
   sessions: new Map(),
   links: new Set(),
@@ -65,11 +73,15 @@ export const policyOf = (state: Devices.StoreState, strict = false): RequirePoli
   if (!doc.require) return OFF;
   return {
     enforced: true,
+    locked: false,
     notValidBefore: doc.notValidBefore === null ? null : epoch(doc.notValidBefore),
     sessions: new Map(
       doc.plainSessions.map((entry) => [
         entry.id,
-        entry.expiresAt === null ? null : epoch(entry.expiresAt),
+        {
+          issuedAt: epoch(entry.issuedAt),
+          expiresAt: entry.expiresAt === null ? null : epoch(entry.expiresAt),
+        },
       ]),
     ),
     links: new Set(doc.plainLinks.map((entry) => entry.id)),
@@ -92,15 +104,21 @@ export const allowsSession = (
     readonly subject: string;
     readonly issuedAt: number;
     readonly desktopIssued: boolean;
+    readonly proofKeyThumbprint?: string | undefined;
   },
   now: number,
 ) => {
   if (!policy.enforced || session.desktopIssued) return true;
-  if (!issuedInTime(policy, session.issuedAt)) return false;
-  if (session.subject === DESKTOP_BOOTSTRAP_SUBJECT) return true;
-  if (!policy.sessions.has(session.id)) return false;
-  const expiresAt = policy.sessions.get(session.id);
-  return expiresAt === null || expiresAt === undefined || expiresAt > now;
+  if (session.subject === "cloud-connect") {
+    if (policy.locked || !isTrustedOwnerKey(session.proofKeyThumbprint)) return false;
+  }
+  if (session.subject === DESKTOP_BOOTSTRAP_SUBJECT) {
+    return issuedInTime(policy, session.issuedAt);
+  }
+  const entry = policy.sessions.get(session.id);
+  if (entry === undefined) return false;
+  if (!issuedInTime(policy, entry.issuedAt)) return false;
+  return entry.expiresAt === null || entry.expiresAt > now;
 };
 
 /** A pairing link row (desktop grants never reach this check). */
@@ -113,10 +131,19 @@ export const allowsLink = (
 export const allowsIssuedAt = (policy: RequirePolicy, issuedAt: number) =>
   !policy.enforced || issuedInTime(policy, issuedAt);
 
-/** Subjects no plaintext issuer may use while require is on (A-E7a.5, A-E7a.6). */
-export const refusesSubject = (policy: RequirePolicy, subject: string) =>
+/**
+ * Subjects no issuer may use while require is on (A-E7a.5, A-E7a.6).
+ * A `cloud-connect` grant or session is allowed only when keys are readable and bound to a
+ * currently trusted owner phone key; the resulting session is accepted only inside the
+ * encrypted socket (`EnvironmentAuth`).
+ */
+export const refusesSubject = (
+  policy: RequirePolicy,
+  subject: string,
+  proofKeyThumbprint?: string,
+) =>
   policy.enforced &&
-  (subject === "cloud-connect" ||
+  ((subject === "cloud-connect" && (policy.locked || !isTrustedOwnerKey(proofKeyThumbprint))) ||
     subject === "reusable-dev-token" ||
     (subject.startsWith("guest:") && !policy.guestsAllowed));
 

@@ -5199,6 +5199,59 @@
         "url": "https://artificialanalysis.ai/models/mistral-5-0-nano",
         "asOf": "2026-12-19"
       }
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "label": "Claude Sonnet 5.6",
+      "vendor": "Anthropic",
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 221098.1032836034,
+            "variant": "Claude Sonnet 5.6 (Max, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6",
+            "asOf": "2026-12-23"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerTask": {
+            "value": 100195.7480043105,
+            "variant": "Claude Sonnet 5.6 (Xhigh, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6-xhigh",
+            "asOf": "2026-12-23"
+          }
+        },
+        "high": {
+          "outputTokensPerTask": {
+            "value": 56732.517251566955,
+            "variant": "Claude Sonnet 5.6 (High, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6-high",
+            "asOf": "2026-12-23"
+          }
+        },
+        "medium": {
+          "outputTokensPerTask": {
+            "value": 32059.074923637476,
+            "variant": "Claude Sonnet 5.6 (Medium, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6-medium",
+            "asOf": "2026-12-23"
+          }
+        },
+        "low": {
+          "outputTokensPerTask": {
+            "value": 24620.209612239614,
+            "variant": "Claude Sonnet 5.6 (Low, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6-low",
+            "asOf": "2026-12-23"
+          }
+        }
+      },
+      "outputTokensPerTask": {
+        "value": 221098.1032836034,
+        "variant": "Claude Sonnet 5.6 (Max, Default Fallback); AA Intelligence Index v5.1 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/claude-sonnet-5-6",
+        "asOf": "2026-12-23"
+      }
     }
   ],
   "notFound": [

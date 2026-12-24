@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -233,6 +234,60 @@ it.effect("a stuck-job notice skips the idle hold and carries the output held be
               streamDomainEvents: Stream.never,
               getThreadShell: () =>
                 Effect.succeed({ activeRunId: null } as unknown as OrchestrationV2ThreadShell),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a chat that cannot take its message yet holds up no other chat's monitors", () =>
+  Effect.gen(function* () {
+    const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+    const delivered = yield* Queue.unbounded<string>();
+    const free = yield* Deferred.make<void>();
+    const offer = (chat: string, sequence: number, outcome: "updated" | "completed") =>
+      Queue.offer(events, {
+        monitorId: `monitor:${chat}`,
+        threadId: ThreadId.make(chat),
+        generation: 0,
+        sequence,
+        text: `${chat} ${sequence}`,
+        notification: { source: { kind: "monitor" }, outcome, summary: `${chat} ${sequence}` },
+      });
+    yield* Effect.gen(function* () {
+      yield* offer("restoring", 1, "updated");
+      yield* offer("restoring", 2, "completed");
+      yield* offer("other", 1, "completed");
+      expect(yield* Queue.take(delivered)).toBe("other 1");
+      yield* Deferred.succeed(free, undefined);
+      // Its own messages keep their order.
+      expect(yield* Queue.take(delivered)).toBe("restoring 1");
+      expect(yield* Queue.take(delivered)).toBe("restoring 2");
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              events: Stream.fromQueue(events),
+              canDeliver: () => true,
+              acknowledge: () => Effect.void,
+              ownsCwd: () => false,
+              hasOpenWork: () => true,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return { sequence: 0, storedEvents: [] };
+                  if (command.threadId === "restoring") yield* Deferred.await(free);
+                  yield* Queue.offer(delivered, command.text);
+                  return { sequence: 0, storedEvents: [] };
+                }),
+              getThreadShell: () =>
+                Effect.succeed({ activeRunId: "run" } as unknown as OrchestrationV2ThreadShell),
             }),
           ),
         ),

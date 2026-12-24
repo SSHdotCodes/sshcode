@@ -98,7 +98,7 @@ export function piApprovalPrompt(title: string, message: string | undefined): st
 }
 
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
-import { stripFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { stripFrontmatter, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -498,13 +498,15 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     };
   });
 
-  // Workaround for an upstream Pi context-budgeting bug: pi-ai reuses the
-  // previous response's usage even when a fork's instructions/tools differ,
-  // then reserves almost all remaining context for output. OpenRouter can
-  // reject even a short conversation. Remove this cap when Pi accounts for
-  // the current request prefix reliably (api/simple-options + utils/estimate).
+  // Pi 1.5.1+ budgets for the current prefix and OpenRouter's tokenizer
+  // margin (pi-ai/api/simple-options, earendil-works/pi#10497). Let Pi use
+  // the model limit and reduce it as the conversation fills the window.
+  // Older builds can reserve practically the whole window on a fork.
+  const [major, minor, patch] = (typeof VERSION === "string" ? VERSION : "").split(".").map(Number);
+  const budgetsOpenRouter = major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 1)));
   pi.on("before_provider_request", (event, ctx) => {
     if (ctx.model?.provider !== "openrouter") return;
+    if (budgetsOpenRouter && ctx.model.contextWindow > 0 && ctx.model.maxTokens > 0) return;
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
     const replacement = { ...payload } as Record<string, unknown>;

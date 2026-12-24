@@ -196,7 +196,7 @@ export function makeMirror(
       const index = yield* peer.index;
       return index.every(
         (item) =>
-          !(item.macManaged || item.name === "GEMINI_API_KEY_ULTRA") ||
+          !(item.macManaged || item.name === "GEMINI_API_KEY_AUTO") ||
           incoming.some(
             (row) =>
               row.item.name === item.name &&
@@ -221,9 +221,7 @@ export function makeMirror(
           ...(stamp.startsWith("previous:")
             ? {
                 previous: Redacted.make(
-                  rows.filter(
-                    ({ item }) => item.macManaged || item.name === "GEMINI_API_KEY_ULTRA",
-                  ),
+                  rows.filter(({ item }) => item.macManaged || item.name === "GEMINI_API_KEY_AUTO"),
                 ),
               }
             : {}),

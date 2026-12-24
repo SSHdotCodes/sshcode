@@ -55,6 +55,15 @@ describe("buildThreadChatMenuItems", () => {
     expect(labels.slice(0, 3)).toEqual(["Unpin", "Un-settle", "Wake chat"]);
   });
 
+  it("offers Mute after Snooze where the chat can be muted, and Unmute once it is", () => {
+    const labels = (isMuted: boolean) =>
+      buildThreadChatMenuItems(
+        state({ isMuted, supports: { ...ALL_SUPPORTED, muting: true } }),
+      ).map((item) => item.label);
+    expect(labels(false).slice(2, 4)).toEqual(["Snooze", "Mute"]);
+    expect(labels(true).slice(2, 4)).toEqual(["Snooze", "Unmute"]);
+  });
+
   it("puts the snooze choices and Custom… under Snooze", () => {
     const snooze = buildThreadChatMenuItems(state()).find((item) => item.id === "snooze");
     expect(snooze?.items).toEqual([

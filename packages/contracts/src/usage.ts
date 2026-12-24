@@ -289,6 +289,8 @@ export const UsageContributorsInput = Schema.Struct({
     Schema.isMaxLength(32),
   ),
   since: Schema.NullOr(IsoDateTime),
+  /** Count only turns on these models, for a limit that covers one model family. */
+  modelIds: Schema.optional(Schema.Array(Schema.String).check(Schema.isMaxLength(64))),
 });
 export type UsageContributorsInput = typeof UsageContributorsInput.Type;
 
@@ -309,6 +311,38 @@ export function usagePlanWeight({ tokens, cachedTokens, outputTokens }: UsageTok
   const fresh = Math.max(0, tokens - cachedTokens - outputTokens);
   return fresh + cachedTokens / 10 + outputTokens * 5;
 }
+
+const UsageWorkAmount = {
+  tokens: NonNegativeInt,
+  cachedTokens: NonNegativeInt,
+  outputTokens: NonNegativeInt,
+  /** At list prices. Absent when a model in the amount has no known price. */
+  costUsd: Schema.optional(Schema.Number.check(Schema.isGreaterThanOrEqualTo(0))),
+};
+
+/** A chat with everything its subagents used rolled into it. */
+export const UsageWorkItem = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  /** The chat runs on another computer. This counts its subagents here; `title` is empty. */
+  away: Schema.optional(Schema.Literal(true)),
+  ...UsageWorkAmount,
+  lastAt: IsoDateTime,
+  /** Heaviest first. */
+  models: Schema.Array(Schema.Struct({ model: Schema.String, ...UsageWorkAmount })),
+  subagentCount: NonNegativeInt,
+  /** The heaviest of them. */
+  subagents: Schema.Array(
+    Schema.Struct({
+      threadId: ThreadId,
+      title: Schema.String,
+      ...UsageWorkAmount,
+      lastAt: IsoDateTime,
+      models: Schema.Array(Schema.String),
+    }),
+  ),
+});
+export type UsageWorkItem = typeof UsageWorkItem.Type;
 
 /** Turn totals include cached input. These are observed counts, not a provider's billing units. */
 export const UsageContributors = Schema.Struct({
@@ -332,6 +366,16 @@ export const UsageContributors = Schema.Struct({
       outputTokens: Schema.optional(NonNegativeInt),
       subagent: Schema.Boolean,
       lastAt: IsoDateTime,
+    }),
+  ),
+  /** The same usage by chat, subagents rolled up. Absent from older servers. */
+  work: Schema.optional(
+    Schema.Struct({
+      /** Everything counted, deleted chats and SSHCode's own helpers included. */
+      total: Schema.Struct(UsageWorkAmount),
+      /** How many chats there are; `items` holds the heaviest. */
+      count: NonNegativeInt,
+      items: Schema.Array(UsageWorkItem),
     }),
   ),
   /**
@@ -370,6 +414,11 @@ const ThreadUsageAmount = Schema.Struct({
 export const ThreadUsageInput = Schema.Struct({
   threadId: ThreadId,
   timeZone: TrimmedNonEmptyString,
+  /**
+   * Wait for an in-flight refresh to finish instead of answering from cached
+   * scan data. Clients send it as the follow-up to a `refreshing` response.
+   */
+  awaitRefresh: Schema.optional(Schema.Boolean),
 });
 export type ThreadUsageInput = typeof ThreadUsageInput.Type;
 
@@ -407,6 +456,11 @@ export const ThreadUsage = Schema.Struct({
   ),
   /** Missing transcripts, ambiguous account ownership, or bounded projection coverage. */
   notes: Schema.Array(Schema.String),
+  /**
+   * Present when this chat's usage answered from cached scan data while a
+   * refresh runs. Repeat the request with `awaitRefresh: true` for fresh totals.
+   */
+  refreshing: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ThreadUsage = typeof ThreadUsage.Type;
 

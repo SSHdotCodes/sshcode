@@ -155,3 +155,38 @@ it("holds the previous read through acknowledgements and recaptures on foregroun
   render();
   expect(host.textContent).not.toBe(readAt);
 });
+
+it("keeps a chat unread that another device marked unread while this phone was away", () => {
+  render();
+  expect(harness.visit).toHaveBeenCalledTimes(1);
+  readAt = updatedAt;
+  render();
+  appState("background");
+  readAt = new Date(start - 1).toISOString();
+  render(updatedAt);
+  appState("active");
+  expect(harness.visit).toHaveBeenCalledTimes(1);
+  // Something new in the chat is read here as usual.
+  updatedAt = new Date(start + 20_000).toISOString();
+  act(() => vi.advanceTimersByTime(20_000));
+  render(updatedAt);
+  expect(harness.visit).toHaveBeenCalledTimes(2);
+});
+
+it("tries a failed visit again after a pause, not at once", async () => {
+  harness.visit.mockResolvedValue({ _tag: "Failure" });
+  const settle = () => act(async () => Promise.resolve());
+  render(updatedAt);
+  await settle();
+  // Taking back the shown visit gives the hook new props right after the failure.
+  for (let i = 0; i < 5; i += 1) {
+    readAt = new Date(start - 1_000 - i).toISOString();
+    render(updatedAt);
+    await settle();
+  }
+  expect(harness.visit).toHaveBeenCalledTimes(1);
+  harness.visit.mockResolvedValue({ _tag: "Success" });
+  act(() => vi.advanceTimersByTime(10_000));
+  await settle();
+  expect(harness.visit).toHaveBeenCalledTimes(2);
+});

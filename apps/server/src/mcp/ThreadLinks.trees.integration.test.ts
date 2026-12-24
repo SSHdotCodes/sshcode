@@ -717,7 +717,7 @@ describe("SSHCode Link: both subagent trees", () => {
             shellReads.push(threadId);
             return null as OrchestrationV2ThreadShell | null;
           }),
-        getThreadRecords: () => Effect.succeed({ subagents: [] }),
+        getOwnSubagentIds: () => Effect.succeed([]),
         mayHaveThreadLink: () => Effect.succeed(false),
       } as unknown as ThreadManagementService.ThreadManagementService["Service"];
 

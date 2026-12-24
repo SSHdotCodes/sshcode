@@ -76,6 +76,7 @@ export function isExplicitUserRequest(message: OrchestrationV2ConversationMessag
     message.notification === undefined &&
     message.delegatedCompletion === undefined &&
     message.senderThreadId === undefined &&
+    message.senderLabel === undefined &&
     message.linkedPeer === undefined &&
     !message.text.trimStart().startsWith("/")
   );

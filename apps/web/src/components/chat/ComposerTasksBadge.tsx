@@ -190,11 +190,7 @@ export const ComposerTasksContent = memo(function ComposerTasksContent({
                 <ComposerBanner.Content
                   className={cn(
                     "block wrap-anywhere",
-                    step.status === "completed"
-                      ? "text-muted-foreground/55"
-                      : step.status === "inProgress"
-                        ? "text-foreground/90"
-                        : "text-muted-foreground/70",
+                    step.status === "inProgress" ? "text-foreground/90" : "text-muted-foreground",
                   )}
                 >
                   <span className="sr-only">{taskStatusLabels[step.status]}: </span>
@@ -202,7 +198,7 @@ export const ComposerTasksContent = memo(function ComposerTasksContent({
                 </ComposerBanner.Content>
                 <ComposerBanner.Actions>
                   <span
-                    className="w-12 text-right text-3xs/4 text-muted-foreground/45 tabular-nums"
+                    className="w-12 text-right text-3xs/4 text-muted-foreground tabular-nums"
                     data-composer-task-duration="true"
                   >
                     {step.durationMs !== undefined

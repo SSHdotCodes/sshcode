@@ -71,7 +71,7 @@ import {
   MuseStoredOutputPage,
   MuseTokenUsageEvent,
   MuseTodoList,
-  MuseTurnRetryScheduled,
+  MuseRetryScheduled,
   MuseTurnCompleted,
   MuseTurnStartResult,
   MuseUserInput,
@@ -100,7 +100,10 @@ import {
   type BackgroundWorkReport,
 } from "@t3tools/provider-core/server/notification";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "@t3tools/provider-core/server/failure";
 import {
   makeSubagentChildThread,
   makeSubagentConversationArtifacts,
@@ -277,6 +280,11 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
+  /** The request Muse is trying again, until it answers or the turn ends. */
+  retry?: Pick<
+    Parameters<typeof makeProviderRetryTurnItem>[0],
+    "failure" | "retry" | "startedAt" | "itemOrdinal"
+  >;
 }
 
 interface PendingRequest {
@@ -318,9 +326,18 @@ const INFORMATIONAL_NOTIFICATIONS = new Set([
   "session/tokenUsage",
   "session/todoListChanged",
   "turn/retryScheduled",
+  "turn/modelRetryScheduled",
 ]);
 // Tools whose results already show as their own rows: T3's todo list and question
 // rows, and the workflow item a `workflow` call launches.
+/** Items only a model's answer starts. */
+const MUSE_MODEL_OUTPUT = new Set([
+  "agentMessage",
+  "reasoning",
+  "toolCall",
+  "subagent",
+  "workflow",
+]);
 const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "workflow"]);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
@@ -341,6 +358,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       detail,
       ...(payload === undefined ? {} : { payload }),
     });
+  const runtimeInstructions = buildRuntimeInstructions({
+    harness: "Muse Code",
+    machineInstructions: providerHost.machineInstructions?.(options.instanceId, MUSE_PROVIDER),
+  });
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: MUSE_PROVIDER,
@@ -1133,11 +1154,34 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* emit({ type: "node.updated", driver: MUSE_PROVIDER, node: entry.node });
         yield* emit({ type: "turn_item.updated", driver: MUSE_PROVIDER, turnItem: entry.item });
       });
+      const emitRetry = Effect.fnUntraced(function* (
+        turn: ActiveTurn,
+        status: "running" | "completed" | "interrupted" | "cancelled",
+      ) {
+        if (turn.retry === undefined) return;
+        yield* emit({
+          type: "turn_item.updated",
+          driver: MUSE_PROVIDER,
+          turnItem: makeProviderRetryTurnItem({
+            driver: MUSE_PROVIDER,
+            threadId: turn.input.threadId,
+            runId: turn.input.runId,
+            nodeId: turn.input.rootNodeId,
+            providerThreadId: turn.input.providerThread.id,
+            providerTurnId: turn.providerTurn.id,
+            ...turn.retry,
+            status,
+            updatedAt: yield* DateTime.now,
+          }),
+        });
+        if (status !== "running") delete turn.retry;
+      });
       const finish = Effect.fnUntraced(function* (
         turn: ActiveTurn,
         status: "completed" | "cancelled" | "interrupted" | "failed",
         detail?: string,
         disposition: "reusable" | "broken" = "reusable",
+        signInNeeded = false,
       ) {
         if (active !== turn || seenTerminals.has(turn.nativeId)) return;
         seenTerminals.add(turn.nativeId);
@@ -1158,6 +1202,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* publishItem(turn, item, item.status === "inProgress" ? status : undefined);
         }
         turn.dirty.clear();
+        if (status !== "failed") yield* emitRetry(turn, status);
         // A workflow child's request is runless and keeps waiting after the turn ends.
         for (const entry of pending.values())
           if (entry.request.providerTurnId !== null) yield* resolvePending(entry, "cancelled");
@@ -1182,7 +1227,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         active = undefined;
         if (status === "failed") {
           const failure = makeProviderFailure({
-            class: disposition === "broken" ? "transport_error" : "provider_error",
+            class: signInNeeded
+              ? "authentication_error"
+              : disposition === "broken"
+                ? "transport_error"
+                : "provider_error",
             message: detail ?? "Muse turn failed.",
           });
           yield* emit({
@@ -1193,7 +1242,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             runOrdinal: turn.input.runOrdinal,
             status,
             failure,
-            failureItemOrdinal: turn.nextOrdinal++,
+            failureItemOrdinal: turn.retry?.itemOrdinal ?? turn.nextOrdinal++,
+            ...(turn.retry === undefined
+              ? {}
+              : { retry: turn.retry.retry, retryStartedAt: turn.retry.startedAt }),
             threadDisposition: disposition,
           });
         } else {
@@ -1577,6 +1629,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (previous && previous.revision >= item.revision) return;
             turn.items.set(item.itemId, item);
             turn.dirty.delete(item.itemId);
+            // Only new model output shows that the retried request got through. A model may
+            // answer with a tool call and nothing before it.
+            if (!previous && MUSE_MODEL_OUTPUT.has(item.kind)) yield* emitRetry(turn, "completed");
             yield* publishItem(turn, item);
             if (turn.compact && item.kind === "compaction" && item.status !== "inProgress") {
               yield* finish(
@@ -1651,7 +1706,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     ? "interrupted"
                     : "cancelled"
                   : "failed";
-            yield* finish(turn, status, result.error?.message ?? result.reason);
+            yield* finish(
+              turn,
+              status,
+              result.error?.message ?? result.reason,
+              "reusable",
+              result.error?.kind === "authRequired",
+            );
             break;
           }
           case "approval/requested":
@@ -1786,21 +1847,30 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             });
             break;
           }
-          case "turn/retryScheduled": {
-            const retry = yield* decode(MuseTurnRetryScheduled, params);
-            const time = yield* DateTime.now;
-            yield* emit({
-              type: "turn_item.updated",
-              driver: MUSE_PROVIDER,
-              turnItem: {
-                ...baseItem(turn, `retry:${retry.nextAttempt}`, time),
-                type: "system_notice",
-                status: "completed",
-                title: "Muse retry",
-                completedAt: time,
-                message: `Muse is retrying this turn (attempt ${retry.nextAttempt} of ${retry.maxAttempts}): ${retry.reason}`,
+          case "turn/retryScheduled":
+          case "turn/modelRetryScheduled": {
+            const scheduled = yield* decode(MuseRetryScheduled, params);
+            const status =
+              scheduled.httpStatus === undefined ? "" : ` (HTTP ${scheduled.httpStatus})`;
+            turn.retry = {
+              failure: makeProviderFailure({
+                class: "provider_error",
+                message:
+                  scheduled.reason?.trim() ||
+                  (scheduled.errorKind === "transport" ? "Connection error." : undefined) ||
+                  `Muse's model request failed${status}: ${scheduled.errorKind?.replaceAll("_", " ") || "no reason given"}.`,
+                statusCode: scheduled.httpStatus,
+                retryable: true,
+              }),
+              retry: {
+                attempt: scheduled.nextAttempt,
+                maxAttempts: scheduled.maxAttempts,
+                retryDelayMs: Math.trunc(scheduled.retryDelayMs),
               },
-            });
+              startedAt: turn.retry?.startedAt ?? (yield* DateTime.now),
+              itemOrdinal: turn.retry?.itemOrdinal ?? turn.nextOrdinal++,
+            };
+            yield* emitRetry(turn, "running");
             break;
           }
         }
@@ -2201,7 +2271,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             rules === undefined
               ? ""
               : `<t3_code_orchestration_instructions>${rules.trim()}</t3_code_orchestration_instructions>\n\n`
-          }${buildRuntimeInstructions({ harness: "Muse Code" })}\n\n`;
+          }${runtimeInstructions}\n\n`;
         const text = wrap(
           t3OrchestrationSystemPrompt(hasT3Mcp, turnInput.threadId, enabled, isSubagent),
         );

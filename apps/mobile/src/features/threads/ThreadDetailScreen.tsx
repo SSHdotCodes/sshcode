@@ -180,6 +180,7 @@ import { threadEnvironment } from "../../state/threads";
 import { uuidv4 } from "../../lib/uuid";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
+import { useShownConnectionPhase } from "../../state/presentation";
 import type {
   PendingApproval,
   PendingUserInput,
@@ -678,6 +679,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     retryError,
     5_000,
   );
+  const shownPhase = useShownConnectionPhase(props.environmentId) ?? props.connectionStateLabel;
   // What the user sees: messages on screen, then the sync pill gone.
   const markedThreadId = props.selectedThread.id.slice(0, 8);
   const markedEnvironmentId = props.environmentId.slice(0, 8);
@@ -764,7 +766,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus({
       connectionError: connectionRetrying ? retryConnectionError : props.connectionError,
-      connectionState: props.connectionStateLabel,
+      connectionState: shownPhase,
       environmentLabel: props.environmentLabel,
       onReconnect: props.onReconnectEnvironment,
     });
@@ -797,7 +799,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         onPress: () => {
           Keyboard.dismiss();
           navigation.navigate("Thread", {
-            environmentId: props.environmentId,
+            environmentId: childInput.environmentId,
             threadId: childInput.id,
           });
         },
@@ -2047,7 +2049,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         />
                       ) : (
                         <ProviderSubagentBar
-                          connectionState={props.connectionStateLabel}
+                          connectionState={shownPhase}
                           provider={providerSubagentProvider ?? null}
                           model={props.selectedThread.modelSelection.model}
                           modelLabel={

@@ -268,7 +268,7 @@ export function newChatUsageWindows(
 ) {
   const accounts = collectLimitAccounts(
     new Map([
-      [environmentId, { entry: { target: { label: "This machine" } }, serverConfig: config }],
+      [environmentId, { entry: { target: { label: "This computer" } }, serverConfig: config }],
     ]),
   );
   const sourceKey = instanceId ? `${environmentId}:${instanceId}` : null;

@@ -73,8 +73,8 @@ it("shows a quiet command on a working row and clears it on new progress", () =>
       now: NOW,
     }).items[0]?.longRunningStatus;
 
-  expect(waitingLine("2026-06-01T23:30:00.000Z")).toBe("Command quiet for 30 min");
-  expect(waitingLine("2026-06-01T23:45:00.000Z")).toBeUndefined();
+  expect(waitingLine("2026-06-01T21:55:00.000Z")).toBe("Command quiet for 2h 5m");
+  expect(waitingLine("2026-06-01T23:00:00.000Z")).toBeUndefined();
 });
 
 const linkedPullRequest = {
@@ -202,6 +202,7 @@ describe("resolveThreadListV2Status", () => {
   it.each([
     { kind: "command", status: "ready" },
     { kind: "monitor", status: "waiting" },
+    { kind: "background_task", status: "waiting" },
   ] as const)(
     "presents an unseen completion with a $kind roster as $status",
     ({ kind, status }) => {
@@ -2662,9 +2663,9 @@ describe("chat picture stability across search and shelves", () => {
       }),
     );
 
-    expect(new Set([full.get(older.id), full.get(firstLong.id), full.get(secondLong.id)]).size).toBe(
-      3,
-    );
+    expect(
+      new Set([full.get(older.id), full.get(firstLong.id), full.get(secondLong.id)]).size,
+    ).toBe(3);
     expect(searched.get(firstLong.id)).toBe(full.get(firstLong.id));
     expect(searched.get(secondLong.id)).toBe(full.get(secondLong.id));
     expect(collapsedSettled.get(firstLong.id)).toBe(full.get(firstLong.id));

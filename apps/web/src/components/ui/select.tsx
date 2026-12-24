@@ -6,6 +6,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import type * as React from "react";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 
 const Select = SelectPrimitive.Root;
@@ -120,8 +121,9 @@ function SelectPopup({
   matchTriggerWidth?: boolean;
   anchor?: SelectPrimitive.Positioner.Props["anchor"];
 }) {
+  const viewHidden = useKeptViewHidden();
   return (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal hidden={viewHidden}>
       <SelectPrimitive.Positioner
         align={align}
         alignItemWithTrigger={alignItemWithTrigger}
@@ -133,7 +135,7 @@ function SelectPopup({
         sideOffset={sideOffset}
       >
         <SelectPrimitive.Popup
-          className="origin-(--transform-origin) rounded-lg text-foreground outline-none transition-[scale,opacity] duration-130 ease-drawer data-ending-style:scale-[0.97] data-ending-style:opacity-0 data-starting-style:scale-[0.97] data-starting-style:opacity-0 data-instant:transition-none motion-reduce:transition-none [-webkit-app-region:no-drag]"
+          className="max-w-(--available-width) origin-(--transform-origin) rounded-lg text-foreground outline-none transition-[scale,opacity] duration-130 ease-drawer data-ending-style:scale-[0.97] data-ending-style:opacity-0 data-starting-style:scale-[0.97] data-starting-style:opacity-0 data-instant:transition-none motion-reduce:transition-none [-webkit-app-region:no-drag]"
           data-slot="select-popup"
           {...props}
         >

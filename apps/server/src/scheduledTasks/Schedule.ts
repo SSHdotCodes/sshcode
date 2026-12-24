@@ -23,6 +23,8 @@ export function nextScheduledRunAt(
     if (intervalDueAt === undefined) return DateTime.add(from, { milliseconds: interval });
     // Skip elapsed slots after a late poll or restart, keeping the original cadence.
     const elapsed = DateTime.toEpochMillis(from) - DateTime.toEpochMillis(intervalDueAt);
+    // A slot further off than one interval was set before the computer's clock went back.
+    if (elapsed < -interval) return DateTime.add(from, { milliseconds: interval });
     if (elapsed < 0) return intervalDueAt;
     return DateTime.add(from, { milliseconds: interval - (elapsed % interval) });
   }
@@ -43,6 +45,23 @@ export function nextScheduledRunAt(
     return candidate;
   }
   return null;
+}
+
+/**
+ * The next run of a recurring task whose `dueAt` was set before the computer's clock went
+ * back, or null while `dueAt` still stands. A small correction right after a fixed-time run
+ * makes that same time come round again, so one skipped occurrence is left alone.
+ */
+export function runAtAfterClockSetBack(
+  schedule: ScheduledTaskSchedule,
+  dueAt: DateTime.DateTime,
+  now: DateTime.DateTime,
+): DateTime.DateTime | null {
+  if (schedule.type !== "interval" && schedule.type !== "fixed_time") return null;
+  const next = nextScheduledRunAt(schedule, now, dueAt);
+  if (next === null) return null;
+  const latest = schedule.type === "interval" ? next : nextScheduledRunAt(schedule, next);
+  return latest !== null && DateTime.isGreaterThan(dueAt, latest) ? next : null;
 }
 
 /**
@@ -79,6 +98,11 @@ export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedul
     aTime.minute === bTime.minute &&
     weekdayKey(a.weekdays) === weekdayKey(b.weekdays)
   );
+}
+
+/** Whether it runs more than once in 24 hours. A fixed time comes round once a day at most. */
+export function repeatsWithinADay(schedule: ScheduledTaskSchedule): boolean {
+  return schedule.type === "interval" && schedule.everyMs < 24 * 60 * MINUTE_MS;
 }
 
 /**

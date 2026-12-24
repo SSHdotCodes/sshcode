@@ -31,7 +31,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { downloadMedia, readMediaPng } from "./mediaContent";
 
 export interface MediaActionSource {
-  readonly kind: "image" | "video";
+  readonly kind: "image" | "video" | "audio";
   readonly name: string;
   readonly src: string | null;
   readonly reference?: MediaReference;
@@ -114,12 +114,12 @@ export function useMediaActions(source: MediaActionSource) {
       }
       const { environmentId, resource } = target.asset;
       const connection = readPreparedConnection(environmentId);
-      if (!connection) throw new Error("Reconnect to this environment and try again.");
+      if (!connection) throw new Error("Reconnect to this computer and try again.");
       const result = await createAssetUrl({ environmentId, input: { resource } });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       assertCanReadMedia();
       const url = resolveAssetUrl(connection.httpBaseUrl, result.value.relativeUrl);
-      if (!url) throw new Error("The environment returned an invalid media URL.");
+      if (!url) throw new Error("The computer returned an invalid media URL.");
       return url;
     },
     [createAssetUrl, assertCanReadMedia],
@@ -145,7 +145,7 @@ export function useMediaActions(source: MediaActionSource) {
 
 type MediaByteAction = "save" | "copy-image";
 
-function mediaByteActionProgressToast(action: MediaByteAction, noun: "image" | "video") {
+function mediaByteActionProgressToast(action: MediaByteAction, noun: string) {
   return {
     type: "loading" as const,
     title: action === "save" ? `Preparing ${noun} download…` : "Copying image…",
@@ -177,7 +177,7 @@ export function MediaActionButtons({
   }) => ReactElement;
 }) {
   const { save, copyImage, canReadMedia } = useMediaActions(source);
-  const noun = source.kind === "image" ? "image" : "video";
+  const noun = source.kind;
   const unavailable = !canReadMedia || (source.src === null && source.asset === undefined);
   const canCopyImage =
     source.kind === "image" &&
@@ -242,7 +242,7 @@ export function MediaActions({
     let failureTitle = "Could not open media menu";
     let progressToast: ReturnType<typeof toastManager.add> | undefined;
     try {
-      const noun = source.kind === "image" ? "image" : "video";
+      const noun = source.kind;
       const unavailable = !canReadMedia || (source.src === null && source.asset === undefined);
       const canCopyImage =
         typeof navigator !== "undefined" &&

@@ -89,10 +89,28 @@ function forEachMentionMatch(
   });
 }
 
+type PromptInlineTokens = Readonly<ReturnType<typeof findPromptInlineTokens>>;
+let lastPromptTokens: {
+  readonly text: string;
+  readonly githubLinks: boolean;
+  readonly tokens: PromptInlineTokens;
+} | null = null;
+
+/**
+ * The chips in a prompt. One key press asks about the same text several times, from the caret, the
+ * editor and the composer, and a long draft takes milliseconds to read, so the last answer is kept.
+ */
 export function collectComposerPromptInlineTokens(
   text: string,
   options?: { readonly githubLinks?: boolean },
-) {
+): PromptInlineTokens {
+  const githubLinks = options?.githubLinks !== false;
+  if (lastPromptTokens?.text !== text || lastPromptTokens.githubLinks !== githubLinks)
+    lastPromptTokens = { text, githubLinks, tokens: findPromptInlineTokens(text, githubLinks) };
+  return lastPromptTokens.tokens;
+}
+
+function findPromptInlineTokens(text: string, withGithubLinks: boolean) {
   const inlineTokens = collectComposerInlineTokens(text);
   const taken = [...inlineTokens, ...composerModelMathRanges(text)];
   const models = collectComposerModelMentions(text)
@@ -108,7 +126,7 @@ export function collectComposerPromptInlineTokens(
   // A GitHub URL is a chip once whitespace follows it, never at the end of the prompt. The
   // editor leaves the URL being typed as text, and its doc and this parse must agree on every
   // chip, or cursor positions disagree and the editor and composer move the caret forever.
-  const githubLinks = options?.githubLinks === false ? [] : collectGithubLinks(text, false);
+  const githubLinks = withGithubLinks ? collectGithubLinks(text, false) : [];
   if (citations.length === 0 && references.length === 0 && githubLinks.length === 0) return tokens;
 
   // An unfinished @ mention can otherwise consume the start of a link label.

@@ -33,7 +33,7 @@ const ReadXPostTool = Tool.make("read_x_post", {
   .annotate(Tool.OpenWorld, true);
 
 const SearchXTool = Tool.make("search_x", {
-  description: "Search X (Twitter) posts. Defaults to the last 7 days.",
+  description: "Search X (Twitter) posts, not profiles. Defaults to the last 7 days.",
   parameters: Schema.Struct({
     query: Schema.String.annotate({
       description: 'Keywords or X operators, e.g. from:user "exact phrase" since:2026-11-01.',

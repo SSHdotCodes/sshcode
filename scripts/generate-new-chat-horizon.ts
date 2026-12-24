@@ -25,6 +25,7 @@ import {
   SMOKE_MIXES,
   smokeDissolveOrder,
   smokeMosaic,
+  smokeMosaicBeyond,
 } from "../packages/client-runtime/src/newChatSmoke.ts";
 
 type Scene = {
@@ -263,8 +264,9 @@ const SMOKE = { name: "new-chat-smoke-mobile", width: 110, height: 240, densitie
 const smokeCloudRamp = mosaicAlphaRamp(SMOKE_MIXES);
 const smokeCoreRamp = mosaicAlphaRamp([1]);
 const SMOKE_TINT_TOP = SMOKE_MIXES.length * MOSAIC_STEPS;
-const smokeLayers = (() => {
-  const shades = smokeMosaic(SMOKE.width, SMOKE.height);
+/** What an unfolded phone shows left of that: 516pt more of the same cloud. */
+const SMOKE_WIDE = 129;
+const smokeMasks = (shades: Uint8Array) => {
   const cloud = new Uint8Array(shades.length);
   const core = new Uint8Array(shades.length);
   for (let index = 0; index < shades.length; index++) {
@@ -276,14 +278,19 @@ const smokeLayers = (() => {
     ["cloud", cloud],
     ["core", core],
   ] as const;
-})();
-for (const [layer, alpha] of smokeLayers) {
-  for (const density of SMOKE.densities) {
-    const suffix = density === 1 ? "" : `@${density}x`;
-    NodeFS.writeFileSync(
-      new URL(`${SMOKE.name}-${layer}${suffix}.png`, directory),
-      encode(alpha, SMOKE.width, SMOKE.height, density),
-    );
+};
+for (const [name, width, shades] of [
+  [SMOKE.name, SMOKE.width, smokeMosaic(SMOKE.width, SMOKE.height)],
+  [`${SMOKE.name}-wide`, SMOKE_WIDE, smokeMosaicBeyond(SMOKE.width, SMOKE.height, SMOKE_WIDE)],
+] as const) {
+  for (const [layer, alpha] of smokeMasks(shades)) {
+    for (const density of SMOKE.densities) {
+      const suffix = density === 1 ? "" : `@${density}x`;
+      NodeFS.writeFileSync(
+        new URL(`${name}-${layer}${suffix}.png`, directory),
+        encode(alpha, width, SMOKE.height, density),
+      );
+    }
   }
 }
 

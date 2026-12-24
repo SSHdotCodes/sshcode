@@ -65,6 +65,7 @@ export function SettingsStatusAccessoryRouteScreen() {
       openedAt,
       recentUseBySource(presentations),
     ),
+    openedAt,
   );
   const [drag, setDrag] = useState<{
     readonly item: StatusAccessoryItem;

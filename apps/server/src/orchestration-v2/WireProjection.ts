@@ -5,6 +5,7 @@ import type {
   NodeId,
   OrchestrationV2Checkpoint,
   OrchestrationV2DomainEvent,
+  OrchestrationV2StoredEvent,
   OrchestrationV2ContextHandoff,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
@@ -309,6 +310,12 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       const { summary: _summary, ...projected } = item;
       return projected;
     }
+    case "notification": {
+      // The agent's history needs it, never a client: its message holds the same text.
+      if (item.promptText === undefined) return item;
+      const { promptText: _promptText, ...projected } = item;
+      return projected;
+    }
     case "command_execution": {
       const { output, ...projected } = item;
       // Clients used this preview to recognize provider-reported failures. Keep
@@ -449,6 +456,7 @@ export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): Orchest
       return boundFileChangeForStorage(detail);
     }
     case "handoff":
+    case "notification":
     case "todo_list":
       return projectTurnItemForWire(item);
     default:
@@ -492,9 +500,53 @@ export function projectThreadProjectionForWire(
   };
 }
 
+// Every client with the chat open gets the same projection of a published event, so its size and
+// its JSON are worked out once too. The answer goes away with the event.
+const wireEvents = new WeakMap<OrchestrationV2DomainEvent, OrchestrationV2DomainEvent>();
+
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
+  let projected = wireEvents.get(event);
+  if (projected === undefined) {
+    projected = projectWireEvent(event);
+    if (projected !== event) wireEvents.set(event, projected);
+  }
+  return projected;
+}
+
+const wireStoredEvents = new WeakMap<OrchestrationV2StoredEvent, OrchestrationV2StoredEvent>();
+
+/** Wire-projected stored event, shared across subscribers so size and encoding work run once. */
+export function projectStoredEventForWire(
+  stored: OrchestrationV2StoredEvent,
+): OrchestrationV2StoredEvent {
+  let projected = wireStoredEvents.get(stored);
+  if (projected === undefined) {
+    const event = projectDomainEventForWire(stored.event);
+    projected = event === stored.event ? stored : { ...stored, event };
+    wireStoredEvents.set(stored, projected);
+  }
+  return projected;
+}
+
+type ThreadEventItem = Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }>;
+const wireItems = new WeakMap<OrchestrationV2DomainEvent, ThreadEventItem>();
+
+/** The live item for one published event: the same object for every client that gets it. */
+export function threadEventItemForWire(stored: {
+  readonly sequence: number;
+  readonly event: OrchestrationV2DomainEvent;
+}): ThreadEventItem {
+  const event = projectDomainEventForWire(stored.event);
+  const known = wireItems.get(event);
+  if (known !== undefined && known.sequence === stored.sequence) return known;
+  const item = { kind: "event" as const, sequence: stored.sequence, event };
+  wireItems.set(event, item);
+  return item;
+}
+
+function projectWireEvent(event: OrchestrationV2DomainEvent): OrchestrationV2DomainEvent {
   if (event.type === "subagent.updated")
     return { ...event, payload: projectSubagentForWire(event.payload) };
   return event.type === "turn-item.updated"

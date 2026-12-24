@@ -4,13 +4,14 @@ import {
   useCallback,
   useLayoutEffect,
   useRef,
-  useState,
 } from "react";
 
-import { getLocalStorageItem, setLocalStorageItem } from "./useLocalStorage";
+import { isChatWindow } from "../chatWindow/chatWindowRole";
+import { useLocalStorage, writeLocalStorageValue } from "./useLocalStorage";
 import { useResizeDrag } from "./useResizeDrag";
 
-const WidthSchema = Schema.Finite;
+// Null while no width is saved, so an unsaved width survives a responsive default changing.
+const StoredWidthSchema = Schema.NullOr(Schema.Finite);
 
 /**
  * Custom property the host element must size itself from. The drag handle sits
@@ -45,16 +46,18 @@ export interface ResizableWidthHandlers {
  * specified edge. Width is read on mount or storage-key changes and persisted on
  * drag-end (not on every rAF tick — would otherwise be ~60 writes/sec).
  *
- * During a drag the hook writes `RESIZABLE_WIDTH_PROPERTY` on the handle's
- * parent, so the panel follows the cursor in the same frame without
- * re-rendering the owner. `width` state and localStorage commit once when the
- * user lifts the pointer or the drag is interrupted.
+ * Panels that share a storage key follow each other's drags in this tab and in
+ * others. During a drag the hook writes `RESIZABLE_WIDTH_PROPERTY` on the
+ * handle's parent, so the panel follows the cursor in the same frame without
+ * re-rendering the owner.
  */
 export function useResizableWidth(options: UseResizableWidthOptions): {
   readonly width: number;
   readonly handlers: ResizableWidthHandlers;
 } {
-  const { storageKey, defaultWidth, minWidth, maxWidth, edge } = options;
+  const { defaultWidth, minWidth, maxWidth, edge } = options;
+  // A chat's own window is smaller, so its panels have their own width instead of the main one's.
+  const storageKey = isChatWindow() ? `${options.storageKey}:chat-window` : options.storageKey;
 
   const clamp = useCallback(
     (value: number): number => {
@@ -64,24 +67,8 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
     [defaultWidth, maxWidth, minWidth],
   );
 
-  // No cross-tab subscription: panel width is per-window state.
-  const readWidth = () => {
-    if (typeof window === "undefined") return defaultWidth;
-    try {
-      const stored = getLocalStorageItem(storageKey, WidthSchema);
-      return clamp(stored ?? defaultWidth);
-    } catch (error) {
-      console.error("Could not read persisted panel width.", error);
-      return defaultWidth;
-    }
-  };
-  const [widthState, setWidthState] = useState(() => ({ storageKey, width: readWidth() }));
-  // Panels stay mounted across threads; restore the destination width before paint.
-  if (widthState.storageKey !== storageKey) {
-    setWidthState({ storageKey, width: readWidth() });
-  }
-
-  const clampedWidth = clamp(widthState.width);
+  const [storedWidth] = useLocalStorage(storageKey, null, StoredWidthSchema);
+  const clampedWidth = clamp(storedWidth ?? defaultWidth);
   const latestOptions = useRef({ clamp, storageKey, width: clampedWidth });
   useLayoutEffect(() => {
     latestOptions.current = { clamp, storageKey, width: clampedWidth };
@@ -103,13 +90,17 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
         return nextWidth;
       },
       finish(finalWidth) {
-        setWidthState({ storageKey, width: finalWidth });
         // Commit once at drag-end to avoid 60Hz localStorage writes.
-        try {
-          setLocalStorageItem(latestOptions.current.storageKey, finalWidth, WidthSchema);
-        } catch (error) {
-          console.error("Could not persist panel width.", error);
-        }
+        // A width storage rejects still applies for this session.
+        writeLocalStorageValue(
+          latestOptions.current.storageKey,
+          finalWidth,
+          null,
+          StoredWidthSchema,
+          {
+            keepRejected: true,
+          },
+        );
       },
       cleanup(committed) {
         host?.style.removeProperty("transition-property");

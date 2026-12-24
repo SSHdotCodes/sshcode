@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http";
 
 const DEFAULT_HTTP_READY_PROBE_TIMEOUT_MS = 1_000;
 
@@ -56,6 +56,10 @@ export const waitForHttpReady = Effect.fn("shared.httpReadiness.waitForHttpReady
   readonly timeoutMs?: number;
   readonly intervalMs?: number;
   readonly probeTimeoutMs?: number;
+  readonly prepareProbe?: () => Effect.Effect<{
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly verifyResponse?: (response: HttpClientResponse.HttpClientResponse) => boolean;
+  }>;
   readonly makeError: (info: {
     readonly requestUrl: string;
     readonly probeTimeoutMs: number;
@@ -97,38 +101,54 @@ export const waitForHttpReady = Effect.fn("shared.httpReadiness.waitForHttpReady
     probeTimeoutMs,
   });
 
-  const readinessClient = client.pipe(
-    HttpClient.filterStatusOk,
-    HttpClient.transform((effect) =>
-      Effect.gen(function* () {
-        attempt += 1;
-        const responseOption = yield* effect.pipe(
-          Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
-          Effect.mapError((cause) => fail(cause)),
-        );
-        return yield* Effect.fromOption(responseOption, () =>
-          fail({
-            kind: "probe-timeout",
-            attempt,
-            probeTimeoutMs,
-          }),
-        );
-      }).pipe(
-        Effect.mapError((cause) => (isMadeError(cause) ? cause : fail(cause))),
-        Effect.tapError((cause) =>
-          Ref.set(lastProbeFailure, {
-            attempt,
-            cause: describeReadinessCause(cause),
-          }),
+  const runProbe = Effect.suspend(() =>
+    Effect.gen(function* () {
+      attempt += 1;
+      const probe = input.prepareProbe ? yield* input.prepareProbe() : undefined;
+      let request = HttpClientRequest.get(requestUrl);
+      if (probe?.headers !== undefined) {
+        request = HttpClientRequest.setHeaders(request, probe.headers);
+      }
+      const responseOption = yield* client.execute(request).pipe(
+        Effect.flatMap((response) =>
+          response.status >= 200 && response.status < 300
+            ? Effect.succeed(response)
+            : response.text.pipe(
+                Effect.ignore,
+                Effect.andThen(Effect.fail(fail({ kind: "status", status: response.status }))),
+              ),
         ),
+        Effect.flatMap((response) =>
+          probe?.verifyResponse !== undefined && !probe.verifyResponse(response)
+            ? response.text.pipe(
+                Effect.ignore,
+                Effect.andThen(Effect.fail(fail({ kind: "invalid-proof", attempt }))),
+              )
+            : response.text.pipe(Effect.ignore, Effect.as(response)),
+        ),
+        Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
+        Effect.mapError((cause) => (isMadeError(cause) ? cause : fail(cause))),
+      );
+      return yield* Effect.fromOption(responseOption, () =>
+        fail({
+          kind: "probe-timeout",
+          attempt,
+          probeTimeoutMs,
+        }),
+      );
+    }).pipe(
+      Effect.mapError((cause) => (isMadeError(cause) ? cause : fail(cause))),
+      Effect.tapError((cause) =>
+        Ref.set(lastProbeFailure, {
+          attempt,
+          cause: describeReadinessCause(cause),
+        }),
       ),
     ),
-    HttpClient.tap((response) => response.text.pipe(Effect.ignore)),
-    HttpClient.retry(retryPolicy),
   );
 
-  const result = yield* readinessClient.execute(HttpClientRequest.get(requestUrl)).pipe(
-    Effect.mapError((cause) => (isMadeError(cause) ? cause : fail(cause))),
+  const result = yield* runProbe.pipe(
+    Effect.retry(retryPolicy),
     Effect.timeoutOption(Duration.millis(timeoutMs)),
   );
 

@@ -1,3 +1,4 @@
+import { handoffBriefPatch, handoffBriefWriter } from "@t3tools/client-runtime/state/chat-dividers";
 import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDownIcon } from "lucide-react";
@@ -13,8 +14,6 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 
-type BriefWriterChoice = "leaving" | "chosen" | "off";
-
 /**
  * Who writes the brief for a pending handoff, changeable before the send. The
  * choice is the environment setting, so it holds for every later switch too.
@@ -26,22 +25,21 @@ export function HandoffBriefMenu(props: {
     readonly instanceId: ProviderInstanceId;
     readonly model?: string | undefined;
   };
-  readonly modelLabel: (instanceId: ProviderInstanceId, model: string | undefined) => string;
 }) {
   const navigate = useNavigate();
   const enabled = useEnvironmentSettings(props.environmentId, (s) => s.handoffBriefEnabled);
   const chosen = useEnvironmentSettings(props.environmentId, (s) => s.handoffBriefModelSelection);
   const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
-  const value: BriefWriterChoice = !enabled ? "off" : chosen === null ? "leaving" : "chosen";
-  const leavingLabel = props.modelLabel(props.leaving.instanceId, props.leaving.model);
-  const chosenLabel = chosen === null ? null : props.modelLabel(chosen.instanceId, chosen.model);
-  const triggerLabel =
-    value === "off" ? "no brief" : `brief by ${value === "chosen" ? chosenLabel : leavingLabel}`;
+  const writer = handoffBriefWriter(
+    { handoffBriefEnabled: enabled, handoffBriefModelSelection: chosen },
+    props.leaving,
+    props.providers,
+  );
 
   return (
     <Menu>
       <MenuTrigger aria-label="Who writes the handoff brief" className="min-w-0" variant="inline">
-        <span className="truncate">{triggerLabel}</span>
+        <span className="truncate">{writer.label}</span>
         <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0" />
       </MenuTrigger>
       <MenuPopup align="center" className="min-w-56">
@@ -49,21 +47,17 @@ export function HandoffBriefMenu(props: {
           Brief for the next model
         </div>
         <MenuRadioGroup
-          value={value}
+          value={writer.choice}
           onValueChange={(next) => {
-            if (next === value) return;
-            if (next === "off") void updateSettings({ handoffBriefEnabled: false });
-            if (next === "leaving") {
-              void updateSettings({ handoffBriefEnabled: true, handoffBriefModelSelection: null });
-            }
-            if (next === "chosen") void updateSettings({ handoffBriefEnabled: true });
+            const choice = writer.choices.find(({ id }) => id === next);
+            if (choice && next !== writer.choice) void updateSettings(handoffBriefPatch(choice.id));
           }}
         >
-          <MenuRadioItem value="leaving">Written by {leavingLabel}</MenuRadioItem>
-          {chosenLabel === null ? null : (
-            <MenuRadioItem value="chosen">Written by {chosenLabel}</MenuRadioItem>
-          )}
-          <MenuRadioItem value="off">No brief, history only</MenuRadioItem>
+          {writer.choices.map(({ id, label }) => (
+            <MenuRadioItem key={id} value={id}>
+              {label}
+            </MenuRadioItem>
+          ))}
         </MenuRadioGroup>
         <MenuSeparator />
         <MenuItem

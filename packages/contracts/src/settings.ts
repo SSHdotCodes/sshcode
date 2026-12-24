@@ -360,6 +360,8 @@ export type ModelPreferences = {
 export const WEBSITE_ICONS_DEFAULT = false;
 
 export const ClientSettingsSchema = Schema.Struct({
+  // This device's own Auto switch: what old servers use, and the seed for a new server's
+  // `autoModelEnabled`. Servers that hold the switch win once set.
   autoModelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
@@ -498,6 +500,7 @@ export const ClientSettingsSchema = Schema.Struct({
   persistComposerContextStrip: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  sharedPanelWidth: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Legacy client values retained for migration to the connected environment.
   favorites: ModelFavorites.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   providerModelPreferences: ProviderModelPreferences.pipe(
@@ -1349,6 +1352,35 @@ export const SharedKey = Schema.Struct({
 });
 export type SharedKey = typeof SharedKey.Type;
 
+/**
+ * Choices the owner's devices share, each with when it was made (epoch ms). Servers and devices
+ * combine copies with `mergeSharedChoices`, so the newest choice ends up on all of them.
+ */
+export const SharedChoices = Schema.Struct({
+  /** What a message sent while the agent works does. */
+  followUp: Schema.optionalKey(
+    Schema.Struct({ value: Schema.Literals(["queue", "steer"]), at: Schema.Int }),
+  ),
+  /** Usage rings by limit pool key, and the providers whose plans share one ring. */
+  usageRings: Schema.optionalKey(
+    Schema.Struct({
+      shown: Schema.Record(Schema.String, Schema.Boolean),
+      combined: Schema.Array(Schema.String),
+      at: Schema.Int,
+    }),
+  ),
+  /**
+   * How a computer's sidebar draws those plans; unset means rings. Its own dated choice, so a
+   * device that predates it can change which plans show without undoing it.
+   */
+  usageShownAs: Schema.optionalKey(
+    Schema.Struct({ value: Schema.Literals(["rings", "bars"]), at: Schema.Int }),
+  ),
+  /** Overview offers already acted on, by offer id, with when. */
+  overviewDone: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
+});
+export type SharedChoices = typeof SharedChoices.Type;
+
 export const ServerSettings = Schema.Struct({
   // Null until the legacy desktop preference is imported once.
   workflowsBeta: Schema.NullOr(Schema.Boolean).pipe(
@@ -1502,6 +1534,7 @@ export const ServerSettings = Schema.Struct({
   chatListTabsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // A client can see several servers, including one reconnecting with an older choice.
   chatListTabsChangedAt: Schema.optionalKey(Schema.Int),
+  sharedChoices: SharedChoices.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Leads rate checked subagent results (`grades` on subagent tools) to feed model rankings. */
@@ -1518,6 +1551,11 @@ export const ServerSettings = Schema.Struct({
    * through Google AI Studio with the dedicated Ultra key. Off keeps decisions local.
    */
   autoModelDecision: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * The owner's Auto switch for every device on this server. Unset means on, until the first
+   * owner device with its own saved choice seeds it (`migrateModelPreferences`).
+   */
+  autoModelEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleKeepPullRequests: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -1843,7 +1881,10 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
 
 // ── Unified type ─────────────────────────────────────────────────────
 
-export type UnifiedSettings = Omit<ServerSettings, keyof ModelPreferences | "workflowsBeta"> &
+export type UnifiedSettings = Omit<
+  ServerSettings,
+  keyof ModelPreferences | "workflowsBeta" | "autoModelEnabled"
+> &
   ClientSettings;
 export const DEFAULT_UNIFIED_SETTINGS: UnifiedSettings = {
   ...DEFAULT_SERVER_SETTINGS,
@@ -1882,6 +1923,7 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({
       favorites: Schema.optionalKey(ModelFavorites),
       providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
+      autoModelEnabled: Schema.optionalKey(Schema.Boolean),
     }),
   ),
   worktreeCleanup: Schema.optionalKey(
@@ -1987,7 +2029,10 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   autoModelDecision: Schema.optionalKey(Schema.Boolean),
+  autoModelEnabled: Schema.optionalKey(Schema.Boolean),
   chatListTabsEnabled: Schema.optionalKey(Schema.Boolean),
+  /** Merged into the stored choices; an older choice never replaces a newer one. */
+  sharedChoices: Schema.optionalKey(SharedChoices),
   snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
   backgroundActivity: Schema.optionalKey(
     Schema.Struct({
@@ -2074,6 +2119,17 @@ export const ServerSettingsPatch = Schema.Struct({
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
+/** The host runs saved project scripts, some without anyone asking: on worktree creation and on settle. */
+function carriesProjectScripts(patch: ServerSettingsPatch): boolean {
+  return (
+    patch.defaultProjectScripts !== undefined ||
+    Object.values(patch.projectScriptOverrides ?? {}).some((scripts) => scripts !== null) ||
+    Object.values(patch.projectSettingsOverrides ?? {}).some(
+      (overrides) => overrides?.defaultProjectScripts !== undefined,
+    )
+  );
+}
+
 /** A mixed settings patch must be authorized for every configuration domain it changes. */
 export function requiredScopesForServerSettingsPatch(
   patch: ServerSettingsPatch,
@@ -2111,6 +2167,8 @@ export function requiredScopesForServerSettingsPatch(
     ...(changesSettings || !changesProviders ? [AuthSettingsWriteScope] : []),
     ...(changesProviders ? [AuthProvidersManageScope] : []),
     ...(changesAccess ? [AuthAccessWriteScope] : []),
+    // Saving a script is choosing a command for the host to run, wherever the patch carries it.
+    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
   ];
 }
 
@@ -2126,8 +2184,10 @@ export function requiredScopesForProjectMutation(
     return [AuthOrchestrationOperateScope];
   }
   return [
-    AuthOrchestrationOperateScope,
-    ...requiredScopesForServerSettingsPatch({ defaultProjectScripts: mutation.scripts }),
+    ...new Set([
+      AuthOrchestrationOperateScope,
+      ...requiredScopesForServerSettingsPatch({ defaultProjectScripts: mutation.scripts }),
+    ]),
   ];
 }
 
@@ -2182,6 +2242,7 @@ export const ClientSettingsPatch = Schema.Struct({
   fontFamilyTerminal: Schema.optionalKey(FontFamilyPreference),
   fontSmoothing: Schema.optionalKey(Schema.Boolean),
   persistComposerContextStrip: Schema.optionalKey(Schema.Boolean),
+  sharedPanelWidth: Schema.optionalKey(Schema.Boolean),
   favorites: Schema.optionalKey(ModelFavorites),
   providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
   pullRequestMergeMethodOverrides: Schema.optionalKey(

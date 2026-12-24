@@ -24,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
+import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import { restoreThreadTextAppends } from "../../../../packages/client-runtime/src/state/threadTextAppends.ts";
 
 import { coalesceLiveToolUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
@@ -39,6 +40,7 @@ import {
   projectTurnItemForWire,
   projectTurnItemForDetail,
   projectDomainEventForWire,
+  projectStoredEventForWire,
   projectThreadProjectionForWire,
 } from "./WireProjection.ts";
 import { threadShellFromProjection } from "./ProjectionStore.ts";
@@ -112,6 +114,43 @@ describe("orchestration V2 wire projection", () => {
     };
     expect(JSON.stringify(projectDomainEventForWire(event))).not.toContain(item.summary);
     expect(item.summary).toBe("PRIVATE_HANDOFF_TRANSCRIPT");
+  });
+  it("keeps what a moved chat's wake told the agent off every way to a client", () => {
+    const { toolName: _toolName, input: _input, ...shared } = base;
+    const item = {
+      ...shared,
+      type: "notification" as const,
+      title: null,
+      source: { kind: "monitor" as const },
+      outcome: "updated" as const,
+      summary: "Build: output",
+      promptText: "PRIVATE_PROMPT",
+    };
+    const { promptText: _promptText, ...sent } = item;
+    expect(projectTurnItemForWire(item)).toEqual(sent);
+    expect(projectTurnItemForDetail(item)).toEqual(sent);
+    const event = {
+      id: EventId.make("notice:wire"),
+      type: "turn-item.updated" as const,
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: item,
+    };
+    expect(projectDomainEventForWire(event)).toMatchObject({ payload: sent });
+    expect(JSON.stringify(projectDomainEventForWire(event))).not.toContain("PRIVATE_PROMPT");
+    // A fork shows its parent's row.
+    const inherited = {
+      position: 0,
+      visibility: "inherited" as const,
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    };
+    const fork = projectThreadProjectionForWire({
+      ...v2Projection,
+      visibleTurnItems: [inherited],
+    });
+    expect(fork.visibleTurnItems).toEqual([{ ...inherited, item: sent }]);
   });
 
   it("preserves image metadata through wire and JSON contracts while redacting output", () => {
@@ -549,6 +588,48 @@ describe("orchestration V2 wire projection", () => {
       },
     };
     expect(projectTurnItemForWire({ ...base, output })).not.toHaveProperty("output");
+  });
+
+  it("reuses the wire-projected stored event across subscribers", () => {
+    const event: OrchestrationV2DomainEvent = {
+      id: EventId.make("stored-wire-event"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: { ...base, output: { isError: true, content: [{ type: "text", text: "HIDDEN" }] } },
+    };
+    const stored = { sequence: 42, commandId: null, event };
+    const first = projectStoredEventForWire(stored);
+    const second = projectStoredEventForWire(stored);
+    expect(second).toBe(first);
+    expect(first.sequence).toBe(42);
+    expect(JSON.stringify(first)).not.toContain("HIDDEN");
+
+    const plainStored = {
+      sequence: 43,
+      commandId: null,
+      event: {
+        id: EventId.make("plain-wire-event"),
+        type: "message.updated" as const,
+        threadId: base.threadId,
+        occurredAt: base.updatedAt,
+        payload: {
+          id: MessageId.make("msg-plain"),
+          threadId: base.threadId,
+          runId: null,
+          nodeId: null,
+          role: "assistant" as const,
+          text: "hello",
+          attachments: [],
+          createdBy: "agent" as const,
+          creationSource: "provider" as const,
+          streaming: false,
+          createdAt: base.updatedAt,
+          updatedAt: base.updatedAt,
+        },
+      },
+    };
+    expect(projectStoredEventForWire(plainStored)).toBe(plainStored);
   });
 });
 

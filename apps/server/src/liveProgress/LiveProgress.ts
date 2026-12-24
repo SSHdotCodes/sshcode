@@ -227,8 +227,18 @@ export const layerReactor = Layer.effectDiscard(
       ),
     );
 
+    const progressEvents = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+      eventTypes: [
+        "run.created",
+        "run.updated",
+        "turn-item.updated",
+        "thread.deleted",
+        "thread.archived",
+      ],
+      filter: (event) => event.type !== "turn-item.updated" || event.payload.type === "todo_list",
+    });
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+      Stream.runForEach(progressEvents, (event) =>
         Effect.sync(() => {
           if (event.type === "run.created" || event.type === "run.updated") {
             const run = event.payload;

@@ -89,6 +89,7 @@ export const Z_MAX_BYTES = 32 * 1024 * 1024;
 const Z_TYPES = /^(application\/json|text\/[a-z0-9.+-]+)\s*(;|$)/i;
 /** One BODY record (§5.2). */
 const BODY_CHUNK_BYTES = 16 * 1024;
+const MAX_BODY_WRITE_BYTES = 1024 * 1024;
 const BLANK = new Uint8Array(0);
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
@@ -282,17 +283,19 @@ interface Sink {
 }
 
 /**
- * Writes body bytes as BODY records of at most 16 KiB, each awaited (stream
- * credit is the backpressure), and checks the total against `length`.
+ * Writes body bytes as BODY records (stream.writeBody splits multi-record
+ * chunks inside the stream session without per-16 KiB microtask round trips),
+ * checking the total against `length`.
  */
 const plainSink = (stream: EncryptedStream, length: number | undefined): Sink => {
   let sent = 0;
   return {
     write: async (chunk: Uint8Array) => {
+      if (chunk.length === 0) return;
       sent += chunk.length;
       if (length !== undefined && sent > length) throw new BodyMismatch();
-      for (let at = 0; at < chunk.length; at += BODY_CHUNK_BYTES) {
-        await stream.writeBody(chunk.subarray(at, at + BODY_CHUNK_BYTES));
+      for (let at = 0; at < chunk.length; at += MAX_BODY_WRITE_BYTES) {
+        await stream.writeBody(chunk.subarray(at, at + MAX_BODY_WRITE_BYTES));
       }
     },
     end: async () => {
@@ -309,8 +312,8 @@ const deflateSink = (stream: EncryptedStream, ul: number): Sink => {
   let input = 0;
   const output = (async () => {
     for await (const chunk of deflate as AsyncIterable<Buffer>) {
-      for (let at = 0; at < chunk.length; at += BODY_CHUNK_BYTES) {
-        await stream.writeBody(chunk.subarray(at, at + BODY_CHUNK_BYTES));
+      for (let at = 0; at < chunk.length; at += MAX_BODY_WRITE_BYTES) {
+        await stream.writeBody(chunk.subarray(at, at + MAX_BODY_WRITE_BYTES));
       }
     }
   })();
@@ -398,12 +401,15 @@ const writeResponse = (
       });
     const send = Effect.gen(function* () {
       yield* attempt(() => stream.respond(head));
-      if (body.kind === "bytes") {
+      if (body.kind === "bytes" && !z && body.bytes.length <= MAX_BODY_WRITE_BYTES) {
+        yield* attempt(() => stream.writeBody(body.bytes, true));
+      } else if (body.kind === "bytes") {
         yield* attempt(() => sink.write(body.bytes));
+        yield* attempt(() => sink.end());
       } else {
         yield* Stream.runForEach(body.stream, (chunk) => attempt(() => sink.write(chunk)));
+        yield* attempt(() => sink.end());
       }
-      yield* attempt(() => sink.end());
     });
     // Interruptible even inside `toHandled`'s uninterruptible response step;
     // an interrupt aborts quietly (R1-M3), any other failure resets (5).

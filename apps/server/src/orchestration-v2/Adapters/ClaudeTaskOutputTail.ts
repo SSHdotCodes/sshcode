@@ -19,38 +19,57 @@ import * as Path from "effect/Path";
 const CLAUDE_TASK_OUTPUT_POLL_MS = 250;
 /** Give up looking for a file Claude Code never wrote (a newer layout, or Windows). */
 const MAX_LOCATE_ATTEMPTS = 40;
+/** The folder named after the chat's cwd is checked every time, all the others only this often. */
+const SCAN_EVERY_ATTEMPTS = 4;
 /** Bytes read per poll. A faster writer skips ahead: only the tail is shown anyway. */
 const MAX_READ_BYTES = 256 * 1024;
 
-/** Claude Code's per-user temp root, or none where it has no uid (Windows). */
-export function claudeTaskOutputRoot(
+/**
+ * Claude Code's per-user temp roots, most likely first; none where it has no
+ * uid (Windows). Linux builds follow the chat's own TMPDIR, macOS ones stay in /tmp.
+ */
+export function claudeTaskOutputRoots(
   environment: Readonly<Record<string, string | undefined>> | undefined,
   path: Path.Path,
-): string | undefined {
+): ReadonlyArray<string> {
   const uid = process.getuid?.();
-  if (uid === undefined) return undefined;
-  const base = environment?.CLAUDE_CODE_TMPDIR?.trim() || "/tmp";
-  return path.join(base, `claude-${uid}`);
+  if (uid === undefined) return [];
+  const configured = environment?.CLAUDE_CODE_TMPDIR?.trim();
+  const bases = configured ? [configured] : [environment?.TMPDIR?.trim() || "/tmp", "/tmp"];
+  return [...new Set(bases)].map((base) => path.join(base, `claude-${uid}`));
 }
 
 const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
-  readonly root: string;
+  readonly roots: ReadonlyArray<string>;
+  readonly cwd?: string | undefined;
   readonly sessionId: string;
   readonly taskId: string;
+  readonly scan: boolean;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const projects = yield* fileSystem.readDirectory(input.root).pipe(Effect.orElseSucceed(() => []));
-  for (const project of projects) {
-    const candidate = path.join(
-      input.root,
-      project,
-      input.sessionId,
-      "tasks",
-      `${input.taskId}.output`,
+  const find = (root: string, project: string) => {
+    const file = path.join(root, project, input.sessionId, "tasks", `${input.taskId}.output`);
+    return fileSystem.exists(file).pipe(
+      Effect.orElseSucceed(() => false),
+      Effect.map((exists) => (exists ? Option.some(file) : Option.none<string>())),
     );
-    if (yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
-      return Option.some(candidate);
+  };
+  if (input.cwd !== undefined) {
+    const project = input.cwd.replace(/[^a-zA-Z0-9]/g, "-");
+    for (const root of input.roots) {
+      const found = yield* find(root, project);
+      if (Option.isSome(found)) return found;
+    }
+  }
+  if (!input.scan) return Option.none<string>();
+  for (const root of input.roots) {
+    const projects = yield* fileSystem.readDirectory(root).pipe(Effect.orElseSucceed(() => []));
+    for (const project of projects) {
+      // Claude Code leaves one of these behind per start, over a thousand on a busy computer.
+      if (project.startsWith("fswatch-probe-")) continue;
+      const found = yield* find(root, project);
+      if (Option.isSome(found)) return found;
     }
   }
   return Option.none<string>();
@@ -63,7 +82,9 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
  * awaits the returned effect.
  */
 export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(function* (input: {
-  readonly root: string;
+  readonly roots: ReadonlyArray<string>;
+  /** The chat's folder, which names the project folder its output lands in. */
+  readonly cwd?: string | undefined;
   readonly sessionId: string;
   readonly taskId: string;
   readonly stop: Deferred.Deferred<void>;
@@ -77,7 +98,7 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
   );
   let file = Option.none<string>();
   for (let attempt = 0; Option.isNone(file); attempt += 1) {
-    file = yield* locate(input);
+    file = yield* locate({ ...input, scan: attempt % SCAN_EVERY_ATTEMPTS === 0 });
     if (Option.isSome(file)) break;
     if (attempt + 1 >= MAX_LOCATE_ATTEMPTS || (yield* pause)) return;
   }

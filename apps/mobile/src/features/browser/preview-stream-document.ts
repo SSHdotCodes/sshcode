@@ -31,6 +31,8 @@ export type PreviewStreamMessage =
     }
   | { readonly type: "unauthorized" }
   | { readonly type: "gone" }
+  /** The page this viewer controls opened a new tab. */
+  | { readonly type: "popup"; readonly tabId: string }
   | ({ readonly type: "hostSetup" } & PreviewStreamHostSetup)
   | { readonly type: "viewport"; readonly width: number; readonly height: number }
   | { readonly type: "clipboard"; readonly text: string }
@@ -110,6 +112,10 @@ export function previewStreamMessage(data: string): PreviewStreamMessage | null 
         return { type: "unauthorized" };
       case "gone":
         return { type: "gone" };
+      case "popup":
+        return typeof message.tabId === "string" && message.tabId
+          ? { type: "popup", tabId: message.tabId }
+          : null;
       case "control": {
         if (
           typeof message.canOperate !== "boolean" ||

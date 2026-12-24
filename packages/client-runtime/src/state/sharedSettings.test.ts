@@ -7,10 +7,15 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
+import type { ProjectGroup } from "./projectGrouping.ts";
 import {
+  autoModelSwitchSeedPatch,
   filterSharedServerPatch,
   findSharedSettingsMismatches,
+  isSettingsConfigPending,
+  isSettingsScopeConfigPending,
   pickSharedServerSettings,
+  resolveAutoModelEnabled,
   splitSharedServerPatch,
   supportsSharedSettingsSync,
 } from "./sharedSettings.ts";
@@ -401,5 +406,121 @@ describe("findSharedSettingsMismatches", () => {
       ],
     });
     expect(mismatches).toEqual([]);
+  });
+});
+
+describe("the owner's Auto switch", () => {
+  const withSwitch = { threadRestartContinuation: true, autoModelSwitch: true };
+
+  it("syncs to every server that holds the switch and stays off older ones", () => {
+    const patch = { autoModelEnabled: false, sidebarAutoSettleAfterDays: 7 };
+    expect(splitSharedServerPatch(patch)).toEqual({ sharedPatch: patch, localPatch: {} });
+    expect(filterSharedServerPatch(patch, withSwitch)).toEqual(patch);
+    expect(filterSharedServerPatch(patch, restartCapabilities)).toEqual({
+      sidebarAutoSettleAfterDays: 7,
+    });
+    const settings = { ...DEFAULT_SERVER_SETTINGS, autoModelEnabled: false };
+    expect(pickSharedServerSettings(settings, withSwitch)).toMatchObject({
+      autoModelEnabled: false,
+    });
+    expect(
+      findSharedSettingsMismatches({
+        primaryEnvironmentId: primaryId,
+        primarySettings: settings,
+        primaryCapabilities: withSwitch,
+        environments: [
+          {
+            environmentId: boxId,
+            label: "Box",
+            syncEligible: true,
+            settings: DEFAULT_SERVER_SETTINGS,
+            capabilities: withSwitch,
+          },
+          {
+            environmentId: laptopId,
+            label: "Old",
+            syncEligible: true,
+            settings: DEFAULT_SERVER_SETTINGS,
+            capabilities: restartCapabilities,
+          },
+        ],
+      }),
+    ).toEqual([{ environmentId: boxId, label: "Box" }]);
+  });
+
+  it("reads the server's switch once set, else this device's own, else on", () => {
+    expect(resolveAutoModelEnabled({ autoModelEnabled: true }, false)).toBe(true);
+    expect(resolveAutoModelEnabled({ autoModelEnabled: false }, undefined)).toBe(false);
+    // Unset, or an old server that never holds it: the device's own switch still works.
+    expect(resolveAutoModelEnabled({}, false)).toBe(false);
+    expect(resolveAutoModelEnabled(null, false)).toBe(false);
+    expect(resolveAutoModelEnabled({}, undefined)).toBe(true);
+  });
+
+  it("seeds only an unset switch on a server that holds one, from an explicit choice", () => {
+    const unset = { settings: {}, environment: { capabilities: { autoModelSwitch: true } } };
+    expect(autoModelSwitchSeedPatch(unset, false)).toEqual({
+      migrateModelPreferences: { autoModelEnabled: false },
+    });
+    expect(autoModelSwitchSeedPatch(unset, true)).toEqual({
+      migrateModelPreferences: { autoModelEnabled: true },
+    });
+    expect(autoModelSwitchSeedPatch(unset, undefined)).toBeNull();
+    expect(
+      autoModelSwitchSeedPatch({ ...unset, settings: { autoModelEnabled: true } }, false),
+    ).toBeNull();
+    // An old server keeps no switch, so nothing is sent and the device keeps its own.
+    expect(
+      autoModelSwitchSeedPatch({ ...unset, environment: { capabilities: {} } }, false),
+    ).toBeNull();
+    expect(autoModelSwitchSeedPatch(null, false)).toBeNull();
+  });
+});
+
+describe("isSettingsConfigPending", () => {
+  const ready = { connection: { phase: "connected" as const }, serverConfig: {} };
+  const awaitingConfig = { connection: { phase: "connected" as const }, serverConfig: null };
+  const connecting = { connection: { phase: "connecting" as const }, serverConfig: null };
+  const offline = { connection: { phase: "offline" as const }, serverConfig: null };
+
+  it("waits while an environment is connecting or its config is arriving, unless one is ready", () => {
+    expect(isSettingsConfigPending([offline, connecting])).toBe(true);
+    expect(isSettingsConfigPending([awaitingConfig])).toBe(true);
+    expect(isSettingsConfigPending([connecting, ready])).toBe(false);
+    expect(isSettingsConfigPending([offline])).toBe(false);
+  });
+
+  it("a selected project waits for its own environments even when another is ready", () => {
+    const local = EnvironmentId.make("local");
+    const remote = EnvironmentId.make("remote");
+    const environments = [
+      [local, connecting],
+      [remote, ready],
+    ] as const;
+    const projectGroups = [
+      { key: "app", members: [{ project: { environmentId: local } }] },
+    ] as unknown as ProjectGroup[];
+
+    expect(
+      isSettingsScopeConfigPending(environments, {
+        selectedIds: null,
+        selectedProjectKey: null,
+        projectGroups,
+      }),
+    ).toBe(false);
+    expect(
+      isSettingsScopeConfigPending(environments, {
+        selectedIds: null,
+        selectedProjectKey: "app",
+        projectGroups,
+      }),
+    ).toBe(true);
+    expect(
+      isSettingsScopeConfigPending(environments, {
+        selectedIds: new Set([remote]),
+        selectedProjectKey: "app",
+        projectGroups,
+      }),
+    ).toBe(false);
   });
 });

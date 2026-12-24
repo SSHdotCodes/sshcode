@@ -15,12 +15,14 @@ const baseState: ThreadActionMenuState = {
   isSettled: false,
   autoSettleEnabled: true,
   isSnoozed: false,
+  isMuted: false,
   isRegeneratingTitle: false,
   isRunning: false,
   supports: {
     settlement: true,
     autoSettleOptOut: true,
     snooze: true,
+    muting: true,
     pinning: true,
     titleRegeneration: true,
   },
@@ -40,6 +42,11 @@ function allIds(state: ThreadActionMenuState): string[] {
 }
 
 describe("buildThreadActionMenuItems", () => {
+  it("offers to message the subagents only while there are some to message", () => {
+    expect(ids(baseState)).not.toContain("message-subagents");
+    expect(ids({ ...baseState, canMessageSubagents: true })).toContain("message-subagents");
+  });
+
   it.each([false, true])(
     "disables both lifecycle directions without permission (reversed: %s)",
     (reversed) => {
@@ -49,12 +56,14 @@ describe("buildThreadActionMenuItems", () => {
         isPinned: reversed,
         isSettled: reversed,
         isSnoozed: reversed,
+        isMuted: reversed,
       });
       const expected = reversed
         ? [
             "unpin",
             "unsettle",
             "unsnooze",
+            "unmute-notifications",
             "rename",
             "regenerate-title",
             "auto-settle",
@@ -65,6 +74,7 @@ describe("buildThreadActionMenuItems", () => {
             "pin",
             "settle",
             "snooze",
+            "mute-notifications",
             "rename",
             "regenerate-title",
             "auto-settle",
@@ -99,6 +109,7 @@ describe("buildThreadActionMenuItems", () => {
           settlement: false,
           autoSettleOptOut: false,
           snooze: false,
+          muting: false,
           pinning: false,
           titleRegeneration: false,
         },
@@ -157,6 +168,26 @@ describe("buildThreadActionMenuItems", () => {
     expect(ids(baseState)).toEqual(expect.arrayContaining(["pin", "settle", "snooze"]));
   });
 
+  it("offers muting right after snooze, and unmuting on a muted chat", () => {
+    const entry = (state: ThreadActionMenuState) => {
+      const items = buildThreadActionMenuItems(state);
+      return items[items.findIndex((item) => item.id === "snooze") + 1];
+    };
+    expect(entry(baseState)).toEqual({
+      id: "mute-notifications",
+      label: "Mute notifications",
+      icon: "bell-off",
+    });
+    expect(entry({ ...baseState, isMuted: true })).toEqual({
+      id: "unmute-notifications",
+      label: "Unmute notifications",
+      icon: "bell",
+    });
+    expect(
+      ids({ ...baseState, isMuted: true, supports: { ...baseState.supports, muting: false } }),
+    ).not.toContain("unmute-notifications");
+  });
+
   it("offers auto-settle as a submenu with the current option checked", () => {
     const find = (state: ThreadActionMenuState) =>
       buildThreadActionMenuItems(state).find((item) => item.id === "auto-settle");
@@ -213,6 +244,7 @@ describe("buildThreadActionMenuItems", () => {
           settlement: false,
           autoSettleOptOut: false,
           snooze: false,
+          muting: false,
           pinning: false,
           titleRegeneration: false,
         },

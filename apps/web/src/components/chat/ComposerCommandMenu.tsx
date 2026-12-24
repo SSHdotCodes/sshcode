@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import type { ComposerPathSearchTarget } from "@t3tools/client-runtime/state/threads";
 import {
   resolveProviderSkillSourceKind,
@@ -268,7 +269,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       ) : null}
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <span className="min-w-0 max-w-[45%] shrink-0 truncate font-sans text-xs font-medium">
-          {props.item.label}
+          {props.item.type === "thread" ? displayThreadTitle(props.item.label) : props.item.label}
         </span>
         <span className="min-w-0 flex-1 truncate text-left text-secondary-label text-xs">
           {props.item.description}

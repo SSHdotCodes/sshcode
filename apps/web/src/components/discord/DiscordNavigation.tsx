@@ -222,7 +222,7 @@ export function DiscordMachineHeader({
               ? "Terminal session"
               : server
                 ? `${server.threadKeys.size} chats`
-                : "Every chat, across your machines"}
+                : "Every chat, across your computers"}
           </small>
         </span>
         <ChevronDownIcon size={18} />
@@ -230,7 +230,7 @@ export function DiscordMachineHeader({
       <MenuPopup align="start">
         {server ? <MenuItem onClick={onSettings}>Server settings</MenuItem> : null}
         <MenuItem onClick={() => void navigate({ to: "/settings/connections" })}>
-          Manage machines
+          Manage computers
         </MenuItem>
         <MenuItem onClick={() => void navigate({ to: "/settings" })}>Settings</MenuItem>
       </MenuPopup>
@@ -251,7 +251,7 @@ export function DiscordUserPanel({ machine }: { machine: DiscordMachine | undefi
         <small>
           {machine
             ? `${machine.label} · ${machine.connected ? "Connected" : "Offline"}`
-            : "All machines"}
+            : "All computers"}
         </small>
       </span>
       <Tooltip>
@@ -290,7 +290,7 @@ export function MachineFilterMenu({
   className?: string;
 }) {
   const picked = machines.find((machine) => machine.id === selected);
-  const label = picked?.label ?? "All machines";
+  const label = picked?.label ?? "All computers";
   return (
     <Menu>
       <Tooltip>
@@ -300,7 +300,7 @@ export function MachineFilterMenu({
               render={
                 <button
                   type="button"
-                  aria-label={`Filter chats by machine: ${label}`}
+                  aria-label={`Filter chats by computer: ${label}`}
                   className={cn(
                     // Same chip as the read filters beside it.
                     "inline-flex min-h-6 min-w-0 shrink cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
@@ -332,7 +332,7 @@ export function MachineFilterMenu({
           <MenuRadioItem value="all" closeOnClick>
             <span className="flex min-w-0 items-center gap-1.5">
               <MonitorIcon className="size-3" aria-hidden />
-              <span className="min-w-0 truncate">All machines</span>
+              <span className="min-w-0 truncate">All computers</span>
             </span>
           </MenuRadioItem>
           {machines.map((machine) => (

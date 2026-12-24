@@ -13,7 +13,9 @@ import type * as Electron from "electron";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import { openChatWindows } from "../electron/chatWindows.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -37,14 +39,12 @@ export type DesktopLifecycleRuntimeServices =
   | DesktopState.DesktopState
   | DesktopWindow.DesktopWindow
   | ElectronApp.ElectronApp
-  | ElectronTheme.ElectronTheme;
-
-type DesktopLifecycleRegistrationServices =
-  | DesktopLifecycleRuntimeServices
+  | ElectronDialog.ElectronDialog
+  | ElectronTheme.ElectronTheme
   | ElectronWindow.ElectronWindow;
 
 /**
- * @effect-expect-leaking DesktopEnvironment | DesktopShutdown | DesktopState | DesktopWindow | ElectronApp | ElectronTheme | ElectronWindow
+ * @effect-expect-leaking DesktopEnvironment | DesktopShutdown | DesktopState | DesktopWindow | ElectronApp | ElectronDialog | ElectronTheme | ElectronWindow
  */
 export class DesktopLifecycle extends Context.Service<
   DesktopLifecycle,
@@ -52,11 +52,7 @@ export class DesktopLifecycle extends Context.Service<
     readonly relaunch: (
       reason: string,
     ) => Effect.Effect<void, never, DesktopLifecycleRuntimeServices>;
-    readonly register: Effect.Effect<
-      void,
-      never,
-      Scope.Scope | DesktopLifecycleRegistrationServices
-    >;
+    readonly register: Effect.Effect<void, never, Scope.Scope | DesktopLifecycleRuntimeServices>;
   }
 >()("@t3tools/desktop/app/DesktopLifecycle") {}
 
@@ -84,20 +80,7 @@ function addScopedListener<Args extends ReadonlyArray<unknown>>(
   ).pipe(Effect.asVoid);
 }
 
-const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdownAndWait")(
-  function* (
-    afterBoundsFlush: Effect.Effect<void> = Effect.void,
-  ): Effect.fn.Return<void, never, DesktopShutdown.DesktopShutdown | DesktopWindow.DesktopWindow> {
-    const shutdown = yield* DesktopShutdown.DesktopShutdown;
-    const desktopWindow = yield* DesktopWindow.DesktopWindow;
-    yield* desktopWindow.flushMainWindowBounds;
-    yield* afterBoundsFlush;
-    yield* shutdown.request;
-    yield* shutdown.awaitComplete;
-  },
-);
-
-/** Ask the main renderer to flush its debounced stores before its window is destroyed. */
+/** Ask an app window's page to flush its debounced stores before its window is destroyed. */
 export const flushRendererStorage = (window: Electron.BrowserWindow) =>
   Effect.promise(async () => {
     try {
@@ -112,6 +95,62 @@ export const flushRendererStorage = (window: Electron.BrowserWindow) =>
       // A crashed or closing renderer must not prevent the app from quitting.
     }
   }).pipe(Effect.timeoutOption(Duration.millis(750)), Effect.asVoid);
+
+/** Has the page of every app window write what it still holds. */
+export const flushWindowStorage = Effect.gen(function* () {
+  const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const mainWindow = yield* electronWindow.main;
+  yield* Effect.forEach(
+    [...Option.toArray(mainWindow), ...openChatWindows()],
+    flushRendererStorage,
+    { concurrency: "unbounded", discard: true },
+  );
+});
+
+// A quit nobody watches, such as a restart, must end too. Longer than the servers' stop budget and
+// than the time after which a repeated Quit ends it.
+const SHUTDOWN_LIMIT = Duration.seconds(30);
+
+/** Every way out of the app: save what the windows still hold, close them, then stop the servers. */
+const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdownAndWait")(
+  function* (): Effect.fn.Return<
+    void,
+    never,
+    DesktopShutdown.DesktopShutdown | DesktopWindow.DesktopWindow | ElectronWindow.ElectronWindow
+  > {
+    const shutdown = yield* DesktopShutdown.DesktopShutdown;
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    yield* desktopWindow.flushMainWindowBounds;
+    yield* Effect.gen(function* () {
+      yield* flushWindowStorage;
+      yield* electronWindow.destroyAll;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        logLifecycleError("failed to destroy windows before shutdown", { cause }),
+      ),
+    );
+    yield* shutdown.request;
+    const stopped = yield* shutdown.awaitComplete.pipe(Effect.timeoutOption(SHUTDOWN_LIMIT));
+    if (Option.isNone(stopped)) {
+      yield* logLifecycleError("desktop shutdown stalled; going on without it");
+    }
+  },
+);
+
+const relaunchSelf = Effect.gen(function* () {
+  const electronApp = yield* ElectronApp.ElectronApp;
+  yield* electronApp.relaunch({ execPath: process.execPath, args: process.argv.slice(1) });
+});
+
+/** At the end of a quit: brings the app back when someone opened it in the meantime. */
+const reopenIfAsked = Effect.gen(function* () {
+  const state = yield* DesktopState.DesktopState;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  if (environment.isDevelopment || !(yield* Ref.get(state.openedWhileQuitting))) return;
+  yield* logLifecycleInfo("opened again while quitting; starting again");
+  yield* relaunchSelf;
+});
 
 interface QuitState {
   phase: "running" | "waiting" | "allowed";
@@ -151,9 +190,7 @@ const exitIfShutdownStalled = Effect.fn("desktop.lifecycle.exitIfShutdownStalled
 
 function handleBeforeQuit(
   event: Electron.Event,
-  runEffect: <A, E>(
-    effect: Effect.Effect<A, E, DesktopLifecycleRegistrationServices>,
-  ) => Promise<A>,
+  runEffect: <A, E>(effect: Effect.Effect<A, E, DesktopLifecycleRuntimeServices>) => Promise<A>,
   quit: QuitState,
 ): void {
   if (quit.phase === "allowed") {
@@ -175,21 +212,12 @@ function handleBeforeQuit(
   void runEffect(
     Effect.gen(function* () {
       const state = yield* DesktopState.DesktopState;
-      const electronWindow = yield* ElectronWindow.ElectronWindow;
       yield* startWaitingForShutdown(quit);
-      yield* Ref.set(state.quitting, true);
+      const installing = yield* Ref.getAndSet(state.quitting, true);
       yield* logLifecycleInfo("before-quit received");
-      yield* requestDesktopShutdownAndWait(
-        Effect.gen(function* () {
-          const mainWindow = yield* electronWindow.main;
-          if (Option.isSome(mainWindow)) yield* flushRendererStorage(mainWindow.value);
-          yield* electronWindow.destroyAll;
-        }).pipe(
-          Effect.catchCause((cause) =>
-            logLifecycleError("failed to destroy windows before shutdown", { cause }),
-          ),
-        ),
-      );
+      yield* requestDesktopShutdownAndWait();
+      // An update that is being installed opens the app itself.
+      if (!installing) yield* reopenIfAsked;
     }).pipe(Effect.withSpan("desktop.lifecycle.beforeQuit")),
   ).finally(() => {
     quit.phase = "allowed";
@@ -204,9 +232,7 @@ function handleBeforeQuit(
 
 function quitFromSignal(
   signal: "SIGINT" | "SIGTERM",
-  runEffect: <A, E>(
-    effect: Effect.Effect<A, E, DesktopLifecycleRegistrationServices>,
-  ) => Promise<A>,
+  runEffect: <A, E>(effect: Effect.Effect<A, E, DesktopLifecycleRuntimeServices>) => Promise<A>,
   quit: QuitState,
 ): void {
   if (quit.phase === "waiting") {
@@ -223,36 +249,41 @@ function quitFromSignal(
       yield* startWaitingForShutdown(quit);
       yield* logLifecycleInfo("process signal received", { signal });
       yield* requestDesktopShutdownAndWait();
+      yield* reopenIfAsked;
       quit.phase = "allowed";
       yield* electronApp.quit;
     }).pipe(Effect.withSpan("desktop.lifecycle.processSignal")),
   );
 }
 
-/** @public Service construction is part of the canonical Effect module API. */
-export const make = DesktopLifecycle.of({
+const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
   relaunch: Effect.fn("desktop.lifecycle.relaunch")(function* (reason) {
     const electronApp = yield* ElectronApp.ElectronApp;
+    const electronDialog = yield* ElectronDialog.ElectronDialog;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const state = yield* DesktopState.DesktopState;
     yield* logLifecycleInfo("desktop relaunch requested", { reason });
     yield* Effect.gen(function* () {
       yield* Effect.yieldNow;
+      if (quit.phase === "running") yield* startWaitingForShutdown(quit);
       yield* Ref.set(state.quitting, true);
       yield* requestDesktopShutdownAndWait();
       if (environment.isDevelopment) {
         yield* electronApp.exit(75);
         return;
       }
-      yield* electronApp.relaunch({
-        execPath: process.execPath,
-        args: process.argv.slice(1),
-      });
+      yield* relaunchSelf;
       yield* electronApp.exit(0);
     }).pipe(
       Effect.catchCause((cause) => {
         const error = new DesktopLifecycleRelaunchError({ reason, cause });
-        return logLifecycleError(error.message, { error });
+        // The windows are gone by now, so staying would leave an app without any.
+        return logLifecycleError(error.message, { error }).pipe(
+          Effect.andThen(
+            electronDialog.showErrorBox("SSHCode couldn't restart", "Please open it again."),
+          ),
+          Effect.andThen(electronApp.exit(1)),
+        );
       }),
       Effect.forkDetach,
       Effect.asVoid,
@@ -264,9 +295,8 @@ export const make = DesktopLifecycle.of({
     const electronApp = yield* ElectronApp.ElectronApp;
     const electronTheme = yield* ElectronTheme.ElectronTheme;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const context = yield* Effect.context<DesktopLifecycleRegistrationServices>();
+    const context = yield* Effect.context<DesktopLifecycleRuntimeServices>();
     const runEffect = Effect.runPromiseWith(context);
-    const quit: QuitState = { phase: "running", waitingSinceNanos: 0n };
     yield* electronTheme.onUpdated(() => {
       void runEffect(
         desktopWindow.syncAppearance.pipe(Effect.withSpan("desktop.lifecycle.themeUpdated")),
@@ -298,7 +328,13 @@ export const make = DesktopLifecycle.of({
       void runEffect(
         Effect.gen(function* () {
           const state = yield* DesktopState.DesktopState;
-          if (yield* Ref.get(state.quitting)) return;
+          if (yield* Ref.get(state.quitting)) {
+            return yield* Ref.set(state.openedWhileQuitting, true);
+          }
+          // The Dock icon and a clicked alert end up here. They lead back to the window used last,
+          // or to the main one when it is closed and nothing else would open it again.
+          const main = yield* electronWindow.main;
+          if (Option.isSome(main) && (yield* desktopWindow.chatWindows.revealLastUsed)) return;
           yield* desktopWindow.activate;
         }).pipe(Effect.withSpan("desktop.lifecycle.activate")),
       );
@@ -326,4 +362,6 @@ export const make = DesktopLifecycle.of({
   }).pipe(Effect.withSpan("desktop.lifecycle.register")),
 });
 
-export const layer = Layer.succeed(DesktopLifecycle, make);
+export const layer = Layer.sync(DesktopLifecycle, () =>
+  make({ phase: "running", waitingSinceNanos: 0n }),
+);

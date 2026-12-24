@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useMemo, useState, type ReactNode } from "react";
 
 import { useActiveProjectTarget, type ActiveProjectTarget } from "~/hooks/useActiveProjectTarget";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 
@@ -79,7 +79,7 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
     query,
     PROJECT_FILE_PICKER_RESULT_LIMIT,
   );
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const matches = useMemo(
     () => getProjectFilePickerMatches(result.entries, result.matchedQuery),

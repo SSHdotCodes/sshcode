@@ -63,6 +63,34 @@ function readTraces(fileSystem: Partial<FileSystem.FileSystem>) {
 }
 
 describe("TraceDiagnostics", () => {
+  it.effect("limits distinct summary groups while counting all trace records", () =>
+    Effect.sync(() => {
+      const failure = (name: string, startMs: number) =>
+        record({
+          name,
+          traceId: "trace",
+          spanId: "span",
+          startMs,
+          durationMs: 1,
+          exit: { _tag: "Failure", cause: "Failed" },
+        });
+      const diagnostics = aggregateLines([
+        ...Array.from({ length: 4_096 }, (_, i) => failure(`span-${i}`, i)),
+        failure("overflow", 4_097),
+        failure("overflow", 4_098),
+        failure("span-0", 4_099),
+      ]);
+      assert.equal(diagnostics.recordCount, 4_099);
+      assert.equal(diagnostics.failureCount, 4_099);
+      assert.deepEqual(diagnostics.partialFailure, Option.some(true));
+      assert.equal(diagnostics.topSpansByCount[0]?.name, "span-0");
+      assert.equal(diagnostics.topSpansByCount[0]?.count, 2);
+      assert.equal(diagnostics.commonFailures[0]?.name, "span-0");
+      assert.equal(diagnostics.commonFailures[0]?.count, 2);
+      assert.isTrue(diagnostics.latestFailures.some((failure) => failure.name === "overflow"));
+    }),
+  );
+
   it.effect("aggregates failures, slow spans, log levels, and parse errors", () =>
     Effect.sync(() => {
       const diagnostics = aggregateLines([

@@ -17,8 +17,12 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+const OWN_CHAT = { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null };
+
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
+  lineage: {} as object,
+  metadata: vi.fn(),
   effects: [] as string[],
   completed: deferred<void>(),
   show: vi.fn<
@@ -36,6 +40,10 @@ function recordEffect(action: string) {
 
 vi.mock("../components/customSnoozeDialogStore", () => ({ requestCustomSnooze: vi.fn() }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: { get: () => false } }));
+vi.mock("../state/broadcast", () => ({
+  hasSubagentsToMessage: () => false,
+  openBroadcast: () => recordEffect("message-subagents"),
+}));
 vi.mock("../state/server", () => ({
   serverEnvironment: { threadLinksCommand: { permissionAtom: () => ({}) } },
 }));
@@ -56,6 +64,7 @@ vi.mock("../state/session", () => ({
 }));
 vi.mock("../state/entities", () => ({
   readEnvironmentSupportsAutoSettleOptOut: () => true,
+  readEnvironmentSupportsNotificationMute: () => true,
   readEnvironmentSupportsPinning: () => true,
   readEnvironmentSupportsSettlement: () => true,
   readEnvironmentSupportsSnooze: () => true,
@@ -69,7 +78,7 @@ vi.mock("../state/entities", () => ({
     worktreePath: null,
     runtime: null,
     latestRun: null,
-    lineage: { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null },
+    lineage: state.lineage,
     archivedAt: null,
     deletedAt: null,
     source: {},
@@ -94,7 +103,8 @@ vi.mock("../state/use-atom-command", () => ({
   useAtomCommand: () => async () => ({ _tag: "Success", value: undefined }),
 }));
 vi.mock("../state/use-orchestration-command", () => ({
-  useOrchestrationCommand: () => async () => {
+  useOrchestrationCommand: () => async (input: unknown) => {
+    state.metadata(input);
     recordEffect("metadata");
     return AsyncResult.success(undefined);
   },
@@ -189,6 +199,8 @@ const createMenu = () =>
 beforeEach(() => {
   state.granted = new Set(["primary"]);
   state.effects = [];
+  state.lineage = OWN_CHAT;
+  state.metadata.mockReset();
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
 });
@@ -221,19 +233,48 @@ describe("thread menu permissions", () => {
     );
   });
 
-  it.each(["rename", "regenerate-title", "delete", "pin", "settle", "archive"] as const)(
-    "%s rechecks after the native menu closes",
-    async (action) => {
-      state.granted.add("secondary");
-      const choice = deferred<ThreadActionMenuId | null>();
-      state.show.mockReturnValue(choice.promise);
-      createMenu().openMenu(position);
-      state.granted.delete("secondary");
-      choice.resolve(action);
-      await state.completed.promise;
-      expect(state.effects).toEqual([]);
-    },
-  );
+  it.each([
+    "rename",
+    "regenerate-title",
+    "delete",
+    "pin",
+    "settle",
+    "archive",
+    "mute-notifications",
+  ] as const)("%s rechecks after the native menu closes", async (action) => {
+    state.granted.add("secondary");
+    const choice = deferred<ThreadActionMenuId | null>();
+    state.show.mockReturnValue(choice.promise);
+    createMenu().openMenu(position);
+    state.granted.delete("secondary");
+    choice.resolve(action);
+    await state.completed.promise;
+    expect(state.effects).toEqual([]);
+  });
+
+  it.each([
+    ["mute-notifications", true],
+    ["unmute-notifications", false],
+  ] as const)("%s saves the choice on the chat", async (action, notificationsMuted) => {
+    state.granted.add("secondary");
+    state.show.mockResolvedValue(action);
+    createMenu().openMenu(position);
+    await state.completed.promise;
+    expect(state.metadata).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "secondary",
+      input: { threadId: "thread", notificationsMuted },
+    });
+  });
+
+  it("offers no muting on a subagent, whose alerts are its lead chat's", () => {
+    state.lineage = {
+      rootThreadId: "lead",
+      parentThreadId: "lead",
+      relationshipToParent: "subagent",
+    };
+    createMenu().openMenu(position);
+    expect(state.show.mock.calls[0]![0].map((item) => item.id)).not.toContain("mute-notifications");
+  });
 
   it.each([
     ["new-thread-on-branch", "draft"],

@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Build/packaging metadata loader reads optional workspace manifests synchronously before any Effect runtime exists.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as Schema from "effect/Schema";
+
 /**
  * The single source of truth for packages the server CLI bundle must NOT inline.
  *
@@ -64,10 +69,68 @@ const CURSOR_RUNTIME_DEPENDENCIES = [
   "@fastify/busboy",
 ] as const;
 
+const WorkspacePackageName = Schema.Struct({
+  name: Schema.String,
+});
+
+const WorkspaceRuntimeExternalsManifest = Schema.Struct({
+  externalPrefixes: Schema.optional(Schema.Array(Schema.String)),
+  runtimeDependencies: Schema.optional(Schema.Array(Schema.String)),
+  rootDependencies: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+});
+
+const decodeWorkspacePackageName = Schema.decodeUnknownSync(
+  Schema.fromJsonString(WorkspacePackageName),
+);
+const decodeWorkspaceRuntimeExternals = Schema.decodeUnknownSync(
+  Schema.fromJsonString(WorkspaceRuntimeExternalsManifest),
+);
+
+interface DiscoveredWorkspaceRuntimeExternals {
+  readonly externalPrefixes: ReadonlyArray<string>;
+  readonly runtimeDependencies: ReadonlyArray<string>;
+  readonly rootDependenciesByPackage: ReadonlyMap<string, Readonly<Record<string, string>>>;
+}
+
+function discoverWorkspaceRuntimeExternals(): DiscoveredWorkspaceRuntimeExternals {
+  const packagesDir = NodePath.resolve(import.meta.dirname, "../../packages");
+  const externalPrefixes: string[] = [];
+  const runtimeDependencies: string[] = [];
+  const rootDependenciesByPackage = new Map<string, Readonly<Record<string, string>>>();
+
+  if (!NodeFS.existsSync(packagesDir)) {
+    return { externalPrefixes, runtimeDependencies, rootDependenciesByPackage };
+  }
+
+  for (const entry of NodeFS.readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const packageDir = NodePath.join(packagesDir, entry.name);
+    const externalsPath = NodePath.join(packageDir, "runtime-externals.json");
+    const manifestPath = NodePath.join(packageDir, "package.json");
+    if (!NodeFS.existsSync(externalsPath) || !NodeFS.existsSync(manifestPath)) continue;
+
+    const pkg = decodeWorkspacePackageName(NodeFS.readFileSync(manifestPath, "utf8"));
+    const parsed = decodeWorkspaceRuntimeExternals(NodeFS.readFileSync(externalsPath, "utf8"));
+    if (parsed.externalPrefixes) externalPrefixes.push(...parsed.externalPrefixes);
+    if (parsed.runtimeDependencies) runtimeDependencies.push(...parsed.runtimeDependencies);
+    if (parsed.rootDependencies) {
+      rootDependenciesByPackage.set(pkg.name, parsed.rootDependencies);
+    }
+  }
+
+  return { externalPrefixes, runtimeDependencies, rootDependenciesByPackage };
+}
+
+const WORKSPACE_RUNTIME_EXTERNALS = discoverWorkspaceRuntimeExternals();
+
 export function isRuntimeExternalCliDependency(id: string): boolean {
   return (
     CLI_RUNTIME_EXTERNAL_PREFIXES.some((prefix) => id.startsWith(prefix)) ||
-    CURSOR_RUNTIME_DEPENDENCIES.some((name) => id === name || id.startsWith(`${name}/`))
+    WORKSPACE_RUNTIME_EXTERNALS.externalPrefixes.some((prefix) => id.startsWith(prefix)) ||
+    CURSOR_RUNTIME_DEPENDENCIES.some((name) => id === name || id.startsWith(`${name}/`)) ||
+    WORKSPACE_RUNTIME_EXTERNALS.runtimeDependencies.some(
+      (name) => id === name || id.startsWith(`${name}/`),
+    )
   );
 }
 
@@ -91,13 +154,30 @@ export function shouldBundleCliDependency(id: string): boolean {
   return !isExternalCliDependency(id);
 }
 
+/** Select runtime-external dependency roots declared by workspace packages present in `dependencies`. */
+export function selectWorkspaceRuntimeExternalDependencies(
+  dependencies: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const name of Object.keys(dependencies)) {
+    const extras = WORKSPACE_RUNTIME_EXTERNALS.rootDependenciesByPackage.get(name);
+    if (extras) {
+      Object.assign(result, extras);
+    }
+  }
+  return result;
+}
+
 /** Select direct dependency roots whose runtime closure belongs in the sidecar. */
 export function selectCliRuntimeExternalDependencies(
   dependencies: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(dependencies).filter(([name]) => isRuntimeExternalCliDependency(name)),
-  );
+  return {
+    ...Object.fromEntries(
+      Object.entries(dependencies).filter(([name]) => isRuntimeExternalCliDependency(name)),
+    ),
+    ...selectWorkspaceRuntimeExternalDependencies(dependencies),
+  };
 }
 
 /**

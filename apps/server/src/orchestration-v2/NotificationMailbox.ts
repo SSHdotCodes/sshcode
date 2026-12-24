@@ -4,11 +4,14 @@ import {
   type NodeId,
   type ThreadId,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2Subagent,
   type ProviderTurnId,
 } from "@t3tools/contracts";
 
+import { CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX } from "./createdChatFailure.ts";
+import { SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX } from "./secretRequestAnswer.ts";
 import { seenLineForLead } from "./SubagentSeen.ts";
 import { taskReference } from "./taskReference.ts";
 
@@ -40,19 +43,41 @@ export function resultsForNextTurn(
   );
 }
 
+/**
+ * The new offer of results whose wake was cut before the lead read them. After a restart
+ * that offer is the wake starting over, so no restart continuation may repeat it.
+ */
+export function reofferedWake(
+  cut: Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion"> | null | undefined,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "delegatedCompletion">>,
+) {
+  const owned = cut?.delegatedCompletion;
+  if (owned === undefined) return undefined;
+  const delivery = runs.find((run) => run.id === owned.parentRunId)?.delegatedCompletion?.delivery;
+  return delivery != null &&
+    delivery.messageId !== cut?.id &&
+    delivery.taskIds.some((id) => owned.taskIds.includes(id))
+    ? delivery
+    : undefined;
+}
+
 /** Keep the wake on the message when a queued input or declined steer moves to another run. */
 export function threadSendFields(
   input: Pick<
     OrchestrationV2ConversationMessage,
-    "senderThreadId" | "notifySenderOnCompletion" | "linkedPeer"
+    "senderThreadId" | "senderLabel" | "notifySenderOnCompletion" | "linkedPeer"
   >,
 ) {
   return {
     ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+    ...(input.senderLabel === undefined ? {} : { senderLabel: input.senderLabel }),
     ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
     ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
   };
 }
+
+/** The wake a chat gets when a message it sent to another chat is answered. */
+export const THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX = "message:thread-send-completion:";
 
 const USER_TASK_PREVIEW_CHARS = 180;
 /** Matches task_status's page size so typical single reports arrive whole without an extra round trip. */
@@ -174,6 +199,19 @@ function wakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status" | "resul
 function minimalWakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">): string {
   if (task.status === "waiting") return "NEEDS ANSWER";
   return task.status === "failed" ? "FAILED" : task.status;
+}
+
+export function delegatedFailureHandoff(failure: string, lastAssistantMessage?: string): string {
+  const draft = lastAssistantMessage?.trim();
+  const excerpt =
+    draft && draft.length > 1500
+      ? `${draft.slice(0, 1499).replace(/[\uD800-\uDBFF]$/u, "")}…`
+      : draft;
+  return [
+    failure,
+    ...(excerpt ? [`Partial work: ${excerpt}`] : []),
+    "Continue this subagent with t3_thread_send.",
+  ].join("\n\n");
 }
 
 /** What a lead reads when delegated tasks finish: per task, a header, the app's facts, the report. */
@@ -345,6 +383,16 @@ export function delegatedCompletionWakeDetail(
   return build();
 }
 
+/**
+ * The provider began this turn itself, so its prompt text never reaches the model: anything
+ * added to it would be lost, and has to wait for the next prompt.
+ */
+export function isProviderStartedTurn(
+  message: Pick<OrchestrationV2ConversationMessage, "createdBy" | "creationSource">,
+): boolean {
+  return message.createdBy === "agent" && message.creationSource === "provider";
+}
+
 /** A wake attaches to output held in provider memory, which Stop or process loss discards. */
 export function isBufferedProviderNotification(
   message: Pick<
@@ -353,8 +401,7 @@ export function isBufferedProviderNotification(
   >,
 ): boolean {
   return (
-    message.createdBy === "agent" &&
-    message.creationSource === "provider" &&
+    isProviderStartedTurn(message) &&
     message.notification !== undefined &&
     message.delegatedCompletion === undefined
   );
@@ -379,6 +426,38 @@ export function isAutomaticWakeMessage(
 }
 
 /**
+ * Server news that joins the chat's running turn instead of starting a turn of its own: monitor
+ * output, a subagent's question or result, an answer from a chat this one messaged, a created
+ * chat's failure, and a secret the user just saved or declined. A result the chat waited for
+ * itself (`settled_only`) is not news to the turn that waited.
+ */
+export function joinsLiveTurn(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "id" | "createdBy" | "creationSource" | "notification" | "delegatedCompletion"
+  >,
+  subagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "id" | "completionWake">>,
+): boolean {
+  if (message.createdBy !== "agent" || message.creationSource !== "server") return false;
+  if (message.delegatedCompletion !== undefined) {
+    return message.delegatedCompletion.taskIds.every(
+      (id) => subagents.find((task) => task.id === id)?.completionWake === "always",
+    );
+  }
+  const kind = message.notification?.source.kind;
+  return (
+    kind === "monitor" ||
+    kind === "delegated_task" ||
+    (kind !== undefined &&
+      [
+        THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX,
+        CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX,
+        SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX,
+      ].some((prefix) => message.id.startsWith(prefix)))
+  );
+}
+
+/**
  * A message another chat's agent sent through `t3_thread_send` or `delegate_task`, such as a
  * parent's follow-up to its child. The sender waits on it, so a restart must not hold it for the
  * user either: a held follow-up never runs and its parent shows the child as working forever.
@@ -386,16 +465,14 @@ export function isAutomaticWakeMessage(
 export function isAgentSentMessage(
   message: Pick<
     OrchestrationV2ConversationMessage,
-    | "id"
-    | "createdBy"
-    | "creationSource"
-    | "senderThreadId"
+    "id" | "createdBy" | "creationSource" | "senderThreadId" | "senderLabel"
   >,
 ): boolean {
   return (
     message.createdBy === "agent" &&
     message.creationSource === "mcp" &&
     (message.senderThreadId !== undefined ||
+      message.senderLabel !== undefined ||
       // A batch from different siblings has no single sender.
       message.id.startsWith("message:held-subagent-updates:"))
   );

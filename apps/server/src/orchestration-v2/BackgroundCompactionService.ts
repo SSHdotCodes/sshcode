@@ -237,6 +237,7 @@ export const make = Effect.gen(function* () {
       // The session runs the turn's selection: the run's with the harness default effort filled
       // in. A run left on Default would otherwise never match the session it compacts for.
       const modelSelection = yield* registry.resolveTurnModelSelection(run.modelSelection);
+      if (modelSelection === null) return;
       const source: BackgroundCompactionSource = {
         appThreadId: input.threadId,
         providerThreadId: providerThread.id,

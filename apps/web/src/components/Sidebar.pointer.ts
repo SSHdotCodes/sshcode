@@ -10,6 +10,8 @@ export function SidebarDragLifecycle({ onUnmount }: { onUnmount: () => void }) {
 
 type Options = {
   distance: number;
+  /** The handle is `touch-none`: the browser never scrolls with a finger that starts there. */
+  touchNone?: boolean;
   onAttach: (sensor: SidebarPointerSensor) => void;
   onFinish: (started: boolean) => void;
   /** Return true to claim the move: the sort gesture then ignores this pointer position. */
@@ -17,6 +19,11 @@ type Options = {
   /** Return true when the release was consumed elsewhere, so the sort is cancelled. */
   onDrop?: (point: { x: number; y: number }) => boolean;
 };
+
+// A browser that scrolls with a finger takes it over after about 15px and cancels the pointer. Safari
+// can send two more moves before that, also when the page was busy, so a drag waits for a few more.
+const TOUCH_SLOP = 16;
+const TOUCH_MOVES_BEFORE_DRAG = 4;
 
 /** A sidebar gesture ends on release, cancellation, or loss of its window.
  * Own the listeners so unmounting the list can cancel the sensor too. */
@@ -30,6 +37,7 @@ export class SidebarPointerSensor {
   ];
   autoScrollEnabled = true;
   private phase: "pending" | "dragging" | "finished" = "pending";
+  private movesPastSlop = 0;
   private readonly pointer: PointerEvent;
   private readonly document: Document;
   private readonly window: Window;
@@ -81,7 +89,12 @@ export class SidebarPointerSensor {
         x: event.clientX - this.pointer.clientX,
         y: event.clientY - this.pointer.clientY,
       };
-      if (Math.hypot(offset.x, offset.y) <= this.props.options.distance) {
+      const distance = Math.hypot(offset.x, offset.y);
+      const starts =
+        this.pointer.pointerType === "touch" && !this.props.options.touchNone
+          ? distance > TOUCH_SLOP && ++this.movesPastSlop > TOUCH_MOVES_BEFORE_DRAG
+          : distance > this.props.options.distance;
+      if (!starts) {
         this.props.onPending(
           this.props.active,
           { distance: this.props.options.distance },

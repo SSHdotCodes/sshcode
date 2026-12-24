@@ -217,6 +217,7 @@ export function createEnvironmentCatalogAtoms<R, E>(
         Effect.flatMap((registry) => registry.register(target)),
       ),
   });
+  /** Removals the app makes on its own; they keep the computer's E2E pin. */
   const remove = createRuntimeCommand(runtime, {
     label: "environment-catalog:remove",
     scheduler: commandScheduler,
@@ -224,6 +225,16 @@ export function createEnvironmentCatalogAtoms<R, E>(
     execute: (environmentId: EnvironmentIdType) =>
       EnvironmentRegistry.EnvironmentRegistry.pipe(
         Effect.flatMap((registry) => registry.remove(environmentId)),
+      ),
+  });
+  /** The user's own Remove: also forgets the computer's E2E pin, so a reset one can pair again. */
+  const removeByUser = createRuntimeCommand(runtime, {
+    label: "environment-catalog:remove-by-user",
+    scheduler: commandScheduler,
+    concurrency: serial,
+    execute: (environmentId: EnvironmentIdType) =>
+      EnvironmentRegistry.EnvironmentRegistry.pipe(
+        Effect.flatMap((registry) => registry.remove(environmentId, { forgetPin: true })),
       ),
   });
   const removeRelayEnvironments = createRuntimeCommand(runtime, {
@@ -328,6 +339,7 @@ export function createEnvironmentCatalogAtoms<R, E>(
     dismissIntroductionConflict,
     register,
     remove,
+    removeByUser,
     removeRoute,
     reorderRoutes,
     removeRelayEnvironments,

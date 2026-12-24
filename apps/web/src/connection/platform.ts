@@ -28,7 +28,7 @@ import {
   type DesktopConnectionWakeupReason,
   type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
-  type EnvironmentId,
+  EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -40,6 +40,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
@@ -203,12 +204,15 @@ const layerWakeups = Wakeups.layer({
                 hiddenAtMs = null;
               }
             };
+            const focused = () => Queue.offerUnsafe(queue, "window-focus");
             document.addEventListener("visibilitychange", listener);
-            return listener;
+            window.addEventListener("focus", focused);
+            return { listener, focused };
           }),
-          (listener) =>
+          ({ listener, focused }) =>
             Effect.sync(() => {
               document.removeEventListener("visibilitychange", listener);
+              window.removeEventListener("focus", focused);
             }),
         ).pipe(Effect.asVoid),
       ),
@@ -245,7 +249,7 @@ function sshPreparationError(cause: unknown) {
   }
   return new ConnectionTransientError({
     reason: "remote-unavailable",
-    detail: `Could not prepare the SSH environment: ${message}`,
+    detail: `Could not prepare the SSH computer: ${message}`,
   });
 }
 
@@ -266,7 +270,7 @@ const verifyDesktopSshEnvironment = Effect.fnUntraced(function* (
   if (expectedEnvironmentId !== undefined && descriptor.environmentId !== expectedEnvironmentId) {
     return yield* new ConnectionBlockedError({
       reason: "configuration",
-      detail: `That host reaches ${descriptor.label}, a different machine. Add it as its own environment instead.`,
+      detail: `That host reaches ${descriptor.label}, a different computer. Add it separately instead.`,
     });
   }
   return descriptor;
@@ -290,7 +294,7 @@ export const provisionDesktopSshEnvironment = Effect.fn(
   if (pairingToken === null) {
     return yield* new ConnectionBlockedError({
       reason: "authentication",
-      detail: "The SSH environment did not issue a pairing credential.",
+      detail: "The SSH computer did not issue a pairing credential.",
     });
   }
   const descriptor = yield* verifyDesktopSshEnvironment(
@@ -383,7 +387,7 @@ const layerCapabilities = Layer.effectContext(
         if (session === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",
-            detail: "Sign in to T3 Connect to connect this environment.",
+            detail: "Sign in to T3 Connect to connect this computer.",
           });
         }
         const token = yield* session.readClerkToken().pipe(
@@ -424,7 +428,7 @@ const layerCapabilities = Layer.effectContext(
           if (bridge === undefined) {
             return yield* new ConnectionBlockedError({
               reason: "unsupported",
-              detail: "SSH environments are only available in the desktop app.",
+              detail: "SSH connections are only available in the desktop app.",
             });
           }
           const provisioned = yield* provisionDesktopSshEnvironment(
@@ -444,7 +448,7 @@ const layerCapabilities = Layer.effectContext(
         if (bridge === undefined) {
           return yield* new ConnectionBlockedError({
             reason: "unsupported",
-            detail: "SSH environments are only available in the desktop app.",
+            detail: "SSH connections are only available in the desktop app.",
           });
         }
         return yield* prepareDesktopSshEnvironment(
@@ -465,7 +469,7 @@ const layerCapabilities = Layer.effectContext(
           catch: (cause) =>
             new ConnectionTransientError({
               reason: "remote-unavailable",
-              detail: `Could not disconnect the SSH environment: ${String(cause)}`,
+              detail: `Could not disconnect the SSH computer: ${String(cause)}`,
             }),
         });
       }),
@@ -495,6 +499,47 @@ const loadPrimaryConnectionRegistration = Effect.fn(
     }),
   });
 });
+
+// Who the desktop app's own server was at the last launch. A launch shows its saved chats under
+// this name at once; the server itself needs a second or more before it can say it.
+const PRIMARY_IDENTITY_KEY = "t3code:desktop-primary-identity";
+const PrimaryIdentity = Schema.fromJsonString(
+  Schema.Struct({ environmentId: EnvironmentId, label: Schema.String }),
+);
+
+const rememberPrimaryIdentity = ({ environmentId, label }: PrimaryConnectionTarget) =>
+  Schema.encodeEffect(PrimaryIdentity)({ environmentId, label }).pipe(
+    Effect.flatMap((identity) =>
+      Effect.try(() => {
+        if (window.desktopBridge?.getHostEnvironmentId === undefined) return;
+        window.localStorage.setItem(PRIMARY_IDENTITY_KEY, identity);
+      }),
+    ),
+    Effect.ignore,
+  );
+
+/** The ID recorded in the app's own folder, which its server answers with. Null when unknown. */
+const readHostEnvironmentId = Effect.tryPromise(
+  async () => (await window.desktopBridge?.getHostEnvironmentId?.()) ?? null,
+).pipe(Effect.orElseSucceed(() => null));
+
+/** The app's own server as last seen, if its folder still names the same one. */
+const rememberedPrimaryRegistration = Effect.gen(function* () {
+  const identity = yield* Effect.try(() => window.localStorage.getItem(PRIMARY_IDENTITY_KEY)).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(PrimaryIdentity)),
+    Effect.option,
+  );
+  if (Option.isNone(identity)) return Option.none();
+  if ((yield* readHostEnvironmentId) !== identity.value.environmentId) return Option.none();
+  const read = readPrimaryEnvironmentTargetResult();
+  if (read._tag === "Failure" || read.target?.source !== "desktop-managed") return Option.none();
+  const { httpBaseUrl, wsBaseUrl } = read.target.target;
+  return Option.some(
+    new PrimaryConnectionRegistration({
+      target: new PrimaryConnectionTarget({ ...identity.value, httpBaseUrl, wsBaseUrl }),
+    }),
+  );
+}).pipe(Effect.withSpan("web.connectionPlatform.rememberedPrimaryRegistration"));
 
 // A desktop-local secondary backend (e.g. a parallel WSL backend) lives on its
 // own loopback origin, so — unlike the same-origin primary — it authenticates
@@ -718,6 +763,7 @@ export const layerPlatformConnectionSource = Layer.effect(
     const primaryCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
     const secondaryCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
     const rejectedRef = yield* Ref.make(new Map<string, RejectedSecondaryBootstrap>());
+    let remembered = Option.none<PrimaryConnectionRegistration>();
 
     // Main-process push wakeup latch: swapped atomically so pushes arriving while
     // a discovery pass is in flight are never missed.
@@ -732,6 +778,18 @@ export const layerPlatformConnectionSource = Layer.effect(
         ? undefined
         : window.desktopBridge?.onLocalEnvironmentBootstrapsChanged?.(wakeTopologyReaders);
     yield* Effect.addFinalizer(() => Effect.sync(() => unsubscribeTopologyChanges?.()));
+
+    // Replacing the remembered server deletes what this window saved for it, drafts included. So
+    // while the app's folder still names it, another answer comes from a program on its port.
+    const refuseStranger = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+      if (Option.isNone(remembered)) return;
+      const known = remembered.value.target.environmentId;
+      if (environmentId === known || (yield* readHostEnvironmentId) !== known) return;
+      return yield* new ConnectionTransientError({
+        reason: "endpoint-unavailable",
+        detail: "Another server answers on the port of this app's own server.",
+      });
+    });
 
     // Discovery is public. Local sign-in and other backends must not gate it.
     const buildPrimaryRegistration = Effect.gen(function* () {
@@ -765,12 +823,15 @@ export const layerPlatformConnectionSource = Layer.effect(
           registrations.push(cached.registration);
         } else {
           const built = yield* loadPrimaryConnectionRegistration(primaryTarget).pipe(
+            Effect.tap(({ target }) => refuseStranger(target.environmentId)),
             Effect.tapError((error) =>
               Effect.logWarning("Could not discover the primary environment.", { error }),
             ),
             Effect.option,
           );
           if (Option.isSome(built)) {
+            remembered = Option.none();
+            yield* rememberPrimaryIdentity(built.value.target);
             const cacheEntry = { signature, registration: built.value };
             next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cacheEntry);
             registrations.push(built.value);
@@ -974,6 +1035,17 @@ export const layerPlatformConnectionSource = Layer.effect(
         }),
     );
 
+    const rememberedPrimary = Stream.fromEffect(
+      Effect.tap(rememberedPrimaryRegistration, (found) =>
+        Effect.sync(() => {
+          remembered = found;
+        }),
+      ),
+    ).pipe(
+      Stream.filter(Option.isSome),
+      Stream.map(({ value }) => ({ source: "primary" as const, registrations: [value] })),
+    );
+
     const secondaryRegistrations = supportsDesktopSecondaryBootstraps()
       ? Stream.paginate({ sleepMs: 0, wakeTarget: topologyWakeDeferred }, (state) =>
           Effect.gen(function* () {
@@ -1000,7 +1072,10 @@ export const layerPlatformConnectionSource = Layer.effect(
       left.length === right.length && left.every((entry, index) => entry === right[index]);
 
     return PlatformConnectionSource.PlatformConnectionSource.of({
-      registrations: Stream.merge(primaryRegistrations, secondaryRegistrations).pipe(
+      registrations: Stream.merge(
+        Stream.concat(rememberedPrimary, primaryRegistrations),
+        secondaryRegistrations,
+      ).pipe(
         Stream.scan(
           () => new Map<string, ReadonlyArray<PlatformConnectionRegistration>>(),
           (current, update) =>

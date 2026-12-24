@@ -5,15 +5,19 @@ import {
   overviewActionCommand,
   overviewActionCopy,
   OVERVIEW_DONE_ACTIONS_STORAGE_KEY,
+  type OverviewActionFailure,
   type OverviewOfferedAction,
 } from "@t3tools/client-runtime/overview-actions";
+import { markOverviewDone } from "@t3tools/client-runtime/state/shared-choices";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useRef, useState } from "react";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { randomUUID } from "../../lib/utils";
 import { useThreadShells } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
+import { updateSharedChoices, useSharedChoices } from "../../state/sharedChoices";
 import { createdChatShellAtom, threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
@@ -25,13 +29,15 @@ export function OverviewActionCard({
   readonly offer: OverviewOfferedAction;
   readonly environmentId: EnvironmentId;
 }) {
-  const [done, setDone] = useLocalStorage(
+  // Marks from before devices shared them stay in this older key.
+  const [doneBefore] = useLocalStorage(
     `${OVERVIEW_DONE_ACTIONS_STORAGE_KEY}:${environmentId}:${offer.id}`,
     false,
     Schema.Boolean,
   );
+  const done = useSharedChoices().overviewDone?.[offer.id] !== undefined || doneBefore;
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<OverviewActionFailure | null>(null);
   const pending = useRef(false);
   const navigate = useNavigate();
   const local = useAtomValue(createdChatShellAtom({ environmentId, threadId: offer.threadId }));
@@ -53,19 +59,26 @@ export function OverviewActionCard({
     if (!allowed || command === null || pending.current || done) return;
     pending.current = true;
     setBusy(true);
-    setFailed(false);
     try {
-      const succeeded = await confirmOverviewAction(offer, target, environmentId, {
-        open: (environmentId, threadId) =>
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: { environmentId, threadId },
-          }),
-        start,
-        stop,
-      });
-      if (succeeded) setDone(true);
-      else setFailed(true);
+      const failed = await confirmOverviewAction(
+        offer,
+        target,
+        environmentId,
+        {
+          open: (environmentId, threadId) =>
+            void navigate({
+              to: "/$environmentId/$threadId",
+              params: { environmentId, threadId },
+            }),
+          start,
+          stop,
+          newId: randomUUID,
+        },
+        failure?.attempt,
+      );
+      setFailure(failed);
+      if (failed === null)
+        updateSharedChoices((saved) => markOverviewDone(saved, offer.id, Date.now()));
     } finally {
       pending.current = false;
       setBusy(false);
@@ -84,9 +97,9 @@ export function OverviewActionCard({
       >
         {copy.label}
       </Button>
-      {failed ? (
+      {failure && !busy ? (
         <p role="alert" className="w-full text-xs text-destructive">
-          That didn't go through. Try again.
+          {failure.reason ?? "That didn't go through. Try again."}
         </p>
       ) : null}
     </div>

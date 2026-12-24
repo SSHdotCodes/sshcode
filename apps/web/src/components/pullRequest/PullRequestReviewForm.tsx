@@ -10,6 +10,7 @@ import { CheckIcon, MessageSquareIcon, XCircleIcon } from "lucide-react";
 import { useState, type ReactNode, type RefObject } from "react";
 
 import { pullRequestEnvironment } from "~/state/pullRequests";
+import { sendOnce } from "~/state/sendOnce";
 
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
@@ -88,16 +89,15 @@ export function PullRequestReviewForm({
     if (pending) return;
     const submittedBody = body;
     const submittedComments = comments;
+    const review = {
+      verdict: verdict.value,
+      body: submittedBody,
+      comments: submittedComments,
+    };
     onPendingChange(true);
-    const result = await submitReview({
-      environmentId,
-      input: {
-        ...reference,
-        verdict: verdict.value,
-        body: submittedBody,
-        comments: submittedComments,
-      },
-    });
+    const result = await sendOnce([environmentId, reference, review], (clientRequestId) =>
+      submitReview({ environmentId, input: { ...reference, clientRequestId, ...review } }),
+    );
     onPendingChange(false);
     if (result._tag === "Failure") {
       // The draft is kept: whatever went wrong, retyping the review is not the answer.

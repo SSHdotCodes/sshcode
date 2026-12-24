@@ -613,6 +613,17 @@ describe("V2 find state", () => {
     expect(find.timelineProps.findExpanded).toBe(false);
   });
 
+  it("hands the bar the same step handlers while an answer streams", async () => {
+    const chunk = () =>
+      ({ visibleTurnItems: [], runs: [] }) as NonNullable<Parameters<typeof Probe>[0]["content"]>;
+    await act(async () => {
+      renderer = create(<Probe environmentId={a} content={chunk()} />);
+    });
+    const { onNext, onPrevious } = find.barProps;
+    await act(async () => renderer?.update(<Probe environmentId={a} content={chunk()} />));
+    expect(find.barProps.onNext).toBe(onNext);
+    expect(find.barProps.onPrevious).toBe(onPrevious);
+  });
   it("keeps search unavailable when the server does not support it", async () => {
     await act(async () => {
       renderer = create(<Probe environmentId={a} enabled={false} />);

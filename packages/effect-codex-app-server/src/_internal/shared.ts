@@ -31,8 +31,9 @@ export const decodeOptionalPayload = <A, I>(
     );
   }
 
+  // Eager: a payload that already decoded is returned as it is, with nothing left to run.
   return Schema.decodeUnknownEffect(schema)(raw).pipe(
-    Effect.mapError((error) =>
+    Effect.mapErrorEager((error) =>
       CodexError.CodexAppServerRequestError.invalidPayload(method, "decode-payload", error),
     ),
   );
@@ -65,7 +66,7 @@ export const decodeNotificationPayload = <A, I>(
   raw: unknown,
 ): Effect.Effect<A, CodexError.CodexAppServerProtocolParseError> =>
   decodeOptionalPayload(method, schema, raw).pipe(
-    Effect.mapError((error) =>
+    Effect.mapErrorEager((error) =>
       CodexError.CodexAppServerProtocolParseError.fromRequestError(
         "decode-notification-payload",
         method,

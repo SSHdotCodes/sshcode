@@ -11,6 +11,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as SpawnLauncher from "./SpawnLauncher.ts";
+
 // libuv's _PATH_DEFPATH, searched when the child environment has no PATH.
 const DEFAULT_PATH = "/usr/bin:/bin";
 
@@ -133,6 +135,17 @@ const findExecutable = Effect.fnUntraced(function* (
   return yield* spawnFailure(command, denied ? "EACCES" : "ENOENT");
 });
 
+// The same command with its environment written out, so the launcher can start it.
+const fromLauncher = (command: ChildProcess.StandardCommand) => {
+  const { env, extendEnv, ...options } = command.options;
+  return ChildProcess.make(command.command, command.args, {
+    ...options,
+    env: SpawnLauncher.markForLauncher(
+      env === undefined || extendEnv === true ? { ...process.env, ...env } : env,
+    ),
+  });
+};
+
 const make = Effect.gen(function* () {
   const native = yield* ChildProcessSpawner.ChildProcessSpawner;
   if ((yield* HostProcess.Platform) === "win32") return native;
@@ -171,7 +184,17 @@ const make = Effect.gen(function* () {
 
   return ChildProcessSpawner.make(
     Effect.fn("NonBlockingSpawner.spawn")(function* (command) {
-      return yield* native.spawn(yield* prepare(command));
+      const prepared = yield* prepare(command);
+      if (prepared._tag !== "StandardCommand" || SpawnLauncher.launcherPid() === undefined) {
+        return yield* native.spawn(prepared);
+      }
+      return yield* native.spawn(fromLauncher(prepared)).pipe(
+        // The launcher died before it answered, and nobody has used the streams yet.
+        Effect.catchIf(
+          (error) => error.reason.cause instanceof SpawnLauncher.LauncherLostError,
+          () => native.spawn(prepared),
+        ),
+      );
     }),
   );
 });
@@ -180,5 +203,6 @@ const make = Effect.gen(function* () {
  * Where `/usr/bin/env` takes `-C` (Linux with GNU coreutils, recent macOS), replaces the
  * provided `ChildProcessSpawner` with one that never hands libuv a cwd or a PATH search, so a
  * hung network mount stalls only the child. Elsewhere it passes the provided one through.
+ * While a `SpawnLauncher` runs, commands start from it instead of forking the server.
  */
 export const layer = Layer.effect(ChildProcessSpawner.ChildProcessSpawner, make);

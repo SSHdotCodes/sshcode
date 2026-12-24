@@ -207,6 +207,12 @@ it.each(["local-exec", "remote-links"] as const)(
   },
 );
 
+it("is not a blank button when this computer has no editor to open", async () => {
+  state.allowed.add(selected);
+  await renderPicker([]);
+  expect(primaryButton().findAllByType("svg").length).toBeGreaterThan(0);
+});
+
 describe("host editor access", () => {
   it("uses the selected grant for both the button and a retained shortcut", async () => {
     state.allowed.add(selected);

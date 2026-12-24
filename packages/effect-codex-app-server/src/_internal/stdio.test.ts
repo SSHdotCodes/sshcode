@@ -1,68 +1,79 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as PlatformError from "effect/PlatformError";
-import { ChildProcessSpawner } from "effect/process";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 
-import * as CodexError from "../errors.ts";
-import { makeTerminationError } from "./stdio.ts";
+import { runForEachUntil } from "./stdio.ts";
 
-describe("Codex App Server child process termination", () => {
-  it.effect("retains the process identifier with the exit code", () =>
-    Effect.gen(function* () {
-      const error = yield* makeTerminationError({
-        pid: ChildProcessSpawner.ProcessId(51),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(9)),
-      });
+it.effect("reads everything in order and ends with the stream", () =>
+  Effect.gen(function* () {
+    const seen: Array<number> = [];
+    yield* runForEachUntil(Stream.range(1, 500), Effect.never, (value) =>
+      Effect.andThen(
+        value % 50 === 0 ? Effect.yieldNow : Effect.void,
+        Effect.sync(() => void seen.push(value)),
+      ),
+    );
+    assert.deepEqual(
+      seen,
+      Array.from({ length: 500 }, (_, index) => index + 1),
+    );
+  }),
+);
 
-      assert.instanceOf(error, CodexError.CodexAppServerProcessExitedError);
-      assert.equal(error.pid, 51);
-      assert.equal(error.code, 9);
-      assert.equal(error.message, "Codex App Server process exited with code 9");
-    }),
-  );
+it.effect("stops a waiting reader when told to end", () =>
+  Effect.gen(function* () {
+    const queue = yield* Queue.unbounded<string>();
+    const end = yield* Deferred.make<void>();
+    const handled = yield* Deferred.make<void>();
+    const reading = yield* runForEachUntil(Stream.fromQueue(queue), Deferred.await(end), () =>
+      Effect.asVoid(Deferred.succeed(handled, undefined)),
+    ).pipe(Effect.forkChild);
+    yield* Queue.offer(queue, "first");
+    yield* Deferred.await(handled);
+    yield* Deferred.succeed(end, undefined);
+    assert.isTrue(Exit.isSuccess(yield* Fiber.await(reading)));
+  }),
+);
 
-  it.effect("translates the spawner signal without passing through the command or path", () =>
-    Effect.gen(function* () {
-      const error = yield* makeTerminationError({
-        pid: ChildProcessSpawner.ProcessId(42),
-        exitCode: Effect.fail(
-          PlatformError.systemError({
-            _tag: "Unknown",
-            module: "ChildProcess",
-            method: "exitCode",
-            pathOrDescriptor: "/private/fixture",
-            cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
-          }),
-        ),
-      });
-      assert.instanceOf(error, CodexError.CodexAppServerProcessExitedError);
-      assert.equal(error.signal, 9);
-      assert.notInclude(JSON.stringify(error), "fixture");
-    }),
-  );
+it.effect("finishes the line it is on and the one already waiting before it ends", () =>
+  Effect.gen(function* () {
+    const queue = yield* Queue.unbounded<string>();
+    const end = yield* Deferred.make<void>();
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const seen: Array<string> = [];
+    const reading = yield* runForEachUntil(Stream.fromQueue(queue), Deferred.await(end), (line) =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(started, undefined);
+        yield* Deferred.await(release);
+        // A slow line must not be cut off by the end that has already come.
+        yield* Effect.yieldNow;
+        seen.push(line);
+      }),
+    ).pipe(Effect.forkChild);
+    yield* Queue.offer(queue, "current");
+    yield* Deferred.await(started);
+    yield* Queue.offer(queue, "waiting");
+    yield* Deferred.succeed(end, undefined);
+    yield* Effect.yieldNow;
+    assert.deepEqual(seen, []);
+    yield* Deferred.succeed(release, undefined);
+    assert.isTrue(Exit.isSuccess(yield* Fiber.await(reading)));
+    assert.deepEqual(seen, ["current", "waiting"]);
+  }),
+);
 
-  it.effect("retains the process identifier and exact exit-status cause", () =>
-    Effect.gen(function* () {
-      const rootCause = new Error("private process diagnostics");
-      const cause = PlatformError.systemError({
-        _tag: "Unknown",
-        module: "ChildProcess",
-        method: "exitCode",
-        cause: rootCause,
-      });
-      const error = yield* makeTerminationError({
-        pid: ChildProcessSpawner.ProcessId(52),
-        exitCode: Effect.fail(cause),
-      });
-
-      assert.instanceOf(error, CodexError.CodexAppServerTransportError);
-      assert.equal(error.pid, 52);
-      assert.strictEqual(error.cause, cause);
-      assert.equal(
-        error.message,
-        "Codex App Server transport operation 'read-process-exit-status' failed.",
-      );
-      assert.notInclude(error.message, rootCause.message);
-    }),
-  );
-});
+it.effect("fails with the line that failed and reads no further", () =>
+  Effect.gen(function* () {
+    const seen: Array<number> = [];
+    const error = yield* runForEachUntil(Stream.range(1, 5), Effect.never, (value) =>
+      value === 3 ? Effect.fail("broken" as const) : Effect.sync(() => void seen.push(value)),
+    ).pipe(Effect.flip);
+    assert.strictEqual(error, "broken");
+    assert.deepEqual(seen, [1, 2]);
+  }),
+);

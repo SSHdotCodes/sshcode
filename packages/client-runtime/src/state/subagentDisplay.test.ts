@@ -12,10 +12,14 @@ import {
   subagentCardDetail,
   subagentDetailPreview,
   subagentSpeed,
+  subagentStatusLabel,
   isResearchSubagent,
   researchReportPreview,
   researchSources,
   teamRingSlots,
+  subagentActivityLine,
+  subagentLine,
+  subagentResultLine,
 } from "./subagentDisplay.js";
 
 describe("subagent groups", () => {
@@ -253,6 +257,20 @@ describe("subagentDetailPreview", () => {
   });
 });
 
+it("keeps the lead agent's next step out of a failed subagent's card", () => {
+  const result = "The provider ran out of credit.\n\nContinue this subagent with t3_thread_send.";
+  expect(subagentCardDetail(result)).toBe("The provider ran out of credit.");
+  expect(subagentDetailPreview({ status: "failed", result })).toBe(
+    "The provider ran out of credit.",
+  );
+});
+
+it("says plainly that a subagent ended without a report", () => {
+  const result = "Child task completed without an assistant result.";
+  expect(subagentResultLine(result)).toBe("Finished without a report");
+  expect(subagentDetailPreview({ status: "completed", result })).toBe("Finished without a report");
+});
+
 it.each([279, 280, 281])("preserves the preview boundary at %i characters", (length) => {
   const result = "x".repeat(length);
   expect(subagentDetailPreview({ status: "completed", result })).toBe(
@@ -308,6 +326,8 @@ describe("subagentCardDetail", () => {
     ["[docs](https://en.wikipedia.org/wiki/T3_(protocol))", "docs"],
     ["[report](outputs/report%20(final).md)", "report"],
     ["[report](outputs/report\\(final.md)", "report"],
+    ["## Result **Both fixes** are in, 2 ** 3 is 8", "Result Both fixes are in, 2 ** 3 is 8"],
+    ["Set __init__ and `a**b`", "Set __init__ and a**b"],
   ])("strips image and link markup from %s", (detail, expected) => {
     expect(subagentCardDetail(detail)).toBe(expected);
   });
@@ -393,5 +413,70 @@ describe("teamRingSlots", () => {
       expect(Math.hypot(slot.left - 50, slot.top - 50)).toBeCloseTo(29, 1);
     }
     expect(teamRingSlots(2).map((slot) => slot.top)).toEqual([24, 76]);
+  });
+});
+
+it("words a research subagent by its work, and a resting one as resting", () => {
+  expect(subagentStatusLabel("pending")).toBe("Queued");
+  expect(subagentStatusLabel("running", true)).toBe("Researching…");
+  expect(subagentStatusLabel("completed", true)).toBe("Research done");
+  expect(subagentStatusLabel("idle", true)).toBe("Idle · resumable");
+  expect(subagentStatusLabel("failed", true)).toBe("Failed");
+});
+
+describe("one line per subagent", () => {
+  it("takes a report's first words past its heading, code and tables", () => {
+    expect(
+      subagentResultLine(
+        "## Final report\n\n**Verdict:**\n\nChat switching is down to **74 ms**.\nOne restyle now.\n\n- more",
+      ),
+    ).toBe("Chat switching is down to 74 ms. One restyle now.");
+    expect(subagentResultLine("```\nlog\n```\n| a | b |\nIt works.")).toBe("It works.");
+    expect(subagentResultLine("Result:\nTwo real problems, both small.")).toBe(
+      "Two real problems, both small.",
+    );
+    // Nothing but a heading is still better than an empty row.
+    expect(subagentResultLine("## All green")).toBe("All green");
+    expect(subagentResultLine("word ".repeat(2_000))!.length).toBeLessThanOrEqual(281);
+    expect(subagentResultLine(null)).toBeNull();
+  });
+
+  it("gives a failure's reason without the subagent's last words", () => {
+    expect(
+      subagentLine({
+        status: "failed",
+        result:
+          "The model stopped answering.\n\nLast assistant message before the run failed:\n\nChecking.",
+      }),
+    ).toEqual({ lead: "Failed", tone: "failed", detail: "The model stopped answering." });
+  });
+
+  it("puts what the owner must do before what it is doing, and always has a line", () => {
+    const doing = "Writing a test that fails first.";
+    expect(subagentLine({ status: "running", needsYou: "input", activity: doing })).toEqual({
+      lead: "Needs your answer",
+      tone: "needs-you",
+      detail: null,
+    });
+    expect(subagentLine({ status: "running", activity: doing }).detail).toBe(doing);
+    expect(
+      subagentLine({ status: "running", activity: doing, waitLabel: "Waiting on 2 subagents" })
+        .detail,
+    ).toBe("Waiting on 2 subagents");
+    expect(subagentLine({ status: "pending", preparing: "Copying the code" }).detail).toBe(
+      "Copying the code",
+    );
+    for (const status of ["pending", "running", "waiting", "idle", "completed"] as const)
+      expect(subagentLine({ status }).detail).toBeTruthy();
+    expect(subagentLine({ status: "interrupted" }).lead).toBe("Stopped");
+  });
+
+  it("prefers a working subagent's own words to the kind of step it is on", () => {
+    const currentStep = { itemType: "file_change", detail: "a.ts", startedAt: null };
+    expect(subagentActivityLine({ currentStep, replyPreview: "Now the fix." })).toBe(
+      "Now the fix.",
+    );
+    expect(subagentActivityLine({ currentStep, replyPreview: null })).toBe("Editing files");
+    expect(subagentActivityLine(null)).toBeNull();
   });
 });

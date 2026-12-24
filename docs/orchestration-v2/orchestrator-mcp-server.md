@@ -266,45 +266,19 @@ If `hasPendingQuestion`, pass `threadId=childThreadId` to `t3_pending_request_li
 the user; the task's completion still wakes this thread. Async questions and approvals
 do not end the wait.
 
-```ts
-type DelegateTaskResult = {
-  taskId: string;
-  childThreadId: string;
-  childRunId: string | null;
-  childNodeId: string;
-  status:
-    | "queued"
-    | "starting"
-    | "running"
-    | "waiting"
-    | "completed"
-    | "failed"
-    | "cancelled"
-    | "interrupted";
-  workState: "working" | "waiting_for_children" | "result_available";
-  hasPendingChildRuns: boolean;
-  providerInstanceId: string;
-  model: string | null;
-  summary: string | null;
-  resultContextTransferId: string | null;
-  latestTerminalRunId: string | null;
-  latestTerminalStatus: "completed" | "failed" | "cancelled" | "interrupted" | null;
-  latestTerminalSummary: string | null;
-  latestTerminalResultContextTransferId: string | null;
-  hasPendingQuestion: boolean;
-  waitTimedOut: boolean;
-};
-```
+A chat's agent re-reads every answer on each later step, so tool handlers trim answers to it with
+`apps/server/src/mcp/agentAnswers.ts`: defaults, repeats and ids no tool takes are left out.
+`includeDetails` on `t3_thread_read` and `usage_limits` returns the full answer. Services and MCP
+clients outside a chat always exchange full answers, so trimming belongs in the handler and never in
+a service.
 
 ### `task_status`
 
 Reads a delegated task from the parent thread's durable projection. A task ID
-from another parent thread is rejected. `childRunId` identifies the original
-run. `status: "starting"` means the child's provider has not started its turn
+from another parent thread is rejected. `status: "starting"` means the child's provider has not started its turn
 yet, so a task that stays there has not begun work. `workState` distinguishes active work, a finished turn waiting for children,
 and an available result. The task remains nonterminal until its known work
-finishes. Its published `summary` and result transfer then remain stable across
-later follow-ups. `hasPendingChildRuns` reports later queued or executing turns;
+finishes. Its published `summary` then remains stable across later follow-ups. `hasPendingChildRuns` reports later queued or executing turns;
 `latestTerminal*` exposes later executed, non-monitor results without replacing
 the published task result.
 
@@ -387,8 +361,8 @@ larger MCP results to a file instead of showing them; `hasMore` reports the
 rest. `afterPosition`/`nextPosition` read forward and
 `beforePosition`/`prevPosition` read back.
 
-Thread and message results include required `createdBy` and `creationSource`
-provenance. MCP-created threads and user-role messages use `createdBy: "agent"`
+Thread and message results carry `createdBy` and `creationSource` provenance; an
+agent's answer leaves it out only where a person wrote the text. MCP-created threads and user-role messages use `createdBy: "agent"`
 and `creationSource: "mcp"`; provider output uses `creationSource: "provider"`.
 Actor and ingress are separate so agent-authored user-role messages remain
 distinguishable from human-authored messages.

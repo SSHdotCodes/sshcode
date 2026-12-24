@@ -3,7 +3,7 @@ import {
   presentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { pendingSubagentRequestsByThread } from "@t3tools/client-runtime/state/threads";
+import { COMPLETION_ALERT_SETTLE_MS } from "@t3tools/shared/agentAwareness";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -18,8 +18,13 @@ import {
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import {
+  bringChatWindowForward,
+  isChatWindowFocused,
+  useChatWindowsStore,
+} from "../chatWindow/chatWindows";
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   useThreadNativeNotification,
@@ -28,7 +33,7 @@ import {
 import { splitPaneIndex, useSplitChatStore } from "../splitChatStore";
 import { useEnvironmentIds } from "../state/environments";
 import { environmentShell } from "../state/shell";
-import { botThreadIdsAtom, threadFamilies } from "../state/threads";
+import { botThreadIdsAtom, environmentThreadShells, threadFamilies } from "../state/threads";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
@@ -62,6 +67,14 @@ export function ThreadNotificationCoordinator() {
     },
     [],
   );
+
+  const closeNotification = useCallback((tag: string) => {
+    const shown = pending.current.get(tag);
+    if (!shown) return;
+    shown.notification.close();
+    pending.current.delete(tag);
+    setNotificationBadge(pending.current.size);
+  }, []);
 
   useEffect(() => {
     const activeIds = new Set(environmentIds);
@@ -101,6 +114,16 @@ export function ThreadNotificationCoordinator() {
     };
   }, [mode]);
 
+  // Going to a chat's own window answers its alert; going to this window answers them all.
+  useEffect(
+    () =>
+      useChatWindowsStore.subscribe(({ windows }) => {
+        for (const { environmentId, threadId, focused } of windows)
+          if (focused) closeNotification(`${environmentId}:${threadId}`);
+      }),
+    [closeNotification],
+  );
+
   if (mode === "off" && !inAppNotificationsEnabled) return null;
 
   return environmentIds.map((environmentId) => (
@@ -108,6 +131,7 @@ export function ThreadNotificationCoordinator() {
       key={environmentId}
       environmentId={environmentId}
       onNotification={onNotification}
+      closeNotification={closeNotification}
     />
   ));
 }
@@ -123,6 +147,7 @@ export function threadNotificationTitle(
 ): string {
   if (kind === "completion") return "Finished";
   if (status === "approval") return "Approval needed";
+  if (status === "plan") return "Plan ready";
   if (status === "limited") return "Usage limit reached";
   if (status === "failed") return "Failed";
   if (requestId?.startsWith("turn-item:secret-request:api-key:")) return "API key needed";
@@ -135,22 +160,29 @@ interface NotificationState {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly attention: string | null;
   readonly completion: number | null;
+  readonly confirmAt?: number;
 }
 
 function EnvironmentNotifications({
   environmentId,
   onNotification,
+  closeNotification,
 }: {
   environmentId: EnvironmentId;
   onNotification: (
     environmentId: EnvironmentId,
     notification: ThreadNotificationHandle,
   ) => () => void;
+  closeNotification: (tag: string) => void;
 }) {
   const { status: shellStatus } = useAtomValue(environmentShell.stateValueAtom(environmentId));
   const snapshot = useAtomValue(threadFamilies.snapshotAtom(environmentId));
   // The merged rows include idle ancestors needed to route a nested subagent's request.
   const threads = shellStatus === "live" ? (snapshot?.threads ?? null) : null;
+  // Subagents are skipped below, so their requests notify through the thread above them.
+  const subagentRequests = useAtomValue(
+    environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
+  );
   // Bot home chats speak through the Bots area and the bot's own alerts, not chat notifications.
   const botThreadIds = useAtomValue(botThreadIdsAtom(environmentId));
   const mode = useClientSettings((settings) => settings.notificationMode);
@@ -158,13 +190,25 @@ function EnvironmentNotifications({
   const inAppNotificationsEnabled = useClientSettings(
     (settings) => settings.inAppNotificationsEnabled,
   );
+  const hideTitles = useClientSettings((settings) => settings.screenRecordingPrivacy === true);
   const navigate = useNavigate();
   const notifyNative = useThreadNativeNotification();
   const { environmentId: activeEnvironmentId, threadId: activeThreadId } = useParams({
     strict: false,
   });
   const previous = useRef(new Map<ThreadId, NotificationState>());
+  /** In-app alerts still on screen, for muting or resolution to close. */
+  const toasts = useRef(new Map<ThreadId, Set<string>>());
+  /** Alerts currently raised per chat, so answering, reading, snoozing or deleting retracts them. */
+  const shownAlerts = useRef(
+    new Map<
+      ThreadId,
+      | { readonly kind: "input"; readonly attention: string }
+      | { readonly kind: "completion"; readonly completedAt: number }
+    >(),
+  );
   const reconnecting = useRef(false);
+  const [confirmedThrough, setConfirmedThrough] = useState(0);
 
   useEffect(() => {
     if (threads === null) {
@@ -174,6 +218,13 @@ function EnvironmentNotifications({
     const resumed = reconnecting.current;
     reconnecting.current = false;
     const next = new Map<ThreadId, NotificationState>();
+    const now = Math.max(confirmedThrough, Date.now());
+    const retract = (threadId: ThreadId) => {
+      closeNotification(`${environmentId}:${threadId}`);
+      for (const toastId of toasts.current.get(threadId) ?? []) toastManager.close(toastId);
+      shownAlerts.current.delete(threadId);
+    };
+    let nextConfirmation = Infinity;
     const activeRef =
       activeEnvironmentId && activeThreadId
         ? {
@@ -183,8 +234,6 @@ function EnvironmentNotifications({
         : null;
     const split = useSplitChatStore.getState().split;
     const visibleSplit = splitPaneIndex(split, activeRef) !== -1 ? split : null;
-    // Subagents are skipped below, so their requests notify through the thread above them.
-    const subagentRequests = pendingSubagentRequestsByThread(threads);
     for (const rawThread of threads) {
       // Helpers answer in their own UI rather than through chat notifications.
       if (
@@ -202,19 +251,35 @@ function EnvironmentNotifications({
           ? last
           : undefined;
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;
-      // The same object cannot produce a new notification.
-      if (prior?.raw === rawThread && prior.subagentRequest === subagentRequest) {
+      if (
+        prior?.raw === rawThread &&
+        prior.subagentRequest === subagentRequest &&
+        prior.confirmAt === undefined
+      ) {
         next.set(rawThread.id, prior);
         continue;
       }
       const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
       let status = resolveSidebarThreadStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
+      const alertStatus = status === "ready" && thread.hasActionableProposedPlan ? "plan" : status;
       const requestId = rawThread.pendingRuntimeRequest?.id;
+      const visitedAt = Date.parse(thread.lastVisitedAt ?? "");
+      const failedAt = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+      const seenFailure =
+        (status === "failed" || status === "limited") &&
+        Number.isFinite(visitedAt) &&
+        Number.isFinite(failedAt) &&
+        visitedAt >= failedAt;
       // Each new question or key request in a run alerts, not only the first.
       const attention =
-        status === "input" || status === "approval" || status === "failed" || status === "limited"
-          ? `${thread.latestRun?.runId ?? ""}:${status}:${requestId ?? ""}`
+        !seenFailure &&
+        (alertStatus === "input" ||
+          alertStatus === "approval" ||
+          alertStatus === "plan" ||
+          alertStatus === "failed" ||
+          alertStatus === "limited")
+          ? `${thread.latestRun?.runId ?? ""}:${alertStatus}:${requestId ?? ""}`
           : null;
       const completedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       // Commands left running (a dev server) read as ready; subagents and monitors wait.
@@ -225,13 +290,28 @@ function EnvironmentNotifications({
           ? completedAt
           : (prior?.completion ?? null);
       next.set(thread.id, { raw: rawThread, subagentRequest, attention, completion });
-      // A snoozed chat keeps working but stays quiet until its wake time.
+      // Its own turns and its subagents' questions. What happens meanwhile still counts as
+      // announced, so unmuting, unsnoozing or unarchiving replays nothing.
       if (
-        !prior ||
+        thread.notificationsMuted ||
         thread.archivedAt !== null ||
-        effectiveSnoozed(thread, { now: new Date().toISOString() })
-      )
+        effectiveSnoozed(thread, { now: new Date(now).toISOString() })
+      ) {
+        retract(thread.id);
         continue;
+      }
+      const activeAlert = shownAlerts.current.get(thread.id);
+      if (
+        activeAlert !== undefined &&
+        (activeAlert.kind === "input"
+          ? attention === null
+          : (Number.isFinite(visitedAt) && visitedAt >= activeAlert.completedAt) ||
+            status === "working" ||
+            status === "waiting")
+      ) {
+        retract(thread.id);
+      }
+      if (!prior) continue;
       const kind =
         attention && attention !== prior.attention
           ? "input"
@@ -239,24 +319,49 @@ function EnvironmentNotifications({
             ? "completion"
             : null;
       if (!kind) continue;
-      const title = threadNotificationTitle(kind, status, requestId);
+      if (kind === "completion") {
+        if (Number.isFinite(visitedAt) && completion !== null && visitedAt >= completion) continue;
+        // Keep the last announced completion until this run stays ready. Leaving ready
+        // drops its deadline, so even a late wake on the same run starts a fresh wait.
+        const confirmAt =
+          prior.raw.latestRunId === rawThread.latestRunId && prior.confirmAt !== undefined
+            ? prior.confirmAt
+            : now + COMPLETION_ALERT_SETTLE_MS;
+        if (now < confirmAt) {
+          next.set(thread.id, {
+            raw: rawThread,
+            subagentRequest,
+            attention,
+            completion: prior.completion,
+            confirmAt,
+          });
+          nextConfirmation = Math.min(nextConfirmation, confirmAt);
+          continue;
+        }
+      }
+      const threadRef = { environmentId, threadId: thread.id };
+      const isVisibleOnScreen =
+        (activeEnvironmentId === environmentId && activeThreadId === thread.id) ||
+        (visibleSplit !== null && splitPaneIndex(visibleSplit, threadRef) !== -1);
+      const isFocusedMainWindow = document.visibilityState === "visible" && document.hasFocus();
+      if (isChatWindowFocused(threadRef) || (isFocusedMainWindow && isVisibleOnScreen)) continue;
+      const title = threadNotificationTitle(kind, alertStatus, requestId);
+      const body = hideTitles ? "Chat" : thread.title;
       if (notificationSoundPlays({ notificationMode: mode, notificationSoundEvents }, kind)) {
         void playNotificationSound(kind, () => notificationSoundPlays(getClientSettings(), kind));
       }
-      const isVisibleOnScreen =
-        (activeEnvironmentId === environmentId && activeThreadId === thread.id) ||
-        (visibleSplit !== null &&
-          splitPaneIndex(visibleSplit, { environmentId, threadId: thread.id }) !== -1);
-      if (
-        inAppNotificationsEnabled &&
-        document.visibilityState === "visible" &&
-        document.hasFocus() &&
-        !isVisibleOnScreen
-      ) {
+      if (inAppNotificationsEnabled && isFocusedMainWindow) {
+        const shown = toasts.current.get(thread.id) ?? new Set();
+        toasts.current.set(thread.id, shown);
         const toastId = toastManager.add({
           type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
           title,
-          description: thread.title,
+          description: body,
+          onClose: () => {
+            shown.delete(toastId);
+            if (shown.size === 0 && toasts.current.get(thread.id) === shown)
+              toasts.current.delete(thread.id);
+          },
           data: {
             hideCopyButton: true,
             leadingIcon:
@@ -274,13 +379,18 @@ function EnvironmentNotifications({
             children: "Open chat",
             onClick: () => {
               toastManager.close(toastId);
-              void navigate({
-                to: "/$environmentId/$threadId",
-                params: { environmentId, threadId: thread.id },
-              });
+              if (bringChatWindowForward(threadRef)) return;
+              void navigate({ to: "/$environmentId/$threadId", params: threadRef });
             },
           },
         });
+        shown.add(toastId);
+        shownAlerts.current.set(
+          thread.id,
+          kind === "input"
+            ? { kind: "input", attention: attention! }
+            : { kind: "completion", completedAt: completion! },
+        );
         continue;
       }
       if (
@@ -289,35 +399,46 @@ function EnvironmentNotifications({
       )
         continue;
       const openChat = () => {
+        if (bringChatWindowForward(threadRef)) return;
         window.focus();
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: { environmentId, threadId: thread.id },
-        });
+        void navigate({ to: "/$environmentId/$threadId", params: threadRef });
       };
       if (
         notifyNative({
           environmentId,
           threadId: thread.id,
           requestId:
-            kind === "input" && (title === "Question" || title === "Approval needed")
+            !hideTitles && kind === "input" && (title === "Question" || title === "Approval needed")
               ? rawThread.pendingRuntimeRequest?.id
               : undefined,
           title,
-          body: thread.title,
+          body,
           onNotification,
           openChat,
         })
-      )
+      ) {
+        shownAlerts.current.set(
+          thread.id,
+          kind === "input"
+            ? { kind: "input", attention: attention! }
+            : { kind: "completion", completedAt: completion! },
+        );
         continue;
+      }
       if (typeof Notification === "undefined" || Notification.permission !== "granted") continue;
       try {
         const notification = new Notification(title, {
-          body: thread.title,
+          body,
           tag: `${environmentId}:${thread.id}`,
           silent: true,
         });
         onNotification(environmentId, notification);
+        shownAlerts.current.set(
+          thread.id,
+          kind === "input"
+            ? { kind: "input", attention: attention! }
+            : { kind: "completion", completedAt: completion! },
+        );
         notification.addEventListener("click", () => {
           notification.close();
           openChat();
@@ -326,18 +447,34 @@ function EnvironmentNotifications({
         // Some browsers expose Notification but reject desktop presentation.
       }
     }
+    for (const threadId of previous.current.keys()) {
+      if (!next.has(threadId)) retract(threadId);
+    }
     previous.current = next;
+    // One timer per environment. Re-evaluate the live shell, settings and visible panes
+    // at delivery, even if nothing else changed after the run ended.
+    if (Number.isFinite(nextConfirmation)) {
+      const timer = setTimeout(
+        () => setConfirmedThrough(nextConfirmation),
+        Math.max(0, nextConfirmation - Date.now()),
+      );
+      return () => clearTimeout(timer);
+    }
   }, [
     activeEnvironmentId,
     activeThreadId,
     botThreadIds,
+    closeNotification,
+    confirmedThrough,
     environmentId,
+    hideTitles,
     inAppNotificationsEnabled,
     mode,
     notificationSoundEvents,
     navigate,
     notifyNative,
     onNotification,
+    subagentRequests,
     threads,
   ]);
 

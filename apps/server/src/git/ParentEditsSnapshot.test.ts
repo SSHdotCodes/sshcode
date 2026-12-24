@@ -218,3 +218,25 @@ it.layer(NodeServices.layer)("removeSnapshotDirectory", (it) => {
     }),
   );
 });
+
+it.effect.each(["diff.noprefix", "diff.mnemonicPrefix"])(
+  "a copy of the edits lands in the right folders with %s set",
+  (setting) =>
+    Effect.gen(function* () {
+      const { fs, driver, root, git } = yield* fixture;
+      yield* git(["config", setting, "true"]);
+      yield* git(["config", "color.ui", "always"]);
+      const copy = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-copy-" });
+      yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+      yield* fs.writeFileString(`${root}/tracked.txt`, "changed\n");
+      yield* fs.makeDirectory(`${root}/src/deep`, { recursive: true });
+      yield* fs.writeFileString(`${root}/src/new.ts`, "new\n");
+      yield* fs.writeFileString(`${root}/src/deep/new.ts`, "deep\n");
+      const snapshot = yield* driver.captureParentEdits(root);
+      yield* driver.applyParentEdits(snapshot.directory, copy);
+      assert.equal(yield* fs.readFileString(`${copy}/tracked.txt`), "changed\n");
+      assert.equal(yield* fs.readFileString(`${copy}/src/new.ts`), "new\n");
+      assert.equal(yield* fs.readFileString(`${copy}/src/deep/new.ts`), "deep\n");
+      assert.isFalse(yield* fs.exists(`${copy}/new.ts`));
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);

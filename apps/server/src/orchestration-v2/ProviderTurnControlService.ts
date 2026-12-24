@@ -427,6 +427,7 @@ export const layer: Layer.Layer<
                       records: message.context?.records ?? [],
                     }),
                     message.senderThreadId,
+                    message.senderLabel,
                   ),
                 attachments: message.attachments,
                 createdBy: message.createdBy,

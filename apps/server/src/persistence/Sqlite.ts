@@ -12,6 +12,13 @@ import * as ServerConfig from "../config.ts";
 // Size the -wal file is cut back to on the first commit after a WAL reset.
 export const WAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024;
 
+/**
+ * Memory for pages of the main connection, filled as they are used. SQLite's own 2 MB holds a few
+ * hundred pages, while one group of writes from many chats touches thousands of index pages: they
+ * were read again for every group, and written to the WAL early in the middle of a transaction.
+ */
+const PAGE_CACHE_KIB = 32 * 1024;
+
 const layerSetup = Layer.effectDiscard(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -32,6 +39,7 @@ const layerSetup = Layer.effectDiscard(
     // PASSIVE checkpoints never shrink the -wal file, so it otherwise keeps its
     // largest size until the last connection closes.
     yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
+    yield* sql.unsafe(`PRAGMA cache_size = -${PAGE_CACHE_KIB};`);
     yield* runMigrations();
     // Without sqlite_stat1 the planner guesses at index selectivity. 0x10012
     // analyzes tables whose indexes lack stats or whose row count changed 10x,

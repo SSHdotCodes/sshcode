@@ -4,7 +4,11 @@
  * temporary directory, so "restart" builds the same stores again.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeScopes, ServerSettingsError } from "@t3tools/contracts";
+import {
+  AuthAdministrativeScopes,
+  AuthOwnerConnectScopes,
+  ServerSettingsError,
+} from "@t3tools/contracts";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import { NoiseIdentity } from "@t3tools/shared/e2e/noise";
 import { expect, it } from "@effect/vitest";
@@ -24,9 +28,11 @@ import * as PairingGrantStore from "../auth/PairingGrantStore.ts";
 import { resolveReusableDevAuth } from "../auth/ReusableDevAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as OwnerKeys from "../auth/TrustedOwnerKeys.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { isDirectOwnerProof, requestProvenance } from "../requestProvenance.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as E2eRequire from "./E2eRequire.ts";
@@ -143,13 +149,13 @@ const plainSession = Effect.gen(function* () {
 
 const switchOn = Effect.gen(function* () {
   const device = yield* enroll("iPhone");
-  yield* (yield* E2eRequireSwitch.E2eRequireSwitch).maybeRun(device.id);
+  yield* (yield* E2eRequireSwitch.E2eRequireSwitch).setRequire(true);
   return device;
 });
 
 it.layer(NodeServices.layer)("E2E require mode", (it) => {
   it.effect(
-    "switches only on pinned from an enrolled device; enrolling alone (ready lost) does not",
+    "starts off, refuses turning on without a verified encrypted device or phone, and turns on only explicitly",
     () =>
       Effect.gen(function* () {
         const dir = yield* tempDir;
@@ -158,12 +164,20 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
           {},
           Effect.gen(function* () {
             const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
-            const device = yield* enroll("iPhone");
-            // `ready` delivered but `pinned` never arrived: nothing switched.
             expect((yield* documentOf).require).toBe(false);
-            yield* toggle.maybeRun("AAAAAAAAAAAAAAAAAAAAAA");
+            expect(yield* toggle.canEnable).toBe(false);
+            const refused = yield* Effect.flip(toggle.setRequire(true));
+            expect(refused.reason).toBe("no-encrypted-client");
+            expect((yield* documentOf).require).toBe(false);
+
+            // Enrolling alone does not turn require mode on automatically.
+            yield* enroll("iPhone");
+            expect((yield* documentOf).require).toBe(false);
             expect((yield* documentOf).requireOnAt).toBeNull();
-            yield* toggle.maybeRun(device.id);
+            expect(yield* toggle.canEnable).toBe(true);
+
+            // Explicit owner action turns it on and revokes existing sessions.
+            yield* toggle.setRequire(true);
             const doc = yield* documentOf;
             expect(doc.require).toBe(true);
             expect(doc.requireOnAt).not.toBeNull();
@@ -174,23 +188,22 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
       }),
   );
 
-  it.effect("a crash after the enrollment write is finished by the next pinned", () =>
+  it.effect("stays off across restarts even with enrolled devices", () =>
     Effect.gen(function* () {
       const dir = yield* tempDir;
-      const device = yield* onServer(dir, {}, enroll("iPhone"));
+      yield* onServer(dir, {}, enroll("iPhone"));
       yield* onServer(
         dir,
         {},
         Effect.gen(function* () {
           expect((yield* documentOf).require).toBe(false);
-          yield* (yield* E2eRequireSwitch.E2eRequireSwitch).maybeRun(device.id);
-          expect((yield* documentOf).require).toBe(true);
+          expect((yield* documentOf).requireOnAt).toBeNull();
         }),
       );
     }),
   );
 
-  it.effect("with require turned off, a second device's pinned does not turn it back on", () =>
+  it.effect("turning off works and enrolling another device does not turn it back on", () =>
     Effect.gen(function* () {
       const dir = yield* tempDir;
       yield* onServer(
@@ -201,8 +214,7 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
           yield* switchOn;
           const requireOnAt = (yield* documentOf).requireOnAt;
           yield* toggle.setRequire(false);
-          const second = yield* enroll("iPad");
-          yield* toggle.maybeRun(second.id);
+          yield* enroll("iPad");
           const doc = yield* documentOf;
           expect(doc.require).toBe(false);
           expect(doc.requireOnAt).toBe(requireOnAt);
@@ -211,7 +223,7 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 
-  it.effect("reset keeps requireOnAt and does not re-arm the automatic switch", () =>
+  it.effect("reset clears devices and always leaves require mode off", () =>
     Effect.gen(function* () {
       const dir = yield* tempDir;
       yield* onServer(
@@ -220,14 +232,11 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
         Effect.gen(function* () {
           const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
           yield* switchOn;
-          const requireOnAt = (yield* documentOf).requireOnAt;
-          yield* toggle.setRequire(false);
           yield* toggle.reset;
-          const device = yield* enroll("New iPhone");
-          yield* toggle.maybeRun(device.id);
           const doc = yield* documentOf;
-          expect(doc.requireOnAt).toBe(requireOnAt);
           expect(doc.require).toBe(false);
+          expect(doc.devices).toEqual([]);
+          expect(yield* toggle.canEnable).toBe(false);
         }),
       );
     }),
@@ -591,6 +600,142 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
       );
     }),
   );
+
+  it.effect("reset forgets paired owner phones and refuses the old phone's proof", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDir;
+      yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+      const phoneKey = "phone-key-thumbprint-reset-1111111111111111";
+      const phoneSession = {
+        subject: "cloud-connect" as const,
+        method: "dpop-access-token" as const,
+        scopes: AuthOwnerConnectScopes,
+        proofKeyThumbprint: phoneKey,
+      };
+      const relayRoute = requestProvenance({
+        headers: { host: "relay.example", "x-forwarded-for": "203.0.113.10" },
+        hostname: "relay.example",
+        remoteAddress: "127.0.0.1",
+        protocol: "https:",
+      });
+      yield* onServer(
+        dir,
+        {},
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          OwnerKeys.loadTrustedOwnerKeys(OwnerKeys.trustedOwnerKeysFile(config.stateDir));
+          const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
+
+          // Pair a phone through the normal claim path with require mode off, then reset.
+          const { code } = OwnerKeys.startOwnerPhonePairing();
+          expect(
+            OwnerKeys.claimOwnerPhonePairing(
+              phoneKey,
+              OwnerKeys.ownerPhonePairingProof(code, phoneKey),
+            ),
+          ).toBe("trusted");
+          const openPairing = OwnerKeys.startOwnerPhonePairing();
+          expect(OwnerKeys.listOwnerKeys().map((k) => k.thumbprint)).toEqual([phoneKey]);
+          expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(true);
+
+          let removed = false;
+          yield* Effect.forkChild(
+            OwnerKeys.ownerKeyRemoved(phoneKey).pipe(
+              Effect.tap(() => Effect.sync(() => (removed = true))),
+            ),
+          );
+          yield* Effect.yieldNow;
+          yield* toggle.reset;
+          yield* Effect.yieldNow;
+          expect(removed).toBe(true);
+
+          expect(OwnerKeys.listOwnerKeys()).toEqual([]);
+          expect(OwnerKeys.isTrustedOwnerKey(phoneKey)).toBe(false);
+          expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(false);
+          expect(
+            OwnerKeys.claimOwnerPhonePairing(
+              phoneKey,
+              OwnerKeys.ownerPhonePairingProof(openPairing.code, phoneKey),
+            ),
+          ).toBe("no-code");
+
+          // Same with require mode on and already revoked: reset must still forget the phone.
+          yield* switchOn;
+          const second = OwnerKeys.startOwnerPhonePairing();
+          expect(
+            OwnerKeys.claimOwnerPhonePairing(
+              phoneKey,
+              OwnerKeys.ownerPhonePairingProof(second.code, phoneKey),
+            ),
+          ).toBe("trusted");
+          expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(true);
+          yield* toggle.reset;
+          expect(OwnerKeys.listOwnerKeys()).toEqual([]);
+          expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(false);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "turning require mode on preserves the trusted owner phone while cancelling open pairing codes",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+        const phoneKey = "phone-key-thumbprint-preserve-222222222222";
+        const phoneSession = {
+          subject: "cloud-connect" as const,
+          method: "dpop-access-token" as const,
+          scopes: AuthOwnerConnectScopes,
+          proofKeyThumbprint: phoneKey,
+        };
+        const relayRoute = requestProvenance({
+          headers: { host: "relay.example", "x-forwarded-for": "203.0.113.10" },
+          hostname: "relay.example",
+          remoteAddress: "127.0.0.1",
+          protocol: "https:",
+        });
+        yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            const config = yield* ServerConfig.ServerConfig;
+            OwnerKeys.loadTrustedOwnerKeys(OwnerKeys.trustedOwnerKeysFile(config.stateDir));
+            const { code } = OwnerKeys.startOwnerPhonePairing();
+            expect(
+              OwnerKeys.claimOwnerPhonePairing(
+                phoneKey,
+                OwnerKeys.ownerPhonePairingProof(code, phoneKey),
+              ),
+            ).toBe("trusted");
+            const openCode = OwnerKeys.startOwnerPhonePairing();
+            expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(true);
+
+            // Turning require on with only a trusted phone (no enrolled E2E device) succeeds
+            // and preserves the trusted phone while cancelling any open pairing code.
+            const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
+            expect(yield* toggle.canEnable).toBe(true);
+            yield* toggle.setRequire(true);
+            expect(OwnerKeys.listOwnerKeys().map((k) => k.thumbprint)).toEqual([phoneKey]);
+            expect(OwnerKeys.isTrustedOwnerKey(phoneKey)).toBe(true);
+            expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(true);
+            expect(
+              OwnerKeys.claimOwnerPhonePairing(
+                phoneKey,
+                OwnerKeys.ownerPhonePairingProof(openCode.code, phoneKey),
+              ),
+            ).toBe("no-code");
+
+            // Turning require off and back on still preserves the trusted phone.
+            yield* toggle.setRequire(false);
+            yield* toggle.setRequire(true);
+            expect(OwnerKeys.listOwnerKeys().map((k) => k.thumbprint)).toEqual([phoneKey]);
+            expect(isDirectOwnerProof(phoneSession, relayRoute, { encrypted: true })).toBe(true);
+          }),
+        );
+      }),
+  );
 });
 
 // Gate 2 of end-to-end by default. The rule and the socket must switch together: a mounted
@@ -739,32 +884,43 @@ it.layer(NodeServices.layer)("E2E require mode and damaged keys", (it) => {
     }),
   );
 
-  it.effect("a torn key file still refuses every login where require mode was on", () =>
-    Effect.gen(function* () {
-      const dir = yield* tempDir;
-      yield* onServer(dir, { settings: {} }, switchOn);
-      yield* tearStaticKey(dir);
-      yield* onServer(
-        dir,
-        { settings: {} },
-        Effect.gen(function* () {
-          const store = yield* Devices.E2eDeviceStore;
-          expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: true });
-          const auth = yield* EnvironmentAuth.EnvironmentAuth;
-          expect(
-            Exit.isFailure(
-              yield* Effect.exit(auth.createPairingLink({ subject: "cloud-connect" })),
-            ),
-          ).toBe(true);
-          yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
-          expect(yield* store.requireState).toBe("on");
-        }),
-      );
-    }),
+  it.effect(
+    "a torn key file still refuses every login where require mode was on, and reset recovers to off while revoking old sessions",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const staleToken = yield* onServer(
+          dir,
+          { settings: {} },
+          Effect.gen(function* () {
+            const session = yield* plainSession;
+            yield* switchOn;
+            return session.token;
+          }),
+        );
+        yield* tearStaticKey(dir);
+        yield* onServer(
+          dir,
+          { settings: {} },
+          Effect.gen(function* () {
+            const store = yield* Devices.E2eDeviceStore;
+            expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: true });
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            expect(
+              Exit.isFailure(
+                yield* Effect.exit(auth.createPairingLink({ subject: "cloud-connect" })),
+              ),
+            ).toBe(true);
+            yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
+            expect(yield* store.requireState).toBe("off");
+            expect(yield* verifies(staleToken)).toBe(false);
+          }),
+        );
+      }),
   );
 
   it.effect(
-    "under e2eSocket: true unreadable keys refuse logins, and their reset turns require on",
+    "under e2eSocket: true unreadable keys refuse logins, and reset revokes stale sessions and leaves require off",
     () =>
       Effect.gen(function* () {
         const dir = yield* tempDir;
@@ -782,7 +938,8 @@ it.layer(NodeServices.layer)("E2E require mode and damaged keys", (it) => {
             expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: false });
             expect(yield* verifies(token)).toBe(false);
             yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
-            expect(yield* store.requireState).toBe("on");
+            expect(yield* store.requireState).toBe("off");
+            expect(yield* verifies(token)).toBe(false);
           }),
         );
       }),

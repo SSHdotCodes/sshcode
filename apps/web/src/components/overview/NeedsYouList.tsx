@@ -46,14 +46,15 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import { cn, newMessageId, randomUUID } from "../../lib/utils";
+import { cn, randomUUID } from "../../lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../../providerInstances";
-import { useServerConfigs, useThreadShells } from "../../state/entities";
+import { useEnvironmentShellLoaded, useServerConfigs, useThreadShells } from "../../state/entities";
 import { useConnectedEnvironmentIds, useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
 import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
@@ -118,7 +119,9 @@ function NeedsYouSource(props: {
   const { pending } = useOutsideAgents(environmentId);
   // A server that predates the list fails the request; the rest still shows.
   const items: ReadonlyArray<NeedsYouItem> | null = query.data?.items ?? null;
-  const ready = query.isSuccess || query.error !== null;
+  // Before the chats load, the server is asked without the plans among them; that answer isn't it.
+  const shellsLoaded = useEnvironmentShellLoaded(environmentId);
+  const ready = shellsLoaded && (query.isSuccess || query.error !== null);
   useEffect(() => {
     onChange(environmentId, {
       items,
@@ -214,7 +217,9 @@ export function NeedsYouList(props: {
   const rows = useMemo(() => withoutResolved(allRows, resolved), [allRows, resolved]);
 
   const { onRowsChange } = props;
-  const ready = environmentIds.every((id) => sources.get(id)?.ready === true);
+  // With no computer connected yet nothing has answered, which is not the same as nothing to do.
+  const ready =
+    environmentIds.length > 0 && environmentIds.every((id) => sources.get(id)?.ready === true);
   useEffect(() => onRowsChange(rows, ready), [onRowsChange, ready, rows]);
 
   const entriesByEnvironment = useMemo(() => {
@@ -315,21 +320,26 @@ export function NeedsYouList(props: {
       } else if ((action.type === "retry" || action.type === "continue") && row.shell) {
         const continuation = needsYouContinuation(row);
         if (continuation === null && action.type === "retry") return open(row);
-        result = await startTurn({
-          environmentId,
-          input: {
-            threadId: row.shell.id,
-            ...continuation,
-            message: {
-              messageId: newMessageId(),
-              role: "user",
-              text: NEEDS_YOU_CONTINUE_TEXT,
-              attachments: [],
+        const { shell } = row;
+        result = await sendOnce(["continue", row.key], (id) => {
+          const { commandId, messageId } = sentMessageIds(id);
+          return startTurn({
+            environmentId,
+            input: {
+              commandId,
+              threadId: shell.id,
+              ...continuation,
+              message: {
+                messageId,
+                role: "user",
+                text: NEEDS_YOU_CONTINUE_TEXT,
+                attachments: [],
+              },
+              runtimeMode: shell.runtimeMode,
+              interactionMode: shell.interactionMode,
+              dispatchMode: "start",
             },
-            runtimeMode: row.shell.runtimeMode,
-            interactionMode: row.shell.interactionMode,
-            dispatchMode: "start",
-          },
+          });
         });
       } else if (action.type === "run-now" && row.scheduledTask) {
         result = await runNow({ environmentId, input: { id: row.scheduledTask.id } });

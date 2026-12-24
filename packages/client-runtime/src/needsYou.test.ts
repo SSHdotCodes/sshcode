@@ -204,20 +204,37 @@ describe("needs you rows", () => {
     ]);
   });
 
-  it("ignores kinds a newer server adds and rows whose chat is gone or archived", () => {
+  it("ignores kinds a newer server adds and rows whose chat is gone, archived or snoozed", () => {
+    const snoozed = shell("snoozed", {
+      snoozedUntil: DateTime.formatIso(DateTime.makeUnsafe(now + 60 * 60_000)),
+      hasActionableProposedPlan: true,
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: null,
+        lastError: "boom",
+        updatedAt: iso(1),
+      },
+    });
+    const woke = shell("woke", {
+      snoozedUntil: DateTime.formatIso(DateTime.makeUnsafe(now - 60_000)),
+      hasActionableProposedPlan: true,
+    });
     const rows = needsYouEnvironmentRows(
       env({
-        shells: [shell("a"), shell("archived", { archivedAt: iso(1) })],
+        shells: [shell("a"), shell("archived", { archivedAt: iso(1) }), snoozed, woke],
         items: [
           item({ kind: "future-kind", id: "x:1" }),
           item({ kind: "approval", id: "request:archived", threadId: ThreadId.make("archived") }),
+          item({ kind: "approval", id: "request:snoozed", threadId: ThreadId.make("snoozed") }),
           item({ kind: "approval", id: "request:missing", threadId: ThreadId.make("missing") }),
           item({ kind: "approval", id: "request:ok", responseCapability: "live" }),
         ],
       }),
       now,
     );
-    expect(rows.map((row) => row.key)).toEqual(["mac:request:ok"]);
+    expect(rows.map((row) => row.key)).toEqual(["mac:request:ok", "mac:plan-shell:woke"]);
   });
 
   it("offers Approve and Deny only for a live approval, as the provider allows", () => {
@@ -238,7 +255,7 @@ describe("needs you rows", () => {
       now,
     );
     expect(live?.text).toBe("rm -rf build");
-    expect(live?.actions.map((action) => action.label)).toEqual(["Approve", "Deny", "Open"]);
+    expect(live?.actions.map((action) => action.label)).toEqual(["Approve", "Decline", "Open"]);
     expect(allowOnly?.actions.map((action) => action.label)).toEqual(["Approve", "Open"]);
     expect(gone?.actions.map((action) => action.label)).toEqual(["Open"]);
   });

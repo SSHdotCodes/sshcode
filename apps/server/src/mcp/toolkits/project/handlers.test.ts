@@ -10,12 +10,14 @@ import {
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -28,6 +30,7 @@ import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -819,4 +822,83 @@ it.effect(
         yield* unsharedClient.call("t3_project_read", { projectId: privateProjectId }),
       ).toMatchObject({ id: privateProjectId });
     }),
+);
+
+it.effect("a clone that takes long says how far it is, and the next call gets its result", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("cloning-thread");
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    let clones = 0;
+    const deps = Layer.mergeAll(
+      ServerSettings.layerTest(),
+      NodeCrypto.layer,
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: EnvironmentId.make("environment"),
+        requestNamespace: "session",
+        thread: {
+          threadId,
+          providerSessionId: "session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration" as const]),
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+        mayHaveThreadLink: () => Effect.succeed(false),
+      }),
+      Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+      Layer.mock(Project.ProjectService)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
+      Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
+        cloneRepository: (input, options) =>
+          Effect.gen(function* () {
+            clones += 1;
+            yield* (
+              options?.onProgress?.({ stage: "receiving", percent: 43, detail: null }) ??
+                Effect.void
+            );
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(finish);
+            return { cwd: input.destinationPath, remoteUrl: input.remoteUrl!, repository: null };
+          }),
+      }),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      NodeServices.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-slow-clone-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ProjectToolkit;
+      const clone = toolkit
+        .handle("t3_project_clone", {
+          remoteUrl: "https://example.com/big.git",
+          destinationPath: "/work/big",
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((chunk) => chunk.at(-1)?.result),
+          Effect.provide(deps),
+        );
+      const first = yield* Effect.forkChild(clone);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("50 seconds");
+      expect(first.pollUnsafe()).toMatchObject({
+        value: { message: expect.stringContaining("Still cloning (receiving objects, 43%)") },
+      });
+      // Nobody waits while it ends. Asked again, it is not cloned a second time.
+      yield* Deferred.succeed(finish, undefined);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* clone).toMatchObject({ cwd: "/work/big" });
+      expect(clones).toBe(1);
+    }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(deps)),
+      ),
+    );
+  }),
 );

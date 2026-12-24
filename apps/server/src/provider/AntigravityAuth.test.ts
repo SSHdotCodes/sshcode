@@ -25,6 +25,9 @@ const otherOwner = "t3-auth-session-other";
 const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=test-state";
 const callbackUrl = "http://127.0.0.1:51234/?state=test-state&code=test-code";
+const onboardingUrl = "http://127.0.0.1:51233/onboarding?login=true&acpOnboarding=1";
+const cliGoogleUrl =
+  "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fauth%2Fcallback";
 
 const initialized = {
   protocolVersion: 1,
@@ -150,6 +153,83 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
 });
 
 it.layer(NodeServices.layer)("AntigravityAuth", (it) => {
+  it.effect("keeps agy alive from local onboarding through Google and model discovery", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ authorizationUrls: [onboardingUrl, onboardingUrl] });
+      const { controller } = harness.auth;
+      const started = yield* controller.start(owner);
+      const flowId = started.flowId;
+      assert.isNotNull(flowId);
+      const checkLocalStep = (url: string) =>
+        Effect.gen(function* () {
+          const waiting = yield* phase(harness.auth, "waiting");
+          assert.equal(waiting.flowId, flowId);
+          assert.equal(waiting.expiresAt, started.expiresAt);
+          assert.equal(waiting.authorizationUrl, url);
+          assert.deepEqual(waiting.interaction, {
+            type: "browser",
+            id: flowId,
+            url,
+            requiresConsent: false,
+            acceptsCallback: false,
+          });
+          assert.isNull((yield* phase(harness.auth, "waiting", otherOwner)).interaction);
+          const manual = yield* controller
+            .complete(owner, { flowId, callbackUrl })
+            .pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(manual));
+          assert.equal(harness.forwarded(), 0);
+        });
+      yield* checkLocalStep(`${onboardingUrl}&useWebSocket=false`);
+      yield* TestClock.adjust("2 minutes");
+      yield* harness.receiveAuthorizationUrl(cliGoogleUrl);
+      yield* harness.receiveAuthorizationUrl(cliGoogleUrl);
+      yield* checkLocalStep(cliGoogleUrl);
+      yield* TestClock.adjust("2 minutes");
+      assert.deepEqual(harness.events, ["process-open", "initialize", "authenticate"]);
+      yield* Deferred.succeed(harness.authenticated, undefined);
+      yield* Deferred.succeed(harness.discovered, undefined);
+      const done = yield* phase(harness.auth, "succeeded");
+      assert.isNull(done.authorizationUrl);
+      assert.isNull(done.interaction);
+      assert.deepEqual(harness.events.slice(3), [
+        "session-new",
+        "catalog-published",
+        "process-close",
+      ]);
+    }),
+  );
+
+  it.effect("lets a repeated Continue with Google replace the pending Google link", () =>
+    Effect.gen(function* () {
+      const secondGoogleUrl = cliGoogleUrl.replace("51234", "51236");
+      const harness = yield* makeHarness({
+        authorizationUrls: [onboardingUrl, cliGoogleUrl, secondGoogleUrl],
+      });
+      yield* harness.auth.controller.start(owner);
+      const waiting = yield* phase(harness.auth, "waiting");
+      assert.equal(waiting.authorizationUrl, secondGoogleUrl);
+    }),
+  );
+
+  it.effect(
+    "rejects replacement onboarding, reversed steps, and a legacy request after Google",
+    () =>
+      Effect.gen(function* () {
+        for (const authorizationUrls of [
+          [onboardingUrl, onboardingUrl.replace("51233", "51235")],
+          [cliGoogleUrl, onboardingUrl],
+          [onboardingUrl, cliGoogleUrl, authorizationUrl],
+        ]) {
+          const harness = yield* makeHarness({ authorizationUrls });
+          yield* harness.auth.controller.start(owner);
+          const failed = yield* phase(harness.auth, "failed");
+          assert.isNull(failed.authorizationUrl);
+          assert.isNull(failed.interaction);
+        }
+      }),
+  );
+
   it.effect("accepts the same authorization URL from stderr and stdout", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({

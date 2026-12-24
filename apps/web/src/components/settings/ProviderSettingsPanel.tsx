@@ -175,7 +175,7 @@ function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }
     <span>
       {lastCheckedRelative.suffix ? (
         <>
-          Checked <span className="font-mono tabular-nums">{lastCheckedRelative.value}</span>{" "}
+          Checked <span className="tabular-nums">{lastCheckedRelative.value}</span>{" "}
           {lastCheckedRelative.suffix}
         </>
       ) : (
@@ -449,8 +449,8 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
           title={isReady ? "No connected devices" : "Loading devices"}
           description={
             isReady
-              ? "Connect an execution environment before configuring providers."
-              : "Reading connected execution environments."
+              ? "Connect a computer before configuring providers."
+              : "Checking connected computers."
           }
         />
       ) : null}
@@ -1342,7 +1342,7 @@ export function EnvironmentProviderSettings({
                   targetInstanceMissing
                     ? "Select another provider to view its settings."
                     : readOnly
-                      ? "A provider needs to be added on this environment."
+                      ? "A provider needs to be added on this computer."
                       : "Choose Add provider to set up models for your chats."
                 }
               />

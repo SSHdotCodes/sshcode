@@ -46,6 +46,20 @@ function Questions({ initialIndex = 0 }: { initialIndex?: number }) {
       <output>{questionIndex}</output>
       <button onClick={advance}>Next</button>
       <button onClick={() => setQuestionIndex(questionIndex - 1)}>Previous</button>
+      <button
+        onClick={() =>
+          setAnswers((existing) => ({
+            ...existing,
+            [`question-${questionIndex}`]: {
+              selectedOptionValues:
+                existing[`question-${questionIndex}`]?.selectedOptionValues ?? [],
+              customAnswer: "custom",
+            },
+          }))
+        }
+      >
+        Type custom
+      </button>
       <ComposerPendingUserInputPanel
         pendingUserInputs={[prompt]}
         cwd="/repo"
@@ -147,4 +161,14 @@ it("still auto-advances once after the answer draft rerenders the same question"
   expect(activeIndex()).toBe("1");
   await act(async () => vi.advanceTimersByTime(200));
   expect(activeIndex()).toBe("1");
+});
+
+it("cancels auto-advance when the user types a custom answer within 200 ms", async () => {
+  await act(async () => {
+    renderer = create(<Questions />);
+  });
+  await chooseOption();
+  await navigate("Type custom");
+  await act(async () => vi.advanceTimersByTime(200));
+  expect(activeIndex()).toBe("0");
 });

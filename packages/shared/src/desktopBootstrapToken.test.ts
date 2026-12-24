@@ -2,7 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS,
+  computeDesktopBackendProof,
   currentDesktopBootstrapToken,
+  isValidDesktopBackendChallenge,
+  isValidDesktopBackendProof,
   isValidDesktopBootstrapToken,
 } from "./desktopBootstrapToken.ts";
 
@@ -46,5 +49,24 @@ describe("desktop bootstrap token", () => {
 
     expect(isValidDesktopBootstrapToken(SECRET, token, WINDOW)).toBe(false);
     expect(isValidDesktopBootstrapToken(SECRET, "short", WINDOW)).toBe(false);
+  });
+
+  it("proves server ownership with an HMAC of the challenge under the desktop secret", () => {
+    const challenge = "0123456789abcdef0123456789abcdef";
+    const proof = computeDesktopBackendProof(SECRET, challenge);
+
+    expect(isValidDesktopBackendChallenge(challenge)).toBe(true);
+    expect(isValidDesktopBackendChallenge("too-short")).toBe(false);
+    expect(isValidDesktopBackendChallenge("not-hex!".repeat(8))).toBe(false);
+
+    expect(isValidDesktopBackendProof(SECRET, challenge, proof)).toBe(true);
+    expect(isValidDesktopBackendProof(SECRET, challenge, proof.toUpperCase())).toBe(true);
+    expect(isValidDesktopBackendProof("other-secret", challenge, proof)).toBe(false);
+    expect(isValidDesktopBackendProof(SECRET, "fedcba9876543210fedcba9876543210", proof)).toBe(
+      false,
+    );
+    expect(isValidDesktopBackendProof(SECRET, "short", proof)).toBe(false);
+    // Domain separation: a server proof is never accepted as a bootstrap token.
+    expect(isValidDesktopBootstrapToken(SECRET, proof, WINDOW)).toBe(false);
   });
 });

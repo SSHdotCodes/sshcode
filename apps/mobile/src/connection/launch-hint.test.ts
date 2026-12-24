@@ -2,6 +2,7 @@ import {
   BearerConnectionTarget,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
+import { savedDigest } from "@t3tools/client-runtime/platform";
 import { canonicalPayloadKey } from "@t3tools/client-runtime/rpc";
 import { EnvironmentId, ORCHESTRATION_V2_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -66,7 +67,7 @@ describe("launch-hint", () => {
     const frames = buildBootstrapFramesForEnvironment(ENV_ID, {
       syncCursors: {
         [ENV_ID]: {
-          serverConfigDigest: "sha256-cfg-1",
+          serverConfigDigest: savedDigest("sha256-cfg-1"),
           shellSequence: 42,
           decorationCursor: { epoch: "ep-1", revision: 7 },
           knownProjectIdentities: "proj-hash-1",
@@ -107,10 +108,16 @@ describe("launch-hint", () => {
     );
   });
 
-  it("omits boot:config when serverConfigDigest is absent so heldCatalogs cannot drift", () => {
+  it.each([
+    ["is absent so heldCatalogs cannot drift", undefined],
+    ["was saved by another version of the app", "zz123:sha256-cfg-1"],
+  ])("omits boot:config when serverConfigDigest %s", (_case, serverConfigDigest) => {
     const frames = buildBootstrapFramesForEnvironment(ENV_ID, {
       syncCursors: {
-        [ENV_ID]: { shellSequence: 12 },
+        [ENV_ID]: {
+          shellSequence: 12,
+          ...(serverConfigDigest === undefined ? {} : { serverConfigDigest }),
+        },
       },
     });
     expect(frames).toHaveLength(1);
@@ -123,7 +130,7 @@ describe("launch-hint", () => {
 
     updateBootSnapshot({
       syncCursors: {
-        [ENV_ID]: { serverConfigDigest: "digest-1", shellSequence: 10 },
+        [ENV_ID]: { serverConfigDigest: savedDigest("digest-1"), shellSequence: 10 },
       },
     });
 
@@ -173,7 +180,7 @@ describe("launch-hint", () => {
     const setLaunchHint = vi.mocked(NativeWebSocket.setLaunchHint);
     const forgetLaunchHint = vi.mocked(NativeWebSocket.forgetLaunchHint);
     updateBootSnapshot({
-      syncCursors: { [ENV_ID]: { serverConfigDigest: "digest-1", shellSequence: 10 } },
+      syncCursors: { [ENV_ID]: { serverConfigDigest: savedDigest("digest-1"), shellSequence: 10 } },
     });
     const plain = makePrepared();
     recordValidatedHeaderSocket({ prepared: plain, socketUrl: plain.socketUrl });
@@ -213,7 +220,7 @@ describe("launch-hint", () => {
     const setLaunchHint = vi.mocked(NativeWebSocket.setLaunchHint);
     const forgetLaunchHint = vi.mocked(NativeWebSocket.forgetLaunchHint);
     updateBootSnapshot({
-      syncCursors: { [ENV_ID]: { serverConfigDigest: "digest-1", shellSequence: 10 } },
+      syncCursors: { [ENV_ID]: { serverConfigDigest: savedDigest("digest-1"), shellSequence: 10 } },
     });
     const chosen = makePrepared({ plaintextChosen: true });
     recordValidatedHeaderSocket({ prepared: chosen, socketUrl: chosen.socketUrl });

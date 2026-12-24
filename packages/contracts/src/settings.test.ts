@@ -11,10 +11,12 @@ import {
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
+  SharedChoices,
   WEBSITE_ICONS_DEFAULT,
 } from "./settings.ts";
 
@@ -748,6 +750,20 @@ it("defaults server chat list tabs on, accepts an opt-out and drops the retired 
   expect(decodeClientSettingsPatch(patch)).toEqual({});
 });
 
+it("keeps the owner's Auto switch unset until a device sets or seeds it, behind the settings grant", () => {
+  expect(decodeServerSettings({})).not.toHaveProperty("autoModelEnabled");
+  expect(decodeServerSettings({ autoModelEnabled: false }).autoModelEnabled).toBe(false);
+  // The device's own copy stays for servers that do not hold the switch yet.
+  expect(decodeClientSettings({ autoModelEnabled: false }).autoModelEnabled).toBe(false);
+  for (const patch of [
+    { autoModelEnabled: false },
+    { migrateModelPreferences: { autoModelEnabled: true } },
+  ]) {
+    expect(decodeServerSettingsPatch(patch)).toEqual(patch);
+    expect(requiredScopesForServerSettingsPatch(patch)).toEqual(["settings:write"]);
+  }
+});
+
 describe("ClientSettings context window meter", () => {
   it("defaults off and preserves an explicit legacy opt-in", () => {
     expect(decodeClientSettings({}).contextWindowMeterEnabled).toBe(false);
@@ -1365,4 +1381,15 @@ describe("ClientSettings Auto model", () => {
     });
     expect(() => decodeClientSettingsPatch({ autoModelEnabled: "yes" })).toThrow();
   });
+});
+
+it("keeps the usage choices readable by versions from before bars", () => {
+  const usageRings = { shown: { codex: false }, combined: ["codex"], at: 3 };
+  const saved = { usageRings, usageShownAs: { value: "bars", at: 4 } };
+  expect(decodeServerSettings({ sharedChoices: saved }).sharedChoices).toEqual(saved);
+  expect(decodeServerSettings({ sharedChoices: { usageRings } }).sharedChoices).toEqual({
+    usageRings,
+  });
+  const before = SharedChoices.mapFields(({ usageShownAs: _usageShownAs, ...fields }) => fields);
+  expect(Schema.decodeUnknownSync(before)(saved)).toEqual({ usageRings });
 });

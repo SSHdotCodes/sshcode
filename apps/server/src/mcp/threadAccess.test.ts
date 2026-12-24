@@ -1,5 +1,14 @@
 import { expect, it } from "@effect/vitest";
-import { CommandId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  CommandId,
+  ComposerContextId,
+  EnvironmentId,
+  IsoDateTime,
+  MessageId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -8,8 +17,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { reachesOtherPerson } from "../orchestration-v2/ThreadLinks.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import {
+  ATTACHED_CHAT_CLOSED,
+  LINKED_SEND_DENIED,
   allowedAttachmentThreadIdsForCaller,
   allowedThreadIdsForCaller,
   assertTargetWithinLimits,
@@ -17,6 +29,8 @@ import {
   callerThreadAccess,
   isTargetAllowedForCaller,
   parseThreadReference,
+  refuseOutsideLinkedTree,
+  requireAttachedChatOpen,
   resolveTaskThreadReference,
 } from "./threadAccess.ts";
 
@@ -640,4 +654,192 @@ it.effect(
       expect(sub1Allowed.has(fork1Id)).toBe(true);
       expect(sub1Allowed.has(unrelatedId)).toBe(false);
     }),
+);
+
+it.effect(
+  "pins local environment only for a live, unmoved copy and refuses moved or importing attached chats",
+  () =>
+    Effect.gen(function* () {
+      const envHere = EnvironmentId.make("environment:here");
+      const envOther = EnvironmentId.make("environment:other");
+      const callerId = ThreadId.make("thread:f5-caller");
+      const targetId = ThreadId.make("thread:f5-same-id");
+      const runId = RunId.make("run:f5-live");
+      const now = DateTime.makeUnsafe("2026-12-24T00:00:00.000Z");
+      const nowIso = IsoDateTime.make("2026-12-24T00:00:00.000Z");
+      const remoteLink = {
+        id: CommandId.make("link:f5"),
+        anchorThreadId: callerId,
+        memberIds: [callerId],
+        remote: {
+          role: "host" as const,
+          audience: "other" as const,
+          peerName: "Peer",
+          peerWorking: false,
+          policy: { incoming: "deliver" as const, folder: "off" as const, showModel: false },
+          state: "active" as const,
+        },
+      };
+      const callerShell: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(callerId),
+        activeRunId: runId,
+        threadLink: remoteLink,
+        threadLinks: [remoteLink],
+      };
+
+      const checkLocalCopy = (localCopy: OrchestrationV2ThreadShell | null) => {
+        const threads = {
+          getThreadShell: (id: ThreadId) =>
+            Effect.succeed(id === callerId ? callerShell : id === targetId ? localCopy : null),
+          mayHaveThreadLink: () => Effect.succeed(true),
+          getThreadRecords: (_id: ThreadId, fields: ReadonlyArray<string>) =>
+            Effect.succeed({
+              runs: fields.includes("runs")
+                ? [
+                    {
+                      id: runId,
+                      status: "running",
+                      ordinal: 1,
+                      providerInstanceId: callerShell.providerInstanceId,
+                    },
+                  ]
+                : [],
+              messages: fields.includes("messages")
+                ? [
+                    {
+                      id: MessageId.make("msg:f5"),
+                      threadId: callerId,
+                      runId,
+                      nodeId: null,
+                      role: "user",
+                      createdBy: "user",
+                      creationSource: "web",
+                      text: "Ping [Other](t3-context://v1/thread/thread_0)",
+                      context: {
+                        version: 1,
+                        records: [
+                          {
+                            version: 1,
+                            kind: "thread",
+                            contextId: ComposerContextId.make("thread_0"),
+                            label: "Other",
+                            environmentId: envOther,
+                            threadId: targetId,
+                            title: "Other",
+                            otherComputer: true,
+                          },
+                        ],
+                      },
+                      attachments: [],
+                      streaming: false,
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  ]
+                : [],
+            }) as never,
+        };
+        const scope = {
+          environmentId: envHere,
+          requestNamespace: `thread:${callerId}`,
+          capabilities: new Set(["orchestration" as const]),
+          thread: {
+            threadId: callerId,
+            providerInstanceId: callerShell.providerInstanceId,
+            providerSessionId: "s:f5",
+          },
+          client: undefined,
+          issuedAt: 0,
+        };
+        return {
+          threads,
+          resolve: refuseOutsideLinkedTree(threads as never, callerShell, targetId, undefined, {
+            threads: threads as never,
+            scope,
+          }),
+        };
+      };
+
+      // Deleted, moved or importing local stubs must NOT block the attached chat on envOther.
+      const nonLiveCopies: ReadonlyArray<OrchestrationV2ThreadShell> = [
+        { ...liveThreadShell(targetId), deletedAt: now, archivedAt: now },
+        {
+          ...liveThreadShell(targetId),
+          archivedAt: now,
+          movedTo: { environmentId: envOther, threadId: targetId, movedAt: nowIso },
+        },
+        {
+          ...liveThreadShell(targetId),
+          moveImport: { commandId: CommandId.make("imp:1"), total: 2, received: 1 },
+        },
+      ];
+      for (const stub of nonLiveCopies) {
+        const result = yield* checkLocalCopy(stub).resolve;
+        expect(result).toMatchObject({ threadId: targetId, environmentId: envOther });
+      }
+
+      // A live, unmoved local copy DOES pin this computer and refuses the envOther attachment.
+      const pinned = yield* checkLocalCopy(liveThreadShell(targetId)).resolve.pipe(Effect.result);
+      expect(pinned._tag).toBe("Failure");
+      if (pinned._tag === "Failure") {
+        expect(pinned.failure.message).toBe(LINKED_SEND_DENIED);
+      }
+
+      // requireAttachedChatOpen refuses moved and importing chats.
+      const modes = { runtimeMode: "full-access" as const, interactionMode: "default" as const };
+      for (const closed of [
+        {
+          ...liveThreadShell(targetId),
+          movedTo: { environmentId: envOther, threadId: targetId, movedAt: nowIso },
+        },
+        {
+          ...liveThreadShell(targetId),
+          moveImport: { commandId: CommandId.make("imp:1"), total: 2, received: 1 },
+        },
+      ]) {
+        const res = yield* requireAttachedChatOpen(
+          checkLocalCopy(closed).threads as never,
+          targetId,
+          modes,
+        ).pipe(Effect.result);
+        expect(res._tag).toBe("Failure");
+        if (res._tag === "Failure") {
+          expect(res.failure.message).toBe(ATTACHED_CHAT_CLOSED);
+        }
+      }
+      // Live, unmoved local chat passes requireAttachedChatOpen.
+      const ok = yield* requireAttachedChatOpen(
+        checkLocalCopy(liveThreadShell(targetId)).threads as never,
+        targetId,
+        modes,
+      ).pipe(Effect.result);
+      expect(ok._tag).toBe("Success");
+    }),
+);
+
+it.effect("counts a locally linked peer that cannot be read as another person's", () =>
+  Effect.gen(function* () {
+    const callerId = ThreadId.make("thread:f7-caller");
+    const midId = ThreadId.make("thread:f7-mid");
+    const farId = ThreadId.make("thread:f7-far");
+    const near = {
+      id: CommandId.make("link:f7-near"),
+      anchorThreadId: callerId,
+      memberIds: [callerId, midId],
+    };
+    const far = {
+      id: CommandId.make("link:f7-far"),
+      anchorThreadId: midId,
+      memberIds: [midId, farId],
+    };
+    const caller = { ...liveThreadShell(callerId), threadLink: near, threadLinks: [near] };
+    const mid = { ...liveThreadShell(midId), threadLink: near, threadLinks: [near, far] };
+    const farShell = { ...liveThreadShell(farId), threadLink: far, threadLinks: [far] };
+    const reaches = (...shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+      reachesOtherPerson(caller, (id) =>
+        Effect.succeed(shells.find((shell) => shell.id === id) ?? null),
+      );
+    expect(yield* reaches(mid, farShell)).toBe(false);
+    expect(yield* reaches(mid)).toBe(true);
+  }),
 );

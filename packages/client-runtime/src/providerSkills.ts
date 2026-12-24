@@ -50,6 +50,8 @@ export function getProviderSkillsForSlashMenu(
     : [];
 }
 
+const isCompactCommand = (command: ServerProviderSlashCommand) => command.name === "compact";
+
 export function getProviderSlashCommandsForSlashMenu(
   slashCommands: ReadonlyArray<ServerProviderSlashCommand>,
   visibleSkills: ReadonlyArray<ServerProviderSkill>,
@@ -59,7 +61,9 @@ export function getProviderSlashCommandsForSlashMenu(
   // when the command survives the composer's position and search checks.
   if (driver === "antigravity") return slashCommands;
   const skillNames = new Set(visibleSkills.map((skill) => skill.name.trim().toLowerCase()));
-  return slashCommands.filter((command) => !skillNames.has(command.name.trim().toLowerCase()));
+  return slashCommands.filter(
+    (command) => isCompactCommand(command) || !skillNames.has(command.name.trim().toLowerCase()),
+  );
 }
 
 export function dedupeSlashMenuItems<
@@ -229,5 +233,10 @@ export function resolveProviderSlashCommandsForCwd(
   provider: ServerProvider,
   cwd: string | null | undefined,
 ): ServerProvider["slashCommands"] {
-  return resolveProviderWorkspaceSnapshot(provider, cwd)?.slashCommands ?? provider.slashCommands;
+  const commands = resolveProviderWorkspaceSnapshot(provider, cwd)?.slashCommands;
+  if (!commands) return provider.slashCommands;
+  // A folder's scan can be empty or unfinished, but where a chat runs never changes whether its
+  // agent can compact.
+  const compact = provider.slashCommands.find(isCompactCommand);
+  return compact && !commands.some(isCompactCommand) ? [compact, ...commands] : commands;
 }

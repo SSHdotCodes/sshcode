@@ -1,6 +1,8 @@
 import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
+import { agentWorkerLimit } from "./scripts/lib/vitest-max-workers.ts";
+import { moduleCacheKeyPlugin, persistentTestCaches } from "./scripts/lib/vitest-module-cache.ts";
 
 /** Import restrictions every file keeps, including the one module exempt from the glyph rule. */
 const RESTRICTED_IMPORT_PATHS = [
@@ -54,6 +56,7 @@ const RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS = {
 };
 
 export default defineConfig({
+  plugins: [moduleCacheKeyPlugin()],
   resolve: {
     alias: {
       "~": NodeURL.fileURLToPath(new URL("./apps/web/src", import.meta.url)),
@@ -69,6 +72,8 @@ export default defineConfig({
       "**/dist-electron/**",
       "**/.{idea,git,cache,output,temp}/**",
     ],
+    ...persistentTestCaches,
+    ...agentWorkerLimit(),
     hookTimeout: 60_000,
     testTimeout: 60_000,
     setupFiles: [

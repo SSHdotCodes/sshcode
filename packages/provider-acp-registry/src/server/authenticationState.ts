@@ -15,7 +15,8 @@ const decodeState = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ binding: Schema.String, authenticated: Schema.Boolean })),
 );
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const hash = Effect.fn("AcpRegistryAuthenticationState.hash")(function* (value: unknown) {
+/** A SHA-256 of any JSON value, to compare settings that hold credentials without keeping them. */
+export const hash = Effect.fn("AcpRegistryAuthenticationState.hash")(function* (value: unknown) {
   const crypto = yield* Crypto.Crypto;
   const json = yield* encodeJson(value).pipe(Effect.orDie);
   const digest = yield* crypto.digest("SHA-256", new TextEncoder().encode(json)).pipe(Effect.orDie);
@@ -72,6 +73,8 @@ export const makeAcpRegistryAuthenticationState = Effect.fn("makeAcpRegistryAuth
       );
     if (saved && saved.binding !== binding) yield* persist(false);
     return {
+      /** Changes with the account's settings: keys, sign-in method and profile folders. */
+      binding,
       get: Ref.get(confirmed),
       set: (authenticated: boolean) =>
         lock.withPermit(

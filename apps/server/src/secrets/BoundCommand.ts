@@ -82,8 +82,8 @@ def private_exec(command,bindings):
     if len(bindings)==1 and bindings[0]['kind']=='job' and bindings[0].get('usageFile'):
         filename=bindings[0]['usageFile']
         if not re.fullmatch(r'project-job-[0-9a-f]{64}[.]json',filename): raise ValueError()
-        state='.t3' if sys.platform=='darwin' else '.local/share/rtx-pro-apps/sshcode/data'
-        env['SSHCODE_JOB_USAGE_FILE']=os.path.join(home,state,'userdata',filename)
+        # The same folder as installedStateDir in @t3tools/shared/browserPeer.
+        env['SSHCODE_JOB_USAGE_FILE']=os.path.join(home,'.sshcode','userdata',filename)
     for item in bindings:
         opts=sorted(item.get('publicOptions',[]),key=lambda o:o['name'])
         if not opts:

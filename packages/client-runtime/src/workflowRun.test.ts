@@ -1,13 +1,24 @@
-import { ThreadId, WorkflowNodeId, type WorkflowRunAgent } from "@t3tools/contracts";
+import {
+  ThreadId,
+  WorkflowNodeId,
+  type WorkflowAgentNode,
+  type WorkflowDefinition,
+  type WorkflowNode,
+  type WorkflowRunAgent,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  agentChatTarget,
   currentWorkflowAgents,
   findWorkflowAgent,
+  formatElapsed,
+  isRunLive,
   selectedWorkflowAgent,
   workflowAgentActions,
   workflowAgentsNeedingYou,
   workflowNeedsLabel,
+  workflowRunBoxes,
 } from "./workflowRun.ts";
 
 const lead = WorkflowNodeId.make("lead");
@@ -112,5 +123,79 @@ describe("workflowAgentActions", () => {
       stop: false,
       retry: false,
     });
+  });
+});
+
+describe("agentChatTarget", () => {
+  const tower = (environmentId: string) => environmentId === "env-tower";
+  const local = { threadId: ThreadId.make("t-1") };
+
+  it("opens local agents in this environment", () => {
+    expect(agentChatTarget(local, "env-mac", tower)).toEqual({
+      kind: "app",
+      environmentId: "env-mac",
+      threadId: "t-1",
+    });
+  });
+
+  it("opens a remote agent in the app when its environment is connected", () => {
+    const agent = { ...local, threadLink: "https://tower.example/env-tower/t%3A2" };
+    expect(agentChatTarget(agent, "env-mac", tower)).toEqual({
+      kind: "app",
+      environmentId: "env-tower",
+      threadId: "t:2",
+    });
+  });
+
+  it("falls back to the web link, and never to a non-web one", () => {
+    const remote = { ...local, threadLink: "https://other.example/env-x/t-2" };
+    expect(agentChatTarget(remote, "env-mac", tower)).toEqual({
+      kind: "web",
+      url: "https://other.example/env-x/t-2",
+    });
+    const script = { ...local, threadLink: "javascript:alert(1)" };
+    expect(agentChatTarget(script, "env-mac", tower).kind).toBe("app");
+  });
+});
+
+describe("formatElapsed", () => {
+  it("reads like a stopwatch", () => {
+    expect(formatElapsed(42_000)).toBe("42s");
+    expect(formatElapsed(185_000)).toBe("3m 05s");
+    expect(formatElapsed(3_720_000)).toBe("1h 02m");
+  });
+});
+
+describe("workflowRunBoxes", () => {
+  it("lists the lead first, then each box's newest attempts by slot, and boxes not started", () => {
+    const later = WorkflowNodeId.make("later");
+    const box = (id: WorkflowNodeId) => ({ kind: "agent", id }) as WorkflowAgentNode;
+    const note = { kind: "note", id: WorkflowNodeId.make("note") } as WorkflowNode;
+    const run = {
+      snapshot: {
+        rootNodeId: lead,
+        nodes: [box(workers), note, box(later), box(lead)],
+      } as unknown as WorkflowDefinition,
+      agents: [
+        agent("Worker 2", workers, 1),
+        agent("Worker 1", workers, 0),
+        agent("Planner", lead, 0),
+        agent("Worker 2b", workers, 1, { retryOf: ThreadId.make("Worker 2") }),
+      ],
+    };
+    expect(
+      workflowRunBoxes(run).map(({ node, agents }) => [node.id, agents.map((a) => a.title)]),
+    ).toEqual([
+      ["lead", ["Planner"]],
+      ["workers", ["Worker 1", "Worker 2b"]],
+      ["later", []],
+    ]);
+  });
+});
+
+describe("isRunLive", () => {
+  it("keeps a run that waits for you or is still starting cancellable", () => {
+    const all = ["starting", "running", "waiting", "completed", "failed", "cancelled"] as const;
+    expect(all.filter(isRunLive)).toEqual(["starting", "running", "waiting"]);
   });
 });

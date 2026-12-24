@@ -206,6 +206,13 @@ import {
   getThreadKeysToDeselectAfterDelete,
   useThreadSelectionStore,
 } from "../threadSelectionStore";
+import {
+  CHAT_WINDOW_MENU_ID,
+  chatWindowMenuItems,
+  runChatWindowMenuItem,
+  useHasChatWindow,
+} from "../chatWindow/chatWindows";
+import { ChatWindowMark } from "./ChatWindowMark";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import {
   archiveSelectedThreadEntries,
@@ -440,6 +447,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const canOperatePreview = useEnvironmentScope(thread.environmentId, AuthPreviewOperateScope);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
+  const hasChatWindow = useHasChatWindow(threadRef);
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const fileDropHandlers = useMemo(
     () =>
@@ -901,6 +909,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               </TooltipPopup>
             </Tooltip>
           )}
+          {hasChatWindow ? <ChatWindowMark threadRef={threadRef} /> : null}
           {!privacy && <ThreadWorktreeIndicator thread={thread} />}
           <ThreadTerminalStatusButton
             threadRef={threadRef}
@@ -1681,9 +1690,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                           }?`,
                           `Path: ${member.workspaceRoot}`,
                           ...(member.environmentLabel
-                            ? [`Environment: ${member.environmentLabel}`]
+                            ? [`Computer: ${member.environmentLabel}`]
                             : []),
-                          "This permanently clears conversation history for those chats and any archived chats.",
+                          "Those conversations and any archived ones are deleted. This can’t be undone.",
                           "This removes only this project entry.",
                           "This action cannot be undone.",
                         ].join("\n")
@@ -1691,7 +1700,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                           `Remove project "${member.title}"?`,
                           `Path: ${member.workspaceRoot}`,
                           ...(member.environmentLabel
-                            ? [`Environment: ${member.environmentLabel}`]
+                            ? [`Computer: ${member.environmentLabel}`]
                             : []),
                           "This permanently clears any archived conversation history.",
                           "This removes only this project entry.",
@@ -1742,7 +1751,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       const message = [
         `Remove project "${member.title}"?`,
         `Path: ${member.workspaceRoot}`,
-        ...(member.environmentLabel ? [`Environment: ${member.environmentLabel}`] : []),
+        ...(member.environmentLabel ? [`Computer: ${member.environmentLabel}`] : []),
         "This permanently clears any archived conversation history.",
         "This removes only this project entry.",
       ].join("\n");
@@ -2094,7 +2103,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         const confirmed = await api.dialogs.confirm(
           [
             `Delete ${count} chat${count === 1 ? "" : "s"}?`,
-            "This permanently clears conversation history for these chats.",
+            "Their conversations are deleted. This can’t be undone.",
           ].join("\n"),
           { variant: "destructive" },
         );
@@ -2200,7 +2209,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           toastManager.add(
             stackedThreadToast({
               type: "error",
-              title: "Could not choose environment",
+              title: "Could not choose computer",
               description: error instanceof Error ? error.message : "An error occurred.",
             }),
           );
@@ -2413,6 +2422,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       const clicked = await api.contextMenu.show(
         [
           { id: "open-beside", label: "Open beside" },
+          ...chatWindowMenuItems(),
           ...linkItems,
           ...(thread.branch
             ? [{ id: "new-thread-on-branch", label: `New chat on ${thread.branch}` }]
@@ -2433,6 +2443,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         position,
       );
 
+      if (clicked === CHAT_WINDOW_MENU_ID) return runChatWindowMenuItem(threadRef);
       if (clicked === "open-beside") {
         await openBeside(threadRef);
         return;
@@ -2536,8 +2547,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (appSettingsConfirmThreadDelete) {
         const confirmed = await api.dialogs.confirm(
           [
-            `Delete chat "${privateLabel("Chat", thread.id, thread.title)}"?`,
-            "This permanently clears conversation history for this chat.",
+            `Delete chat “${privateLabel("Chat", thread.id, thread.title)}”?`,
+            "The whole conversation is deleted. This can’t be undone.",
           ].join("\n"),
           { variant: "destructive" },
         );
@@ -2674,7 +2685,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             <TooltipPopup side="top">
               {project.allRemoteMembersAreDesktopLocal
                 ? `Local sandbox: ${privacy ? "Computer" : project.remoteEnvironmentLabels.join(", ")}`
-                : `Remote environment: ${privacy ? "Computer" : project.remoteEnvironmentLabels.join(", ")}`}
+                : `Other computer: ${privacy ? "Computer" : project.remoteEnvironmentLabels.join(", ")}`}
             </TooltipPopup>
           </Tooltip>
         )}
@@ -2773,7 +2784,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             </div>
             {projectRenameTarget?.environmentLabel ? (
               <p className="text-xs text-muted-foreground">
-                Environment: {projectRenameTarget.environmentLabel}
+                Computer: {projectRenameTarget.environmentLabel}
               </p>
             ) : null}
             {!canRenameProject ? (
@@ -2937,7 +2948,7 @@ function LocalSecondaryStatus() {
             {failed
               .map((entry) => entry.error)
               .filter(Boolean)
-              .join("; ") || "The backend didn't respond."}
+              .join("; ") || "The computer didn't respond."}
           </AlertDescription>
         </Alert>
       ) : null}
@@ -3808,9 +3819,7 @@ export default function LegacySidebar() {
 
   useEffect(() => {
     const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || isCommandPaletteOpen() || isModelPickerOpen()) {
-        return;
-      }
+      if (event.defaultPrevented || event.repeat || isCommandPaletteOpen()) return;
 
       const command = resolveShortcutCommand(event, keybindings, {
         platform,
@@ -3819,6 +3828,8 @@ export default function LegacySidebar() {
           threadJumpIndexFromCommand(candidate) !== null,
         readContext: getCurrentSidebarShortcutContext,
       });
+      // Looking for the picker searches the whole page, so not on every typed letter.
+      if (command === null || isModelPickerOpen()) return;
       const traversalDirection = threadTraversalDirectionFromCommand(command);
       if (traversalDirection !== null) {
         const targetThreadKey = resolveAdjacentThreadId({

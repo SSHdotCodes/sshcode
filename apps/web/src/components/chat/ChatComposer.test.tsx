@@ -2,12 +2,19 @@
 import {
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderDriverKind,
   ProviderInstanceId,
   RuntimeRequestId,
   ThreadId,
   type WorkflowDefinition,
 } from "@t3tools/contracts";
+import {
+  createRootRoute,
+  createRouter,
+  createMemoryHistory,
+  RouterContextProvider,
+} from "@tanstack/react-router";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -16,6 +23,7 @@ const workflows = vi.hoisted(() => {
   let list: ReadonlyArray<unknown> = [];
   const listeners = new Set<() => void>();
   return {
+    phase: vi.fn<(name: "render" | "commit") => void>(),
     read: () => list,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -29,21 +37,39 @@ const workflows = vi.hoisted(() => {
   };
 });
 
+// The composer checks the session's grant at the moment it sends; there is no session here.
+const session = vi.hoisted(() => ({ granted: true, pending: false }));
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
+  readEnvironmentScope: () => session.granted,
+  useEnvironmentScopesPending: () => session.pending,
+}));
+// Idle work would land between two asserted renders whenever the machine is busy.
+vi.mock("../../lib/idleWork", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/idleWork")>()),
+  whenIdle: (work: () => void) => work(),
+}));
 vi.mock("../workflows/workflowsBeta", () => ({ useWorkflowsBeta: () => true }));
 vi.mock("../workflows/useWorkflows", async (importOriginal) => {
-  const { useSyncExternalStore } = await import("react");
+  const { useLayoutEffect, useSyncExternalStore } = await import("react");
   return {
     ...(await importOriginal<typeof import("../workflows/useWorkflows")>()),
-    useWorkflowsState: () => ({
-      state: {
-        version: 1,
-        workflows: useSyncExternalStore(workflows.subscribe, workflows.read),
-        runs: [],
-      },
-      loading: false,
-      error: null,
-      canEdit: true,
-    }),
+    useWorkflowsState: () => {
+      workflows.phase("render");
+      useLayoutEffect(() => {
+        workflows.phase("commit");
+      });
+      return {
+        state: {
+          version: 1,
+          workflows: useSyncExternalStore(workflows.subscribe, workflows.read),
+          runs: [],
+        },
+        loading: false,
+        error: null,
+        canEdit: true,
+      };
+    },
   };
 });
 
@@ -132,6 +158,11 @@ const props: ChatComposerProps = {
   providerCatalogKnown: true,
   activeProjectDefaultModelSelection: null,
   activeThreadModelSelection: null,
+  autoModelOffered: false,
+  autoModelOpensChat: false,
+  autoModelSelected: false,
+  onSelectAutoModel: noop,
+  onAutoOfferSeen: noop,
   activeProjectId: null,
   activeContextWindow: null,
   compactThreadUnavailable: true,
@@ -230,6 +261,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  Object.assign(session, { granted: true, pending: false });
+  vi.useRealTimers();
   host.remove();
   Reflect.deleteProperty(document, "fonts");
   Reflect.deleteProperty(Element.prototype, "scrollIntoView");
@@ -388,4 +421,215 @@ it("opens for a live question without replaying the entrance when switching back
   await renderComposer(firstThread, true, [request]);
   expect(drawer()?.textContent).toContain(question.question);
   expect(animatedDrawer()).toBe(false);
+});
+
+it("closes the tasks drawer when returning to the same kept chat", async () => {
+  const threadId = ThreadId.make("tasks");
+  const target = { environmentId, threadId };
+  const show = (hidden: boolean) =>
+    act(async () =>
+      root.render(
+        <KeptChatPane hidden={hidden}>
+          <ChatComposer
+            {...props}
+            routeKind="server"
+            activeThreadId={threadId}
+            routeThreadRef={target}
+            composerDraftTarget={target}
+            isServerThread
+            isLocalDraftThread={false}
+            activeTasksProgress={{ step: "Build", completedSteps: 0, totalSteps: 1 }}
+            activeTaskSteps={[{ step: "Build", status: "inProgress" }]}
+          />
+        </KeptChatPane>,
+      ),
+    );
+  const tasks = () => host.querySelector("[data-composer-tasks-list]");
+  await show(false);
+  const editor = host.querySelector('[role="textbox"]');
+  await act(async () =>
+    host.querySelector<HTMLButtonElement>("[data-composer-tasks-badge]")!.click(),
+  );
+  expect(tasks()).not.toBeNull();
+  await show(true);
+  await show(false);
+  expect(host.querySelector('[role="textbox"]')).toBe(editor);
+  expect(tasks()).toBeNull();
+});
+
+it("clears a provider input error on returning without changing the draft", async () => {
+  const target = DraftId.make("validation");
+  const show = (hidden: boolean) =>
+    act(async () =>
+      root.render(
+        <KeptChatPane hidden={hidden}>
+          <ChatComposer {...props} draftId={target} composerDraftTarget={target} />
+        </KeptChatPane>,
+      ),
+    );
+  await show(false);
+  await act(async () => {
+    props.composerRef.current!.validateProviderInput(
+      "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS + 1),
+    );
+  });
+  expect(host.textContent).toContain("over the");
+  await show(true);
+  await show(false);
+  expect(host.textContent).not.toContain("over the");
+});
+
+it("removes a kept draft's slash menu from the document while its pane is hidden", async () => {
+  const target = DraftId.make("slash");
+  useComposerDraftStore.getState().setPrompt(target, "/");
+  const show = (hidden: boolean) =>
+    act(async () =>
+      root.render(
+        <KeptChatPane hidden={hidden}>
+          <ChatComposer {...props} draftId={target} composerDraftTarget={target} />
+        </KeptChatPane>,
+      ),
+    );
+  const menu = () => document.querySelector("[data-composer-command-drawer]");
+  await show(false);
+  expect(menu()).not.toBeNull();
+  await show(true);
+  expect(menu()).toBeNull();
+  await show(false);
+  expect(menu()).not.toBeNull();
+});
+
+it("commits a plain draft keystroke without a render-phase retry", async () => {
+  const router = createRouter({
+    routeTree: createRootRoute(),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const target = DraftId.make("typing");
+  useComposerDraftStore.getState().setPrompt(target, "a");
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <ChatComposer {...props} draftId={target} composerDraftTarget={target} />
+      </RouterContextProvider>,
+    ),
+  );
+  // A setter in the render path runs the entire composer again before the
+  // first commit. The existing workflows hook sees both attempts.
+  workflows.phase.mockClear();
+  await act(async () => useComposerDraftStore.getState().setPrompt(target, "ab"));
+  expect(host.querySelector('[role="textbox"]')?.textContent).toBe("ab");
+  expect(workflows.phase.mock.calls.slice(0, 2)).toEqual([["render"], ["commit"]]);
+});
+
+it("leaves no update waiting after a keystroke", async () => {
+  // Each leftover update queues behind the next key, and React throws "Maximum update depth
+  // exceeded" once 50 keys arrive without a gap, as dictation tools type them.
+  const router = createRouter({
+    routeTree: createRootRoute(),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const target = DraftId.make("burst");
+  useComposerDraftStore.getState().setPrompt(target, "a");
+  // Hold the debounces. On a busy machine the ones from the first keystroke come due before
+  // the measured one and set an unchanged value, which React re-renders once for later.
+  vi.useFakeTimers();
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <ChatComposer {...props} draftId={target} composerDraftTarget={target} />
+      </RouterContextProvider>,
+    ),
+  );
+  await act(async () => useComposerDraftStore.getState().setPrompt(target, "ab"));
+  workflows.phase.mockClear();
+  await act(async () => useComposerDraftStore.getState().setPrompt(target, "abc"));
+  expect(host.querySelector('[role="textbox"]')?.textContent).toBe("abc");
+  expect(workflows.phase.mock.calls).toEqual([["render"], ["commit"]]);
+});
+
+it("schedules a message from the dialog without also sending the draft now", async () => {
+  useComposerDraftStore.getState().setPrompt(draftId, "send me later");
+  const onSend = vi.fn();
+  const onScheduleMessage = vi.fn(async () => {});
+  // Scheduling is offered only with a model to run it.
+  const instanceId = ProviderInstanceId.make("codex");
+  const provider = {
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated" as const },
+    status: "ready" as const,
+    checkedAt: "2026-12-17T00:00:00.000Z",
+    version: null,
+    models: [{ slug: "gpt", name: "GPT", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        canScheduleMessage
+        providerStatuses={[provider]}
+        onSend={onSend}
+        onScheduleMessage={onScheduleMessage}
+      />,
+    ),
+  );
+  const find = (selector: string, text: string) =>
+    [...document.querySelectorAll<HTMLElement>(selector)].find((element) =>
+      element.textContent?.includes(text),
+    )!;
+  await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
+  await act(async () => find('[role="menuitem"]', "Schedule message").click());
+  await act(async () => find('button[type="submit"]', "Schedule message").click());
+  expect(onScheduleMessage).toHaveBeenCalledOnce();
+  // The dialog is a portal, so its form submit bubbles to the composer's form in React.
+  expect(onSend).not.toHaveBeenCalled();
+  useComposerDraftStore.getState().setPrompt(draftId, "");
+});
+
+it("passes a message on while the computer has yet to say what this window may do", async () => {
+  useComposerDraftStore.getState().setPrompt(draftId, "Written before the server is up");
+  const send = vi.fn();
+  const provider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated" as const },
+    status: "ready" as const,
+    checkedAt: "2026-12-24T00:00:00.000Z",
+    version: null,
+    models: [{ slug: "opus", name: "Opus", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  const render = () =>
+    act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          providerStatuses={[provider]}
+          canOperateThread={session.granted}
+          onSend={send}
+        />,
+      ),
+    );
+  const sendButton = () => host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+
+  Object.assign(session, { granted: false, pending: true });
+  await render();
+  expect(sendButton().disabled).toBe(false);
+  await act(async () => sendButton().click());
+  expect(send).toHaveBeenCalledOnce();
+
+  // An answer that says no still stops it.
+  session.pending = false;
+  await render();
+  expect(sendButton().disabled).toBe(true);
+  await act(async () => sendButton().closest("form")!.requestSubmit());
+  expect(send).toHaveBeenCalledOnce();
 });

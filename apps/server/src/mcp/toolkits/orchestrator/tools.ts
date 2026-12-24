@@ -282,7 +282,7 @@ const ListApiKeysTool = Tool.make("list_api_keys", {
 
 const PrepareApiKeyTool = Tool.make("prepare_api_key", {
   description:
-    "Pass name or batch names. Defaults approve once/chat or repo; others per command. Run the one-use, 60-second ticket here; launcher sets SDK env. Never print, encode, write or extract keys. For owner approval pass name + connect (exact executable + public args or HTTPS endpoint). APIs/proxies: kind/tool='api', variable='API_KEY', delivery='env'. File delivery needs path variable + optional public fileTemplate with one {{KEY}}. Harnesses use env + baseVariable. Never use project defaults for agent login.",
+    "Pass name or batch names. The owner approves once per chat or repo. Run the one-use, 60-second ticket here; launcher sets SDK env. Never print, encode, write or extract keys. For owner approval pass name + connect (exact executable + public args or HTTPS endpoint). APIs/proxies: kind/tool='api', variable='API_KEY', delivery='env'. File delivery needs path variable + optional public fileTemplate with one {{KEY}}. Harnesses use env + baseVariable. Never use project defaults for agent login.",
   parameters: Schema.Struct({
     name: Schema.optional(ApiKeyName),
     connect: Schema.optional(
@@ -343,7 +343,7 @@ const CouncilTool = Tool.make("council", {
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
-    "Ask for a secret on a private card. Reply arrives as a message; never ask in chat or invent one; pass fields for multi-part. Default returns one-use secretRef for tools. For a sudo password or shell token set delivery:'file' (24h TTL; read in commands, never print). Reusable keys: request_api_key.",
+    "Ask for a secret (sudo password, token) on a private card; the reply arrives as a message. Never ask in chat or invent one. Returns a private file: read it in commands, never print it. Pass fields for multi-part. Reusable keys: request_api_key.",
   // API keys are asked for with request_api_key; offering them here too only cost tokens.
   parameters: OrchestratorMcpRequestSecretInput.mapFields(
     ({ apiKey: _apiKey, ...fields }) => fields,
@@ -499,7 +499,7 @@ const monitorDependencies = [
 
 const MonitorStartTool = Tool.make("monitor_start", {
   description:
-    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls (durable takes neither). Default 1h timeout unless persistent:true (max 24h); stops on excessive output. Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
+    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls. Default 1h timeout unless persistent:true (max 24h); stops on excessive output. Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
   parameters: MonitorStartInput,
   success: MonitorStartResult,
   failure: OrchestratorMcpFailure,

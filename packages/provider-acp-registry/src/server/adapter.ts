@@ -10,6 +10,7 @@ import {
 import {
   ensureMiniMaxDataContributionOff,
   MINIMAX_CODE_AGENT_ID,
+  makeMiniMaxRetryWatcher,
   MINIMAX_DATA_DIR_ENV,
   miniMaxKeySignIn,
   steerMiniMaxTurn,
@@ -25,10 +26,10 @@ import {
   kimiMcpDiscoveryInstructions,
   kimiSupportsMcpDiscovery,
 } from "./kimiMcpDiscovery.ts";
-import { hermesAcpPresentation } from "./hermesAcp.ts";
+import { hermesAcpPresentation, hermesTurnFailureMessage } from "./hermesAcp.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
-import { AcpRegistrySettings } from "../settings.ts";
+import { AcpRegistrySettings, isRegistryAcpInstance } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type * as Context from "effect/Context";
@@ -59,6 +60,7 @@ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRunti
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { makeAcpMidTurnQueue } from "@t3tools/provider-acp/server/midTurnQueue";
 import { acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -91,6 +93,7 @@ export interface AcpRegistryAdapterV2Options {
   readonly environment: NodeJS.ProcessEnv;
   readonly selfInvocation: SelfInvocation;
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
+  readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   readonly makeRuntime?: (
     input: AcpAdapterV2RuntimeInput,
   ) => Effect.Effect<
@@ -140,6 +143,15 @@ const MistralVibeSessionRetrying = Schema.Struct({
   detail: Schema.String,
 });
 
+/** What Vibe's bare "HTTP 503" or "ConnectError" means. */
+const VIBE_RETRY_REASON = {
+  rate_limited: "Rate limit reached",
+  server_error: "The provider had an error",
+  timed_out: "The provider did not answer in time",
+  connection: "Connection error",
+  unknown: "The request failed",
+} as const;
+
 /** Mistral Vibe (v2.25.5) reports SDK backoff through this ACP extension. */
 export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionContext) {
   return context.runtime.handleExtNotification(
@@ -149,7 +161,9 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
       context.reportProviderRetry({
         sessionId: notice.sessionId,
         failure: makeProviderFailure({
-          message: notice.detail,
+          message: /^(?:HTTP \d{3}|\w+)$/u.test(notice.detail)
+            ? `${VIBE_RETRY_REASON[notice.category]} (${notice.detail}).`
+            : notice.detail,
           class:
             notice.category === "rate_limited"
               ? "usage_limit"
@@ -161,6 +175,66 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
       }),
   );
 }
+
+/**
+ * Kimi Code (2.10) sends "Model request failed; retrying (attempt 3)" with "in 2s · overloaded ·
+ * 503 · The server is overloaded" for each attempt.
+ */
+function kimiRetryNotice(notice: { readonly title: string; readonly description?: string }) {
+  const attempt = /^Model request failed; retrying \(attempt (\d{1,6})\)$/u.exec(notice.title)?.[1];
+  if (attempt === undefined) return undefined;
+  const [, seconds, code, message] =
+    /^(?:in (\d{1,6})s|immediately)(?: · [A-Za-z][\w-]*)?(?: · ([45]\d{2}))? · (.+)$/su.exec(
+      notice.description ?? "",
+    ) ?? [];
+  return {
+    attempt: Math.max(1, Number(attempt)),
+    ...(seconds === undefined ? {} : { retryDelayMs: Number(seconds) * 1_000 }),
+    failure: makeProviderFailure({
+      message: message ?? notice.description,
+      code,
+      class: "provider_error",
+      retryable: true,
+    }),
+  };
+}
+
+const QwenRetryStatus = Schema.Struct({
+  sessionId: Schema.String,
+  active: Schema.Boolean,
+  attempt: Schema.optional(Schema.Int),
+  maxRetries: Schema.optional(Schema.Int),
+  delayMs: Schema.optional(Schema.Int),
+  errorMessage: Schema.optional(Schema.String),
+});
+
+/**
+ * Qwen Code (0.31) tries a failed model request again for up to ten minutes and tells its client
+ * only here. It also says when that is over; the fresh output that comes with it already does.
+ */
+function registerQwenRetryStatus(context: AcpAdapterV2ExtensionContext) {
+  return context.runtime.handleExtNotification(
+    "qwen/notify/session/retry-status",
+    QwenRetryStatus,
+    ({ sessionId, active, attempt, maxRetries, delayMs, errorMessage }) =>
+      active
+        ? context.reportProviderRetry({
+            sessionId,
+            failure: makeProviderFailure({
+              message: errorMessage,
+              class: "provider_error",
+              retryable: true,
+            }),
+            ...(attempt === undefined || attempt < 1 ? {} : { attempt }),
+            ...(maxRetries === undefined || maxRetries < 1 ? {} : { maxAttempts: maxRetries }),
+            ...(delayMs === undefined || delayMs < 0 ? {} : { retryDelayMs: delayMs }),
+          })
+        : Effect.void,
+  );
+}
+
+const registerRetryNotifications = (context: AcpAdapterV2ExtensionContext) =>
+  Effect.andThen(registerMistralVibeAcpExtensions(context), registerQwenRetryStatus(context));
 // ─── End per-agent exceptions (Devin's gates are marked in makeAcpRegistryAdapterV2) ───
 
 export function acpRegistryPromptFailure(
@@ -168,6 +242,7 @@ export function acpRegistryPromptFailure(
   cause: unknown,
   freshSessionAttempted = false,
   observedAtMs?: number,
+  replyText?: string,
 ) {
   if (agentId === "mistral-vibe" && isMistralVibeImageLimit(cause)) {
     return makeProviderFailure({
@@ -181,7 +256,9 @@ export function acpRegistryPromptFailure(
     });
   }
   const request = isAcpRequestError(cause) ? cause : undefined;
-  const message = request === undefined ? undefined : acpRequestErrorMessage(request);
+  const native = request === undefined ? undefined : acpRequestErrorMessage(request);
+  const message =
+    native === undefined ? undefined : (hermesTurnFailureMessage(native, replyText) ?? native);
   // Devin also uses its rate-limit code when it asks to reconnect.
   const rateLimited =
     (agentId === "mistral-vibe" && request?.code === MISTRAL_VIBE_RATE_LIMITED) ||
@@ -307,7 +384,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   );
   const clock = yield* Clock.Clock;
   const agentId = options.settings.agentId;
-  const registryAgentId = options.settings.source === "registry" ? agentId : "";
+  const registryAgentId = isRegistryAcpInstance(options.settings) ? agentId : "";
   const startupKey = options.settings.source === "local" ? `local:${options.instanceId}` : agentId;
   const isDevin = agentId === "devin";
   // Kimi Code can defer ACP-injected servers when the profile opts in.
@@ -336,16 +413,26 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   // Devin takes a prompt sent mid-turn into the running turn (cognition.ai/midTurnPrompts).
   const isMiniMax = agentId === MINIMAX_CODE_AGENT_ID;
   const steersMidTurn = qwenMidTurn !== undefined || isDevin || isMiniMax;
+  const miniMaxDataDir = isMiniMax
+    ? options.environment?.[MINIMAX_DATA_DIR_ENV]?.trim()
+    : undefined;
   const miniMaxServices = isMiniMax
     ? yield* Effect.context<FileSystem.FileSystem | Path.Path>()
     : undefined;
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
+    agentId,
     capabilities: AcpProviderCapabilitiesV2,
     compactViaAdvertisedCommand: true,
     todoListUpdatesAreSnapshots: true,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
-    ...hermesAcpPresentation(options.settings),
+    ...hermesAcpPresentation(options.settings, {
+      environment: options.environment,
+      fileSystem: yield* FileSystem.FileSystem,
+      path: yield* Path.Path,
+    }),
+    // A local install of Vibe or Qwen Code has no registry id, and no other agent sends these.
+    registerExtensions: registerRetryNotifications,
     // glm-acp-agent is the agent whose per-turn response usage was verified upstream.
     ...(registryAgentId === "glm-acp-agent" ? { reportsPerTurnPromptUsage: true } : {}),
     promptFailure: (cause, options) =>
@@ -354,12 +441,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         cause,
         options?.freshSessionAttempted,
         clock.currentTimeMillisUnsafe(),
+        options?.replyText,
       ),
     // Per-agent exceptions (Mistral Vibe, Devin, Copilot, Qwen Code, MiniMax Code): see the note above
     // registerMistralVibeAcpExtensions before adding any more.
     ...(agentId === "mistral-vibe"
       ? {
-          registerExtensions: registerMistralVibeAcpExtensions,
           // Ensure a harness MCP failure never reads as an assistant reply.
           harnessNotice: mistralVibeHarnessNotice,
           requireAdvertisedModel: true,
@@ -395,6 +482,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(kimiDiscovery
       ? {
           mcpDiscoveryInstructions: kimiMcpDiscoveryInstructions,
+          retryNotice: kimiRetryNotice,
           supportsMcpDiscovery: (agent, model) =>
             kimiDiscovery.enabled.has(agent) && kimiSupportsMcpDiscovery(agent, model),
         }
@@ -459,7 +547,11 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(qwenMidTurn === undefined
       ? {}
       : {
-          registerExtensions: qwenMidTurn.registerExtensions,
+          registerExtensions: (context) =>
+            Effect.andThen(
+              registerRetryNotifications(context),
+              qwenMidTurn.registerExtensions(context),
+            ),
           steer: (input) => qwenMidTurn.steer({ ...input, driver: ACP_REGISTRY_PROVIDER }),
         }),
     ...(isDevin
@@ -469,6 +561,15 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       ? {
           steer: (input) => steerMiniMaxTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
           normalizeSessionUpdate: miniMaxModelNotice,
+          ...(miniMaxDataDir
+            ? {
+                watchProviderRetries: makeMiniMaxRetryWatcher({
+                  dataDir: miniMaxDataDir,
+                  fileSystem: yield* FileSystem.FileSystem,
+                  path: yield* Path.Path,
+                }),
+              }
+            : {}),
         }
       : {}),
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
@@ -489,6 +590,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }
       : {}),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
+    ...(options.continuationRequests === undefined
+      ? {}
+      : { continuationRequests: options.continuationRequests }),
   });
 });
 
@@ -515,12 +619,14 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
       const hostEnvironment = yield* HostProcess.Environment;
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
+      const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
       return yield* makeAcpRegistryAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
         environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
         selfInvocation,
+        continuationRequests,
         nativeLogging: (threadId) =>
           makeNativeLogger({
             nativeEventLogger: providerEventLoggers.native,

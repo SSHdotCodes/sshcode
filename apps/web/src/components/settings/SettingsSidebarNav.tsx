@@ -373,7 +373,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                               ? SETTINGS_SECTION_LABELS[to]
                               : result.item.title}
                           </span>
-                          <span className="block truncate text-2xs text-sidebar-muted-foreground/75">
+                          <span className="block truncate text-2xs text-sidebar-muted-foreground">
                             {/* A page names its sidebar group; a setting names its page. */}
                             {result.kind === "page"
                               ? (settingsNavGroupLabel(to) ?? "Settings")

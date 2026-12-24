@@ -1,6 +1,6 @@
 {
   "name": "t3",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -15,6 +15,9 @@
     "dist"
   ],
   "type": "module",
+  "imports": {
+    "#model-routing-extension": "./src/modelRouting/noopExtension.ts"
+  },
   "scripts": {
     "dev": "node --watch src/bin.ts",
     "build:bundle": "vp pack",

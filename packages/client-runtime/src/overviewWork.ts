@@ -178,9 +178,9 @@ export function overviewWork(
       status.push("ETA " + formatLocalClockTime(progress.etaAt));
     if (children) {
       if (agents.done && !agents.issues && agents.running === children) {
-        status.push(agents.done + "/" + (agents.done + children) + " agents finished");
+        status.push(agents.done + "/" + (agents.done + children) + " subagents finished");
       } else {
-        status.push(children === 1 ? "1 agent working" : children + " agents working");
+        status.push(children === 1 ? "1 subagent running" : children + " subagents running");
         if (agents.issues) status.push(agents.outcomes);
       }
     }
@@ -240,13 +240,11 @@ export function overviewJob(
   const latest = work?.latest ?? null;
   const age = latest?.at ? updateAge(latest.at, now) : null;
   const changed = since !== null && (working ? (latest?.at ?? 0) : row.at) > since;
-  const source = [
-    machine && privacyLabel(hidden, "Computer", row.environmentId, machine),
-    working && age ? (changed ? "New update " : "Updated ") + age : changed && "New",
-    hidden && "Preview hidden",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const computer = machine && privacyLabel(hidden, "Computer", row.environmentId, machine);
+  const updated = working && age ? (changed ? "New update " : "Updated ") + age : null;
+  const isNew = changed && updated === null;
+  const line = (...parts: ReadonlyArray<string | false | null>) =>
+    parts.filter(Boolean).join(" · ");
   const earlier =
     work?.earlier.map((update) => ({
       ...update,
@@ -263,7 +261,10 @@ export function overviewJob(
       ? latest.text.slice(0, 194).replace(/\s+\S*$/u, "") + "…"
       : latest?.text;
   return {
-    source,
+    source: line(computer, updated, isNew && "New", hidden && "Preview hidden"),
+    /** The same without "New", for a row that marks new results beside their time. */
+    note: line(computer, updated, hidden && "Preview hidden"),
+    isNew,
     earlier,
     latest,
     excerpt,

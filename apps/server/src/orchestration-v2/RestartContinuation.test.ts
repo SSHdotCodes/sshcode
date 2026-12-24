@@ -352,6 +352,7 @@ it.effect.each([
               runRecoveryOnce: Effect.succeed(false),
             }),
             Layer.mock(EffectOutbox.EffectOutboxV2)({
+              unsettledSteers: () => Effect.succeed([]),
               reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
             }),
           ),
@@ -421,6 +422,7 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
           IdAllocator.layer,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -497,6 +499,7 @@ it.effect.each(["running", "waiting"])(
             IdAllocator.layer,
             Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
             Layer.mock(EffectOutbox.EffectOutboxV2)({
+              unsettledSteers: () => Effect.succeed([]),
               listByCommandId: () => Effect.succeed([]),
               reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
             }),
@@ -787,6 +790,7 @@ it.effect.each([
                 runRecoveryOnce: Effect.succeed(false),
               }),
               Layer.mock(EffectOutbox.EffectOutboxV2)({
+                unsettledSteers: () => Effect.succeed([]),
                 listByCommandId: () => Effect.succeed([]),
                 reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
               }),
@@ -874,6 +878,7 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -1134,6 +1139,36 @@ it.effect("does not continue a cut /compact or /logout turn", () =>
       messages: [{ id: MessageId.make("message:user"), text: "/compacting", attachments: [] }],
     } as unknown as OrchestrationV2ThreadProjection);
     assert.lengthOf(texts, 1);
+  }),
+);
+
+it.effect("lets the queue go on behind a cut /compact only", () =>
+  Effect.gen(function* () {
+    const settled = (text: string, enabled = true) =>
+      Effect.gen(function* () {
+        const reasons: Array<string | undefined> = [];
+        yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
+          Effect.provide(
+            Layer.merge(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    ...cutMidTurn(),
+                    messages: [{ id: MessageId.make("message:user"), text, attachments: [] }],
+                  } as unknown as OrchestrationV2ThreadProjection),
+                recoverDelegatedTask: (_threadId, _runId, reason) =>
+                  Effect.sync(() => void reasons.push(reason)),
+              }),
+              ServerSettings.layerTest({ continueThreadsAfterServerUpdate: enabled }),
+            ),
+          ),
+          Effect.provideService(NeedsYouTracker, makeNeedsYouTracker()),
+        );
+        return reasons;
+      });
+    assert.deepEqual(yield* settled("/compact keep the notes"), ["compaction", "restart"]);
+    assert.deepEqual(yield* settled("/logout"), ["restart"]);
+    assert.deepEqual(yield* settled("/compact", false), ["restart"]);
   }),
 );
 
@@ -1462,7 +1497,44 @@ it.effect("continues work with a pending secret card after restart", () =>
   }),
 );
 
-it.effect.each(["completed", "failed", "interrupted"] as const)(
+it.effect("continues a turn that failed right before the restart, before its run was saved", () =>
+  Effect.gen(function* () {
+    const failed = (extra: Record<string, unknown> = {}) => {
+      const cut = cutMidTurn(extra);
+      return { ...cut, providerTurns: [{ ...cut.providerTurns[0]!, status: "failed" as const }] };
+    };
+    const live = makeProjection();
+    assert.equal(
+      restartContinuationRun(
+        {
+          ...live,
+          providerThreads: [{ ...live.providerThreads[0]!, status: "idle" }],
+          providerTurns: [{ ...live.providerTurns[0]!, status: "failed" }],
+        },
+        now,
+      )?.id,
+      runId,
+    );
+    assert.deepEqual(yield* continuationTexts(failed()), [RESTART_CONTINUE_PROMPT]);
+    const [withNote] = yield* continuationTexts(
+      failed({ restartCancelledBackgroundWork: [{ kind: "shell", label: "make" }] }),
+    );
+    assert.include(withNote, "make");
+    assert.isTrue(withNote?.endsWith(RESTART_CONTINUE_PROMPT));
+    // The model never read this one, so there is nothing to go on with.
+    const dropped = failed();
+    assert.deepEqual(
+      yield* continuationTexts({
+        ...dropped,
+        messages: [{ id: MessageId.make("message:user"), text: "Fix the check", attachments: [] }],
+        providerTurns: [{ ...dropped.providerTurns[0]!, promptDropped: true }],
+      } as unknown as OrchestrationV2ThreadProjection),
+      ["Fix the check"],
+    );
+  }),
+);
+
+it.effect.each(["completed", "interrupted"] as const)(
   "does not continue when the provider turn %s before the app run settled",
   (status) =>
     Effect.gen(function* () {

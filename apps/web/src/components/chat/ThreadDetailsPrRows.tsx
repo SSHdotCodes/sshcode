@@ -10,6 +10,7 @@ import { useState, type ComponentProps, type MouseEvent as ReactMouseEvent } fro
 
 import { findProjectOnChangeRequestHost, parseChangeRequestUrl } from "~/lib/openPullRequestLink";
 
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useProjects } from "~/state/entities";
 import { threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -89,7 +90,9 @@ export function ThreadDetailsPrRows({
               number: link.number,
               watching: false,
             },
-          });
+          }).then((result) =>
+            toastCommandFailure(result, "Could not stop watching the pull request"),
+          );
   const currentRow = <ThreadDetailsPrRow {...row} onStopWatching={stopWatching(currentLink)} />;
   const rest =
     currentLink === null

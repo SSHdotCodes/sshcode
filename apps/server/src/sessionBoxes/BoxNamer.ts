@@ -203,6 +203,31 @@ export function orphanedBoxNamerPids(psOutput: string, socketPath: string): Read
   return pids;
 }
 
+/**
+ * Every open chat with the latest message its user wrote, oldest first. Each chat is one seek in
+ * the index of messages users wrote, whose condition this repeats word for word. Reading every
+ * message instead held up a cold start for three seconds.
+ */
+export const readOpenChatRequests = (sql: SqlClient.SqlClient) => sql<{
+  readonly thread_id: string;
+  readonly title: string;
+  readonly message_id: string;
+}>`
+  SELECT t.thread_id, t.title, r.message_id FROM orchestration_v2_projection_threads t
+  JOIN orchestration_v2_projection_messages r ON r.message_id = (
+    SELECT m.message_id FROM orchestration_v2_projection_messages m
+    WHERE m.thread_id = t.thread_id
+      AND m.role = 'user'
+      AND CASE WHEN json_valid(m.payload_json)
+        THEN json_extract(m.payload_json, '$.createdBy') = 'user' ELSE 0 END
+      AND json_extract(m.payload_json, '$.creationSource') IS NOT 'server'
+    ORDER BY m.updated_at DESC, m.message_id DESC
+    LIMIT 1
+  )
+  WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+  ORDER BY r.updated_at, t.thread_id
+`;
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
@@ -295,24 +320,7 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() => Effect.sync(() => boxNamerCache.deactivate()));
     // Rows already sent to clients asked for nothing while the namer was off: queue every
     // open chat whose saved name is missing or stale, oldest first so the newest go first.
-    const open = yield* sql<{
-      readonly thread_id: string;
-      readonly title: string;
-      readonly message_id: string;
-    }>`
-      SELECT t.thread_id, t.title, r.message_id FROM orchestration_v2_projection_threads t
-      JOIN (
-        SELECT thread_id, message_id, updated_at, ROW_NUMBER() OVER (
-          PARTITION BY thread_id ORDER BY updated_at DESC, message_id DESC
-        ) AS request_rank
-        FROM orchestration_v2_projection_messages
-        WHERE role = 'user'
-          AND json_extract(payload_json, '$.createdBy') = 'user'
-          AND json_extract(payload_json, '$.creationSource') IS NOT 'server'
-      ) r ON r.thread_id = t.thread_id AND r.request_rank = 1
-      WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-      ORDER BY r.updated_at
-    `.pipe(Effect.orElseSucceed(() => []));
+    const open = yield* readOpenChatRequests(sql).pipe(Effect.orElseSucceed(() => []));
     for (const row of open)
       boxNamerCache.want(row.thread_id, { title: row.title, requestId: row.message_id });
 

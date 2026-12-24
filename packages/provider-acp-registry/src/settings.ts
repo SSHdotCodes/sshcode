@@ -41,6 +41,9 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
     registryIconUrl: Schema.optional(TrimmedString).annotateKey({
       providerSettingsForm: { hidden: true },
     }),
+    copyOfRegistryAgent: Schema.optional(Schema.Boolean).annotateKey({
+      providerSettingsForm: { hidden: true },
+    }),
     commandPath: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
@@ -87,6 +90,12 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
   },
 );
 export type AcpRegistrySettings = typeof AcpRegistrySettings.Type;
+/** Whether settings represent a registry agent, either directly or copied to another machine. */
+export function isRegistryAcpInstance(
+  settings: Pick<AcpRegistrySettings, "source" | "copyOfRegistryAgent">,
+): boolean {
+  return settings.source === "registry" || settings.copyOfRegistryAgent === true;
+}
 /** Local profiles can launch Hermes directly with no registry agent ID. */
 export function isHermesAcpInstance(config: {
   readonly agentId?: unknown;

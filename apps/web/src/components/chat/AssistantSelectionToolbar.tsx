@@ -11,6 +11,7 @@ import {
   captureAssistantTextSelection,
   type AssistantCitationSourceAnchor,
 } from "~/lib/assistantTextSelection";
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import {
   observeSelectionActions,
   resolveSelectionActionPosition,
@@ -30,6 +31,7 @@ export function AssistantSelectionToolbar({
   /** Opens a side question about the selected text; absent where there is no side chat. */
   onAskAbout?: ((text: string) => void) | undefined;
 }) {
+  const viewHidden = useKeptViewHidden();
   const [selection, setSelection] = useState<{
     citation: AssistantCitation;
     position: SelectionActionPoint;
@@ -149,6 +151,7 @@ export function AssistantSelectionToolbar({
   return createPortal(
     <div
       ref={toolbarRef}
+      hidden={viewHidden}
       role="toolbar"
       aria-label="Selection actions"
       className="fixed z-50 flex max-w-[calc(100vw-1rem)] items-center gap-1 [-webkit-app-region:no-drag]"

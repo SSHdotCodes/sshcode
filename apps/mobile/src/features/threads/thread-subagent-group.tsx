@@ -1,9 +1,8 @@
 import { modelIconSource } from "@t3tools/client-runtime/model-makers";
-import { FirstSubagentAsk } from "./FirstSubagentAsk";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
-import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { useShownConnectionPhase } from "../../state/presentation";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -43,6 +42,7 @@ import { useEnvironmentServerConfig } from "../../state/entities";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { liveSubagentThreadId, shouldOverlaySubagentStatus } from "./subagentLiveStatus";
 import {
+  SubagentCardMenu,
   IMAGE_GENERATOR_NATIVE_TYPE,
   ImageGenerationPictures,
   ImageGenerationRow,
@@ -98,10 +98,15 @@ const SUBAGENT_GROUP_PROGRESS: ReadonlyArray<{
   { states: ["stopped", "idle"], className: "bg-foreground-tertiary" },
 ];
 
-type AgentTiming = Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">;
+type AgentTiming = Pick<
+  OrchestrationV2Subagent,
+  "status" | "startedAt" | "completedAt" | "usageLimitPause"
+>;
 
 export function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTiming> }) {
-  const live = agents.some((agent) => isActiveSubagentStatus(agent.status));
+  const live = agents.some(
+    (agent) => agent.usageLimitPause === undefined && isActiveSubagentStatus(agent.status),
+  );
   const nowMs = useVisibleSecondClock(live);
   const elapsed = subagentCardElapsed(agents, nowMs);
   return elapsed ? <Text className="shrink-0 text-xs text-foreground-muted">{elapsed}</Text> : null;
@@ -141,18 +146,18 @@ export function ThreadSubagentGroup(props: {
   const rosterAtom = useSubagentRosterAtom(props.environmentId, liveThreadId);
   const liveAgents = useAtomValue(rosterAtom);
   const attention = useSubagentAttentionAtoms(props.environmentId, liveThreadId);
-  // The chat's first subagent can carry a "Use subagents?" ask under its card.
-  const askOpenFor = useAtomValue(attention.shell, (shell) => shell?.source.firstSubagentAsk);
   const needingYou = subagentChatsNeedingYou(useAtomValue(attention.inputs));
   const agents = members.map((member) => {
     const item = member.item;
     const live = shouldOverlaySubagentStatus(member, liveThreadId)
       ? liveAgents?.find((agent) => agent.id === item.subagentId)
       : undefined;
+    const usageLimitPause = live === undefined ? item.usageLimitPause : live.usageLimitPause;
     const status = live?.status ?? item.status;
     const state = subagentGroupState(
       status,
       item.childThreadId !== null && needingYou.has(item.childThreadId),
+      usageLimitPause,
     );
     return {
       ...item,
@@ -161,10 +166,9 @@ export function ThreadSubagentGroup(props: {
       rowId: member.rowId,
       prompt: live?.prompt ?? item.prompt,
       status,
+      usageLimitPause,
       state,
-      keepsShown:
-        subagentGroupKeepsShown(state) ||
-        (item.subagentId === askOpenFor && isActiveSubagentStatus(status)),
+      keepsShown: subagentGroupKeepsShown(state),
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
       result: live?.result ?? item.result,
@@ -177,13 +181,12 @@ export function ThreadSubagentGroup(props: {
       imagePaths: live?.imagePaths,
     };
   });
-  const connection = useRemoteEnvironmentRuntime(props.environmentId);
+  const connectionPhase = useShownConnectionPhase(props.environmentId);
   const config = useEnvironmentServerConfig(props.environmentId);
   const summary = summarizeSubagentGroup(agents);
   const working = summary.tally.working > 0;
   const needsYou = summary.tally["needs-you"] > 0;
-  const connectionStatus =
-    working || needsYou ? connectionWorkStatus(connection?.connectionState) : null;
+  const connectionStatus = working || needsYou ? connectionWorkStatus(connectionPhase) : null;
   // A pair stays as its two cards; a burst folds under one row.
   const grouped = agents.length >= SUBAGENT_GROUP_MIN_SIZE;
   const label = `${agents.length} subagents`;
@@ -225,8 +228,8 @@ export function ThreadSubagentGroup(props: {
                 settled: agent.state !== "working" && agent.state !== "needs-you",
               };
             })}
-            working={working}
-            needsYou={needsYou}
+            working={connectionStatus === null && working}
+            needsYou={connectionStatus === null && needsYou}
           />
           <View className="min-w-0 flex-1 gap-0.5">
             <View className="min-w-0 flex-row items-baseline gap-2">
@@ -296,74 +299,82 @@ export function ThreadSubagentGroup(props: {
                 key={agent.item.id}
                 className={inline ? SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME : undefined}
               >
-                <Pressable
-                  accessible
-                  accessibilityRole={threadId !== null ? "link" : inline ? "button" : undefined}
-                  accessibilityState={inline === null ? undefined : { expanded: inlineExpanded }}
-                  accessibilityHint={
-                    threadId !== null
-                      ? "Opens this subagent's chat"
-                      : inline
-                        ? "Shows the subagent's task and output"
-                        : "Provider-managed subagent"
-                  }
-                  disabled={threadId === null && inline === null}
-                  onPress={() => {
-                    // Push, not navigate: navigate reuses this Thread route, so back
-                    // would skip the parent thread.
-                    if (threadId !== null)
-                      navigation.dispatch(
-                        StackActions.push("Thread", {
-                          environmentId: String(agent.remote?.environmentId ?? props.environmentId),
-                          threadId: String(threadId),
-                        }),
-                      );
-                    else if (inline !== null) props.onToggleRow(inlineKey, props.anchorKey);
-                  }}
-                  className={inline ? undefined : SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
+                <SubagentCardMenu
+                  environmentId={props.environmentId}
+                  taskId={agent.id}
+                  origin={agent.origin}
                 >
-                  {research ? (
-                    <ResearchRow
-                      environmentId={props.environmentId}
-                      subagent={agent}
-                      title={agent.title ?? "Research"}
-                      status={agent.status}
-                      pages={research.sources.pages}
-                      elapsed={<SubagentElapsed agents={[agent]} />}
-                      canOpenThread={threadId !== null}
-                    />
-                  ) : isImageGenerator ? (
-                    <ImageGenerationRow
-                      environmentId={props.environmentId}
-                      subagent={agent}
-                      title={agent.title ?? "Image generation"}
-                      status={agent.status}
-                      imageCount={agent.imagePaths?.length ?? 0}
-                      elapsed={<SubagentElapsed agents={[agent]} />}
-                      canOpenThread={threadId !== null}
-                    />
-                  ) : (
-                    <SubagentRow
-                      needsYou={agent.state === "needs-you"}
-                      environmentId={props.environmentId}
-                      subagent={agent}
-                      inlineExpanded={inlineExpanded}
-                      elapsed={<SubagentElapsed agents={[agent]} />}
-                      grade={
-                        <>
-                          <SubagentGradeBadge
-                            environmentId={props.environmentId}
-                            taskId={agent.id}
-                            origin={agent.origin}
-                            status={agent.status}
-                          />
-                        </>
-                      }
-                    />
-                  )}
-                </Pressable>
+                  <Pressable
+                    accessible
+                    accessibilityRole={threadId !== null ? "link" : inline ? "button" : undefined}
+                    accessibilityState={inline === null ? undefined : { expanded: inlineExpanded }}
+                    accessibilityHint={
+                      threadId !== null
+                        ? "Opens this subagent's chat"
+                        : inline
+                          ? "Shows the subagent's task and output"
+                          : "Provider-managed subagent"
+                    }
+                    disabled={threadId === null && inline === null}
+                    onPress={() => {
+                      // Push, not navigate: navigate reuses this Thread route, so back
+                      // would skip the parent thread.
+                      if (threadId !== null)
+                        navigation.dispatch(
+                          StackActions.push("Thread", {
+                            environmentId: String(
+                              agent.remote?.environmentId ?? props.environmentId,
+                            ),
+                            threadId: String(threadId),
+                          }),
+                        );
+                      else if (inline !== null) props.onToggleRow(inlineKey, props.anchorKey);
+                    }}
+                    className={inline ? undefined : SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
+                  >
+                    {research && agent.usageLimitPause === undefined ? (
+                      <ResearchRow
+                        environmentId={props.environmentId}
+                        subagent={agent}
+                        title={agent.title ?? "Research"}
+                        status={agent.status}
+                        pages={research.sources.pages}
+                        elapsed={<SubagentElapsed agents={[agent]} />}
+                        canOpenThread={threadId !== null}
+                      />
+                    ) : isImageGenerator && agent.usageLimitPause === undefined ? (
+                      <ImageGenerationRow
+                        environmentId={props.environmentId}
+                        subagent={agent}
+                        title={agent.title ?? "Image generation"}
+                        status={agent.status}
+                        imageCount={agent.imagePaths?.length ?? 0}
+                        elapsed={<SubagentElapsed agents={[agent]} />}
+                        canOpenThread={threadId !== null}
+                      />
+                    ) : (
+                      <SubagentRow
+                        needsYou={agent.state === "needs-you"}
+                        environmentId={props.environmentId}
+                        subagent={agent}
+                        inlineExpanded={inlineExpanded}
+                        elapsed={<SubagentElapsed agents={[agent]} />}
+                        grade={
+                          <>
+                            <SubagentGradeBadge
+                              environmentId={props.environmentId}
+                              taskId={agent.id}
+                              origin={agent.origin}
+                              status={agent.status}
+                            />
+                          </>
+                        }
+                      />
+                    )}
+                  </Pressable>
+                </SubagentCardMenu>
                 {inline && inlineExpanded ? <SubagentInlinePanel details={inline} /> : null}
-                {research ? (
+                {research && agent.usageLimitPause === undefined ? (
                   <ResearchReport
                     working={isActiveSubagentStatus(agent.status)}
                     progress={subagentCardDetail(agent.progress ?? null)}
@@ -383,9 +394,6 @@ export function ThreadSubagentGroup(props: {
                     working={isActiveSubagentStatus(agent.status)}
                     renderImage={props.renderImage}
                   />
-                ) : null}
-                {agent.origin === "app_owned" && isActiveSubagentStatus(agent.status) ? (
-                  <FirstSubagentAsk environmentId={props.environmentId} subagent={agent} />
                 ) : null}
               </View>
             );

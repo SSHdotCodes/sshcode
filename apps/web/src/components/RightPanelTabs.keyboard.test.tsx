@@ -10,7 +10,7 @@ import {
 
 import { RightPanelTabs } from "./RightPanelTabs";
 
-vi.mock("~/hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "light" }) }));
+vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/browser/browserDefaults", () => ({ useBrowserDefaults: () => ({ profiles: [] }) }));
 
 let root: Root;
@@ -147,7 +147,7 @@ describe("right panel new-tab shortcut", () => {
 
   it("hides the add control and leaves the shortcut alone when no surface is available", async () => {
     await renderPanel({ filesAvailable: false });
-    expect(container.querySelector('[aria-label="Add panel surface"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Open another tab"]')).toBeNull();
     expect((await press("t", { metaKey: true })).defaultPrevented).toBe(false);
     expect(document.querySelector('[role="menu"]:not([data-closed])')).toBeNull();
   });
@@ -190,9 +190,7 @@ describe("right panel new-tab shortcut", () => {
     expect(document.querySelector('[role="menu"]')).not.toBeNull();
     await press("Escape");
     expect(document.querySelector('[role="menu"]:not([data-closed])')).toBeNull();
-    expect(document.activeElement).toBe(
-      container.querySelector('[aria-label="Add panel surface"]'),
-    );
+    expect(document.activeElement).toBe(container.querySelector('[aria-label="Open another tab"]'));
     input.remove();
   });
 

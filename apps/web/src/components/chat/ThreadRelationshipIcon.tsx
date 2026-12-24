@@ -48,12 +48,15 @@ export function ThreadRelationshipIcon({
   driver,
   provider,
   status,
+  needsYou = false,
   fallbackIcon: FallbackIcon = BotIcon,
 }: {
   model?: string | null | undefined;
   driver?: ProviderDriverKind | undefined;
   provider?: ServerProvider | undefined;
   status: string | null;
+  /** Waits on the owner: outranks what it is doing. */
+  needsYou?: boolean;
   fallbackIcon?: LucideIcon;
 }) {
   const iconClassName = "size-4 shrink-0 text-muted-foreground";
@@ -74,16 +77,18 @@ export function ThreadRelationshipIcon({
       <span
         className={cn(
           "absolute -bottom-1 -right-1 size-2 rounded-full border-2 border-card",
-          status === "running" ||
-            status === "in_progress" ||
-            status === "pending" ||
-            status === "waiting"
-            ? "bg-info"
-            : status === "failed" || status === "error"
-              ? "bg-destructive"
-              : status === "completed"
-                ? "bg-success"
-                : "bg-muted-foreground/45",
+          needsYou
+            ? "bg-warning"
+            : status === "running" ||
+                status === "in_progress" ||
+                status === "pending" ||
+                status === "waiting"
+              ? "bg-info"
+              : status === "failed" || status === "error"
+                ? "bg-destructive"
+                : status === "completed"
+                  ? "bg-success"
+                  : "bg-muted-foreground/45",
         )}
         aria-hidden="true"
       />

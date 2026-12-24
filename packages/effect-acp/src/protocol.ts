@@ -24,6 +24,7 @@ import * as AcpSchemaV1 from "./_generated/schema-v1.gen.ts";
 import { CLIENT_METHODS } from "./_generated/meta.gen.ts";
 import * as AcpError from "./errors.ts";
 import { isolateNotificationHandler } from "./_internal/shared.ts";
+import { runForEachUntil } from "./_internal/stdio.ts";
 const isAcpError = Schema.is(AcpError.AcpError);
 
 export interface AcpProtocolLogEvent {
@@ -77,6 +78,10 @@ export interface AcpStdio extends Omit<Stdio.Stdio, "stdin"> {
 
 export interface AcpPatchedProtocolOptions {
   readonly stdio: AcpStdio;
+  /** Ends the input when it completes, for a process that is gone while its output stays open. */
+  readonly inputEnd?: Effect.Effect<void>;
+  /** False when nothing reads `incoming`, so its backlog is not held for the whole session. */
+  readonly bufferIncoming?: boolean;
   readonly terminationError?: Effect.Effect<AcpError.AcpError>;
   readonly serverRequestMethods: ReadonlySet<string>;
   readonly logIncoming?: boolean;
@@ -161,9 +166,6 @@ interface AcpOutgoingWriterState {
   readonly terminalError?: AcpError.AcpError;
 }
 
-const isStateUpdate = Schema.is(
-  Schema.Struct({ update: Schema.Struct({ sessionUpdate: Schema.Literal("state_update") }) }),
-);
 // alpha.3 predates background work and idle error details. Unknown work must
 // not invalidate the idle message that completes the prompt.
 const stateFields = {
@@ -189,26 +191,38 @@ const decodeStateUpdate = Schema.decodeUnknownEffect(
 const decodeStandardSessionUpdate = Schema.decodeUnknownEffect(
   Schema.Union([AcpSchema.UpdateSessionNotification, AcpSchemaV1.SessionNotification]),
 );
-// Notices postdate the pinned schemas. A strict union would drop them, including a malformed
-// one the normalizer turns into `_t3_unknown`. Keep the raw update so that still happens.
-const isNoticeSessionUpdate = Schema.is(
-  Schema.Struct({
-    update: Schema.Struct({ sessionUpdate: Schema.Literal("notice") }),
-  }),
-);
-const decodeNoticeSessionUpdate = (input: unknown) =>
-  Effect.succeed(input as AcpSchemaV1.SessionNotification);
+const decodeV1SessionUpdate = Schema.decodeUnknownEffect(AcpSchemaV1.SessionNotification);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+/** What a decoder that needed no further effects already produced. */
+const decodedValue = <A, E>(decoded: Effect.Effect<A, E>): A | undefined =>
+  Exit.isExit(decoded) && Exit.isSuccess(decoded) ? (decoded.value as A) : undefined;
+// Every streamed word passes here, so its kind is read before any schema runs.
 const decodeSessionUpdate = (
   input: unknown,
 ): Effect.Effect<
   AcpSchema.UpdateSessionNotification | AcpSchemaV1.SessionNotification,
   Schema.SchemaError
-> =>
-  isNoticeSessionUpdate(input)
-    ? decodeNoticeSessionUpdate(input)
-    : isStateUpdate(input)
-      ? decodeStateUpdate(input)
-      : decodeStandardSessionUpdate(input);
+> => {
+  const update = isRecord(input) && isRecord(input.update) ? input.update : undefined;
+  switch (update?.sessionUpdate) {
+    // Notices postdate the pinned schemas. A strict union would drop them, including a malformed
+    // one the normalizer turns into `_t3_unknown`. Keep the raw update so that still happens.
+    case "notice":
+      return Effect.succeed(input as AcpSchemaV1.SessionNotification);
+    case "state_update":
+      return decodeStateUpdate(input);
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "user_message_chunk":
+      // Version 2 requires a message id on each chunk, so only version 1 can match without one.
+      if (typeof update?.messageId !== "string") {
+        const decoded = decodeV1SessionUpdate(input);
+        if (decodedValue(decoded) !== undefined) return decoded;
+      }
+  }
+  return decodeStandardSessionUpdate(input);
+};
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
@@ -549,32 +563,30 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   // Offer first so an ended queue rejects the notification without evicting the
   // backlog readers are still draining. Offer and eviction share one sync block,
   // so readers never see more than the limits allow.
-  const bufferRawNotification = (notification: AcpIncomingNotification, lineLength: number) =>
-    Effect.sync(() => {
-      if (!Queue.offerUnsafe(rawNotifications, { notification, lineLength })) return;
-      rawNotificationsJsonLength += lineLength;
-      while (
-        Queue.sizeUnsafe(rawNotifications) > MAX_BUFFERED_RAW_NOTIFICATIONS ||
-        (Queue.sizeUnsafe(rawNotifications) > 1 &&
-          rawNotificationsJsonLength > MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH)
-      ) {
-        const dropped = Queue.takeUnsafe(rawNotifications);
-        if (dropped === undefined || Exit.isFailure(dropped)) break;
-        rawNotificationsJsonLength -= dropped.value.lineLength;
-      }
-    });
+  const bufferRawNotification = (notification: AcpIncomingNotification, lineLength: number) => {
+    if (options.bufferIncoming === false) return;
+    if (!Queue.offerUnsafe(rawNotifications, { notification, lineLength })) return;
+    rawNotificationsJsonLength += lineLength;
+    while (
+      Queue.sizeUnsafe(rawNotifications) > MAX_BUFFERED_RAW_NOTIFICATIONS ||
+      (Queue.sizeUnsafe(rawNotifications) > 1 &&
+        rawNotificationsJsonLength > MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH)
+    ) {
+      const dropped = Queue.takeUnsafe(rawNotifications);
+      if (dropped === undefined || Exit.isFailure(dropped)) break;
+      rawNotificationsJsonLength -= dropped.value.lineLength;
+    }
+  };
 
   const dispatchNotification = (notification: AcpIncomingNotification, lineLength: number) =>
-    bufferRawNotification(notification, lineLength).pipe(
-      Effect.andThen(
-        // A failing or dying handler must not stop the reader, or every later
-        // message on the connection goes unanswered.
-        options.onNotification
-          ? isolateNotificationHandler(options.onNotification(notification))
-          : Effect.void,
-      ),
-      Effect.asVoid,
-    );
+    Effect.suspend(() => {
+      bufferRawNotification(notification, lineLength);
+      // A failing or dying handler must not stop the reader, or every later
+      // message on the connection goes unanswered.
+      return options.onNotification
+        ? isolateNotificationHandler(options.onNotification(notification))
+        : Effect.void;
+    });
 
   const emitClientProtocolError = (error: AcpError.AcpError) =>
     Queue.offer(clientQueue, {
@@ -586,6 +598,17 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         }),
       }),
     }).pipe(Effect.asVoid);
+
+  // A pipe of an agent that ended breaks before its exit is reported, so wait briefly for the exit.
+  // The pipe can also break without an exit; use a live-clock diagnostic grace period.
+  const exitErrorOr = (fallback: AcpError.AcpError): Effect.Effect<AcpError.AcpError> =>
+    options.terminationError === undefined
+      ? Effect.succeed(fallback)
+      : options.terminationError.pipe(
+          Effect.timeoutOption("250 millis"),
+          Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          Effect.map(Option.getOrElse(() => fallback)),
+        );
 
   const handleTermination = (classify: () => Effect.Effect<AcpError.AcpError>) =>
     Ref.modify(terminationHandled, (handled) => {
@@ -713,20 +736,25 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   const handleRequestEncoded = (message: RpcMessage.RequestEncoded, lineLength: number) => {
     if (message.id === "") {
       if (message.tag === CLIENT_METHODS.session_update) {
-        return decodeSessionUpdate(message.payload).pipe(
-          Effect.matchEffect({
-            onFailure: dropUndecodableNotification(CLIENT_METHODS.session_update),
-            onSuccess: (params) =>
-              dispatchNotification(
-                {
-                  _tag: "SessionUpdate",
-                  method: CLIENT_METHODS.session_update,
-                  params: options.transformSessionUpdate?.(params) ?? params,
-                },
-                lineLength,
-              ),
-          }),
-        );
+        const deliver = (
+          params: AcpSchema.UpdateSessionNotification | AcpSchemaV1.SessionNotification,
+        ) =>
+          dispatchNotification(
+            {
+              _tag: "SessionUpdate",
+              method: CLIENT_METHODS.session_update,
+              params: options.transformSessionUpdate?.(params) ?? params,
+            },
+            lineLength,
+          );
+        const decoded = decodeSessionUpdate(message.payload);
+        const params = decodedValue(decoded);
+        return params !== undefined
+          ? deliver(params)
+          : Effect.matchEffect(decoded, {
+              onFailure: dropUndecodableNotification(CLIENT_METHODS.session_update),
+              onSuccess: deliver,
+            });
       }
       if (
         message.tag === CLIENT_METHODS.elicitation_complete ||
@@ -856,49 +884,52 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     }
   };
 
-  yield* options.stdio.stdin.pipe(
-    Stream.runForEach((data) =>
-      (options.logIncoming
-        ? logProtocol({
+  const routeDecodedMessages = (messages: ReadonlyArray<AcpDecodedWireMessage>) =>
+    messages.length === 1
+      ? routeDecodedMessage(messages[0]!)
+      : Effect.forEach(messages, routeDecodedMessage, { discard: true });
+
+  const receive = (data: Uint8Array) => {
+    let decoded: ReadonlyArray<AcpDecodedWireMessage>;
+    try {
+      decoded = parser.decode(data);
+    } catch (cause) {
+      const error = new AcpError.AcpProtocolParseError({
+        operation: "decode-wire-message",
+        cause,
+      });
+      return Effect.andThen(
+        logProtocol({
+          direction: "incoming",
+          stage: "decode_failed",
+          payload: decodeFailureDiagnostics(error),
+        }),
+        Effect.fail(error),
+      );
+    }
+    if (!options.logIncoming) return routeDecodedMessages(decoded);
+    return Effect.andThen(
+      logProtocol({
+        direction: "incoming",
+        stage: "decoded",
+        payload: decoded.map(({ message }) => message),
+      }),
+      Effect.suspend(() => routeDecodedMessages(decoded)),
+    );
+  };
+
+  yield* runForEachUntil(options.stdio.stdin, options.inputEnd ?? Effect.never, (data) =>
+    options.logIncoming
+      ? Effect.andThen(
+          logProtocol({
             direction: "incoming",
             stage: "raw",
             payload: typeof data === "string" ? data : new TextDecoder().decode(data),
-          })
-        : Effect.void
-      ).pipe(
-        Effect.flatMap(() =>
-          Effect.try({
-            try: () => parser.decode(data),
-            catch: (cause) =>
-              new AcpError.AcpProtocolParseError({
-                operation: "decode-wire-message",
-                cause,
-              }),
           }),
-        ),
-        Effect.tap((decoded) =>
-          options.logIncoming
-            ? logProtocol({
-                direction: "incoming",
-                stage: "decoded",
-                payload: decoded.map(({ message }) => message),
-              })
-            : Effect.void,
-        ),
-        Effect.tapErrorTag("AcpProtocolParseError", (error) =>
-          logProtocol({
-            direction: "incoming",
-            stage: "decode_failed",
-            payload: decodeFailureDiagnostics(error),
-          }),
-        ),
-        Effect.flatMap((decoded) =>
-          Effect.forEach(decoded, routeDecodedMessage, {
-            discard: true,
-          }),
-        ),
-      ),
-    ),
+          Effect.suspend(() => receive(data)),
+        )
+      : receive(data),
+  ).pipe(
     // An agent can close stdout right after a final message that has no newline.
     Effect.andThen(
       Effect.suspend(() => Effect.forEach(parser.end(), routeDecodedMessage, { discard: true })),
@@ -920,16 +951,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         return handleTermination(() => Effect.succeed(normalized));
       },
       onSuccess: () =>
-        handleTermination(() => {
-          const ended = new AcpError.AcpInputStreamEndedError({});
-          if (!options.terminationError) return Effect.succeed(ended);
-          // Stdout can close without process exit; use a live-clock diagnostic grace period.
-          return options.terminationError.pipe(
-            Effect.timeoutOption("250 millis"),
-            Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-            Effect.map(Option.getOrElse(() => ended)),
-          );
-        }),
+        handleTermination(() => exitErrorOr(new AcpError.AcpInputStreamEndedError({}))),
     }),
     Effect.forkScoped,
   );
@@ -1000,11 +1022,12 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
               : "Failed to write an outgoing ACP message",
             cause,
           });
-          return failOutgoingWrites(error).pipe(
+          if (Cause.hasInterruptsOnly(cause)) return failOutgoingWrites(error);
+          // Writing to an agent that already exited fails with EPIPE; report the exit.
+          return Effect.flatMap(exitErrorOr(error), (reported) =>
             Effect.andThen(
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.void
-                : handleTermination(() => Effect.succeed(error)),
+              failOutgoingWrites(reported),
+              handleTermination(() => Effect.succeed(reported)),
             ),
           );
         },

@@ -1,6 +1,7 @@
+import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
 import type { ScheduledTask } from "@t3tools/contracts";
 
-import { isFinishedOnceTask, relativeLabel } from "../settings/scheduledTasksSettings.logic";
+import { relativeLabel } from "../settings/scheduledTasksSettings.logic";
 
 const runsAt = (task: ScheduledTask) =>
   task.enabled && task.nextRunAt ? Date.parse(task.nextRunAt) : Number.POSITIVE_INFINITY;

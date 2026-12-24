@@ -234,14 +234,14 @@ export const readChatTempStates = Effect.gen(function* () {
   const rows = yield* sql<{ threadId: string; removed: number }>`
     SELECT thread_id AS threadId, (archived_at IS NOT NULL OR deleted_at IS NOT NULL) AS removed
     FROM orchestration_v2_projection_threads
-  `.pipe(NodeSqliteClient.readOnly);
+  `.pipe(NodeSqliteClient.backgroundRead);
   const links = yield* sql<{ threadId: string; sessionId: string }>`
     SELECT thread_id AS threadId, provider_session_id AS sessionId
     FROM orchestration_v2_projection_provider_sessions WHERE thread_id IS NOT NULL
     UNION
     SELECT thread_id AS threadId, provider_session_id AS sessionId
     FROM orchestration_v2_projection_provider_threads WHERE provider_session_id IS NOT NULL AND thread_id IS NOT NULL
-  `.pipe(NodeSqliteClient.readOnly);
+  `.pipe(NodeSqliteClient.backgroundRead);
   const live = new Set<string>();
   const checked = new Map<string, boolean>();
   for (const link of links) {
@@ -278,7 +278,7 @@ export const readStaleQueuedRuns = Effect.gen(function* () {
       WHERE r.status = 'queued' AND r.requested_at < ${DateTime.formatIso(DateTime.makeUnsafe(now - 3 * DAY_MS))}
         AND t.deleted_at IS NULL AND COALESCE(json_type(m.payload_json, '$.delegatedCompletion'), 'null') = 'null'
       ORDER BY r.requested_at, r.thread_id, r.ordinal
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeSqliteClient.backgroundRead);
   return rows.filter((row) => !live.has(row.threadId));
 });
 
@@ -317,6 +317,18 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map((resources) => resources.length > 0));
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  // Turn startup leases a checkout's stored path; Git mutations lease its canonical path,
+  // which differs under a linked worktrees folder. Removal holds both, stored path first.
+  const withRemovalLease = <A, E, R>(worktreePath: string, effect: Effect.Effect<A, E, R>) =>
+    withWorkspaceLease(
+      worktreePath,
+      fs.realPath(worktreePath).pipe(
+        Effect.orElseSucceed(() => worktreePath),
+        Effect.flatMap((canonical) =>
+          canonical === worktreePath ? effect : withWorkspaceLease(canonical, effect),
+        ),
+      ),
+    );
   const defaultWorktreesDir = realWorktreesDirectory(path, config.worktreesDir);
   const privateWorktree = (worktreePath: string) =>
     defaultWorktreesDir.pipe(
@@ -413,7 +425,7 @@ const make = Effect.gen(function* () {
   const readThreads = Effect.fn("StorageCleanup.readThreads")(function* () {
     const { threads } = yield* projections
       .getShellSnapshot({ location: "active" })
-      .pipe(NodeSqliteClient.readOnly);
+      .pipe(NodeSqliteClient.backgroundRead);
     const projects = yield* projectStore.listShells();
     return { projects, threads };
   });
@@ -446,7 +458,7 @@ const make = Effect.gen(function* () {
       SELECT DISTINCT json_extract(payload_json, '$.worktreePath') AS "worktreePath"
       FROM orchestration_v2_projection_threads
       WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeSqliteClient.backgroundRead);
     const referenced = new Set<string>();
     for (const row of rows) {
       const resolved = path.resolve(row.worktreePath);
@@ -1028,7 +1040,7 @@ const make = Effect.gen(function* () {
         // from that branch when the thread is resumed.
         yield* Effect.logInfo("storage cleanup removed worktree", { threadId: thread.id });
       }).pipe(
-        (effect) => withWorkspaceLease(worktreePath, effect),
+        (effect) => withRemovalLease(worktreePath, effect),
         Effect.catch((error) =>
           Effect.gen(function* () {
             entries.push({
@@ -1370,7 +1382,7 @@ const make = Effect.gen(function* () {
               return yield* new StorageMaintenanceError({
                 message: "This worktree was not eligible in the preview.",
               });
-            yield* withWorkspaceLease(
+            yield* withRemovalLease(
               target,
               Effect.gen(function* () {
                 const current = yield* inspectWorktree(target);
@@ -1576,7 +1588,9 @@ const make = Effect.gen(function* () {
     );
     yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
     const changes = yield* settingsService.subscribeChanges;
-    const events = engine.streamDomainEvents;
+    const events = Orchestrator.streamDomainEventsFiltered(engine, {
+      eventTypes: ["thread.deleted", "thread.archived", "provider-session.updated"],
+    });
     let lastSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     if (Option.isSome(chatTemp)) {
       yield* forkParked(Stream.runForEach(chatTemp.value.released, () => requestSweep));

@@ -92,16 +92,27 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const instances = yield* pool.list;
         const primary = instances.find((instance) => instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
-        const pid =
-          primary === undefined
-            ? undefined
-            : Option.getOrUndefined((yield* primary.snapshot).activePid);
+        if (primary === undefined) {
+          return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
+        }
+        // Never send the bootstrap token until the spawned child has proven it owns the port.
+        let snapshot = yield* primary.snapshot;
+        if (!snapshot.ready) {
+          const ready = yield* primary.waitForReady(BOOTSTRAP_TRANSIENT_RETRY_TIMEOUT);
+          if (!ready) {
+            return yield* new DesktopLocalEnvironmentAuthSessionBootstrapError({
+              cause: new Error("Local backend did not prove readiness before auth bootstrap."),
+            });
+          }
+          snapshot = yield* primary.snapshot;
+        }
+        const pid = Option.getOrUndefined(snapshot.activePid);
         const cached = yield* Ref.get(tokenRef);
         if (Option.isSome(cached) && cached.value.pid === pid) {
           return cached.value.token;
         }
 
-        const configOption = primary === undefined ? Option.none() : yield* primary.currentConfig;
+        const configOption = yield* primary.currentConfig;
         if (Option.isNone(configOption)) {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
         }

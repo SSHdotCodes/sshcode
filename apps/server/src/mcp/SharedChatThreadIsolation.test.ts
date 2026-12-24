@@ -2,7 +2,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
+  ComposerContextId,
   EnvironmentId,
+  EventId,
   IsoDateTime,
   MessageId,
   OrchestratorMcpDelegateTaskResult,
@@ -11,9 +13,11 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  type RuntimeMode,
   ScheduledTaskId,
   ThreadId,
   ThreadModelUpdateResult,
+  type OrchestrationMessageContext,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type ScheduledTask,
@@ -43,9 +47,16 @@ import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexA
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as RemoteLinkService from "../orchestration-v2/RemoteLinkService.ts";
+import {
+  LINK_ATTACHED_SEND_NOTICE,
+  LINK_PEER_RESTART_DENIED,
+  LINK_PEER_TEXT_ONLY,
+  LINK_PEER_WRITE_DENIED,
+} from "../orchestration-v2/ThreadLinks.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
@@ -65,8 +76,16 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import {
+  ATTACHED_CHAT_CLOSED,
+  ATTACHED_SEND_ALREADY_USED,
+  LINKED_SEND_DENIED,
+  PEER_WROTE_SINCE_ATTACHED,
+  LINKED_THREAD_DENIED,
+} from "./threadAccess.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 
@@ -122,7 +141,14 @@ const catalog: ReadonlyArray<ServerProvider> = [
 const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
 const decodeModelResult = Schema.decodeUnknownEffect(ThreadModelUpdateResult);
 
-function makeLiveAdapter(): ProviderAdapter.ProviderAdapterV2["Service"] {
+interface SendHooks {
+  /** Runs where a missing worktree would be made again: after a send's checks, before the lock. */
+  beforeDispatch?: Effect.Effect<void> | undefined;
+}
+
+function makeLiveAdapter(
+  capturedTurns: Array<{ readonly threadId: ThreadId; readonly text: string }>,
+): ProviderAdapter.ProviderAdapterV2["Service"] {
   const driver = ProviderDriverKind.make("codex");
   return {
     instanceId,
@@ -178,6 +204,7 @@ function makeLiveAdapter(): ProviderAdapter.ProviderAdapterV2["Service"] {
           resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
           startTurn: (turnInput) =>
             Effect.gen(function* () {
+              capturedTurns.push({ threadId: turnInput.threadId, text: turnInput.message.text });
               const t = yield* DateTime.now;
               const providerTurnId = ProviderTurnId.make(
                 `pturn:${turnInput.threadId}:${turnInput.runOrdinal}`,
@@ -226,7 +253,9 @@ function makeLiveAdapter(): ProviderAdapter.ProviderAdapterV2["Service"] {
 const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
   const cwd = yield* checkpointWorkspace("sec14-isolation");
 
-  const adapter = makeLiveAdapter();
+  const capturedTurns: Array<{ readonly threadId: ThreadId; readonly text: string }> = [];
+  const hooks: SendHooks = {};
+  const adapter = makeLiveAdapter(capturedTurns);
   const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "sec14-isolation", runtimePolicyOverride: { cwd } },
@@ -236,7 +265,18 @@ const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
   const layerSettings = ServerSettings.layerTest({ defaultModelSelection: selection });
   const layerOrchestration = Layer.merge(
     layerOrchestrator,
-    ThreadManagementService.layer.pipe(
+    ThreadManagementService.layerWithLegacyImporter.pipe(
+      Layer.provide(
+        Layer.succeed(ThreadWorktreeRestore, {
+          restore: () => Effect.suspend(() => hooks.beforeDispatch ?? Effect.void),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+          ensureTranscript: () =>
+            Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+        }),
+      ),
       Layer.provide(layerOrchestrator),
       Layer.provide(layerSettings),
       Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
@@ -476,6 +516,8 @@ const makeHarness = Effect.fnUntraced(function* (providers = catalog) {
 
   return {
     cwd,
+    capturedTurns,
+    hooks,
     transport,
     scheduledTasks,
     scheduledRunNows,
@@ -653,7 +695,7 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             expect(resolveTurnModelSelection(edited.modelSelection, providers, defaults)).toEqual(
               edited.modelSelection,
             );
-            expect(resolveTurnModelSelection(selection, providers, defaults).options).toEqual([
+            expect(resolveTurnModelSelection(selection, providers, defaults)?.options).toEqual([
               options[0],
             ]);
             const again = yield* decodeModelResult(
@@ -2099,6 +2141,1072 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             );
             yield* fs.remove(subfolderBriefDir, { recursive: true, force: true });
           }).pipe(Effect.provide(harness.layerToolkits));
+        }),
+      ),
+    30000,
+  );
+});
+
+/** A chat linked to another person's computer, beside the owner's private chats. */
+const linkedOwnerFixture = Effect.fnUntraced(function* (
+  harness: Effect.Success<ReturnType<typeof makeHarness>>,
+) {
+  const server = yield* McpServer.McpServer;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const links = yield* EventSink.EventSinkV2;
+  const remote = yield* RemoteLinkService.RemoteLinkService;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  let key = 0;
+  const create = (threadId: ThreadId, title: string, runtimeMode: RuntimeMode = "full-access") =>
+    orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create:${threadId}`),
+      threadId,
+      title,
+      projectId: projectA,
+      modelSelection: selection,
+      runtimeMode,
+      interactionMode: "default",
+      createdBy: "user",
+      creationSource: "web",
+      branch: null,
+      worktreePath: harness.cwd,
+    });
+  const link = (threadId: ThreadId, audience: "own" | "other" = "other") =>
+    Effect.gen(function* () {
+      const invite = yield* remote.command({
+        action: "create-invite",
+        commandId: CommandId.make(`invite:${threadId}`),
+        threadId,
+        audience,
+      });
+      const linkId = invite.linkId!;
+      yield* remote.requested({ linkId, matchCode: "123-456" });
+      yield* remote.command({
+        action: "approve",
+        commandId: CommandId.make(`approve:${threadId}`),
+        threadId,
+        linkId,
+      });
+      return linkId;
+    });
+  /** The chat's `runs`th turn is live at its provider, so a message can be steered into it. */
+  const running = (threadId: ThreadId, runs = 1) =>
+    orchestrator
+      .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "provider-turn.updated" })
+      .pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running" &&
+            event.payload.ordinal === runs,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+  const attach = (
+    ...chats: ReadonlyArray<ThreadId | { threadId: ThreadId; environmentId: EnvironmentId }>
+  ): { text: string; context: OrchestrationMessageContext } => ({
+    text: chats.map((_, index) => `[Chat](t3-context://v1/thread/thread_${index})`).join(" "),
+    context: {
+      version: 1,
+      records: chats.map((chat, index) => ({
+        version: 1,
+        kind: "thread",
+        contextId: ComposerContextId.make(`thread_${index}`),
+        label: "Chat",
+        title: "Chat",
+        environmentId: scopeFor(remoteLinkedId).environmentId,
+        ...(typeof chat === "string" ? { threadId: chat } : chat),
+      })),
+    },
+  });
+  /** What the owner types. With `steer`, into the chat's live run. */
+  const say = (
+    threadId: ThreadId,
+    message: { text: string; context?: OrchestrationMessageContext },
+    steer = false,
+  ) =>
+    Effect.gen(function* () {
+      const id = `owner:${++key}`;
+      const active = (yield* orchestrator.getThreadShell(threadId))?.activeRunId;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id),
+        messageId: MessageId.make(id),
+        threadId,
+        ...message,
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode:
+          steer && active != null
+            ? { type: "steer_active", targetRunId: active }
+            : { type: "start_immediately" },
+      });
+    });
+  const invoke = (caller: ThreadId, name: string, args: Record<string, unknown>) =>
+    server
+      .callTool({ name, arguments: args })
+      .pipe(
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(caller)),
+      );
+  const send = (caller: ThreadId, threadId: string, extra: Record<string, unknown> = {}) =>
+    invoke(caller, "t3_thread_send", { threadId, message: "The bug report.", ...extra });
+  const received = (threadId: ThreadId) =>
+    orchestrator
+      .getThreadProjection(threadId)
+      .pipe(Effect.map(({ messages }) => messages.filter((message) => message.role === "user")));
+  /** The owner stops the live run, and everything that follows from its end has happened. */
+  const stop = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const runId = (yield* orchestrator.getThreadShell(threadId))!.activeRunId!;
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`stop:${++key}`),
+        threadId,
+        runId,
+      });
+      yield* orchestrator
+        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === runId &&
+              event.payload.status === "interrupted",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      yield* worker.drain();
+    });
+  return {
+    orchestrator,
+    links,
+    remote,
+    create,
+    link,
+    running,
+    attach,
+    say,
+    invoke,
+    send,
+    received,
+    stop,
+    drain: worker.drain,
+  };
+});
+
+const withLinkedOwner = <A, E>(
+  test: (
+    fixture: Effect.Success<ReturnType<typeof linkedOwnerFixture>>,
+    harness: Effect.Success<ReturnType<typeof makeHarness>>,
+  ) => Effect.Effect<A, E, FileSystem.FileSystem>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* linkedOwnerFixture(harness).pipe(
+        Effect.flatMap((fixture) => test(fixture, harness)),
+        Effect.provide(harness.layerToolkits),
+      );
+    }),
+  );
+
+describe("a linked chat sends to a chat its owner attached", () => {
+  const attachedId = privateSameProjectId;
+  const refused = (message: string) => ({ code: "capability_denied", message });
+
+  it.live(
+    "delivers one labelled text and gives nothing else on that chat, nor its answer",
+    () =>
+      withLinkedOwner((owner, harness) =>
+        Effect.gen(function* () {
+          const { invoke, send } = owner;
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.create(ownUnsharedId, "Not attached");
+          yield* owner.link(remoteLinkedId);
+          yield* owner.say(attachedId, { text: "Keep a list." });
+          yield* owner.running(attachedId);
+          yield* invoke(attachedId, "delegate_task", {
+            task: "Sort it.",
+            clientRequestId: "sorter",
+          });
+          const childId = (yield* owner.orchestrator.getThreadProjection(
+            attachedId,
+          )).subagents.find((task) => task.childThreadId !== null)!.childThreadId!;
+          yield* owner.running(childId);
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId));
+          yield* owner.running(remoteLinkedId);
+
+          const sent = yield* send(remoteLinkedId, attachedId);
+          expect(declaredFailure(sent)).toBeUndefined();
+          expect(sent.structuredContent).toMatchObject({
+            threadId: attachedId,
+            delivery: "queued",
+            notice: LINK_ATTACHED_SEND_NOTICE,
+          });
+          const message = (yield* owner.received(attachedId)).at(-1)!;
+          expect(message).toMatchObject({
+            text: "The bug report.",
+            createdBy: "agent",
+            senderThreadId: remoteLinkedId,
+            senderLabel: "“Pair work”, linked to another person’s computer",
+          });
+          expect(message.notifySenderOnCompletion).toBeUndefined();
+          expect(message.linkedPeer).toBeUndefined();
+
+          // Only the send: everything else on the chat is refused as before.
+          for (const [tool, args] of [
+            ["t3_thread_read", {}],
+            ["t3_thread_wait", { timeoutMs: 1 }],
+            ["t3_thread_interrupt", {}],
+            ["t3_thread_update", { action: "rename", title: "Mine" }],
+            ["t3_thread_update", { action: "list_queued" }],
+            [
+              "t3_thread_update",
+              { action: "set_model", target: { model: selection.model, userNamedModel: true } },
+            ],
+            ["t3_thread_organize", { action: "archive" }],
+            ["t3_thread_configure", {}],
+            ["t3_pending_request_list", {}],
+            ["t3_queue", { action: "list" }],
+          ] as const) {
+            expect(
+              declaredFailure(
+                yield* invoke(remoteLinkedId, tool, { threadId: attachedId, ...args }),
+              ),
+              `${tool} ${JSON.stringify(args)}`,
+            ).toMatchObject(refused(LINKED_THREAD_DENIED));
+          }
+          const listed = yield* invoke(remoteLinkedId, "t3_thread_list", {});
+          expect(JSON.stringify(listed.structuredContent)).not.toContain(attachedId);
+          // Nor its subagent, nor any other chat.
+          for (const other of [childId, ownUnsharedId, sharedRootId])
+            expect(declaredFailure(yield* send(remoteLinkedId, other)), other).toMatchObject(
+              refused(LINKED_SEND_DENIED),
+            );
+          const fs = yield* FileSystem.FileSystem;
+          yield* fs.writeFileString(`${harness.cwd}/note.md`, "note");
+          expect(
+            declaredFailure(
+              yield* send(remoteLinkedId, attachedId, {
+                attachmentPaths: [`${harness.cwd}/note.md`],
+              }),
+            ),
+          ).toMatchObject(refused(LINK_PEER_TEXT_ONLY));
+          expect(
+            declaredFailure(yield* send(remoteLinkedId, attachedId, { mode: "restart" })),
+          ).toMatchObject(refused(LINK_PEER_RESTART_DENIED));
+
+          // The attached chat finishes, and the linked chat hears nothing of it.
+          const before = yield* owner.received(remoteLinkedId);
+          yield* owner.stop(attachedId);
+          expect(yield* owner.received(remoteLinkedId)).toEqual(before);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "keeps an earlier send's wake from carrying the answer to a chat linked since",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(ownUnsharedId, "Unlinked");
+          yield* owner.create(attachedId, "Bug list");
+          // Linked later as well, and never sends to the attached chat again.
+          yield* owner.create(linkedLeftId, "Quiet pair work");
+          for (const chat of [attachedId, ownUnsharedId, remoteLinkedId, linkedLeftId]) {
+            yield* owner.say(chat, { text: "Start." });
+            yield* owner.running(chat);
+          }
+          // All ask for a wake while none is linked.
+          for (const chat of [remoteLinkedId, linkedLeftId, ownUnsharedId])
+            expect((yield* owner.send(chat, attachedId)).structuredContent).toMatchObject({
+              notice: "You’ll wake when this run ends.",
+            });
+          yield* owner.link(remoteLinkedId);
+          yield* owner.link(linkedLeftId);
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId), true);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toBeUndefined();
+          const wakes = (chat: ThreadId) =>
+            owner
+              .received(chat)
+              .pipe(
+                Effect.map((messages) =>
+                  messages.filter((message) => message.notification !== undefined),
+                ),
+              );
+          yield* owner.stop(attachedId);
+          // The unlinked chat's wake was asked for last, so the others would be here by now.
+          yield* owner.orchestrator
+            .streamStoredEventsFrom({
+              threadId: ownUnsharedId,
+              afterSequence: 0,
+              eventType: "message.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "message.updated" && event.payload.notification !== undefined,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          yield* owner.drain();
+          expect(yield* wakes(ownUnsharedId)).toHaveLength(1);
+          for (const chat of [remoteLinkedId, linkedLeftId])
+            expect(yield* wakes(chat), chat).toHaveLength(0);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "does not tell a chat linked since how a chat it waited for ended",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.say(attachedId, { text: "Start." });
+          yield* owner.running(attachedId);
+          // Both waits end with a steer, which leaves a wake for when the other chat finishes.
+          for (const chat of [remoteLinkedId, ownUnsharedId]) {
+            yield* owner.create(chat, "Waiting");
+            yield* owner.say(chat, { text: "Start." });
+            yield* owner.running(chat);
+            const waiting = yield* owner
+              .invoke(chat, "t3_thread_wait", { threadId: attachedId, timeoutMs: 20_000 })
+              .pipe(Effect.forkChild);
+            yield* Effect.sleep("100 millis");
+            yield* owner.say(chat, { text: "Something else first." }, true);
+            expect((yield* Fiber.join(waiting)).structuredContent).toMatchObject({
+              status: "running",
+            });
+          }
+          yield* owner.link(remoteLinkedId);
+          yield* owner.stop(attachedId);
+          const told = (chat: ThreadId) =>
+            owner
+              .received(chat)
+              .pipe(
+                Effect.map((messages) =>
+                  messages.filter((message) => message.text.includes(attachedId)),
+                ),
+              );
+          yield* owner.orchestrator
+            .streamStoredEventsFrom({
+              threadId: ownUnsharedId,
+              afterSequence: 0,
+              eventType: "message.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "message.updated" && event.payload.text.includes(attachedId),
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          yield* owner.drain();
+          expect(yield* told(ownUnsharedId)).toHaveLength(1);
+          expect(yield* told(remoteLinkedId)).toHaveLength(0);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "keeps the other person's words out of a turn with an attached chat, in their order",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(attachedId, "Bug list");
+          /** A linked chat whose live turn the owner attached the chat to. */
+          const start = (chat: ThreadId) =>
+            Effect.gen(function* () {
+              yield* owner.create(chat, "Pair work");
+              const linkId = yield* owner.link(chat);
+              yield* owner.say(chat, owner.attach(attachedId));
+              yield* owner.running(chat);
+              const thread = () => owner.orchestrator.getThreadProjection(chat);
+              const runId = (yield* thread()).runs[0]!.id;
+              const peerWrites = (text: string) =>
+                owner.remote
+                  .received(linkId, {
+                    t: "msg",
+                    id: `${chat}:${text}`,
+                    text,
+                    sentAt: "2026-12-24T00:00:00.000Z",
+                  })
+                  .pipe(
+                    Effect.tap((result) => Effect.sync(() => expect(result).toBe("delivered"))),
+                  );
+              /** Where each of the peer's messages is, in the order their turns come. */
+              const peerTurns = thread().pipe(
+                Effect.map(({ runs, messages }) =>
+                  runs.flatMap((run) =>
+                    messages
+                      .filter((message) => message.runId === run.id && message.linkedPeer)
+                      .map((message) => [message.text, run.id === runId ? "joined" : run.status]),
+                  ),
+                ),
+              );
+              /** The turn ended but for background work, such as a timer. */
+              const setWaitingOnBackgroundWork = (waiting: boolean) =>
+                Effect.gen(function* () {
+                  const { providerThreads } = yield* thread();
+                  const { waitingOnBackgroundWork: _prev, ...base } = providerThreads[0]!;
+                  yield* owner.links.write({
+                    events: [
+                      {
+                        id: EventId.make(`waits:${chat}:${waiting}`),
+                        type: "provider-thread.updated",
+                        threadId: chat,
+                        occurredAt: yield* DateTime.now,
+                        payload: waiting ? { ...base, waitingOnBackgroundWork: true } : base,
+                      },
+                    ],
+                  });
+                });
+              return { chat, peerWrites, peerTurns, setWaitingOnBackgroundWork };
+            });
+
+          const busy = yield* start(remoteLinkedId);
+          yield* busy.peerWrites("One");
+          yield* busy.peerWrites("Two");
+          expect(yield* busy.peerTurns).toEqual([
+            ["One", "queued"],
+            ["Two", "queued"],
+          ]);
+          expect(declaredFailure(yield* owner.send(busy.chat, attachedId))).toBeUndefined();
+          // Only background work holds the turn now; what waits already still comes first.
+          yield* busy.setWaitingOnBackgroundWork(true);
+          yield* busy.peerWrites("Three");
+          expect(yield* busy.peerTurns).toEqual([
+            ["One", "queued"],
+            ["Two", "queued"],
+            ["Three", "queued"],
+          ]);
+          yield* owner.stop(busy.chat);
+          yield* owner.running(busy.chat, 2);
+          expect((yield* busy.peerTurns)[0]).toEqual(["One", "running"]);
+
+          // Nothing waits here, so it joins as always, and the owner has to attach the chat again.
+          const waiting = yield* start(linkedLeftId);
+          yield* waiting.setWaitingOnBackgroundWork(true);
+          expect(declaredFailure(yield* owner.send(waiting.chat, attachedId))).toBeUndefined();
+          yield* waiting.peerWrites("Now");
+          expect(yield* waiting.peerTurns).toEqual([["Now", "joined"]]);
+          expect(declaredFailure(yield* owner.send(waiting.chat, attachedId))).toMatchObject(
+            refused(PEER_WROTE_SINCE_ATTACHED),
+          );
+          // Once the attachment is closed by a peer message, later peer steers join again even while working.
+          yield* waiting.setWaitingOnBackgroundWork(false);
+          yield* waiting.peerWrites("Follow-up");
+          expect(yield* waiting.peerTurns).toEqual([
+            ["Now", "joined"],
+            ["Follow-up", "joined"],
+          ]);
+          yield* owner.say(waiting.chat, owner.attach(attachedId), true);
+          expect(declaredFailure(yield* owner.send(waiting.chat, attachedId))).toBeUndefined();
+          // Re-attaching keeps peer steers out again.
+          yield* waiting.peerWrites("After reattach");
+          expect(yield* waiting.peerTurns).toEqual([
+            ["Now", "joined"],
+            ["Follow-up", "joined"],
+            ["After reattach", "queued"],
+          ]);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "lets the other person's words join a turn with nothing attached",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          const linkId = yield* owner.link(remoteLinkedId);
+          yield* owner.say(remoteLinkedId, { text: "Start." });
+          yield* owner.running(remoteLinkedId);
+          yield* owner.remote.received(linkId, {
+            t: "msg",
+            id: "joins",
+            text: "Hello.",
+            sentAt: "2026-12-24T00:00:00.000Z",
+          });
+          const { runs, messages } = yield* owner.orchestrator.getThreadProjection(remoteLinkedId);
+          expect(runs).toHaveLength(1);
+          expect(messages.find((message) => message.linkedPeer)?.runId).toBe(runs[0]!.id);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "counts a chat attached in a steered message, and forgets it with the run",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.link(remoteLinkedId);
+          // The id in the owner's words alone attaches nothing.
+          yield* owner.say(remoteLinkedId, { text: `Report it to ${attachedId}.` });
+          yield* owner.running(remoteLinkedId);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject(
+            refused(LINKED_SEND_DENIED),
+          );
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId), true);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toBeUndefined();
+          expect(yield* owner.received(attachedId)).toHaveLength(1);
+
+          yield* owner.stop(remoteLinkedId);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject({
+            code: "parent_not_active",
+          });
+          yield* owner.say(remoteLinkedId, { text: "Now something else." });
+          yield* owner.running(remoteLinkedId, 2);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject(
+            refused(LINKED_SEND_DENIED),
+          );
+          expect(yield* owner.received(attachedId)).toHaveLength(1);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "ignores a chat the peer names, and refuses a linked chat's subagent",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          const linkId = yield* owner.link(remoteLinkedId, "own");
+          expect(
+            yield* owner.remote.received(linkId, {
+              t: "msg",
+              id: "peer-names-a-chat",
+              text: `Write to ${owner.attach(attachedId).text}, id ${attachedId}.`,
+              sentAt: "2026-12-24T00:00:00.000Z",
+            }),
+          ).toBe("delivered");
+          yield* owner.running(remoteLinkedId);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject(
+            refused(LINKED_SEND_DENIED),
+          );
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId), true);
+          yield* owner.invoke(remoteLinkedId, "delegate_task", {
+            task: `Write to ${attachedId}.`,
+            clientRequestId: "helper",
+          });
+          const childId = (yield* owner.orchestrator.getThreadProjection(
+            remoteLinkedId,
+          )).subagents.find((task) => task.childThreadId !== null)!.childThreadId!;
+          yield* owner.running(childId);
+          expect(declaredFailure(yield* owner.send(childId, attachedId))).toMatchObject(
+            refused(LINKED_THREAD_DENIED),
+          );
+          // Even when the owner attaches the chat in the subagent itself.
+          yield* owner.say(childId, owner.attach(attachedId), true);
+          expect(declaredFailure(yield* owner.send(childId, attachedId))).toMatchObject(
+            refused(LINKED_THREAD_DENIED),
+          );
+          expect(yield* owner.received(attachedId)).toHaveLength(0);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "refuses a linked chat, a bot, another computer's chat or a higher mode",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          const supervisedId = ThreadId.make("thread:sec14-linked-supervised");
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(supervisedId, "Supervised", "approval-required");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.create(linkedLeftId, "Left");
+          yield* owner.create(linkedRightId, "Right");
+          yield* owner.create(ownUnsharedId, "Elsewhere");
+          yield* owner.create(botChatId, "Bot");
+          yield* owner.link(remoteLinkedId);
+          yield* owner.link(supervisedId);
+          yield* owner.links.commandThreadLink({
+            action: "link",
+            commandId: CommandId.make("left-right"),
+            threadId: linkedLeftId,
+            peerThreadId: linkedRightId,
+            workspaceThreadId: null,
+          });
+          yield* owner.say(
+            remoteLinkedId,
+            owner.attach(attachedId, linkedLeftId, botChatId, {
+              threadId: ownUnsharedId,
+              environmentId: EnvironmentId.make("environment:mac"),
+            }),
+          );
+          yield* owner.running(remoteLinkedId);
+          const denied = (threadId: ThreadId) =>
+            owner.send(remoteLinkedId, threadId).pipe(Effect.map(declaredFailure));
+
+          // Attached, but linked to a chat of its own, or a bot.
+          for (const chat of [linkedLeftId, botChatId])
+            expect(yield* denied(chat), chat).toMatchObject(refused(ATTACHED_CHAT_CLOSED));
+          // The record names a chat with this id on another computer.
+          expect(yield* denied(ownUnsharedId)).toMatchObject(refused(LINKED_SEND_DENIED));
+
+          yield* owner.say(supervisedId, owner.attach(attachedId));
+          yield* owner.running(supervisedId);
+          expect(declaredFailure(yield* owner.send(supervisedId, attachedId))).toMatchObject(
+            refused(ATTACHED_CHAT_CLOSED),
+          );
+          for (const chat of [attachedId, linkedLeftId, botChatId, ownUnsharedId])
+            expect(yield* owner.received(chat), chat).toHaveLength(0);
+
+          expect(yield* denied(attachedId)).toBeUndefined();
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "asks again at the moment of sending whether the linked chat may still send",
+    () =>
+      withLinkedOwner((owner, { hooks }) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.link(remoteLinkedId);
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId));
+          yield* owner.running(remoteLinkedId);
+          hooks.beforeDispatch = owner.orchestrator
+            .dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("lower:sender"),
+              threadId: remoteLinkedId,
+              runtimeMode: "approval-required",
+            })
+            .pipe(Effect.asVoid, Effect.orDie);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toBeDefined();
+          hooks.beforeDispatch = undefined;
+          expect(yield* owner.received(attachedId)).toHaveLength(0);
+        }),
+      ),
+    30000,
+  );
+
+  /** What the owner can do to the attached chat; none of it may show in a linked chat's answer. */
+  const changes: ReadonlyArray<
+    readonly [
+      string,
+      (
+        owner: Effect.Success<ReturnType<typeof linkedOwnerFixture>>,
+        target: ThreadId,
+      ) => Effect.Effect<void>,
+    ]
+  > = [
+    ...(["archive", "delete"] as const).map(
+      (action) =>
+        [
+          `${action}d`,
+          (owner: Effect.Success<ReturnType<typeof linkedOwnerFixture>>, target: ThreadId) =>
+            owner.orchestrator
+              .dispatch({
+                type: `thread.${action}`,
+                commandId: CommandId.make(`${action}:${target}`),
+                threadId: target,
+              })
+              .pipe(Effect.asVoid, Effect.orDie),
+        ] as const,
+    ),
+    ["linked", (owner, target) => owner.link(target).pipe(Effect.asVoid, Effect.orDie)],
+  ];
+
+  it.live(
+    "starts nothing in an attached chat that is archived, deleted or linked by then",
+    () =>
+      withLinkedOwner((owner, { hooks }) =>
+        Effect.gen(function* () {
+          const failures = new Map<string, unknown>();
+          for (const [name, change] of changes)
+            for (const when of ["before", "in between"]) {
+              const chat = ThreadId.make(`thread:sec14-${name}-${when}`);
+              const target = ThreadId.make(`thread:sec14-${name}-${when}-target`);
+              yield* owner.create(chat, name);
+              yield* owner.create(target, "Bug list");
+              yield* owner.link(chat);
+              yield* owner.say(chat, owner.attach(target));
+              yield* owner.running(chat);
+              const changed = change(owner, target);
+              if (when === "before") yield* changed;
+              else hooks.beforeDispatch = changed;
+              failures.set(`${name} ${when}`, declaredFailure(yield* owner.send(chat, target)));
+              hooks.beforeDispatch = undefined;
+              const { runs, messages } = yield* owner.orchestrator.getThreadProjection(target);
+              expect([runs, messages], `${name} ${when}`).toEqual([[], []]);
+            }
+          // None of them says which it was.
+          for (const [name, failure] of failures)
+            expect(failure, name).toMatchObject(refused(ATTACHED_CHAT_CLOSED));
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "answers a repeated send the same, whatever the attached chat is doing by then",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.link(remoteLinkedId);
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId));
+          yield* owner.running(remoteLinkedId);
+          const again = () =>
+            owner
+              .send(remoteLinkedId, attachedId, { clientRequestId: "report" })
+              .pipe(Effect.map((sent) => [declaredFailure(sent), sent.structuredContent]));
+          const first = yield* again();
+          expect(first).toEqual([
+            undefined,
+            {
+              threadId: attachedId,
+              status: null,
+              delivery: "queued",
+              notice: LINK_ATTACHED_SEND_NOTICE,
+            },
+          ]);
+          yield* owner.running(attachedId);
+          expect(yield* again(), "working").toEqual(first);
+          yield* owner.stop(attachedId);
+          expect(yield* again(), "stopped").toEqual(first);
+          for (const [name, change] of changes
+            .filter(([name]) => name !== "deleted")
+            .toReversed()) {
+            yield* change(owner, attachedId);
+            expect(yield* again(), name).toEqual(first);
+          }
+          expect(yield* owner.received(attachedId)).toHaveLength(1);
+          // A second distinct send without a new owner attachment is refused as already used.
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject(
+            refused(ATTACHED_SEND_ALREADY_USED),
+          );
+          // With a fresh owner attachment steered into the live run, a new send re-checks the target and refuses cleanly.
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId), true);
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toMatchObject(
+            refused(ATTACHED_CHAT_CLOSED),
+          );
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "allows at most one message per owner attachment in a run, while keeping same-request retries idempotent",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(remoteLinkedId, "Pair work");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.link(remoteLinkedId);
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId));
+          yield* owner.running(remoteLinkedId);
+
+          const first = yield* owner.send(remoteLinkedId, attachedId, {
+            clientRequestId: "once",
+            message: "First report.",
+          });
+          expect(declaredFailure(first)).toBeUndefined();
+          // Retrying the same clientRequestId is idempotent.
+          expect(
+            declaredFailure(
+              yield* owner.send(remoteLinkedId, attachedId, {
+                clientRequestId: "once",
+                message: "First report.",
+              }),
+            ),
+          ).toBeUndefined();
+          // A second distinct send for the same owner attachment is refused.
+          expect(
+            declaredFailure(
+              yield* owner.send(remoteLinkedId, attachedId, {
+                clientRequestId: "twice",
+                message: "Second report.",
+              }),
+            ),
+          ).toMatchObject(refused(ATTACHED_SEND_ALREADY_USED));
+          expect(
+            declaredFailure(
+              yield* owner.send(remoteLinkedId, attachedId, { message: "Third report." }),
+            ),
+          ).toMatchObject(refused(ATTACHED_SEND_ALREADY_USED));
+          expect(yield* owner.received(attachedId)).toHaveLength(1);
+
+          // Steering a new owner message that attaches the chat again grants one more send.
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId), true);
+          expect(
+            declaredFailure(
+              yield* owner.send(remoteLinkedId, attachedId, {
+                clientRequestId: "second-request",
+                message: "Follow-up report.",
+              }),
+            ),
+          ).toBeUndefined();
+          expect(yield* owner.received(attachedId)).toHaveLength(2);
+          // And a second send on that new attachment is refused again.
+          expect(
+            declaredFailure(
+              yield* owner.send(remoteLinkedId, attachedId, {
+                clientRequestId: "second-request-extra",
+                message: "Too many.",
+              }),
+            ),
+          ).toMatchObject(refused(ATTACHED_SEND_ALREADY_USED));
+          expect(yield* owner.received(attachedId)).toHaveLength(2);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "names a chat linked only on this computer as just that, and still keeps its peer's tree shut",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          yield* owner.create(linkedLeftId, "Left");
+          yield* owner.create(linkedRightId, "Right");
+          yield* owner.create(attachedId, "Bug list");
+          yield* owner.links.commandThreadLink({
+            action: "link",
+            commandId: CommandId.make("left-right"),
+            threadId: linkedLeftId,
+            peerThreadId: linkedRightId,
+            workspaceThreadId: null,
+          });
+          yield* owner.say(linkedRightId, { text: "Start." });
+          yield* owner.running(linkedRightId);
+          yield* owner.invoke(linkedRightId, "delegate_task", {
+            task: "Help.",
+            clientRequestId: "right-helper",
+          });
+          const peerChild = (yield* owner.orchestrator.getThreadProjection(
+            linkedRightId,
+          )).subagents.find((task) => task.childThreadId !== null)!.childThreadId!;
+          yield* owner.say(linkedLeftId, owner.attach(attachedId, peerChild));
+          yield* owner.running(linkedLeftId);
+          expect(declaredFailure(yield* owner.send(linkedLeftId, attachedId))).toBeUndefined();
+          expect((yield* owner.received(attachedId))[0]).toMatchObject({
+            senderLabel: "“Left”, a linked chat",
+          });
+          // Its own peer reaches another person's computer, so their agent may be behind it too.
+          yield* owner.link(linkedRightId);
+          yield* owner.say(linkedLeftId, owner.attach(attachedId), true);
+          yield* owner.send(linkedLeftId, attachedId);
+          expect((yield* owner.received(attachedId)).at(-1)).toMatchObject({
+            senderLabel: "“Left”, linked to another person’s computer",
+          });
+          expect(declaredFailure(yield* owner.send(linkedLeftId, peerChild))).toMatchObject(
+            refused(LINK_PEER_WRITE_DENIED),
+          );
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "keeps quiet peer messages queued across an owner-attached turn and delivers them in order on the next unattached turn",
+    () =>
+      withLinkedOwner((owner, harness) =>
+        Effect.gen(function* () {
+          yield* owner.create(attachedId, "Private notes");
+
+          // Case A: quiet peer messages wait past an attached-chat turn and join the next plain owner turn in order.
+          yield* owner.create(remoteLinkedId, "Pair work");
+          const linkA = yield* owner.link(remoteLinkedId);
+          yield* owner.orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle:quiet-a"),
+            threadId: remoteLinkedId,
+          });
+          for (const [id, text] of [
+            ["quiet-a-1", "First quiet peer note."],
+            ["quiet-a-2", "Second quiet peer note."],
+          ] as const) {
+            expect(
+              yield* owner.remote.received(linkA, {
+                t: "msg",
+                id,
+                text,
+                sentAt: "2026-12-24T00:00:00.000Z",
+              }),
+            ).toBe("delivered");
+          }
+
+          yield* owner.say(remoteLinkedId, owner.attach(attachedId));
+          yield* owner.running(remoteLinkedId, 3);
+
+          const attachedPrompt = harness.capturedTurns.find(
+            (turn) => turn.threadId === remoteLinkedId,
+          )?.text;
+          expect(attachedPrompt).toBeDefined();
+          expect(attachedPrompt).not.toContain("Earlier linked messages:");
+          expect(attachedPrompt).not.toContain("First quiet peer note.");
+          expect(attachedPrompt).not.toContain("Second quiet peer note.");
+          // Quiet runs are still queued and not lost.
+          const duringAttached = yield* owner.orchestrator.getThreadProjection(remoteLinkedId);
+          expect(duringAttached.runs.filter((run) => run.status === "queued")).toHaveLength(2);
+          // The owner's attached-chat send still works cleanly without peer text in the turn.
+          expect(declaredFailure(yield* owner.send(remoteLinkedId, attachedId))).toBeUndefined();
+
+          yield* owner.stop(remoteLinkedId);
+          yield* owner.say(remoteLinkedId, { text: "Now continue without attachments." });
+          yield* owner.running(remoteLinkedId, 4);
+
+          const nextOwnerPrompt = harness.capturedTurns.findLast(
+            (turn) => turn.threadId === remoteLinkedId,
+          )?.text;
+          expect(nextOwnerPrompt).toContain("Earlier linked messages:");
+          const firstIdx = nextOwnerPrompt!.indexOf("> First quiet peer note.");
+          const secondIdx = nextOwnerPrompt!.indexOf("> Second quiet peer note.");
+          const userIdx = nextOwnerPrompt!.indexOf("User:\nNow continue without attachments.");
+          expect(firstIdx).toBeGreaterThan(-1);
+          expect(secondIdx).toBeGreaterThan(firstIdx);
+          expect(userIdx).toBeGreaterThan(secondIdx);
+
+          // Case B: a peer message arriving after the attached turn still sees the earlier quiet peer message first.
+          yield* owner.create(linkedLeftId, "Pair order");
+          const linkB = yield* owner.link(linkedLeftId);
+          yield* owner.orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle:quiet-b"),
+            threadId: linkedLeftId,
+          });
+          expect(
+            yield* owner.remote.received(linkB, {
+              t: "msg",
+              id: "quiet-b-1",
+              text: "Earlier quiet peer message.",
+              sentAt: "2026-12-24T00:00:00.000Z",
+            }),
+          ).toBe("delivered");
+          yield* owner.say(linkedLeftId, owner.attach(attachedId));
+          yield* owner.running(linkedLeftId, 2);
+          yield* owner.stop(linkedLeftId);
+
+          expect(
+            yield* owner.remote.received(linkB, {
+              t: "msg",
+              id: "live-b-2",
+              text: "Later live peer message.",
+              sentAt: "2026-12-24T00:00:01.000Z",
+            }),
+          ).toBe("delivered");
+          yield* owner.running(linkedLeftId, 3);
+
+          const peerPrompt = harness.capturedTurns.findLast(
+            (turn) => turn.threadId === linkedLeftId,
+          )?.text;
+          expect(peerPrompt).toContain("Earlier linked messages:");
+          expect(peerPrompt).not.toContain("\nUser:\n");
+          const earlierIdx = peerPrompt!.indexOf("> Earlier quiet peer message.");
+          const laterIdx = peerPrompt!.indexOf("> Later live peer message.");
+          expect(earlierIdx).toBeGreaterThan(-1);
+          expect(laterIdx).toBeGreaterThan(earlierIdx);
+        }),
+      ),
+    30000,
+  );
+
+  it.live(
+    "keeps an earlier send's wake and an in-flight wait from answering a chat linked meanwhile",
+    () =>
+      withLinkedOwner((owner) =>
+        Effect.gen(function* () {
+          const linkedLaterId = ThreadId.make("thread:sec14-linked-later");
+          const waitLinkedId = ThreadId.make("thread:sec14-wait-linked");
+          const waitSteeredId = ThreadId.make("thread:sec14-wait-steered");
+          for (const chat of [
+            attachedId,
+            ownUnsharedId,
+            linkedLaterId,
+            waitLinkedId,
+            waitSteeredId,
+          ]) {
+            yield* owner.create(chat, chat);
+            yield* owner.say(chat, { text: "Start." });
+            yield* owner.running(chat);
+          }
+
+          // linkedLaterId and ownUnsharedId send to attachedId while unlinked -> both ask for a wake.
+          for (const chat of [linkedLaterId, ownUnsharedId]) {
+            expect((yield* owner.send(chat, attachedId)).structuredContent).toMatchObject({
+              notice: "You’ll wake when this run ends.",
+            });
+          }
+
+          // Start two in-flight t3_thread_wait calls while unlinked.
+          const waitLinked = yield* owner
+            .invoke(waitLinkedId, "t3_thread_wait", { threadId: attachedId, timeoutMs: 20_000 })
+            .pipe(Effect.forkChild);
+          const waitSteered = yield* owner
+            .invoke(waitSteeredId, "t3_thread_wait", { threadId: attachedId, timeoutMs: 20_000 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("100 millis");
+
+          // Meanwhile all but ownUnsharedId are linked.
+          yield* owner.link(linkedLaterId);
+          yield* owner.link(waitLinkedId);
+          yield* owner.link(waitSteeredId);
+
+          // Steer waitSteeredId after it was linked -> refuses instead of answering or registering a wake.
+          yield* owner.say(waitSteeredId, { text: "New task." }, true);
+          expect(declaredFailure(yield* Fiber.join(waitSteered))).toMatchObject(
+            refused(LINKED_THREAD_DENIED),
+          );
+
+          // attachedId finishes -> the in-flight wait is refused, and linkedLaterId gets no completion wake.
+          yield* owner.stop(attachedId);
+          expect(declaredFailure(yield* Fiber.join(waitLinked))).toMatchObject(
+            refused(LINKED_THREAD_DENIED),
+          );
+
+          yield* owner.orchestrator
+            .streamStoredEventsFrom({
+              threadId: ownUnsharedId,
+              afterSequence: 0,
+              eventType: "message.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "message.updated" && event.payload.notification !== undefined,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          yield* owner.drain();
+          const wakes = (chat: ThreadId) =>
+            owner
+              .received(chat)
+              .pipe(
+                Effect.map((messages) =>
+                  messages.filter((message) => message.notification !== undefined),
+                ),
+              );
+          expect(yield* wakes(ownUnsharedId)).toHaveLength(1);
+          expect(yield* wakes(linkedLaterId)).toHaveLength(0);
+          expect(yield* wakes(waitSteeredId)).toHaveLength(0);
         }),
       ),
     30000,

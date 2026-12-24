@@ -19,6 +19,14 @@ import * as CheckpointCapture from "./CheckpointCaptureService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalization from "./RunFinalizationService.ts";
 
+/** Answers only a read of the finished run's own checkpoint scope. */
+const ownScope =
+  (scopeId: CheckpointScopeId): ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"] =>
+  (_threadId, fields, filter) => {
+    assert.deepEqual([fields, filter], [["checkpointScopes"], { checkpointScopeIds: [scopeId] }]);
+    return Effect.succeed({ checkpointScopes: [{ id: scopeId, cwd: "/repo" }] } as never);
+  };
+
 it.effect("refreshes workspace after checkpoint capture without reading history", () => {
   const threadId = ThreadId.make("thread_finalize");
   const runId = RunId.make("run_finalize");
@@ -26,11 +34,6 @@ it.effect("refreshes workspace after checkpoint capture without reading history"
   const capture = vi.fn(() => Effect.void);
   const refreshed = Deferred.makeUnsafe<void>();
   const refresh = vi.fn(() => Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid));
-  const checkpointContext = {
-    runs: [],
-    checkpointScopes: [{ id: scopeId, runId, kind: "root_run" as const, cwd: "/repo" }],
-    checkpoints: [],
-  };
   const layer = RunFinalization.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -38,7 +41,7 @@ it.effect("refreshes workspace after checkpoint capture without reading history"
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadProjection: () =>
             Effect.die("workspace refresh must not load transcript history"),
-          getCheckpointContext: () => Effect.succeed(checkpointContext),
+          getThreadRecords: ownScope(scopeId),
         }),
         Layer.succeed(RunFinalization.RunFinalizationObserver, {
           refresh,
@@ -67,12 +70,7 @@ const finalizationLayer = (
       Layer.mergeAll(
         Layer.mock(CheckpointCapture.CheckpointCaptureServiceV2)({ execute: () => Effect.void }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getCheckpointContext: () =>
-            Effect.succeed({
-              runs: [],
-              checkpointScopes: [{ id: scopeId, runId, kind: "root_run" as const, cwd: "/repo" }],
-              checkpoints: [],
-            }),
+          getThreadRecords: ownScope(scopeId),
         }),
         Layer.succeed(RunFinalization.RunFinalizationObserver, {
           refresh,

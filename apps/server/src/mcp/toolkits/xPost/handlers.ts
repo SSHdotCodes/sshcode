@@ -44,14 +44,15 @@ export const layer = McpToolAccess.toLayer(XPostToolkit, {
         });
       }
       const search = yield* XSearch.XSearch;
-      const posts = yield* search
-        .search(text, deep)
-        .pipe(
-          Effect.mapError(
-            (error) =>
-              new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
-          ),
-        );
+      const posts = yield* search.search(text, deep).pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `${error.message} Use web search instead; read_x_post opens a post link.`,
+            }),
+        ),
+      );
       return { posts };
     }),
   ),

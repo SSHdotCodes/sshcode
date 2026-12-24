@@ -33,11 +33,6 @@ export const OVERVIEW_FINISHED_LIMIT = 6;
 
 export { formatLocalClockTime as formatOverviewTime } from "@t3tools/shared/liveProgress";
 
-export function formatOverviewElapsed(since: number, now: number): string {
-  const minutes = Math.max(0, Math.floor((now - since) / MINUTE));
-  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-
 /** The summary as one plain line for small places: link titles stay, markup and breaks go. */
 export function overviewSummaryPlainText(markdown: string): string {
   return markdown
@@ -104,10 +99,9 @@ export function compactOverviewDigest(
     }
     if (lines.length === 20) break;
   }
-  return [
-    `Now ${formatLocalClockTime(now)}. Finished rows cover the past 3 hours.`,
-    ...lines,
-  ].join("\n");
+  return [`Now ${formatLocalClockTime(now)}. Finished rows cover the past 3 hours.`, ...lines].join(
+    "\n",
+  );
 }
 
 const at = (instant: DateTime.Utc | null | undefined) =>

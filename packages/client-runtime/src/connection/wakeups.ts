@@ -10,6 +10,8 @@ export type ConnectionWakeup =
   // Back after a long time away: restarts a pending connection attempt, and
   // probes the live session like "application-active-probe".
   | "application-active-reconnect"
+  // The window came to the front. The app ran all along, so only a pending retry is cut short.
+  | "window-focus"
   | "credentials-changed"
   // The device moved to a different network (another Wi-Fi, Wi-Fi to
   // cellular) while staying online. Saved routes may have changed reach.
@@ -27,6 +29,7 @@ export function isApplicationActiveWakeup(reason: ConnectionWakeup): boolean {
 export function resetsRetryBackoff(reason: ConnectionWakeup): boolean {
   return (
     reason === "application-focus" ||
+    reason === "window-focus" ||
     isApplicationActiveWakeup(reason) ||
     reason === "network-changed"
   );

@@ -1,25 +1,203 @@
-import {
-  OrchestrationV2LiveProgress,
+import type {
+  OrchestrationProjectShell,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
-  ThreadPullRequestLink,
-  type OrchestrationProjectShell,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ShellStreamItem,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import * as Schema from "effect/Schema";
 
-const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
-const sameLinks = Schema.toEquivalence(Schema.UndefinedOr(Schema.Array(ThreadPullRequestLink)));
-const sameLiveProgress = Schema.toEquivalence(Schema.UndefinedOr(OrchestrationV2LiveProgress));
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return Number.isNaN(left) && Number.isNaN(right);
+  }
+  if (DateTime.isDateTime(left)) {
+    return (
+      DateTime.isDateTime(right) && DateTime.toEpochMillis(left) === DateTime.toEpochMillis(right)
+    );
+  }
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!sameValue(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right) || DateTime.isDateTime(right)) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  let leftKeys = 0;
+  for (const key in leftRecord) {
+    const leftVal = leftRecord[key];
+    if (leftVal === undefined) continue;
+    leftKeys++;
+    if (!sameValue(leftVal, rightRecord[key])) return false;
+  }
+  let rightKeys = 0;
+  for (const key in rightRecord) {
+    if (rightRecord[key] !== undefined) rightKeys++;
+  }
+  return leftKeys === rightKeys;
+}
+
+const sameThreadShell = (
+  left: OrchestrationV2ThreadShell,
+  right: OrchestrationV2ThreadShell,
+): boolean => sameValue(left, right);
+
+/**
+ * The next row, with each list and object that did not change kept from the row before. The server
+ * sends a working chat's whole row several times a second, and every part of it arrives as a new
+ * object that would redraw what shows it.
+ */
+function keepUnchangedValues(
+  previous: OrchestrationV2ThreadShell,
+  next: OrchestrationV2ThreadShell,
+): OrchestrationV2ThreadShell {
+  const before = previous as unknown as Record<string, unknown>;
+  let kept: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(next)) {
+    if (typeof value !== "object" || value === null || before[key] === value) continue;
+    if (sameValue(before[key], value)) (kept ??= {})[key] = before[key];
+  }
+  return kept === undefined ? next : { ...next, ...kept };
+}
 
 /** Whether two rows' pull request links are equal, including both absent. */
 export function sameThreadPullRequests(
   left: OrchestrationV2ThreadShell["pullRequests"],
   right: OrchestrationV2ThreadShell["pullRequests"],
 ): boolean {
-  return left === right || sameLinks(left, right);
+  return sameValue(left, right);
+}
+
+/** Opaque identity token per thread array, so delta metadata never retains prior arrays. */
+const threadArrayTokens = new WeakMap<ReadonlyArray<OrchestrationV2ThreadShell>, object>();
+
+export function threadArrayToken(threads: ReadonlyArray<OrchestrationV2ThreadShell>): object {
+  let token = threadArrayTokens.get(threads);
+  if (token === undefined) {
+    token = {};
+    threadArrayTokens.set(threads, token);
+  }
+  return token;
+}
+
+export interface ShellThreadReplacement {
+  readonly index: number;
+  readonly previous: OrchestrationV2ThreadShell;
+  readonly next: OrchestrationV2ThreadShell;
+}
+
+/** In-place replacement delta between two same-length, same-ID-order thread arrays. */
+export interface ShellThreadsDelta {
+  readonly previousToken: object;
+  readonly replacements: ReadonlyArray<ShellThreadReplacement>;
+}
+
+const shellThreadsDeltas = new WeakMap<
+  ReadonlyArray<OrchestrationV2ThreadShell>,
+  ShellThreadsDelta
+>();
+
+export function shellThreadsDelta(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ShellThreadsDelta | undefined {
+  return shellThreadsDeltas.get(threads);
+}
+
+export function attachShellThreadsDelta(
+  previous: ReadonlyArray<OrchestrationV2ThreadShell>,
+  next: ReadonlyArray<OrchestrationV2ThreadShell>,
+  replacements: ReadonlyArray<ShellThreadReplacement>,
+): void {
+  if (replacements.length === 0) return;
+  shellThreadsDeltas.set(next, {
+    previousToken: threadArrayToken(previous),
+    replacements,
+  });
+}
+
+const threadArrayIndices = new WeakMap<
+  ReadonlyArray<OrchestrationV2ThreadShell>,
+  ReadonlyMap<ThreadId, number>
+>();
+
+/** Cached id -> last-index map for a thread array; reused across in-place updates. */
+export function threadArrayIndexMap(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyMap<ThreadId, number> {
+  let map = threadArrayIndices.get(threads);
+  if (map === undefined) {
+    const built = new Map<ThreadId, number>();
+    for (let index = 0; index < threads.length; index++) {
+      built.set(threads[index]!.id, index);
+    }
+    threadArrayIndices.set(threads, (map = built));
+  }
+  return map;
+}
+
+/**
+ * The shell's rows followed by family rows it does not have. When only shell rows changed since
+ * `previous`, the new list says which, so lists derived from it change just those rows too.
+ */
+export function withFamilyThreads(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  extras: ReadonlyArray<OrchestrationV2ThreadShell>,
+  previous: {
+    readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly extras: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly merged: ReadonlyArray<OrchestrationV2ThreadShell>;
+  } | null,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  if (previous !== null && previous.extras === extras && previous.threads === threads) {
+    return previous.merged;
+  }
+  const merged = [...threads, ...extras];
+  if (previous === null || previous.extras !== extras) return merged;
+  const delta = shellThreadsDelta(threads);
+  if (delta === undefined || delta.previousToken !== threadArrayToken(previous.threads)) {
+    return merged;
+  }
+  const indexMap = threadArrayIndices.get(previous.merged);
+  if (indexMap !== undefined) threadArrayIndices.set(merged, indexMap);
+  attachShellThreadsDelta(previous.merged, merged, delta.replacements);
+  return merged;
+}
+
+function replaceThreadAt(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  index: number,
+  thread: OrchestrationV2ThreadShell,
+  indexMap: ReadonlyMap<ThreadId, number>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const previous = threads[index]!;
+  const row = keepUnchangedValues(previous, thread);
+  const next = threads.slice();
+  next[index] = row;
+  threadArrayIndices.set(next, indexMap);
+  attachShellThreadsDelta(threads, next, [{ index, previous, next: row }]);
+  return next;
+}
+
+function withoutThreadById(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  threadId: ThreadId,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  if (threads.length === 0) return threads;
+  const indexMap = threadArrayIndices.get(threads);
+  if (indexMap !== undefined && !indexMap.has(threadId)) return threads;
+  let found = false;
+  for (let index = 0; index < threads.length; index++) {
+    if (threads[index]!.id === threadId) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return threads;
+  return threads.filter((thread) => thread.id !== threadId);
 }
 
 /**
@@ -32,11 +210,12 @@ export function reuseUnchangedThreadShells(
   next: OrchestrationV2ShellSnapshot,
 ): OrchestrationV2ShellSnapshot {
   if (previous === null || previous.threads.length === 0) return next;
-  const previousById = new Map(previous.threads.map((thread) => [thread.id, thread] as const));
+  const previousIndices = threadArrayIndexMap(previous.threads);
   let reused = 0;
   const threads = next.threads.map((thread) => {
-    const prior = previousById.get(thread.id);
-    if (prior === undefined) return thread;
+    const priorIndex = previousIndices.get(thread.id);
+    if (priorIndex === undefined) return thread;
+    const prior = previous.threads[priorIndex]!;
     const candidate =
       thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
@@ -126,7 +305,7 @@ export function sameThreadDecoration(
     sameChatTab(left.chatTab, right.chatTab) &&
     sameComparison(left.comparison, right.comparison) &&
     sameChatControls(left, right) &&
-    sameLiveProgress(left.liveProgress, right.liveProgress)
+    sameValue(left.liveProgress, right.liveProgress)
   );
 }
 
@@ -157,6 +336,26 @@ export function applyThreadDecoration(
     // Progress reports (token use High) change no transcript; omitted clears it.
     liveProgress: named.liveProgress,
   };
+}
+
+function dropOmittedDecorationForId(
+  previous: OrchestrationV2ShellSnapshot,
+  next: OrchestrationV2ShellSnapshot,
+  id: ThreadId,
+): OrchestrationV2ShellSnapshot {
+  const existing = omittedShellDecorationsBySnapshot.get(previous);
+  if (existing === undefined) return next;
+  if (!existing.entries.has(id)) {
+    omittedShellDecorationsBySnapshot.set(next, existing);
+    return next;
+  }
+  const remaining = new Map(existing.entries);
+  remaining.delete(id);
+  omittedShellDecorationsBySnapshot.set(next, {
+    sequence: existing.sequence,
+    entries: remaining,
+  });
+  return next;
 }
 
 function dropOmittedDecorationsForIds(
@@ -227,17 +426,31 @@ export function mergeShellSnapshotProjects(
     // mounted thread families update without a redundant RPC.
     const namedById = new Map(next.threads.map((thread) => [thread.id, thread] as const));
     const matchedIds = new Set<ThreadId>();
+    let threads: ReadonlyArray<OrchestrationV2ThreadShell> = previous.threads;
+    if (namedById.size > 0) {
+      let nextThreads: OrchestrationV2ThreadShell[] | undefined;
+      let replacements: ShellThreadReplacement[] | undefined;
+      for (let index = 0; index < previous.threads.length; index++) {
+        const thread = previous.threads[index]!;
+        const named = namedById.get(thread.id);
+        if (named === undefined) continue;
+        matchedIds.add(thread.id);
+        const decorated = applyThreadDecoration(thread, named);
+        if (decorated === thread) continue;
+        nextThreads ??= previous.threads.slice();
+        nextThreads[index] = decorated;
+        (replacements ??= []).push({ index, previous: thread, next: decorated });
+      }
+      if (nextThreads !== undefined && replacements !== undefined) {
+        const priorIndices = threadArrayIndices.get(previous.threads);
+        if (priorIndices !== undefined) threadArrayIndices.set(nextThreads, priorIndices);
+        attachShellThreadsDelta(previous.threads, nextThreads, replacements);
+        threads = nextThreads;
+      }
+    }
     const result: OrchestrationV2ShellSnapshot = {
       ...previous,
-      threads:
-        namedById.size === 0
-          ? previous.threads
-          : previous.threads.map((thread) => {
-              const named = namedById.get(thread.id);
-              if (named === undefined) return thread;
-              matchedIds.add(thread.id);
-              return applyThreadDecoration(thread, named);
-            }),
+      threads,
       projects: previous.projects.map((project) => {
         const candidate = nextById.get(project.id);
         if (candidate === undefined || candidate.workspaceRoot !== project.workspaceRoot) {
@@ -320,47 +533,46 @@ export function applyShellStreamEvent(
     case "thread.updated": {
       // An unchanged shell keeps its object and the list, so subscribers that
       // compare by reference skip the update. Only the cursor moves.
-      const existing =
-        event.location === "active"
-          ? snapshot.threads.find((thread) => thread.id === event.thread.id)
-          : undefined;
+      const indexMap = threadArrayIndexMap(snapshot.threads);
+      const existingIndex = event.location === "active" ? indexMap.get(event.thread.id) : undefined;
+      const existing = existingIndex === undefined ? undefined : snapshot.threads[existingIndex];
       if (existing !== undefined && sameThreadShell(existing, event.thread)) {
         return carryOmittedShellDecorations(snapshot, {
           ...snapshot,
           snapshotSequence: event.sequence,
         });
       }
-      const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
-        threads.filter((thread) => thread.id !== event.thread.id);
-      return dropOmittedDecorationsForIds(
+      const nextThreads =
+        event.location === "active"
+          ? existingIndex !== undefined
+            ? replaceThreadAt(snapshot.threads, existingIndex, event.thread, indexMap)
+            : [...snapshot.threads, event.thread]
+          : withoutThreadById(snapshot.threads, event.thread.id);
+      const nextArchived = withoutThreadById(snapshot.archivedThreads, event.thread.id);
+      return dropOmittedDecorationForId(
         snapshot,
         {
           ...snapshot,
-          threads:
-            event.location === "active"
-              ? upsertById(snapshot.threads, event.thread)
-              : withoutThread(snapshot.threads),
+          threads: nextThreads,
           // The archive has its own bounded query/subscription. Older servers may
           // still send archive-located deltas here; remove them from the normal
           // shell instead of growing its persisted cache again.
-          archivedThreads: withoutThread(snapshot.archivedThreads),
+          archivedThreads: nextArchived,
           snapshotSequence: event.sequence,
         },
-        new Set([event.thread.id]),
+        event.thread.id,
       );
     }
     case "thread.removed":
-      return dropOmittedDecorationsForIds(
+      return dropOmittedDecorationForId(
         snapshot,
         {
           ...snapshot,
-          threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
-          archivedThreads: snapshot.archivedThreads.filter(
-            (thread) => thread.id !== event.threadId,
-          ),
+          threads: withoutThreadById(snapshot.threads, event.threadId),
+          archivedThreads: withoutThreadById(snapshot.archivedThreads, event.threadId),
           snapshotSequence: event.sequence,
         },
-        new Set([event.threadId]),
+        event.threadId,
       );
     default:
       return snapshot;
@@ -377,18 +589,99 @@ export function applyShellStreamEvents(
   snapshot: OrchestrationV2ShellSnapshot,
   events: ReadonlyArray<ShellStreamEvent>,
 ): OrchestrationV2ShellSnapshot {
+  if (events.length === 0) return snapshot;
   if (events.length === 1) return applyShellStreamEvent(snapshot, events[0]!);
+
+  // Fast path for pure in-place updates (the common live batch when multiple chats work at once):
+  // avoids building a full 1,800-entry Map and preserves delta metadata for O(K) downstream atoms.
+  const indexMap = threadArrayIndexMap(snapshot.threads);
+  let fastSequence = snapshot.snapshotSequence;
+  let canFastPath = true;
+  let hasProjectMutation = false;
+  for (const event of events) {
+    if (event.sequence <= fastSequence) continue;
+    fastSequence = event.sequence;
+    if (event.kind === "thread.updated") {
+      if (event.location !== "active" || !indexMap.has(event.thread.id)) {
+        canFastPath = false;
+        break;
+      }
+    } else if (event.kind === "thread.removed") {
+      canFastPath = false;
+      break;
+    } else {
+      hasProjectMutation = true;
+    }
+  }
+  if (fastSequence === snapshot.snapshotSequence) return snapshot;
+
+  if (canFastPath && !hasProjectMutation) {
+    let nextThreads: OrchestrationV2ThreadShell[] | undefined;
+    let nextArchived = snapshot.archivedThreads;
+    let touchedThreadIds: Set<ThreadId> | undefined;
+    let replacedByIndex: Map<number, ShellThreadReplacement> | undefined;
+    const hasOmitted = omittedShellDecorationsBySnapshot.has(snapshot);
+    let seq = snapshot.snapshotSequence;
+    for (const event of events) {
+      if (event.sequence <= seq) continue;
+      seq = event.sequence;
+      if (event.kind !== "thread.updated") continue;
+      const index = indexMap.get(event.thread.id)!;
+      const current = (nextThreads ?? snapshot.threads)[index]!;
+      if (sameThreadShell(current, event.thread)) continue;
+      if (hasOmitted) (touchedThreadIds ??= new Set()).add(event.thread.id);
+      nextThreads ??= snapshot.threads.slice();
+      const original = snapshot.threads[index]!;
+      const row = keepUnchangedValues(current, event.thread);
+      nextThreads[index] = row;
+      (replacedByIndex ??= new Map()).set(index, { index, previous: original, next: row });
+      if (nextArchived.length > 0) {
+        nextArchived = withoutThreadById(nextArchived, event.thread.id);
+      }
+    }
+    if (nextThreads !== undefined && replacedByIndex !== undefined) {
+      threadArrayIndices.set(nextThreads, indexMap);
+      attachShellThreadsDelta(snapshot.threads, nextThreads, [...replacedByIndex.values()]);
+    }
+    const next: OrchestrationV2ShellSnapshot = {
+      ...snapshot,
+      snapshotSequence: seq,
+      threads: nextThreads ?? snapshot.threads,
+      archivedThreads: nextArchived,
+    };
+    return touchedThreadIds === undefined
+      ? carryOmittedShellDecorations(snapshot, next)
+      : dropOmittedDecorationsForIds(snapshot, next, touchedThreadIds);
+  }
+
   let sequence = snapshot.snapshotSequence;
   let projects: Map<OrchestrationProjectShell["id"], OrchestrationProjectShell> | undefined;
   let threads: Map<OrchestrationV2ThreadShell["id"], OrchestrationV2ThreadShell> | undefined;
   let archived: Map<OrchestrationV2ThreadShell["id"], OrchestrationV2ThreadShell> | undefined;
-  const activeThreads = () =>
-    (threads ??= new Map(snapshot.threads.map((thread) => [thread.id, thread])));
-  const archivedThreads = () =>
-    (archived ??= new Map(snapshot.archivedThreads.map((thread) => [thread.id, thread])));
+  const activeThreads = () => {
+    if (threads === undefined) {
+      threads = new Map();
+      for (let i = 0; i < snapshot.threads.length; i++) {
+        const thread = snapshot.threads[i]!;
+        threads.set(thread.id, thread);
+      }
+    }
+    return threads;
+  };
+  const archivedThreads = () => {
+    if (archived === undefined) {
+      archived = new Map();
+      for (let i = 0; i < snapshot.archivedThreads.length; i++) {
+        const thread = snapshot.archivedThreads[i]!;
+        archived.set(thread.id, thread);
+      }
+    }
+    return archived;
+  };
   let threadsChanged = false;
   let archivedChanged = false;
   let touchedThreadIds: Set<ThreadId> | undefined;
+  const hasOmitted = omittedShellDecorationsBySnapshot.has(snapshot);
   for (const event of events) {
     if (event.sequence <= sequence) continue;
     sequence = event.sequence;
@@ -409,20 +702,24 @@ export function applyShellStreamEvents(
         const active = activeThreads();
         const existing = event.location === "active" ? active.get(event.thread.id) : undefined;
         if (existing !== undefined && sameThreadShell(existing, event.thread)) break;
-        (touchedThreadIds ??= new Set()).add(event.thread.id);
+        if (hasOmitted) (touchedThreadIds ??= new Set()).add(event.thread.id);
         if (event.location === "active") {
           active.set(event.thread.id, event.thread);
           threadsChanged = true;
         } else {
           threadsChanged = active.delete(event.thread.id) || threadsChanged;
         }
-        archivedChanged = archivedThreads().delete(event.thread.id) || archivedChanged;
+        if (snapshot.archivedThreads.length > 0 || archived !== undefined) {
+          archivedChanged = archivedThreads().delete(event.thread.id) || archivedChanged;
+        }
         break;
       }
       case "thread.removed":
-        (touchedThreadIds ??= new Set()).add(event.threadId);
+        if (hasOmitted) (touchedThreadIds ??= new Set()).add(event.threadId);
         threadsChanged = activeThreads().delete(event.threadId) || threadsChanged;
-        archivedChanged = archivedThreads().delete(event.threadId) || archivedChanged;
+        if (snapshot.archivedThreads.length > 0 || archived !== undefined) {
+          archivedChanged = archivedThreads().delete(event.threadId) || archivedChanged;
+        }
         break;
     }
   }
@@ -444,7 +741,7 @@ function sameInstant(
   right: DateTime.Utc | null | undefined,
 ): boolean {
   if (left == null || right == null) return (left ?? null) === (right ?? null);
-  return DateTime.formatIso(left) === DateTime.formatIso(right);
+  return DateTime.toEpochMillis(left) === DateTime.toEpochMillis(right);
 }
 
 function sameLongRunningWork(

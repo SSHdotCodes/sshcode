@@ -12,12 +12,13 @@ const native = vi.hoisted(() => ({
   image: { isEmpty: vi.fn(() => false) },
   createFromDataURL: vi.fn(),
   webContents: { send: vi.fn() },
-  listeners: new Map<string, () => void>(),
+  listeners: new Map<string, (event?: unknown, window?: unknown) => void>(),
 }));
 vi.mock("electron", () => ({
   app: {
     setBadgeCount: native.setBadgeCount,
-    on: (event: string, listener: () => void) => native.listeners.set(event, listener),
+    on: (event: string, listener: (event?: unknown, window?: unknown) => void) =>
+      native.listeners.set(event, listener),
     removeListener: (event: string) => native.listeners.delete(event),
   },
   BrowserWindow: {
@@ -27,6 +28,7 @@ vi.mock("electron", () => ({
   nativeImage: { createFromDataURL: native.createFromDataURL },
 }));
 
+import { addChatWindow, removeChatWindow } from "../../electron/chatWindows.ts";
 import * as ElectronApp from "../../electron/ElectronApp.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import { applyNotificationBadge, installNotificationBadge } from "./notificationBadge.ts";
@@ -117,6 +119,15 @@ it.effect("validates IPC and clears on native focus, quit, and disposal", () =>
         expect(native.setBadgeCount).not.toHaveBeenCalled();
         yield* Effect.promise(() => Promise.resolve(handler(event, badge)));
         expect(native.setBadgeCount).toHaveBeenLastCalledWith(2);
+        // A chat's own window in front says nothing about the other chats.
+        const chatWindow = {} as Electron.BrowserWindow;
+        addChatWindow(chatWindow);
+        native.listeners.get("browser-window-focus")!({}, chatWindow);
+        native.getFocusedWindow.mockReturnValue(chatWindow);
+        yield* Effect.promise(() => Promise.resolve(handler(event, { ...badge, count: 3 })));
+        expect(native.setBadgeCount).toHaveBeenLastCalledWith(3);
+        native.getFocusedWindow.mockReturnValue(null);
+        removeChatWindow(chatWindow);
         native.listeners.get("browser-window-focus")!();
         expect(native.setBadgeCount).toHaveBeenLastCalledWith(0);
         expect(native.webContents.send).toHaveBeenCalledWith("desktop:set-notification-badge");

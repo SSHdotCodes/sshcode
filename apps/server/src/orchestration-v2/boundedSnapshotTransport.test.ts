@@ -83,6 +83,9 @@ const decodeStreamItem = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadStreamItem),
 );
 const encodeStreamItem = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ThreadStreamItem));
+const decodeThreadMediaPage = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.toCodecJson(ThreadMediaPage)),
+);
 
 const provider = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: provider, model: "gpt-5.4" };
@@ -565,9 +568,7 @@ it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
         );
         assert.strictEqual(media.status, 200);
         const mediaBody = await media.text();
-        const decodedMedia = Schema.decodeUnknownSync(
-          Schema.fromJsonString(Schema.toCodecJson(ThreadMediaPage)),
-        )(mediaBody);
+        const decodedMedia = decodeThreadMediaPage(mediaBody);
         assert.isAtMost(decodedMedia.items.length, 64);
         const invalid = await get(
           `/api/orchestration/threads/${encodeURIComponent(threadId)}/media?cursor=invalid`,

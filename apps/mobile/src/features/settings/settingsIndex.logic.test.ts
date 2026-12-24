@@ -4,6 +4,7 @@ import {
   describeSettingsReach,
   filterSettingsIndexSections,
   SETTINGS_INDEX_SECTIONS,
+  settingsSearchMatch,
   visibleSettingsIndexSections,
 } from "./settingsIndex.logic";
 
@@ -65,6 +66,37 @@ describe("settings landing search", () => {
     expect(search("PUSH")).toEqual(["notifications"]);
   });
 
+  it.each([
+    ["link", ["environments"]],
+    ["guest", ["environments"]],
+    ["encryption", ["environments"]],
+    ["api key", ["provider-accounts"]],
+    ["steer", ["chats"]],
+    ["queue", ["chats"]],
+    ["folder", ["chats"]],
+    ["bedside", ["appearance"]],
+    ["word wrap", ["appearance"]],
+    ["lock screen", ["notifications"]],
+    ["new line", ["keyboard"]],
+    ["cache", ["about"]],
+  ])("finds the page with %s on it", (query, pages) => {
+    expect(search(query)).toEqual(pages);
+  });
+
+  it("says which setting on a page matched, unless the page's name does", () => {
+    const why = (query: string) => {
+      const [entry] = filterSettingsIndexSections(query, sections).flatMap((s) => s.entries);
+      return entry && settingsSearchMatch(query, entry);
+    };
+    expect(why("link")).toBe("Link chats, linked computers");
+    expect(why("api key")).toBe("API keys");
+    expect(why("bedside")).toBe("Bedside screen");
+    expect(why("queue")).toBe("Queue");
+    expect(why("notif")).toBeUndefined();
+    expect(why("machines")).toBeUndefined();
+    expect(why("")).toBeUndefined();
+  });
+
   it("keeps matching rows under their own section", () => {
     const result = filterSettingsIndexSections("overview", visibleSettingsIndexSections(IPHONE));
     expect(result.map((section) => section.title)).toEqual(["More"]);
@@ -75,6 +107,12 @@ describe("settings landing search", () => {
     expect(withProject.map((section) => section.title)).toEqual(["Project", "More"]);
   });
 
+  it("sends a search for a setting the phone lacks to the page that says where it is", () => {
+    const nitro = visibleSettingsIndexSections({ ...IPHONE, listsMacSettings: true });
+    expect(ids(filterSettingsIndexSections("worktree cleanup", nitro))).toEqual(["mac-only"]);
+    expect(search("worktree cleanup")).toEqual([]);
+  });
+
   it("returns no sections when nothing matches", () => {
     expect(filterSettingsIndexSections("qwertyuiop", sections)).toEqual([]);
   });
@@ -83,19 +121,19 @@ describe("settings landing search", () => {
 describe("describeSettingsReach", () => {
   it("names the environments a change is written to", () => {
     expect(describeSettingsReach({ environmentLabels: [], projectLabel: null })).toBe(
-      "No environment connected",
+      "No computer connected",
     );
     expect(describeSettingsReach({ environmentLabels: ["Mac"], projectLabel: null })).toBe(
-      "Environment settings apply to Mac",
+      "Computer settings are saved on Mac",
     );
     expect(
       describeSettingsReach({ environmentLabels: ["Mac", "Workstation"], projectLabel: "Website" }),
-    ).toBe("Environment settings apply to Website on Mac and Workstation");
+    ).toBe("Computer settings are saved for Website on Mac and Workstation");
     expect(
       describeSettingsReach({
         environmentLabels: ["Mac", "Workstation", "Pi", "Laptop"],
         projectLabel: null,
       }),
-    ).toBe("Environment settings apply to Mac, Workstation and 2 more");
+    ).toBe("Computer settings are saved on Mac, Workstation and 2 more");
   });
 });

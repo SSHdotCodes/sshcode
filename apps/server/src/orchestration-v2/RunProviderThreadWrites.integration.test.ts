@@ -592,6 +592,24 @@ describe("a run's provider-thread writes keep newer stored state", () => {
         const built = yield* makeScriptedAdapter({
           inTurn: (turn, emit) =>
             Effect.gen(function* () {
+              const waitForStoredUsage = Effect.fnUntraced(function* (usedTokens: number) {
+                while (true) {
+                  const row = (yield* projections!
+                    .getThreadRecords(turn.threadId, ["providerThreads"])
+                    .pipe(Effect.orDie)).providerThreads[0];
+                  if (row?.contextUsage?.usedTokens === usedTokens) return;
+                  yield* Effect.yieldNow;
+                }
+              });
+              if (shape === "stored row") {
+                // The run's own updates take another lane, so its first one could still land last.
+                yield* emit.inTurn({
+                  ...turn.providerThread,
+                  status: "active",
+                  contextUsage: { usedTokens: 200_000 },
+                });
+                yield* waitForStoredUsage(200_000);
+              }
               yield* shape === "stored row"
                 ? emit.sessionScoped({
                     ...turn.providerThread,
@@ -602,15 +620,7 @@ describe("a run's provider-thread writes keep newer stored state", () => {
                     { ...turn.providerThread, contextUsage: null, nativeMetadata: null },
                     { previous: "full-access", current: "approval-required" },
                   );
-              if (shape === "stored row") {
-                while (true) {
-                  const row = (yield* projections!
-                    .getThreadRecords(turn.threadId, ["providerThreads"])
-                    .pipe(Effect.orDie)).providerThreads[0];
-                  if (row?.contextUsage?.usedTokens === 500_000) break;
-                  yield* Effect.yieldNow;
-                }
-              }
+              if (shape === "stored row") yield* waitForStoredUsage(500_000);
               yield* emit.inTurn({
                 ...turn.providerThread,
                 status: "active",

@@ -2,13 +2,14 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Schema from "effect/Schema";
 import {
   useEffect,
+  useMemo,
   useState,
   useSyncExternalStore,
   type ComponentProps,
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
+import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 
 import { useUiMode } from "../hooks/useTheme";
 import { isElectron } from "../env";
@@ -20,14 +21,7 @@ import {
   resolveShortcutCommand,
   shortcutLabelForCommand,
 } from "../keybindings";
-import { isEditableFocused } from "../lib/editableFocus";
-import { isPreviewFocused } from "../lib/previewFocus";
-import { isTerminalFocused } from "../lib/terminalFocus";
-import { isModelPickerOpen } from "../modelPickerVisibility";
-import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
-import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
-import { resolveThreadRouteRef } from "../threadRoutes";
-import { cn, isMacPlatform } from "../lib/utils";
+import { cn } from "../lib/utils";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import {
   useClientSettings,
@@ -40,6 +34,9 @@ import {
   usePanelNavigationSuppression,
 } from "../panelAnimations";
 import { useThreadVisitedMigration } from "../hooks/useThreadVisitedMigration";
+import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
+import { KeptChatPane } from "./chat/KeptChatPane";
+import { NavigationHistoryShortcuts } from "./NavigationHistoryShortcuts";
 import ThreadSidebar from "./Sidebar";
 import { LegacyThreadSidebar, SettingsSidebarNav } from "./sidebar/LazySidebarViews";
 import { SidebarAttentionSource } from "./Sidebar.attentionSource";
@@ -71,8 +68,6 @@ import {
   useSidebarVisibility,
 } from "./ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
-
-const MACOS_TRAFFIC_LIGHTS_LEFT_INSET = "var(--desktop-window-controls-inset, 90px)";
 
 function subscribeToViewportWidth(onChange: () => void): () => void {
   window.addEventListener("resize", onChange);
@@ -215,60 +210,8 @@ function SidebarControl() {
   );
 }
 
-// Moves through the app's route history like a browser's back/forward buttons.
-function NavigationHistoryShortcuts() {
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const routeThreadRef = useParams({
-    strict: false,
-    select: (params) => resolveThreadRouteRef(params),
-  });
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (
-        event.target instanceof HTMLElement &&
-        event.target.closest("[data-keybinding-capture]")
-      ) {
-        return;
-      }
-      const command = resolveShortcutCommand(event, keybindings, {
-        matchCommand: (candidate) =>
-          candidate === "navigation.back" || candidate === "navigation.forward",
-        readContext: () => ({
-          terminalFocus: isTerminalFocused(),
-          terminalOpen: routeThreadRef
-            ? selectThreadTerminalUiState(
-                useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
-                routeThreadRef,
-              ).terminalOpen
-            : false,
-          previewFocus: isPreviewFocused(),
-          previewOpen: routeThreadRef
-            ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, routeThreadRef) ===
-              "preview"
-            : false,
-          editableFocus: isEditableFocused(event.target),
-          modelPickerOpen: isModelPickerOpen(),
-        }),
-      });
-      if (command !== "navigation.back" && command !== "navigation.forward") return;
-
-      event.preventDefault();
-      event.stopPropagation();
-      if (command === "navigation.back") window.history.back();
-      else window.history.forward();
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [keybindings, routeThreadRef]);
-
-  return null;
-}
-
-// Settings swaps the thread sidebar out of the tree. Keep the lightweight
-// project projection subscribed so returning to a draft never renders the
+// An app that opens on Settings has no thread sidebar yet. Keep the lightweight
+// project projection subscribed so opening a draft from there never renders the
 // zero-project state while the environment snapshot reconnects.
 function ProjectProjectionRetention() {
   useProjects();
@@ -305,6 +248,12 @@ function PeekableSidebar({ className, ...props }: ComponentProps<typeof Sidebar>
   );
 }
 
+/** Follows every chat, so it renders alone instead of with the layout around the whole app. */
+function ThreadVisitedMigration() {
+  useThreadVisitedMigration();
+  return null;
+}
+
 export function AppSidebarLayout({ children }: { children: ReactNode }) {
   const panelMode = questPanelRole() !== null;
   const navigate = useNavigate();
@@ -317,15 +266,15 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
     durationMs: panelAnimationDurationMs,
     exitDurationMs: panelExitDurationMs,
   } = usePanelAnimationSettings();
-  // Settings routes show the settings nav in place of whichever thread
-  // sidebar is active.
-  // Seeds server-side visited tracking from this browser's localStorage the
-  useThreadVisitedMigration();
   const pathname = useLocation({ select: (location) => location.pathname });
-  const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
+  const router = useRouter();
+  const { suppressed: panelAnimationsSuppressed, readSuppressed: readPanelAnimationsSuppressed } =
+    usePanelNavigationSuppression(pathname, () => router.stores.location.get().pathname);
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
+  // Settings routes show the settings nav in place of whichever thread sidebar is active.
   const isOnSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  const isMacosDesktop = isElectron && isMacPlatform(navigator.platform);
+  const [threadSidebarOpened, setThreadSidebarOpened] = useState(!isOnSettings);
+  if (!isOnSettings && !threadSidebarOpened) setThreadSidebarOpened(true);
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // Subscribed rather than read once: the clamp must track live window size,
   // and a clamped drag ends with an unchanged width, which skips the re-render
@@ -334,6 +283,22 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
   const [brandWidth, setBrandWidth] = useState(0);
   const sidebarMinimumWidth = discordMode ? 280 : resolveThreadSidebarMinimumWidth(brandWidth);
   const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
+  // The sidebar passes these down through context, above a chat list that can be hidden:
+  // a new object on every navigation would make React search the whole list for readers.
+  const sidebarResizable = useMemo<NonNullable<ComponentProps<typeof Sidebar>["resizable"]>>(
+    () => ({
+      maxWidth: sidebarMaximumWidth,
+      minWidth: sidebarMinimumWidth,
+      shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
+        nextWidth <= currentWidth ||
+        wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
+      storageKey: discordMode
+        ? "t3code:discord:sidebar-width:v1"
+        : THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+      onResize: discordMode ? setDiscordSidebarWidth : setSidebarWidth,
+    }),
+    [discordMode, sidebarMaximumWidth, sidebarMinimumWidth],
+  );
   const resetSidebarWidth = () => {
     try {
       removeLocalStorageItem(
@@ -345,40 +310,13 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
     if (discordMode) setDiscordSidebarWidth(312);
     else setSidebarWidth(resolveInitialThreadSidebarWidth(null));
   };
-  const [isWindowFullscreen, setIsWindowFullscreen] = useState(() => {
-    const getWindowFullscreenState = window.desktopBridge?.getWindowFullscreenState;
-    return isMacosDesktop && typeof getWindowFullscreenState === "function"
-      ? getWindowFullscreenState()
-      : false;
-  });
-  const windowControlsInsetStyle = (
-    isMacosDesktop && !isWindowFullscreen
-      ? { "--workspace-controls-left": MACOS_TRAFFIC_LIGHTS_LEFT_INSET }
-      : {}
-  ) as CSSProperties;
+  const windowControlsInsetStyle = useWindowControlsInset();
   const sidebarProviderStyle = {
     "--sidebar-width": `${clampThreadSidebarWidth(discordMode ? discordSidebarWidth : sidebarWidth, sidebarMinimumWidth, sidebarMaximumWidth)}px`,
     "--panel-animation-duration": `${panelAnimationDurationMs}ms`,
     "--panel-exit-duration": `${panelExitDurationMs}ms`,
     ...windowControlsInsetStyle,
   } as CSSProperties;
-
-  useEffect(() => {
-    if (!isMacosDesktop) return;
-    const bridge = window.desktopBridge;
-    if (!bridge) return;
-    const { getWindowFullscreenState, onWindowFullscreenStateChange } = bridge;
-    if (
-      typeof getWindowFullscreenState !== "function" ||
-      typeof onWindowFullscreenStateChange !== "function"
-    ) {
-      return;
-    }
-
-    const unsubscribe = onWindowFullscreenStateChange(setIsWindowFullscreen);
-    setIsWindowFullscreen(getWindowFullscreenState());
-    return unsubscribe;
-  }, [isMacosDesktop]);
 
   useEffect(() => {
     const onMenuAction = window.desktopBridge?.onMenuAction;
@@ -401,7 +339,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
   }, [navigate, pathname]);
 
   return (
-    <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
+    <PanelAnimationSuppressionProvider value={readPanelAnimationsSuppressed}>
       <SidebarProvider
         className="h-dvh! min-h-0!"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
@@ -409,6 +347,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
         style={sidebarProviderStyle}
       >
         <SidebarBrandWidthProbe onWidthChange={setBrandWidth} />
+        <ThreadVisitedMigration />
         <ProjectProjectionRetention />
         <SidebarAttentionSource />
         {!panelMode ? (
@@ -418,17 +357,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
             data-app-sidebar=""
             role="navigation"
             aria-label={isOnSettings ? "Settings" : "Chats"}
-            resizable={{
-              maxWidth: sidebarMaximumWidth,
-              minWidth: sidebarMinimumWidth,
-              shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
-                nextWidth <= currentWidth ||
-                wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-              storageKey: discordMode
-                ? "t3code:discord:sidebar-width:v1"
-                : THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-              onResize: discordMode ? setDiscordSidebarWidth : setSidebarWidth,
-            }}
+            resizable={sidebarResizable}
             // The narrow-window sidebar is a sheet, portaled outside the provider's styles.
             style={windowControlsInsetStyle}
           >
@@ -437,11 +366,14 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
                 <SidebarChromeHeader isElectron={isElectron} />
                 <SettingsSidebarNav pathname={pathname} />
               </>
-            ) : legacySidebarEnabled && !discordMode ? (
-              <LegacyThreadSidebar />
-            ) : (
-              <ThreadSidebar />
-            )}
+            ) : null}
+            {threadSidebarOpened ? (
+              // Building the chat list is most of the wait when leaving Settings, so it
+              // stays mounted behind the settings nav.
+              <KeptChatPane hidden={isOnSettings}>
+                {legacySidebarEnabled && !discordMode ? <LegacyThreadSidebar /> : <ThreadSidebar />}
+              </KeptChatPane>
+            ) : null}
             <SidebarRail onDoubleClick={resetSidebarWidth} />
           </PeekableSidebar>
         ) : null}

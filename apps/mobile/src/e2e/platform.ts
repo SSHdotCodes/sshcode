@@ -7,6 +7,7 @@ import {
   phoneWireSocket,
   type ReactNativeWebSocketConstructor,
 } from "@t3tools/shared/e2e/client/rpcSocket";
+import type { E2eWireSocket } from "@t3tools/shared/e2e/client/socket";
 import type { NoisePrimitives } from "@t3tools/shared/e2e/primitives";
 
 export interface PhoneE2eNatives {
@@ -14,6 +15,8 @@ export interface PhoneE2eNatives {
   readonly trust: () => E2ePlatform["trust"];
   /** Native AES-GCM and randomness. Throws where the crypto module is missing from the build. */
   readonly primitives: () => NoisePrimitives;
+  /** Optional native binary WebSocket opener (iOS URLSessionWebSocketTask); skips RN base64. */
+  readonly openNativeSocket?: ((url: string) => E2eWireSocket) | undefined;
   readonly WebSocket: ReactNativeWebSocketConstructor;
   readonly appVersion: string | undefined;
   readonly os: "ios" | "android" | string;
@@ -42,7 +45,7 @@ export function phoneE2ePlatform(natives: PhoneE2eNatives): E2ePlatform | undefi
     trust,
     primitives,
     enrolledAt: () => new Date().toISOString(),
-    openSocket: (url) => phoneWireSocket(natives.WebSocket, url),
+    openSocket: (url) => natives.openNativeSocket?.(url) ?? phoneWireSocket(natives.WebSocket, url),
     client: {
       surface: "mobile",
       appVersion: natives.appVersion ?? "unknown",

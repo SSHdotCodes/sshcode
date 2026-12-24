@@ -20,7 +20,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { isRejectedLaunch } from "@t3tools/provider-core/server/failure";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -38,6 +39,8 @@ import {
 export class PiRpcError extends Schema.TaggedError<PiRpcError>()("PiRpcError", {
   operation: Schema.String,
   detail: Schema.optional(Schema.String),
+  /** The process ended because it did not know an option it was started with. */
+  rejectedLaunch: Schema.optional(Schema.Boolean),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -216,11 +219,17 @@ function summarizePiError(error: unknown): string {
  * sanitized; stderr stays out of public details because it can carry
  * credentials or prompt text.
  */
-function describePiStdoutClosure(exitCode: number | undefined): string {
+function describePiStdoutClosure(exitCode?: number): string {
   if (exitCode === undefined || !Number.isFinite(exitCode)) {
     return "pi process closed stdout";
   }
   return `pi process exited with code ${exitCode}`;
+}
+
+/** The spawner reports a crash or a kill as a failure that names the signal, not as an exit code. */
+function describePiSignal(error: PlatformError.PlatformError): string {
+  const signal = /'(SIG[A-Z0-9]+)'/.exec(String(error.reason.cause))?.[1];
+  return signal === undefined ? "pi process exited" : `pi process was killed by ${signal}`;
 }
 
 function parsePiRecord(line: string): PiRpcRecord | undefined {
@@ -253,7 +262,6 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     )
     .pipe(Effect.mapError((cause) => new PiRpcError({ operation: "spawn", cause })));
 
-  let diagnosingStdoutClose = false;
   // The spawner waits for the process group, including children that outlive the leader.
   const terminateProcess = yield* Effect.cached(
     child.kill({ forceKillAfter: TERMINATION_GRACE }).pipe(Effect.ignore),
@@ -264,7 +272,17 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   const outgoing = yield* Queue.unbounded<Uint8Array, PiRpcError>();
   const transportDown = yield* Deferred.make<never, PiRpcError>();
   const exitDeferred = yield* Deferred.make<number, PiRpcError>();
+  const stderrClosed = yield* Deferred.make<void>();
+  let stderrTail = "";
+  let answered = false;
   let nextRequestId = 0;
+
+  const exitError = (code: number) =>
+    new PiRpcError({
+      operation: "read",
+      detail: describePiStdoutClosure(code),
+      ...(!answered && isRejectedLaunch(code, stderrTail) ? { rejectedLaunch: true } : {}),
+    });
 
   const failTransport = (error: PiRpcError) =>
     Effect.gen(function* () {
@@ -280,8 +298,25 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
       yield* Queue.fail(events, error);
     });
 
+  // A pipe of a process that ended breaks before its exit is reported, so wait briefly for the exit.
+  const failWithExitOr = (fallback: PiRpcError) =>
+    Deferred.await(exitDeferred).pipe(
+      Effect.map(exitError),
+      Effect.catch((error) => Effect.succeed(error)),
+      Effect.timeoutOrElse({
+        duration: Duration.millis(250),
+        orElse: () => Effect.succeed(fallback),
+      }),
+      // Adapter tests run under TestClock. A planned stdout close
+      // without an exit, for example Stop-with-restart, must not wait
+      // on that clock or the transport never fails.
+      Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+      Effect.flatMap(failTransport),
+    );
+
   const routeRecord = (record: PiRpcRecord) =>
     Effect.gen(function* () {
+      answered = true;
       if (record["type"] === "response" && typeof record["id"] === "string") {
         const pending = pendingRequests.get(record["id"]);
         if (pending !== undefined) {
@@ -310,8 +345,17 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   yield* child.exitCode.pipe(
     Effect.matchEffect({
       onFailure: (cause) =>
-        Deferred.fail(exitDeferred, new PiRpcError({ operation: "exit", cause })),
-      onSuccess: (code) => Deferred.succeed(exitDeferred, Number(code)),
+        Deferred.fail(
+          exitDeferred,
+          new PiRpcError({ operation: "read", detail: describePiSignal(cause), cause }),
+        ),
+      onSuccess: (code) =>
+        // Why it ended can still be in the pipe, which a descendant may keep open.
+        Deferred.await(stderrClosed).pipe(
+          Effect.timeoutOption("100 millis"),
+          Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          Effect.andThen(Deferred.succeed(exitDeferred, Number(code))),
+        ),
     }),
     // A descendant can keep stdout open after Pi exits. Allow final records
     // to drain, then fail transport even when EOF never arrives.
@@ -320,10 +364,7 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
       Deferred.await(exitDeferred).pipe(
         Effect.matchEffect({
           onFailure: failTransport,
-          onSuccess: (code) =>
-            failTransport(
-              new PiRpcError({ operation: "read", detail: describePiStdoutClosure(code) }),
-            ),
+          onSuccess: (code) => failTransport(exitError(code)),
         }),
       ),
     ),
@@ -359,33 +400,7 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     Effect.matchCauseEffect({
       onFailure: (cause) => failTransport(new PiRpcError({ operation: "read", cause })),
       onSuccess: () =>
-        Effect.gen(function* () {
-          // Claim the stdout-close path before waiting so a broken stdin
-          // writer cannot replace the exit diagnosis with a write error.
-          diagnosingStdoutClose = true;
-          const polled = yield* Deferred.poll(exitDeferred);
-          const maybeExitCode = Option.isSome(polled)
-            ? yield* polled.value.pipe(
-                Effect.map(Option.some),
-                Effect.orElseSucceed(() => Option.none<number>()),
-              )
-            : yield* Deferred.await(exitDeferred).pipe(
-                Effect.timeoutOption(Duration.millis(250)),
-                // Adapter tests run under TestClock. A planned stdout close
-                // without an exit, for example Stop-with-restart, must not wait
-                // on that clock or the transport never fails.
-                Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-                Effect.orElseSucceed(() => Option.none<number>()),
-              );
-          return yield* failTransport(
-            new PiRpcError({
-              operation: "read",
-              detail: describePiStdoutClosure(
-                Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined,
-              ),
-            }),
-          );
-        }),
+        failWithExitOr(new PiRpcError({ operation: "read", detail: describePiStdoutClosure() })),
     }),
     Effect.forkIn(scope),
   );
@@ -393,26 +408,23 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   // Surface stderr as debug logs; pi reserves stdout for the protocol.
   yield* child.stderr.pipe(
     Stream.decodeText(),
-    Stream.runForEach((chunk) =>
-      chunk.trim().length === 0
+    Stream.runForEach((chunk) => {
+      stderrTail = `${stderrTail}${chunk}`.slice(-4_096);
+      return chunk.trim().length === 0
         ? Effect.void
         : // Length only: pi's stderr is unbounded remote output and can carry
           // credentials or prompt text, so it never enters a log annotation.
-          Effect.logDebug("pi stderr", { stderrLength: chunk.length }),
-    ),
+          Effect.logDebug("pi stderr", { stderrLength: chunk.length });
+    }),
     Effect.ignore,
+    Effect.ensuring(Deferred.succeed(stderrClosed, undefined)),
     Effect.forkIn(scope),
   );
 
-  // Writer starts after the reader so an already-closed stdout can mark
-  // diagnosis before a broken-pipe stdin claims the transport.
   yield* Stream.fromQueue(outgoing).pipe(
     Stream.run(child.stdin),
-    Effect.catchCause((cause) =>
-      diagnosingStdoutClose
-        ? Effect.void
-        : failTransport(new PiRpcError({ operation: "write", cause })),
-    ),
+    // Writing to a process that already exited fails with EPIPE; report the exit.
+    Effect.catchCause((cause) => failWithExitOr(new PiRpcError({ operation: "write", cause }))),
     Effect.forkIn(scope),
   );
 

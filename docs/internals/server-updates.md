@@ -81,15 +81,22 @@ waits on, so that note waits for the next user message.
 Recovery retires effects tied to the lost process and records continuation intent
 in the durable outbox. That intent survives another restart before provider startup.
 Continuation effects wait for activation; a slow provider must not delay the server's
-readiness or the launcher's commit boundary. Graceful shutdown captures intent before
-closing providers, then reconciles after ingestion has stopped so a late completion
+readiness or the launcher's commit boundary. Until the continuation is sent or
+declined, nothing else may start in its thread: a wake, returned steer, or scheduled
+message that ran first would be the newer turn, and the cut one would never go on. A
+person's new message still goes first, unless the cut turn never reached its provider. A
+wake that was cut unread has no continuation; its results are offered again instead.
+A steer the provider was never handed is marked unread when its turn is cut, so the
+continuation repeats it.
+
+Graceful shutdown captures intent before closing providers, then reconciles after ingestion has stopped so a late completion
 cannot be overwritten by a stale cancellation.
 
 The [continuation handler](../../apps/server/src/orchestration-v2/RestartContinuation.ts)
 rechecks the preference, provider selection, newer user work, a stop the user requested,
 and maintenance turns such as `/compact` before dispatching. Intent and delivery both
 refuse a thread that is archived, settled, or still snoozed, a cut turn whose provider
-turn already ended, and a run waiting on the user: an approval, question, or secret that was pending,
+turn already completed, and a run waiting on the user: an approval, question, or secret that was pending,
 or that recovery closed on the cut turn. Message-capable questions stay answerable, so
 they do not block. To break crash loops, delivery stops when three consecutive automatic
 continuations each lasted at most ten minutes. Measure each run from `startedAt` to

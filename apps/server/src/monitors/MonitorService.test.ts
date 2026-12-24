@@ -5,8 +5,10 @@ import type * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -14,6 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as MonitorService from "./MonitorService.ts";
+import * as ServerConfig from "../config.ts";
 
 const threadId = ThreadId.make("thread:monitor-test");
 const input = {
@@ -496,6 +499,35 @@ describe("MonitorService", () => {
         expect(child.released()).toBe(true);
       }),
     ),
+  );
+
+  it.effect("persists the output hashes when a restartable watcher exceeds the wake limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-wake-limit-" });
+      yield* withMonitor((service, child) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, restartable: true });
+          const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+          yield* service.events.pipe(
+            Stream.runForEach((event) => Queue.offer(events, event)),
+            Effect.forkChild,
+          );
+          for (let i = 0; i < 31; i++) {
+            yield* child.stdout(`line ${i}\n`);
+            yield* TestClock.adjust("1 second");
+            const { notification } = yield* Queue.take(events);
+            expect(notification.outcome).toBe(i < 30 ? "updated" : "failed");
+          }
+          const config = yield* ServerConfig.ServerConfig;
+          const journal = JSON.parse(
+            yield* fs.readFileString(path.join(config.stateDir, "monitors.json")),
+          ) as { monitors: Array<{ delivered: string[] }> };
+          expect(journal.monitors[0]?.delivered).toHaveLength(31);
+        }),
+      ).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), home)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("keeps persistent monitors past the default timeout and stops them explicitly", () =>

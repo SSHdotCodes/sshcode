@@ -120,7 +120,7 @@ export function withUnreadMessages(
   unread: ReadonlyArray<
     Pick<
       OrchestrationV2ConversationMessage,
-      "text" | "context" | "attachments" | "linkedPeer" | "senderThreadId"
+      "text" | "context" | "attachments" | "linkedPeer" | "senderThreadId" | "senderLabel"
     >
   >,
 ): {
@@ -141,7 +141,7 @@ export function withUnreadMessages(
     text: [
       ...unread.map(
         (message) =>
-          `${UNREAD_MESSAGE_LABEL}\n${linkedPeerPrompt(message.linkedPeer, message.text, message.senderThreadId)}`,
+          `${UNREAD_MESSAGE_LABEL}\n${linkedPeerPrompt(message.linkedPeer, message.text, message.senderThreadId, message.senderLabel)}`,
       ),
       prompt,
     ].join("\n\n"),

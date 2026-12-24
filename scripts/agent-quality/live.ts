@@ -223,7 +223,7 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
     ],
   };
   const uri = NodeURL.pathToFileURL(
-    NodePath.resolve(options.dbPath ?? `${NodeOS.homedir()}/.t3/userdata/statev2.sqlite`),
+    NodePath.resolve(options.dbPath ?? `${NodeOS.homedir()}/.sshcode/userdata/statev2.sqlite`),
   );
   uri.search = "?mode=ro&immutable=1";
   const db = new NodeSqlite.DatabaseSync(uri, { readOnly: true, allowExtension: false });

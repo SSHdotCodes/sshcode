@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import * as Electron from "electron";
 import * as DesktopAssets from "../../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import { trustedSenderWindow } from "../../electron/chatWindows.ts";
 import { getDesktopUrl } from "../../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -33,16 +34,14 @@ export function mediaIpcMethods(store: DesktopMediaStore, allowedOriginUrl?: str
   const trustedWindow = Effect.fn("desktop.ipc.media.trustedWindow")(function* (
     event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
   ) {
-    const main = yield* (yield* ElectronWindow.ElectronWindow).main;
-    if (
-      Option.isNone(main) ||
-      !isTrustedMediaSender(event, Option.getOrNull(main), allowedOriginUrl)
-    )
-      return yield* new DesktopMediaError({ cause: "unauthorized sender" });
-    return main.value;
+    const main = Option.getOrNull(yield* (yield* ElectronWindow.ElectronWindow).main);
+    const window = trustedSenderWindow(event, main, allowedOriginUrl);
+    if (window === null) return yield* new DesktopMediaError({ cause: "unauthorized sender" });
+    return window;
   });
   const prepare = DesktopIpc.makeIpcMethod({
     channel: Channels.PREPARE_DESKTOP_MEDIA_CHANNEL,
+    callers: DesktopIpc.ANY_APP_WINDOW,
     payload: Schema.Unknown,
     result: Schema.String,
     handler: (input, event) =>
@@ -58,16 +57,17 @@ export function mediaIpcMethods(store: DesktopMediaStore, allowedOriginUrl?: str
   });
   const preview = DesktopIpc.makeIpcMethod({
     channel: Channels.PREVIEW_DESKTOP_MEDIA_CHANNEL,
+    callers: DesktopIpc.ANY_APP_WINDOW,
     payload: Schema.String,
     result: Schema.Boolean,
     handler: (token, event) =>
       Effect.gen(function* () {
-        const main = yield* trustedWindow(event);
+        const window = yield* trustedWindow(event);
         const file = store.get(token);
         if (!file) return false;
         return yield* Effect.try({
           try: () => {
-            main.previewFile(file);
+            window.previewFile(file);
             store.pinPreview(token);
             return true;
           },
@@ -77,14 +77,15 @@ export function mediaIpcMethods(store: DesktopMediaStore, allowedOriginUrl?: str
   });
   const close = DesktopIpc.makeIpcMethod({
     channel: Channels.CLOSE_DESKTOP_MEDIA_PREVIEW_CHANNEL,
+    callers: DesktopIpc.ANY_APP_WINDOW,
     payload: Schema.String,
     result: Schema.Void,
     handler: (token, event) =>
       Effect.gen(function* () {
-        const main = yield* trustedWindow(event);
+        const window = yield* trustedWindow(event);
         yield* Effect.try({
           try: () => {
-            if (store.closePreview(token)) main.closeFilePreview();
+            if (store.closePreview(token)) window.closeFilePreview();
           },
           catch: (cause) => new DesktopMediaError({ cause }),
         });
@@ -93,22 +94,22 @@ export function mediaIpcMethods(store: DesktopMediaStore, allowedOriginUrl?: str
   return { prepare, preview, close };
 }
 
-/** Starts drag only for an owned token sent by the main frame. */
+/** Starts drag only for an owned token sent by the main frame of the app window it came from. */
 export function startDesktopMediaDrag(
   event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
-  main: Electron.BrowserWindow | null,
+  window: Electron.BrowserWindow | null,
   token: unknown,
   store: DesktopMediaStore,
   icon: () => Electron.NativeImage,
   allowedOriginUrl?: string,
 ): boolean {
-  if (!isTrustedMediaSender(event, main, allowedOriginUrl)) return false;
+  if (!isTrustedMediaSender(event, window, allowedOriginUrl)) return false;
   const file = store.get(token);
-  if (!file || !main) return false;
+  if (!file || !window) return false;
   try {
     const dragIcon = icon();
     if (dragIcon.isEmpty()) return false;
-    main.webContents.startDrag({ file, icon: dragIcon.resize({ width: 64, height: 64 }) });
+    window.webContents.startDrag({ file, icon: dragIcon.resize({ width: 64, height: 64 }) });
     return true;
   } catch {
     return false;
@@ -140,11 +141,11 @@ export const installMediaIpc = Effect.fn("desktop.ipc.installMedia")(function* (
   yield* ipc.handle(methods.preview);
   yield* ipc.handle(methods.close);
   const onDrag = (event: Electron.IpcMainEvent, token: unknown) => {
-    if (!ipc.isTrustedEvent(event)) return;
+    if (!ipc.isTrustedEvent(event, DesktopIpc.ANY_APP_WINDOW)) return;
     const main = Option.getOrNull(Effect.runSync(windows.main));
     startDesktopMediaDrag(
       event,
-      main,
+      trustedSenderWindow(event, main, allowedOriginUrl),
       token,
       store,
       () => {

@@ -16,9 +16,12 @@ import {
 } from "@t3tools/shared/devProxy";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
+import { agentWorkerLimit } from "../../scripts/lib/vitest-max-workers";
+import { moduleCacheKeyPlugin, persistentTestCaches } from "../../scripts/lib/vitest-module-cache";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { stripClerkZxcvbnDictionaryPlugin } from "./vite/stripClerkZxcvbn";
 import { autocorrectOrtAssetsPlugin } from "./vite/autocorrectOrtAssets";
+import { keepCompilerOutput, sandboxCacheDir } from "./vite/qaSandbox";
 import { tailwindPlugins } from "./vite/tailwind";
 
 const repoEnv = loadRepoEnv();
@@ -159,10 +162,24 @@ const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
   .filter((entry) => entry.length > 0);
 const allowedHosts = [".ts.net", ...configuredAllowedHosts];
 
+function compilerPlugin() {
+  const compiler = babel({
+    // We need to be explicit about the parser options after moving to @vitejs/plugin-react v6.0.0
+    // This is because the babel plugin only automatically parses typescript and jsx based on relative paths (e.g. "**/*.ts")
+    // whereas the previous version of the plugin parsed all files with a .ts extension.
+    // This is causing our packages/ directory to fail to parse, as they are not relative to the CWD.
+    parserOpts: { plugins: ["typescript", "jsx"] },
+    presets: [reactCompilerPreset()],
+  });
+  return process.env.T3CODE_QA_SANDBOX ? keepCompilerOutput(compiler) : compiler;
+}
+
 export default defineConfig(() => {
   return {
     assetsInclude: ["**/*.wasm"],
+    ...(process.env.T3CODE_QA_SANDBOX ? { cacheDir: sandboxCacheDir() } : {}),
     plugins: [
+      moduleCacheKeyPlugin(),
       devCompressionPlugin(),
       stripClerkZxcvbnDictionaryPlugin(),
       autocorrectOrtAssetsPlugin(),
@@ -183,14 +200,7 @@ export default defineConfig(() => {
       // them on navigation intent (see getRouter's defaultPreload).
       tanstackRouter({ autoCodeSplitting: true }),
       react(),
-      babel({
-        // We need to be explicit about the parser options after moving to @vitejs/plugin-react v6.0.0
-        // This is because the babel plugin only automatically parses typescript and jsx based on relative paths (e.g. "**/*.ts")
-        // whereas the previous version of the plugin parsed all files with a .ts extension.
-        // This is causing our packages/ directory to fail to parse, as they are not relative to the CWD.
-        parserOpts: { plugins: ["typescript", "jsx"] },
-        presets: [reactCompilerPreset()],
-      }),
+      compilerPlugin(),
       tailwindPlugins(bundledDev),
     ],
     worker: {
@@ -310,6 +320,8 @@ export default defineConfig(() => {
       },
     },
     test: {
+      ...persistentTestCaches,
+      ...agentWorkerLimit(),
       projects: [defineProject(unitTestProject)],
     },
   };

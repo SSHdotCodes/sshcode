@@ -121,7 +121,7 @@ describe("attachment HTML preview recovery", () => {
     await toggleMode("Show HTML source");
     expect(fetch).not.toHaveBeenCalled();
     expect(renderer.root.findByProps({ role: "alert" }).children).toEqual([
-      "Reconnect to the environment and try again.",
+      "Reconnect to the computer and try again.",
     ]);
 
     await toggleMode("Show rendered page");
@@ -158,5 +158,30 @@ describe("attachment HTML preview recovery", () => {
     await toggleMode("Show rendered page");
     expect(renderer.root.findAllByProps({ role: "alert" })).toHaveLength(0);
     expect(renderer.root.findByType("iframe").props.title).toBe("document.html");
+  });
+
+  it("passes a stable revision to AudioPreview for remote attachments", async () => {
+    const audioUrl = "https://environment.test/audio.mp3";
+    refresh.mockReset().mockResolvedValue(audioUrl);
+    await act(async () => {
+      renderer = create(
+        <AttachmentFilePreview
+          name="clip.mp3"
+          mimeType="audio/mpeg"
+          sizeBytes={100}
+          asset={{ environmentId: EnvironmentId.make("test-environment"), attachmentId: "aud-1" }}
+        />,
+      );
+    });
+    const audio = renderer.root.findByType("audio");
+    expect(audio.props.src).toBe(audioUrl);
+    // Simulate playing then pausing across a retry-free render: playback holds the initial source.
+    await act(async () => {
+      audio.props.onPlay();
+    });
+    await act(async () => {
+      audio.props.onPause();
+    });
+    expect(renderer.root.findByType("audio").props.src).toBe(audioUrl);
   });
 });

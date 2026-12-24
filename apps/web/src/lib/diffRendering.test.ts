@@ -429,4 +429,23 @@ describe("a file whose name a patch header cannot carry plainly", () => {
     expect(resolveFileDiffPath(file)).toBe("new\tname.ts");
     expect(resolveFileDiffPreviousPath(file)).toBe("old\tname.ts");
   });
+
+  it("ignores whitespace on a rewritten file with shared and unique lines", () => {
+    const oldLines = ["const keep = 1;", "const oldOnly = 2;", "const alsoKeep = 3;"];
+    const newLines = ["  const keep = 1;", "const newOnly = 4;", "const alsoKeep = 3;"];
+    const patch = [
+      "diff --git a/big.ts b/big.ts",
+      "--- a/big.ts",
+      "+++ b/big.ts",
+      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+      ...oldLines.map((line) => `-${line}`),
+      ...newLines.map((line) => `+${line}`),
+      "",
+    ].join("\n");
+
+    const hidden = getRenderablePatch(patch, "pr", { ignoreWhitespace: true });
+    expect(hidden?.kind).toBe("files");
+    if (hidden?.kind !== "files") return;
+    expect(getDiffLineStat(hidden.files)).toEqual({ additions: 1, deletions: 1 });
+  });
 });

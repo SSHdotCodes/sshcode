@@ -124,7 +124,7 @@ describe("deriveProviderModelsForDisplay", () => {
     );
 
     // The state is a header badge; the redacted account stays under the display name.
-    expect(markup).toMatch(/data-slot="badge">Authenticated</);
+    expect(markup).toMatch(/data-slot="badge">Signed in</);
     expect(markup).toContain('aria-label="Toggle account email visibility"');
     expect(markup).toContain("blur-xs");
     expect(markup).not.toContain("developer@example.com");

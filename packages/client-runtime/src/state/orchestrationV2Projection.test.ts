@@ -835,4 +835,69 @@ describe("provider-thread.updated", () => {
       ProviderThreadId.make("provider-thread-foreign"),
     ]);
   });
+
+  it("preserves exact entity indices and visibleTurnItems order across >24 appends, updates, and run completion", () => {
+    let proj: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [{ ...run, status: "running", completedAt: null }],
+    };
+    // Append 35 items (crossing the 24-deep index overlay compaction threshold)
+    for (let i = 1; i <= 35; i++) {
+      proj = applyOrchestrationV2ProjectionEvent(proj, {
+        id: `ev-append-${i}`,
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: commandItem(`cmd-${i}`, `out-${i}`, i * 2),
+      } as OrchestrationV2DomainEvent)!;
+    }
+    expect(proj.turnItems).toHaveLength(35);
+    expect(proj.visibleTurnItems.map((r) => r.position)).toEqual(
+      Array.from({ length: 35 }, (_, i) => i),
+    );
+    // Update an item in the middle in place
+    proj = applyOrchestrationV2ProjectionEvent(proj, {
+      id: "ev-update-mid",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: commandItem("cmd-15", "updated-15", 30),
+    } as OrchestrationV2DomainEvent)!;
+    expect(proj.turnItems[14]).toMatchObject({ id: "cmd-15", output: "updated-15" });
+    expect(proj.visibleTurnItems[14]?.item).toMatchObject({ id: "cmd-15", output: "updated-15" });
+
+    // Insert an out-of-order ordinal item (must trigger sorted insertion and renumber)
+    proj = applyOrchestrationV2ProjectionEvent(proj, {
+      id: "ev-insert-ooo",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: commandItem("cmd-between", "between", 5),
+    } as OrchestrationV2DomainEvent)!;
+    expect(proj.visibleTurnItems[2]?.sourceItemId).toBe(TurnItemId.make("cmd-between"));
+    expect(proj.visibleTurnItems.map((r) => r.position)).toEqual(
+      Array.from({ length: 36 }, (_, i) => i),
+    );
+
+    // Completing the run keeps visibleTurnItems by reference without rescanning
+    const beforeComplete = proj.visibleTurnItems;
+    proj = applyOrchestrationV2ProjectionEvent(proj, {
+      id: "ev-run-complete",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...run, status: "completed", completedAt: now },
+    } as OrchestrationV2DomainEvent)!;
+    expect(proj.visibleTurnItems).toBe(beforeComplete);
+
+    // Rolling back the run still hides its items
+    proj = applyOrchestrationV2ProjectionEvent(proj, {
+      id: "ev-run-rollback",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...run, status: "rolled_back", completedAt: now },
+    } as OrchestrationV2DomainEvent)!;
+    expect(proj.visibleTurnItems).toHaveLength(0);
+  });
 });

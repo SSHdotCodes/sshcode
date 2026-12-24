@@ -73,6 +73,7 @@ import { isElectron } from "../../env";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+import { useConnectedEnvironmentIds } from "../../state/environments";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
@@ -319,6 +320,9 @@ function WorkflowEditor({
   const conflictRef = useRef<WorkflowDefinition | null>(null);
   // The stamp of this editor's own last save, so its echo isn't taken for another device.
   const ownSavedAt = useRef(remote.updatedAt);
+  // The last save that got no answer: the server may still have taken it.
+  const failedSave = useRef<{ updatedAt: string; doc: WorkflowDefinition } | null>(null);
+  const connected = useConnectedEnvironmentIds().includes(environmentId);
   const savingRef = useRef<Promise<boolean> | null>(null);
   const savedRef = useRef(remote);
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -342,6 +346,14 @@ function WorkflowEditor({
   useEffect(() => {
     if (remote.updatedAt <= savedRef.current.updatedAt || remote.updatedAt <= ownSavedAt.current)
       return;
+    const failed = failedSave.current;
+    if (failed && remote.updatedAt === failed.updatedAt) {
+      failedSave.current = null;
+      ownSavedAt.current = failed.updatedAt;
+      savedRef.current = failed.doc;
+      if (docRef.current === failed.doc) setSaveState("saved");
+      return;
+    }
     if (docRef.current === savedRef.current) {
       savedRef.current = remote;
       docRef.current = remote;
@@ -406,6 +418,7 @@ function WorkflowEditor({
       const result = await commands.mutate({ type: "save", workflow });
       if (!result.ok) {
         ownSavedAt.current = previousOwn;
+        failedSave.current = { updatedAt: workflow.updatedAt, doc: current };
         setSaveState("error");
         if (!result.interrupted) {
           toastManager.add({
@@ -416,6 +429,7 @@ function WorkflowEditor({
         }
         return false;
       }
+      failedSave.current = null;
       savedRef.current = current;
       // Edits made meanwhile already scheduled the next save.
       setSaveState(docRef.current === current ? "saved" : "saving");
@@ -453,13 +467,15 @@ function WorkflowEditor({
     [save, syncHistory],
   );
 
-  // Autosave shortly after edits settle.
+  // Autosave shortly after edits settle, and again once a lost connection is back. The wait
+  // also lets a newer copy from another device arrive first, so it is asked about.
   useEffect(() => {
     if (doc === savedRef.current || conflict) return;
-    setSaveState("saving");
+    setSaveState(connected ? "saving" : "error");
+    if (!connected) return;
     const timer = setTimeout(() => void save(), 600);
     return () => clearTimeout(timer);
-  }, [conflict, doc, save]);
+  }, [conflict, connected, doc, save]);
   useEffect(() => () => void save(), [save]);
 
   const issues = useMemo(() => {
@@ -1181,7 +1197,14 @@ function WorkflowEditor({
           />
         }
       >
-        <span className="text-xs text-muted-foreground" aria-live="polite">
+        {/* A phone's width has room for the name and Start, so all is well goes unsaid there. */}
+        <span
+          className={cn(
+            "text-xs text-muted-foreground",
+            canEdit && !conflict && saveState !== "error" && "max-sm:sr-only",
+          )}
+          aria-live="polite"
+        >
           {!canEdit
             ? "Read only"
             : conflict
@@ -1217,7 +1240,7 @@ function WorkflowEditor({
             onClick={() => setAiOpen((open) => !open)}
           >
             <SparklesIcon />
-            Make with AI
+            <span className="max-sm:sr-only">Make with AI</span>
           </Button>
           <Button
             size="sm"
@@ -1480,6 +1503,7 @@ function WorkflowEditor({
         onOpenChange={setStartOpen}
         workflowName={doc.name}
         issues={issues}
+        nodes={doc.nodes}
         onShowIssues={() => setShowAllIssues(true)}
         onStart={start}
       />

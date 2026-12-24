@@ -3,6 +3,11 @@ import type { ThreadContextRecord, UserInputQuestion } from "@t3tools/contracts"
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 
+export {
+  carryDisplacedCustomAnswerIntoPrompt,
+  carryUnsentAnswersIntoPrompt,
+} from "@t3tools/client-runtime/state/thread-requests";
+
 /** Question responses carry text, so send thread chips as links with the actual thread IDs. */
 export function projectPendingUserInputAnswer(
   answer: unknown,
@@ -162,57 +167,6 @@ export function promptAfterPendingUserInputSubmit(prompt: string, submitted: str
     .filter((segment) => segment.type !== "text" && segment.type !== "github-link")
     .map((segment) => segment.source);
   return chips.length > 0 ? `${chips.join(" ")} ` : "";
-}
-
-const DISPLACED_ANSWER_SEPARATOR = "\n\n";
-
-/**
- * Selecting an option of a single-choice question replaces the custom answer,
- * because a non-empty custom answer outranks the selected option in
- * `resolvePendingUserInputAnswer`. Text the user typed into the answer field
- * must not vanish on that click: it moves back into the thread draft, after
- * whatever was already waiting there. A multiple-choice question keeps the text
- * as part of the answer, so nothing is displaced there.
- */
-export function carryDisplacedCustomAnswerIntoPrompt(
-  prompt: string,
-  customAnswer: string | undefined,
-): string {
-  const displaced = customAnswer?.trim() ?? "";
-  if (displaced.length === 0 || prompt === customAnswer) {
-    return prompt;
-  }
-  if (prompt.trim().length === 0) {
-    return displaced;
-  }
-  return `${prompt.trimEnd()}${DISPLACED_ANSWER_SEPARATOR}${displaced}`;
-}
-
-/**
- * Stop cancels an open question and a provider timeout expires it; neither sends
- * the typed answers, so they go back into the thread draft after whatever is
- * already there. A seeded suggestion the user never edited is not their text.
- */
-export function carryUnsentAnswersIntoPrompt(
-  prompt: string,
-  questions: ReadonlyArray<Pick<UserInputQuestion, "id" | "initialAnswer">>,
-  drafts: Readonly<Record<string, PendingUserInputDraftAnswer>>,
-): { prompt: string; carriedQuestionIds: string[] } {
-  let nextPrompt = prompt;
-  const carriedQuestionIds: string[] = [];
-  for (const question of questions) {
-    const customAnswer = drafts[question.id]?.customAnswer;
-    if (customAnswer === undefined || customAnswer === question.initialAnswer) continue;
-    if (customAnswer === prompt && customAnswer.trim().length > 0) {
-      carriedQuestionIds.push(question.id);
-      continue;
-    }
-    const carried = carryDisplacedCustomAnswerIntoPrompt(nextPrompt, customAnswer);
-    if (carried === nextPrompt) continue;
-    nextPrompt = carried;
-    carriedQuestionIds.push(question.id);
-  }
-  return { prompt: nextPrompt, carriedQuestionIds };
 }
 
 export function togglePendingUserInputOptionSelection(

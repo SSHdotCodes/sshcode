@@ -1,15 +1,18 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, StrictMode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const { writeFile, confirmFile, readScope, getUnsavedFile } = vi.hoisted(() => ({
+const { writeFile, confirmFile, readScope, getUnsavedFile, connectedIds } = vi.hoisted(() => ({
+  connectedIds: vi.fn(),
   writeFile: vi.fn(),
   confirmFile: vi.fn(),
   readScope: vi.fn(),
   getUnsavedFile: vi.fn(),
 }));
+vi.mock("~/state/environments", () => ({ useConnectedEnvironmentIds: connectedIds }));
 vi.mock("~/state/projects", () => ({ projectEnvironment: { writeFile: {} } }));
 vi.mock("~/state/session", () => ({
   readEnvironmentScope: readScope,
@@ -64,6 +67,7 @@ beforeEach(() => {
   writeFile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   confirmFile.mockReset();
   readScope.mockReset().mockReturnValue(true);
+  connectedIds.mockReset().mockReturnValue([environmentId, "other-environment"]);
   getUnsavedFile.mockReset().mockReturnValue(null);
   onPendingChange.mockReset();
 });
@@ -82,7 +86,12 @@ describe("file-save React lifecycle", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(writeFile).toHaveBeenCalledExactlyOnceWith({
       environmentId,
-      input: { cwd: "/workspace", relativePath: "file.txt", contents: "AUDIT7907NATIVE\n" },
+      input: {
+        cwd: "/workspace",
+        relativePath: "file.txt",
+        contents: "AUDIT7907NATIVE\n",
+        resendAfterSocketLoss: true,
+      },
     });
     expect(confirmFile).toHaveBeenCalledExactlyOnceWith(
       environmentId,
@@ -100,7 +109,12 @@ describe("file-save React lifecycle", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(writeFile).toHaveBeenCalledExactlyOnceWith({
       environmentId,
-      input: { cwd: "/workspace", relativePath: "README.md", contents: "- [x] task\n" },
+      input: {
+        cwd: "/workspace",
+        relativePath: "README.md",
+        contents: "- [x] task\n",
+        resendAfterSocketLoss: true,
+      },
     });
   });
 
@@ -170,8 +184,42 @@ describe("file-save React lifecycle", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(writeFile).toHaveBeenCalledExactlyOnceWith({
       environmentId,
-      input: { cwd: "/workspace", relativePath: "file.txt", contents: "pending draft" },
+      input: {
+        cwd: "/workspace",
+        relativePath: "file.txt",
+        contents: "pending draft",
+        resendAfterSocketLoss: true,
+      },
     });
+    expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+  });
+
+  it("saves an edit that failed while the computer was away once it is connected again", async () => {
+    mount();
+    writeFile.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("not connected"))));
+    changeHandler()("typed during a restart");
+    getUnsavedFile.mockReturnValue({ contents: "typed during a restart" });
+    await vi.runAllTimersAsync();
+    expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+    const rerender = () =>
+      act(() =>
+        renderer!.update(
+          <StrictMode>
+            <FileSurface {...defaultProps} />
+          </StrictMode>,
+        ),
+      );
+    connectedIds.mockReturnValue([]);
+    rerender();
+    writeFile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+    await vi.runAllTimersAsync();
+    expect(writeFile).not.toHaveBeenCalled();
+
+    connectedIds.mockReturnValue([environmentId]);
+    rerender();
+    await vi.runAllTimersAsync();
+    expect(writeFile).toHaveBeenCalledOnce();
+    expect(writeFile.mock.calls[0]![0].input.contents).toBe("typed during a restart");
     expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
   });
 
@@ -181,7 +229,12 @@ describe("file-save React lifecycle", () => {
     await vi.runAllTimersAsync();
     expect(writeFile).toHaveBeenCalledExactlyOnceWith({
       environmentId,
-      input: { cwd: "/workspace", relativePath: "file.txt", contents: "reopened draft" },
+      input: {
+        cwd: "/workspace",
+        relativePath: "file.txt",
+        contents: "reopened draft",
+        resendAfterSocketLoss: true,
+      },
     });
     expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
   });
@@ -208,7 +261,12 @@ describe("file-save React lifecycle", () => {
     expect(writeFile.mock.calls.map(([request]) => request)).toEqual([
       {
         environmentId,
-        input: { cwd: "/workspace", relativePath: "file.txt", contents: "old file edit" },
+        input: {
+          cwd: "/workspace",
+          relativePath: "file.txt",
+          contents: "old file edit",
+          resendAfterSocketLoss: true,
+        },
       },
       {
         environmentId: nextProps.environmentId,
@@ -216,6 +274,7 @@ describe("file-save React lifecycle", () => {
           cwd: nextProps.cwd,
           relativePath: nextProps.relativePath,
           contents: "new file edit",
+          resendAfterSocketLoss: true,
         },
       },
     ]);

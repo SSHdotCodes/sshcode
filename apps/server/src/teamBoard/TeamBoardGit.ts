@@ -1,7 +1,10 @@
+import * as Cache from "effect/Cache";
 import * as Crypto from "effect/Crypto";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -18,6 +21,10 @@ const MAX_DIFF_BYTES = 512 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
 /** How long a checkout that is not on disk is left alone before looking again. */
 const GONE_RECHECK_MS = 15_000;
+/** How long Git's word on which repository a folder belongs to stands, also when it is none. */
+const REPOSITORY_FOR = Duration.minutes(1);
+/** Git's exit code for a folder that is in no repository. */
+const NOT_A_REPOSITORY = 128;
 const quoteGitPath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const SHA = /^[a-f0-9]{40,64}$/u;
 const STATUS_ARGS = [
@@ -167,21 +174,31 @@ const make = Effect.gen(function* () {
         result?.exitCode === 0 && !result.stdoutTruncated ? result.stdout : undefined,
       ),
     );
-  const repository = Effect.fnUntraced(function* (cwd: string) {
-    const dir = (yield* output(cwd, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-common-dir",
-    ]))?.trim();
-    if (dir === undefined) return undefined;
+  const askRepository = Effect.fnUntraced(function* (cwd: string) {
+    const result = yield* execute(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if (result?.exitCode === NOT_A_REPOSITORY) return { known: true } as const;
+    const dir = result?.exitCode === 0 && !result.stdoutTruncated ? result.stdout.trim() : "";
+    if (dir === "") return { known: false } as const;
     const canonical = yield* fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.normalize(dir)));
     const id = (yield* hash(canonical))?.slice(0, 20);
+    if (id === undefined) return { known: false } as const;
     const name =
       path.basename(canonical) === ".git"
         ? path.basename(path.dirname(canonical))
         : path.basename(canonical).replace(/\.git$/u, "");
-    return id === undefined ? undefined : { id, name: name || id };
+    return { known: true, repo: { id, name: name || id } } as const;
   });
+  // Sixty subagents in one plain folder asked about it eleven times a second, and on Linux each
+  // Git start holds up the whole server for as long as copying its memory map takes.
+  const repositories = yield* Cache.makeWith(askRepository, {
+    capacity: 256,
+    timeToLive: (exit) =>
+      Exit.isSuccess(exit) && exit.value.known ? REPOSITORY_FOR : Duration.zero,
+  });
+  const repository = (cwd: string) =>
+    Cache.get(repositories, cwd).pipe(
+      Effect.map((answer) => ("repo" in answer ? answer.repo : undefined)),
+    );
   const head = (cwd: string, branch?: string) =>
     output(cwd, [
       "rev-parse",

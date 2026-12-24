@@ -14,6 +14,7 @@ import {
   type ProviderInteractionMode,
   type ServerSettings,
 } from "@t3tools/contracts";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 
 import {
@@ -23,7 +24,7 @@ import {
 import type { ProviderInstanceEntry } from "../../providerInstances";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
-import { formatRelativeTime } from "../../timestampFormat";
+import { formatClockTime, formatRelativeTime } from "../../timestampFormat";
 
 export const SCHEDULED_TASK_WEEKDAY_LABELS = [
   "Sun",
@@ -35,10 +36,48 @@ export const SCHEDULED_TASK_WEEKDAY_LABELS = [
   "Sat",
 ] as const;
 
-export function scheduleLabel(schedule: ScheduledTaskSchedule): string {
+/** What a save is missing, named by the form's own labels in form order; null when complete. */
+export function missingScheduledTaskFieldsMessage(fields: {
+  readonly name: string;
+  readonly prompt: string;
+  readonly project: boolean;
+  readonly model: boolean;
+}): string | null {
+  const missing = [
+    fields.name.trim() ? null : "Name",
+    fields.project ? null : "Project",
+    fields.prompt.trim() ? null : "Prompt",
+    fields.model ? null : "Model",
+  ].filter((label) => label !== null);
+  if (missing.length === 0) return null;
+  const list =
+    missing.length <= 2
+      ? missing.join(" and ")
+      : `${missing.slice(0, -1).join(", ")}, and ${missing.at(-1)}`;
+  return `Fill in ${list}.`;
+}
+
+/** "Dec 17, 12:00 PM", with the year only when it isn't this one. */
+export function onceLabel(
+  runAt: string,
+  timestampFormat: TimestampFormat,
+  nowMs = Date.now(),
+): string {
+  const date = new Date(runAt);
+  const day = date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    ...(date.getFullYear() === new Date(nowMs).getFullYear() ? {} : { year: "numeric" }),
+  });
+  return `${day}, ${formatClockTime(date.getTime(), timestampFormat)}`;
+}
+
+export function scheduleLabel(
+  schedule: ScheduledTaskSchedule,
+  timestampFormat: TimestampFormat,
+): string {
   if (schedule.type === "webhook") return "On webhook";
-  if (schedule.type === "once")
-    return `Once · ${new Date(schedule.runAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
+  if (schedule.type === "once") return `Once · ${onceLabel(schedule.runAt, timestampFormat)}`;
   if (schedule.type === "interval") {
     const minutes = schedule.everyMs / 60_000;
     return Number.isInteger(minutes)
@@ -52,7 +91,13 @@ export function scheduleLabel(schedule: ScheduledTaskSchedule): string {
       : weekdays.length === 5 && weekdays.every((day) => day >= 1 && day <= 5)
         ? "Weekdays"
         : weekdays.map((day) => SCHEDULED_TASK_WEEKDAY_LABELS[day]).join(", ");
-  return `${days} at ${schedule.timeOfDay}`;
+  // The stored time is a wall-clock "HH:MM" on the task's own computer; only its look changes here.
+  const [hours, minutes] = schedule.timeOfDay.split(":").map(Number);
+  const time =
+    Number.isInteger(hours) && Number.isInteger(minutes)
+      ? formatClockTime(new Date(2026, 0, 1, hours, minutes).getTime(), timestampFormat)
+      : schedule.timeOfDay;
+  return `${days} at ${time}`;
 }
 
 /**
@@ -74,21 +119,6 @@ export function relativeLabel(value: string | null, nowMs = Date.now()): string 
   const hours = Math.round(minutes / 60);
   if (hours < 24) return `in ${hours}h`;
   return `in ${Math.round(hours / 24)}d`;
-}
-
-/**
- * A one-time task with nothing left to do: its time has passed and it either
- * ran or was paused. A chat's panel leaves these out; Settings still lists
- * them. A failed or running one stays, since it may need attention.
- */
-export function isFinishedOnceTask(task: ScheduledTask, nowMs: number): boolean {
-  return (
-    task.schedule.type === "once" &&
-    task.nextRunAt === null &&
-    task.lastRunStatus !== "running" &&
-    task.lastRunStatus !== "failed" &&
-    Date.parse(task.schedule.runAt) <= nowMs
-  );
 }
 
 /** Project IDs belong to an environment, including when a grouped project spans machines. */
@@ -139,6 +169,8 @@ export interface DraftState {
   readonly existingWorktreePath: string;
   readonly modelKey: string;
   readonly accountPinned: boolean;
+  /** Auto picks the model of each new chat; `modelKey` is what it falls back to. */
+  readonly autoModel: boolean;
   /** Not editable in the dialog, but preserved so editing an agent-created task keeps its modes. */
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -185,6 +217,7 @@ export function createEmptyDraft(projectId: string, now = Date.now()): DraftStat
     existingWorktreePath: "",
     modelKey: "",
     accountPinned: false,
+    autoModel: false,
     runtimeMode: "full-access",
     interactionMode: "default",
     baseModelSelection: null,
@@ -274,6 +307,7 @@ export function taskToDraft(task: ScheduledTask): DraftState {
         : "",
     modelKey: `${task.modelSelection.instanceId}:${task.modelSelection.model}`,
     accountPinned: task.accountPinned === true,
+    autoModel: task.autoModel === true,
     runtimeMode: task.runtimeMode,
     interactionMode: task.interactionMode,
     baseModelSelection: task.modelSelection,

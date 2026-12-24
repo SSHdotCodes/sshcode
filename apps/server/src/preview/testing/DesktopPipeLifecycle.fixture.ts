@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Entry point for the inherited-pipe shutdown regression test.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -53,5 +54,20 @@ Effect.gen(function* () {
   yield* Fiber.join(detached);
   const endpoint = yield* Effect.exit(Effect.scoped(browser.endpoint(key)));
   if (Exit.isSuccess(endpoint)) return yield* Effect.die("A detached tab received an endpoint.");
+  // A tab the desktop never mounts is given up on early; one it is mounting gets the full wait.
+  yield* Console.log("mounts");
+  const startedAt = yield* Clock.currentTimeMillis;
+  const [unseen, slow] = yield* Effect.all(
+    [
+      browser
+        .awaitAttached({ ...key, tabId: "unseen" }, "10 seconds")
+        .pipe(Effect.zip(Clock.currentTimeMillis)),
+      browser.awaitAttached({ ...key, tabId: "slow" }, "10 seconds"),
+    ],
+    { concurrency: "unbounded" },
+  );
+  if (unseen[0] || unseen[1] - startedAt > 2_000)
+    return yield* Effect.die("A tab the desktop is not mounting was waited for.");
+  if (!slow) return yield* Effect.die("A tab the desktop was mounting was given up on.");
   yield* Console.log("verified");
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), NodeRuntime.runMain);

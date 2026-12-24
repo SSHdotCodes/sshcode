@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ProjectId } from "@t3tools/contracts";
 
+import { createMemoryStorage } from "~/lib/storage";
 import {
   type PendingReviewComment,
   pullRequestReviewKey,
@@ -72,5 +73,34 @@ describe("pull request review drafts", () => {
     usePullRequestReviewStore.getState().clearSummary("review-a", "Submitted body");
 
     expect(usePullRequestReviewStore.getState().summaries["review-a"]).toBe("Revised body");
+  });
+
+  it("is still there after a restart, with ids no new comment can take", async () => {
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    const openWindow = () => {
+      vi.resetModules();
+      return import("./pullRequestReviewStore");
+    };
+    try {
+      const before = await openWindow();
+      const written = comment(before.nextPendingReviewCommentId(), "Name this after what it does.");
+      before.usePullRequestReviewStore.getState().addComment("review-a", written);
+      before.usePullRequestReviewStore.getState().setSummary("review-a", "Two small things.");
+      before.usePullRequestReviewStore.getState().setSummary("review-b", "Emptied again");
+      before.usePullRequestReviewStore.getState().setSummary("review-b", "");
+      window.dispatchEvent(new Event("t3code:flush-pending-storage"));
+
+      const after = await openWindow();
+      expect(after.usePullRequestReviewStore.getState()).toMatchObject({
+        drafts: { "review-a": [written] },
+        summaries: { "review-a": "Two small things." },
+      });
+      expect(after.usePullRequestReviewStore.getState().summaries).not.toHaveProperty("review-b");
+      expect(after.nextPendingReviewCommentId()).not.toBe(written.id);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 });

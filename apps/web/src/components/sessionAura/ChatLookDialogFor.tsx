@@ -6,7 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/session-boxes";
 import { useMemo } from "react";
 
-import { useThreadShell, useThreadShells } from "../../state/entities";
+import { useThreadShell, useTopLevelThreadShells } from "../../state/entities";
 import { useThreadAppearance } from "../../state/threadAppearance";
 import { toastManager } from "../ui/toast";
 import {
@@ -26,7 +26,7 @@ export function ChatLookDialogFor({
   readonly onClose: () => void;
 }) {
   const shell = useThreadShell(threadRef);
-  const allThreads = useThreadShells();
+  const allThreads = useTopLevelThreadShells();
   const look = useThreadAppearance(threadRef.environmentId, threadRef.threadId);
   const faces = useMemo(() => sessionBoxFacesFor(sessionBoxFaceThreads(allThreads)), [allThreads]);
   const base = useMemo(() => {

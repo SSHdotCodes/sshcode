@@ -16,14 +16,28 @@ export const composerAttachmentUploadsAtom = Atom.make<
   Readonly<Record<string, ComposerAttachmentUploadState>>
 >({}).pipe(Atom.keepAlive);
 
+const outboxUploadPercentsAtom = Atom.make<ReadonlyMap<MessageId, number>>(new Map()).pipe(
+  Atom.keepAlive,
+);
+
 // Only the pending bubble watches this. Avoid making the whole transcript
 // or the persisted outbox update on every network chunk.
-export const outboxUploadPercent = Atom.family((_messageId: MessageId) =>
-  Atom.make<number | null>(null).pipe(Atom.keepAlive),
+export const outboxUploadPercent = Atom.family((messageId: MessageId) =>
+  Atom.map(outboxUploadPercentsAtom, (percents) => percents.get(messageId) ?? null),
 );
 
 export function reportOutboxUpload(messageId: MessageId, fraction: number | null) {
-  const atom = outboxUploadPercent(messageId);
-  const percent = fraction === null ? null : Math.min(99, Math.floor(fraction * 20) * 5);
-  if (appAtomRegistry.get(atom) !== percent) appAtomRegistry.set(atom, percent);
+  const current = appAtomRegistry.get(outboxUploadPercentsAtom);
+  if (fraction === null) {
+    if (!current.has(messageId)) return;
+    const next = new Map(current);
+    next.delete(messageId);
+    appAtomRegistry.set(outboxUploadPercentsAtom, next);
+    return;
+  }
+  const percent = Math.min(99, Math.floor(fraction * 20) * 5);
+  if (current.get(messageId) === percent) return;
+  const next = new Map(current);
+  next.set(messageId, percent);
+  appAtomRegistry.set(outboxUploadPercentsAtom, next);
 }

@@ -266,12 +266,14 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
       }),
     ),
     saveShell: Effect.fn("MobileEnvironmentCache.saveShell")(function* (environmentId, snapshot) {
+      const isCurrent = threadWriteOrder.beginSave(environmentId, "shell");
       const schemaVersion = orchestrationShellCacheSchemaVersion(snapshot);
       const payload = yield* encodeStoredShellSnapshot({
         schemaVersion,
         environmentId,
         snapshot,
       }).pipe(Effect.mapError((cause) => persistenceError("save-shell", cause)));
+      if (!isCurrent()) return;
       yield* database
         .saveCache(environmentId, "shell", "snapshot", schemaVersion, payload)
         .pipe(Effect.mapError(mapDatabaseError("save-shell")));
@@ -335,11 +337,14 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
     saveServerConfig: Effect.fn("MobileEnvironmentCache.saveServerConfig")(
       function* (environmentId, config) {
         const generation = bumpServerConfigGeneration(environmentId);
+        // Encoding pauses, so the computer can be removed before the write.
+        const isCurrent = threadWriteOrder.beginSave(environmentId, "server-config");
         const payload = yield* encodeStoredServerConfig({
           schemaVersion: SERVER_CONFIG_CACHE_SCHEMA_VERSION,
           environmentId,
           config,
         }).pipe(Effect.mapError((cause) => persistenceError("save-server-config", cause)));
+        if (!isCurrent()) return;
         yield* database
           .saveCache(
             environmentId,

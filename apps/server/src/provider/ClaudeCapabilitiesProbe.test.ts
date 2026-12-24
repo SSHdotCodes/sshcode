@@ -18,11 +18,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
+import {
+  applyUsageLimitsUpdate,
+  resolveUsageLimitsAfterProbe,
+} from "@t3tools/provider-core/server/usageLimits";
 import { remainingPercentLabel } from "@t3tools/shared/usageLimits";
 
 import {
@@ -36,9 +40,11 @@ import {
   makeClaudeWorkspaceSnapshots,
   probeClaudeCapabilities,
   probeClaudeCapabilitiesWithFallbackToken,
+  probeClaudeCapabilitiesWithToken,
 } from "./ClaudeProvider.ts";
 import { makeClaudeLoginFallback } from "./Drivers/ClaudeLogin.ts";
-import { claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
+import { claudeRateLimitEventToUpdate, makeClaudeScopedLimitNames } from "./claudeUsageLimits.ts";
+import { isUsageLimitReadingStale, withLastUsageReading } from "./usageLimitFreshness.ts";
 import {
   CLAUDE_BTW_SLASH_COMMAND,
   COMPACT_SLASH_COMMAND,
@@ -552,6 +558,7 @@ const makeStatusCheck = Effect.fnUntraced(function* (
   options: {
     environment?: NodeJS.ProcessEnv;
     fallbackToken?: string;
+    ownToken?: string;
     process?: Parameters<typeof fakeProbeQuery>[2];
   } = {},
 ) {
@@ -563,14 +570,17 @@ const makeStatusCheck = Effect.fnUntraced(function* (
   yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
   const settings = decodeClaudeSettings({ homePath, enabled: true });
   const environment = options.environment ?? {};
+  const scopedLimitNames = yield* makeClaudeScopedLimitNames;
   const cache = yield* makeClaudeCapabilitiesCache((startup) =>
-    probeClaudeCapabilitiesWithFallbackToken(
-      settings,
-      environment,
-      options.fallbackToken,
-      homePath,
-      startup,
-    ),
+    options.ownToken !== undefined
+      ? probeClaudeCapabilitiesWithToken(settings, environment, options.ownToken, homePath)
+      : probeClaudeCapabilitiesWithFallbackToken(
+          settings,
+          environment,
+          options.fallbackToken,
+          homePath,
+          startup,
+        ),
   );
   const check = checkClaudeProviderStatus(
     settings,
@@ -578,11 +588,11 @@ const makeStatusCheck = Effect.fnUntraced(function* (
     environment,
     homePath,
     undefined,
-    undefined,
+    scopedLimitNames,
     undefined,
     () => Effect.succeed(Result.succeed(Option.some({ code: 0, stdout: "2.1.330", stderr: "" }))),
   );
-  return { check, query, homePath };
+  return { check, query, homePath, scopedLimitNames };
 });
 
 it.effect.each([true, false])(
@@ -722,29 +732,236 @@ it.effect(
 
 it.effect.each([
   {
-    name: "API key",
+    name: "alwaysUseToken setup token",
+    options: { ownToken: "saved-token" },
+    account: {
+      email: "other@example.com",
+      subscriptionType: "max",
+      tokenSource: "CLAUDE_CODE_OAUTH_TOKEN",
+      apiKeySource: "none",
+      apiProvider: "firstParty" as const,
+    },
+  },
+  {
+    name: "env setup token",
+    options: { environment: { CLAUDE_CODE_OAUTH_TOKEN: "saved-token" } },
+    account: {
+      subscriptionType: "max",
+      tokenSource: "CLAUDE_CODE_OAUTH_TOKEN",
+    },
+  },
+])(
+  "a setup-token subscription keeps its last reading (stale when old) and accepts live events ($name)",
+  ({ options, account }) =>
+    Effect.gen(function* () {
+      const readAt = "2026-12-21T10:00:00.000Z";
+      const resetsAt = "2026-12-24T14:00:00.000Z";
+      const probeAtMs = Date.parse("2026-12-21T10:20:00.000Z");
+      yield* TestClock.setTime(probeAtMs);
+      const { check, query, scopedLimitNames } = yield* makeStatusCheck(
+        {
+          initializationResult: async () => ({ account }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => noLimits,
+        },
+        options,
+      );
+      yield* Ref.set(scopedLimitNames, { overageIncluded: "Fable" });
+      const existingReading = {
+        checkedAt: readAt,
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly" as const,
+            label: "Weekly",
+            usedPercent: 59,
+            windowDurationMins: 10080,
+            resetsAt,
+          },
+          {
+            id: "seven_day_fable",
+            kind: "weekly" as const,
+            label: "Weekly · Fable",
+            usedPercent: 25,
+            windowDurationMins: 10080,
+            resetsAt,
+          },
+        ],
+      };
+
+      const probed = yield* check;
+      assert.equal(probed.auth.status, "authenticated");
+      assert.equal(probed.usageLimits?.unavailable?.reason, "probeFailed");
+      assert.deepEqual(yield* Ref.get(scopedLimitNames), { overageIncluded: "Fable" });
+      // The setup-token probe is cached for its TTL instead of re-probing immediately.
+      yield* check;
+      assert.equal(query.mock.calls.length, 1);
+
+      // An older good reading stays visible (marked stale) rather than flipping to unsupported.
+      const preserved = withLastUsageReading(probed.usageLimits!, existingReading, probeAtMs);
+      assert.equal(preserved.unavailable?.reason, "probeFailed");
+      assert.equal(preserved.checkedAt, readAt);
+      assert.deepEqual(
+        preserved.windows.map((window) => [window.id, window.usedPercent]),
+        [
+          ["seven_day", 59],
+          ["seven_day_fable", 25],
+        ],
+      );
+      assert.isTrue(
+        isUsageLimitReadingStale(ProviderDriverKind.make("claudeAgent"), preserved, probeAtMs),
+      );
+
+      // A newer live reading arriving during the probe is not overwritten by it.
+      const newerLive = { ...existingReading, checkedAt: "2026-12-21T10:21:00.000Z" };
+      assert.equal(
+        resolveUsageLimitsAfterProbe({ published: newerLive, probed: probed.usageLimits }),
+        newerLive,
+      );
+
+      // Subsequent live rate_limit_event updates still land after the probe.
+      const update = claudeRateLimitEventToUpdate(
+        {
+          status: "allowed",
+          rateLimitType: "seven_day",
+          utilization: 0.62,
+          resetsAt: Date.parse(resetsAt) / 1000,
+          unifiedWindows: {
+            seven_day: {
+              utilization: 0.62,
+              resetsAt: Date.parse(resetsAt) / 1000,
+              status: "allowed",
+            },
+            seven_day_overage_included: {
+              utilization: 0.3,
+              resetsAt: Date.parse(resetsAt) / 1000,
+              status: "allowed",
+            },
+          },
+        } as Parameters<typeof claudeRateLimitEventToUpdate>[0],
+        yield* Ref.get(scopedLimitNames),
+      );
+      const afterEvent = applyUsageLimitsUpdate({
+        previous: probed.usageLimits,
+        update: update!,
+        checkedAt: "2026-12-21T10:25:00.000Z",
+      });
+      assert.isUndefined(afterEvent?.unavailable);
+      assert.deepEqual(
+        afterEvent?.windows.map((window) => [window.id, window.usedPercent]),
+        [
+          ["seven_day", 62],
+          ["seven_day_fable", 30],
+        ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a signed-out login falling back to its saved token reports probeFailed, not unsupported",
+  () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const { check, query } = yield* makeStatusCheck(
+        {
+          initializationResult: async () => {
+            calls++;
+            return {
+              account:
+                calls <= 2
+                  ? { tokenSource: "none", apiKeySource: "none", apiProvider: "firstParty" }
+                  : { subscriptionType: "max", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+            };
+          },
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => noLimits,
+        },
+        { fallbackToken: "saved-fallback" },
+      );
+      const probed = yield* check;
+      assert.equal(probed.auth.status, "authenticated");
+      assert.equal(probed.usageLimits?.unavailable?.reason, "probeFailed");
+      assert.equal(query.mock.calls.length, 3);
+      assert.equal(query.mock.calls[2]![0].options?.env?.CLAUDE_CODE_OAUTH_TOKEN, "saved-fallback");
+      yield* check;
+      assert.equal(query.mock.calls.length, 3);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  {
+    name: "API key from SDK",
     account: { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" },
     environment: {},
   },
   {
-    name: "third party",
+    name: "API key from env",
+    account: planAccount,
+    environment: { ANTHROPIC_API_KEY: "sk-ant-test" },
+  },
+  {
+    name: "API key with setup token in env",
+    account: planAccount,
+    environment: { ANTHROPIC_API_KEY: "sk-ant-test", CLAUDE_CODE_OAUTH_TOKEN: "saved-token" },
+  },
+  {
+    name: "external auth token",
+    account: planAccount,
+    environment: { ANTHROPIC_AUTH_TOKEN: "external-bearer" },
+  },
+  {
+    name: "custom base URL",
+    account: planAccount,
+    environment: { ANTHROPIC_BASE_URL: "https://proxy.example.com" },
+  },
+  {
+    name: "third party from SDK",
     account: { ...planAccount, apiProvider: "vertex" as const },
     environment: {},
   },
   {
-    name: "setup token",
+    name: "third party from env",
     account: planAccount,
-    environment: { CLAUDE_CODE_OAUTH_TOKEN: "saved-token" },
+    environment: { CLAUDE_CODE_USE_VERTEX: "1" },
   },
 ])("keeps genuinely unsupported Claude limits for $name", ({ account, environment }) =>
   Effect.gen(function* () {
+    const readAt = "2026-12-21T10:00:00.000Z";
+    const probeAtMs = Date.parse("2026-12-21T10:20:00.000Z");
+    yield* TestClock.setTime(probeAtMs);
     const { check, query } = yield* makeStatusCheck(
       { initializationResult: async () => ({ account }) },
       { environment },
     );
-    assert.equal((yield* check).usageLimits?.unavailable?.reason, "unsupported");
+    const probed = yield* check;
+    assert.equal(probed.usageLimits?.unavailable?.reason, "unsupported");
     yield* check;
     assert.equal(query.mock.calls.length, 1);
+
+    const previous = {
+      checkedAt: readAt,
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: 59,
+          windowDurationMins: 10080,
+          resetsAt: "2026-12-24T14:00:00.000Z",
+        },
+      ],
+    };
+    assert.deepEqual(withLastUsageReading(probed.usageLimits!, previous, probeAtMs).windows, []);
+    const update = claudeRateLimitEventToUpdate(
+      { status: "allowed", rateLimitType: "seven_day", utilization: 0.62 },
+      { overageIncluded: undefined },
+    );
+    assert.equal(
+      applyUsageLimitsUpdate({
+        previous: probed.usageLimits,
+        update: update!,
+        checkedAt: "2026-12-21T10:25:00.000Z",
+      })?.unavailable?.reason,
+      "unsupported",
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

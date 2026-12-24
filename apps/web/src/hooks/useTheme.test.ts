@@ -323,13 +323,21 @@ describe("theme transitions", () => {
       frame = [];
       for (const callback of callbacks) callback();
     };
+    let idle: Array<() => void> = [];
+    vi.stubGlobal("requestIdleCallback", (callback: () => void) => idle.push(callback));
+    const nextIdle = () => {
+      const callbacks = idle;
+      idle = [];
+      for (const callback of callbacks) callback();
+    };
     const { setUiModePreference } = await import("./useTheme");
 
     setUiModePreference("discord");
     expect(classes.has("no-transitions")).toBe(true);
     nextFrame();
-    expect(classes.has("no-transitions")).toBe(true);
     nextFrame();
+    expect(classes.has("no-transitions")).toBe(true);
+    nextIdle();
     expect(classes.has("no-transitions")).toBe(false);
 
     // A change in the frame between keeps them off until its own next frame.
@@ -337,8 +345,10 @@ describe("theme transitions", () => {
     nextFrame();
     setUiModePreference("discord");
     nextFrame();
+    nextIdle();
     expect(classes.has("no-transitions")).toBe(true);
     nextFrame();
+    nextIdle();
     expect(classes.has("no-transitions")).toBe(false);
   });
 });

@@ -1,6 +1,8 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback } from "react";
+import { isChatWindow } from "../chatWindow/chatWindowRole";
+import { openChatWindow } from "../chatWindow/chatWindows";
 import { readThreadShell } from "../state/entities";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
 import { useSplitChatStore } from "../splitChatStore";
@@ -16,6 +18,8 @@ export function useOpenChatBeside() {
   return useCallback(
     async (beside: ScopedThreadRef, from = active) => {
       if (!from || !isSplittableChat(from) || !isSplittableChat(beside)) return;
+      // A chat's own window shows one chat, so the other one gets a window too.
+      if (isChatWindow()) return openChatWindow(beside);
       useSplitChatStore.getState().openBeside(from, beside);
       await navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(beside) });
     },

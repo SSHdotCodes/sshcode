@@ -1,3 +1,4 @@
+import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
 import { linkedPeerPrompt } from "./ThreadLinks.ts";
 import {
   OrchestrationV2ContextHandoff,
@@ -26,7 +27,10 @@ import {
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import { cancelledTurnItemWork } from "./RestartBackgroundNote.ts";
 
 // Failed and interrupted turns still contain conversation the next provider needs.
@@ -105,6 +109,30 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2Shape
 >()("t3/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
+// Pasted text is saved as a file the message does not name, so a provider that
+// takes the chat over needs its path.
+export function withPastedTextPaths(
+  item: OrchestrationV2TurnItem,
+  attachmentsDir: string,
+): OrchestrationV2TurnItem {
+  if (item.type !== "user_message") return item;
+  const pasted = item.attachments.filter(
+    (attachment) =>
+      attachment.type === "file" &&
+      "source" in attachment &&
+      attachment.source?._tag === "pasted-text",
+  );
+  if (pasted.length === 0) return item;
+  return {
+    ...item,
+    text: providerMessageTextWithAttachmentPaths({
+      text: item.text,
+      attachments: pasted,
+      resolveAttachmentPath: (attachment) => resolveAttachmentPath({ attachmentsDir, attachment }),
+    }),
+  };
+}
+
 function compactText(text: string, maxLength = 240): string {
   const compacted = text.replace(/\s+/g, " ").trim();
   if (compacted.length <= maxLength) {
@@ -116,9 +144,11 @@ function compactText(text: string, maxLength = 240): string {
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
     case "user_message":
-      return item.linkedPeer === undefined
+      return item.linkedPeer === undefined && item.senderLabel === undefined
         ? `- User: ${compactText(item.text)}`
-        : `- ${linkedPeerPrompt(item.linkedPeer, compactText(item.text), item.senderThreadId)}`;
+        : `- ${linkedPeerPrompt(item.linkedPeer, compactText(item.text), item.senderThreadId ?? item.awaySender?.threadId, item.senderLabel)}`;
+    case "notification":
+      return item.promptText === undefined ? null : `- User: ${compactText(item.promptText)}`;
     case "assistant_message":
       return `- Assistant: ${compactText(item.text)}`;
     case "command_execution":
@@ -160,13 +190,20 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
     switch (item.type) {
       case "user_message":
         return [
-          item.linkedPeer === undefined
+          item.linkedPeer === undefined && item.senderLabel === undefined
             ? { label: "User", body: item.text }
             : {
-                label: "Linked agent",
-                body: linkedPeerPrompt(item.linkedPeer, item.text, item.senderThreadId),
+                label: fromLinkedChat(item) ? "Linked agent" : "Agent",
+                body: linkedPeerPrompt(
+                  item.linkedPeer,
+                  item.text,
+                  item.senderThreadId ?? item.awaySender?.threadId,
+                  item.senderLabel,
+                ),
               },
         ];
+      case "notification":
+        return item.promptText === undefined ? [] : [{ label: "User", body: item.promptText }];
       case "assistant_message":
         return [{ label: "Assistant", body: item.text }];
       default:
@@ -294,6 +331,7 @@ export function selectLegacyImportHistory(input: {
 const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffService.layer")(
   function* () {
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
     // Stored at the largest size a target can take; delivery selects again for the actual target.
     const tokenCap = Option.getOrElse(
       yield* handoffTokenCapConfig.pipe(Effect.orElseSucceed(() => Option.none<number>())),
@@ -435,7 +473,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         });
         const selected = selectHistory({
           messages: input.deltaItems.flatMap((item) => {
-            const message = handoffMessage(item);
+            const message = handoffMessage(withPastedTextPaths(item, attachmentsDir));
             return message === null ? [] : [message];
           }),
           coverage,
@@ -506,7 +544,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const coverage = handoffCoverage(input);
       const messages = input.items.flatMap((item) => {
-        const message = handoffMessage(item);
+        const message = handoffMessage(withPastedTextPaths(item, attachmentsDir));
         return message === null
           ? []
           : [
@@ -556,5 +594,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
   },
 );
 
-export const layer: Layer.Layer<ContextHandoffServiceV2, never, IdAllocator.IdAllocatorV2> =
-  Layer.effect(ContextHandoffServiceV2, makeContextHandoffService());
+export const layer: Layer.Layer<
+  ContextHandoffServiceV2,
+  never,
+  IdAllocator.IdAllocatorV2 | ServerConfig.ServerConfig
+> = Layer.effect(ContextHandoffServiceV2, makeContextHandoffService());

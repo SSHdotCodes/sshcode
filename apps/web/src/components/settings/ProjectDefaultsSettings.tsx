@@ -3,7 +3,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import type { ReactNode } from "react";
 
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
-import { AutoModelSettingRow } from "./AutoModelSettingRow";
+import { AutoModelReportRow, AutoModelSettingRow } from "./AutoModelSettingRow";
 import { HarnessDefaultsSettings } from "./HarnessDefaultsSettings";
 import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
@@ -134,7 +134,12 @@ function ProjectDefaultsSettingsRows({
         <>{workspaceRow}</>
       ) : category === "general" ? (
         <>
-          {isProjectScope ? null : <AutoModelSettingRow />}
+          {isProjectScope ? null : (
+            <>
+              <AutoModelSettingRow />
+              <AutoModelReportRow />
+            </>
+          )}
           <SettingsRow
             serverScoped
             settingKeys={["defaultRuntimeMode"]}

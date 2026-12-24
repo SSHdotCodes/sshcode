@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { MessageId, ThreadId } from "@t3tools/contracts";
 import type { ThreadFeedEntry } from "../../lib/threadActivity";
-import { timelineDayLabel, timelineDecorations } from "./timelinePresentation";
+import { messageAuthor, timelineDayLabel, timelineDecorations } from "./timelinePresentation";
 
 const today = new Date(2026, 9, 25, 12);
 const stamp = (day: number, minute = 0) => new Date(2026, 9, day, 10, minute).toISOString();
@@ -25,6 +25,27 @@ function message(id: string, role: "user" | "assistant", day: number, minute = 0
     },
   };
 }
+
+describe("mobile transcript authors", () => {
+  const author = (fields: Record<string, unknown>) => {
+    const entry = message("m", "user", 25);
+    if (entry.type !== "message") throw new Error("not a message");
+    return messageAuthor({ ...entry.message, ...fields }, "Codex", (_kind, _id, name) => name);
+  };
+
+  it("never names the person for a message an agent sent", () => {
+    const agent = { createdBy: "agent", creationSource: "mcp" };
+    expect(author({ createdBy: "user" })).toEqual({ name: "You", assistant: false });
+    expect(author({ role: "assistant" })).toEqual({ name: "Codex", assistant: true });
+    expect(author({ ...agent, senderThreadId: "sender" })).toEqual({
+      name: "Agent",
+      assistant: true,
+    });
+    expect(author({ ...agent, senderLabel: "Release chat" }).name).toBe("Release chat");
+    // A move left its chat behind, and that chat has no name to show.
+    expect(author(agent)).toEqual({ name: "Agent", assistant: true });
+  });
+});
 
 describe("mobile transcript boundaries", () => {
   it("uses local calendar days and omits a divider above a today-only chat", () => {

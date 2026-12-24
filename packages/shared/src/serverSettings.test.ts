@@ -1182,6 +1182,26 @@ describe("synchronized model preferences", () => {
     });
   });
 
+  it("seeds the owner's Auto switch only while unset, so the first device's choice stays", () => {
+    const seed = (autoModelEnabled: boolean) => ({ migrateModelPreferences: { autoModelEnabled } });
+    const seeded = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, seed(false));
+    expect(seeded.autoModelEnabled).toBe(false);
+    expect(applyServerSettingsPatch(seeded, seed(true)).autoModelEnabled).toBe(false);
+    // A choice made on a device always lands, even beside a seed or over one.
+    expect(applyServerSettingsPatch(seeded, { autoModelEnabled: true }).autoModelEnabled).toBe(
+      true,
+    );
+    expect(
+      applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { ...seed(false), autoModelEnabled: true })
+        .autoModelEnabled,
+    ).toBe(true);
+    // Other writes leave an unset switch unset.
+    expect(DEFAULT_SERVER_SETTINGS).not.toHaveProperty("autoModelEnabled");
+    expect(
+      applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { autoModelDecision: false }),
+    ).not.toHaveProperty("autoModelEnabled");
+  });
+
   it("keeps explicit clears when a delayed migration arrives from another device", () => {
     const staleMigration = modelPreferencesMigrationPatch(DEFAULT_SERVER_SETTINGS, legacy)!;
     const cleared = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
@@ -1395,4 +1415,25 @@ describe("readyProviderModelSelection", () => {
     });
     expect(readyProviderModelSelection([signedOut])).toBeNull();
   });
+});
+
+it("merges shared choices by when they were made instead of mixing them", () => {
+  const newer = { at: 20, shown: { codex: false }, combined: ["claudeAgent"] };
+  const stored = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    sharedChoices: { usageRings: newer, overviewDone: { first: 1 } },
+  });
+  // A device that was offline sends an older ring choice and a mark of its own.
+  const merged = applyServerSettingsPatch(stored, {
+    sharedChoices: {
+      usageRings: { at: 10, shown: { grok: false }, combined: [] },
+      overviewDone: { second: 2 },
+    },
+  });
+  expect(merged.sharedChoices).toEqual({
+    usageRings: newer,
+    overviewDone: { first: 1, second: 2 },
+  });
+  expect(applyServerSettingsPatch(merged, { chatListTabsEnabled: false }).sharedChoices).toBe(
+    merged.sharedChoices,
+  );
 });

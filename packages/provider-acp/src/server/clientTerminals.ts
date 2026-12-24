@@ -12,6 +12,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as NodeBuffer from "node:buffer";
 
 /**
@@ -163,6 +164,8 @@ export interface AcpClientTerminalsOptions {
 function acpTerminalCommand(input: {
   readonly request: EffectAcpSchema.CreateTerminalRequest;
   readonly shellCommands?: boolean | undefined;
+  /** Bash for shell source; without it Node picks /bin/sh, or cmd.exe on Windows. */
+  readonly bash: string | undefined;
   readonly defaultCwd: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly forceKillAfter: Duration.Input;
@@ -171,7 +174,10 @@ function acpTerminalCommand(input: {
     cwd: input.request.cwd ?? input.defaultCwd,
     env: input.environment,
     extendEnv: false,
-    shell: input.shellCommands === true && (input.request.args?.length ?? 0) === 0,
+    shell:
+      input.shellCommands === true && (input.request.args?.length ?? 0) === 0
+        ? (input.bash ?? true)
+        : false,
     forceKillAfter: input.forceKillAfter,
   });
 }
@@ -194,7 +200,9 @@ function mergeEnvironments(
 export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(function* (
   options: AcpClientTerminalsOptions,
 ): Effect.fn.Return<AcpClientTerminals, never, ChildProcessSpawner.ChildProcessSpawner> {
-  const isWindows = yield* HostProcess.isWindows;
+  const platform = yield* HostProcess.Platform;
+  const isWindows = platform === "win32";
+  const resolveExecutable = yield* SpawnExecutableResolution;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const forceKillAfter = options.forceKillAfter ?? "5 seconds";
   const creationPermit = yield* Semaphore.make(1);
@@ -273,6 +281,11 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             Object.entries(sessionEnvironment ?? {}),
             (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
           ]);
+          // Devin writes bash, and /bin/sh is dash or POSIX-mode bash.
+          const bash =
+            options.shellCommands === true && !isWindows
+              ? resolveExecutable("bash", platform, environment)
+              : undefined;
           // Each terminal owns a scope so the spawned process is reliably reaped:
           // closing the scope kills a still-running command and frees the handle.
           const terminalScope = yield* Scope.make();
@@ -282,6 +295,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
                 acpTerminalCommand({
                   request,
                   shellCommands: options.shellCommands,
+                  bash,
                   defaultCwd: options.defaultCwd,
                   environment,
                   forceKillAfter,

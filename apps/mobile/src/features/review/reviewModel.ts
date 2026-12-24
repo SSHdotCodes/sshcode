@@ -131,8 +131,9 @@ function gitSubtitle(section: ReviewDiffPreviewSource): string | null {
   return "Base branch unavailable";
 }
 
+/** Without its line ending. A kept `\r` counts as a second, empty line where the row is drawn. */
 function stripTrailingNewline(value: string): string {
-  return value.endsWith("\n") ? value.slice(0, -1) : value;
+  return value.replace(/\r?\n$|\r$/, "");
 }
 
 function splitTruncationMarker(diff: string): {

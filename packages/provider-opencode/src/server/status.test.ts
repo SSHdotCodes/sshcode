@@ -175,6 +175,7 @@ const runtimeMock = {
     inventoryError: null as Error | null,
     connectionError: null as Error | null,
     inventoryCwd: null as string | null,
+    outputLimits: new Map<string, number>(),
     closeCalls: 0,
     sdkClientInputs: [] as Array<{
       baseUrl: string;
@@ -194,6 +195,7 @@ const runtimeMock = {
     this.state.inventoryError = null;
     this.state.connectionError = null;
     this.state.inventoryCwd = null;
+    this.state.outputLimits.clear();
     this.state.closeCalls = 0;
     this.state.sdkClientInputs.length = 0;
     this.state.inventory = {
@@ -357,12 +359,46 @@ const checkProvider = Effect.fn("checkProvider")(function* (
         cwd,
         probe,
         openCode2Models.pipe(Effect.map((models) => ({ models, fresh }))),
+        runtimeMock.state.outputLimits,
       ).pipe(Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner));
     }),
   );
 });
 
 it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
+  it.effect("keeps only usable 1.x output budgets from the latest connected models", () =>
+    Effect.gen(function* () {
+      const models = [
+        { id: "large", limit: { context: 1_000_000, output: 128_000 } },
+        { id: "small", limit: { context: 100_000, input: 92_000, output: 8_000 } },
+        { id: "unknown", limit: { context: 128_000, output: 0 } },
+        { id: "whole-window", limit: { context: 128_000, output: 128_000 } },
+        { id: "overlap", limit: { context: 128_000, input: 96_000, output: 65_536 } },
+      ].map((model) => ({ ...model, name: model.id }));
+      runtimeMock.state.outputLimits.set("removed/old", 64_000);
+      runtimeMock.state.inventory = {
+        providerList: {
+          connected: ["cloud"],
+          all: [
+            { id: "cloud", models },
+            { id: "offline", models },
+          ],
+          default: {},
+        },
+        agents: [],
+        skills: [],
+      };
+      yield* checkProvider(makeOpenCodeSettings());
+      NodeAssert.deepEqual(
+        [...runtimeMock.state.outputLimits],
+        [
+          ["cloud/large", 128_000],
+          ["cloud/small", 8_000],
+        ],
+      );
+    }),
+  );
+
   it.effect("recovers when connected providers begin reporting models", () =>
     Effect.gen(function* () {
       runtimeMock.state.inventory = {

@@ -101,7 +101,7 @@ import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
 import { environmentServerConfigsAtom } from "../../state/server";
-import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { shownPhasesAtom, threadListEnvironmentsAtom } from "../../state/presentation";
 import { AppText as Text } from "../../components/AppText";
 import { preloadPendingPhoneThread, preloadPhoneThread } from "../../state/threads";
 import { SessionBoxTile } from "../sessionBoxes/SessionBoxTile";
@@ -358,15 +358,16 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     [allProps.pendingTasks, selectedMachine],
   );
   // Chat tabs narrow the list to one tab's chats; search always covers every tab.
+  const shownPhases = useAtomValue(shownPhasesAtom);
   const connectionPhases = useMemo(
     () =>
       new Map(
         allProps.environments.map((environment) => [
           environment.environmentId,
-          environment.connectionState,
+          shownPhases.get(environment.environmentId) ?? environment.connectionState,
         ]),
       ),
-    [allProps.environments],
+    [allProps.environments, shownPhases],
   );
   const chatTabs = useHomeChatTabs(filteredThreads, connectionPhases, selectedMachine);
   const bootFilterKey = homeFirstScreenFilterKey(selectedMachine, chatTabs.selected);
@@ -596,7 +597,11 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   );
   const pendingEnvironment = visibleRequest?.environmentId;
   const pendingThread = visibleRequest?.id;
-  const connected = pendingEnvironment && connectionPhases.get(pendingEnvironment) === "connected";
+  const connected = allProps.environments.some(
+    (environment) =>
+      environment.environmentId === pendingEnvironment &&
+      environment.connectionState === "connected",
+  );
   const preloadedOnVisit = useRef(false);
   useFocusEffect(
     useCallback(() => {

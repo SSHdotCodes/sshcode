@@ -1,4 +1,6 @@
-import { modelDisplayLabel } from "@t3tools/client-runtime/composer-model-display";
+import { shortModelName } from "@t3tools/client-runtime/composer-model-display";
+
+export { getDisplayModelName } from "@t3tools/client-runtime/composer-model-display";
 
 export type ModelEsque = {
   slug: string;
@@ -15,24 +17,6 @@ export type ModelEsque = {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function stripLeadingQualifier(value: string, qualifier: string | null | undefined): string {
-  const trimmedQualifier = qualifier?.trim();
-  if (!trimmedQualifier) {
-    return value;
-  }
-
-  const pattern = new RegExp(`^${escapeRegExp(trimmedQualifier)}(?:\\s*[.:/-]\\s*|\\s+)`, "iu");
-  return value.replace(pattern, "").trim() || value;
-}
-
-export function getDisplayModelName(
-  model: ModelEsque,
-  options?: { preferShortName?: boolean },
-): string {
-  const name = options?.preferShortName && model.shortName ? model.shortName : model.name;
-  return stripLeadingQualifier(name, model.subProvider);
 }
 
 /**
@@ -57,7 +41,7 @@ export function getProviderRowLabel(
 }
 
 export function getTriggerDisplayModelName(model: ModelEsque): string {
-  return modelDisplayLabel(getDisplayModelName(model, { preferShortName: true }));
+  return shortModelName(model);
 }
 
 export function getTriggerDisplayModelLabel(model: ModelEsque): string {

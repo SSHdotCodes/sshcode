@@ -61,6 +61,7 @@ const layerServerConfigDigestCache = Layer.succeed(ServerConfigDigestCache, {
 const e2ePlatform = phoneE2ePlatform({
   trust: phoneTrustStore,
   primitives: phoneNoisePrimitives,
+  openNativeSocket: NativeWebSocket.openE2eWireSocket,
   WebSocket,
   appVersion: Constants.expoConfig?.version,
   os: Platform.OS,

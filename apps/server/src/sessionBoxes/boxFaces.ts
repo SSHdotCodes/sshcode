@@ -21,11 +21,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import { announceBoxChange } from "./boxNamerCache.ts";
+import { saveOnChange } from "./saveOnChange.ts";
 
 const FACES_FILE = "box-faces.json";
 
@@ -121,29 +121,10 @@ export function make() {
       const known = faceFromPick(face);
       if (known !== null) faces.set(threadId, known);
     }
-    const save = Effect.gen(function* () {
-      const encoded = yield* encodeFaces({ version: 1, faces: Object.fromEntries(faces) });
-      yield* fs.writeFileString(`${file}.tmp`, encoded, { mode: 0o600 });
-      yield* fs.rename(`${file}.tmp`, file);
-    }).pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Could not save chat icons.", { cause })),
+    const encode = Effect.suspend(() =>
+      encodeFaces({ version: 1, faces: Object.fromEntries(faces) }),
     );
-    const saves = yield* Queue.sliding<void>(1);
-    // Saves coalesce; `dirty` lets shutdown write the last change instead of dropping it.
-    let dirty = false;
-    const flush = Effect.suspend(() => {
-      if (!dirty) return Effect.void;
-      dirty = false;
-      return save;
-    }).pipe(Effect.uninterruptible);
-    onChange = () => {
-      dirty = true;
-      Queue.offerUnsafe(saves, undefined);
-    };
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => (onChange = null)).pipe(Effect.andThen(flush)),
-    );
-    yield* Queue.take(saves).pipe(Effect.andThen(flush), Effect.forever, Effect.forkScoped);
+    onChange = yield* saveOnChange({ file, what: "chat icons", encode });
   });
 
   return { store: { ...boxFaces }, load };

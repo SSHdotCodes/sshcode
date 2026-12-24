@@ -18,6 +18,7 @@ import type {
   ProviderUsageScan,
 } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -27,14 +28,18 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import { resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
-  ANTIGRAVITY_USAGE_CACHE_FILE_NAME,
+  ANTIGRAVITY_USAGE_CACHE_DIRECTORY,
   loadAntigravityUsageDiskCache,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   saveAntigravityUsageDiskCache,
 } from "./antigravityUsageReader.ts";
+
+/** How often parsed databases are written to disk while conversations keep growing. */
+const SAVE_EVERY_MS = 60_000;
 
 export class AntigravityUsage extends Context.Service<
   AntigravityUsage,
@@ -57,7 +62,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
   const cache = makeAntigravityUsageCache();
-  const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_USAGE_CACHE_FILE_NAME);
+  const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_USAGE_CACHE_DIRECTORY);
   const loadLock = yield* Semaphore.make(1);
   const saveLock = yield* Semaphore.make(1);
   const refreshLock = yield* Semaphore.make(1);
@@ -77,51 +82,63 @@ const make = Effect.gen(function* () {
     }),
   );
 
-  const persistDiskCache = (ownedRoots: readonly string[]) =>
-    saveLock.withPermit(saveAntigravityUsageDiskCache(cachePath, cache, { ownedRoots }));
+  // A busy conversation changes on every scan; what a restart misses it reads again.
+  let savedAt = -Infinity;
+  const persistDiskCache = saveLock.withPermit(
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      if (now - savedAt < SAVE_EVERY_MS) return;
+      savedAt = now;
+      yield* saveAntigravityUsageDiskCache(cachePath, cache);
+    }),
+  );
 
   // Deduplicate concurrent full scans for the same canonical root set so a cold
-  // startup never decodes the same databases twice while still always awaiting
-  // authoritative totals (never returning partial totals).
-  const inFlightScans = new Map<string, Deferred.Deferred<void>>();
+  // startup or background refresh never decodes the same databases twice.
+  type FullScanResult = Effect.Success<ReturnType<typeof readAntigravityUsage>>;
+  const inFlightScans = new Map<string, Deferred.Deferred<FullScanResult>>();
 
-  const ensureRootsLoaded = (dirs: readonly string[]) =>
-    Effect.gen(function* () {
-      const key = [...dirs].sort().join("\0");
-      const active = yield* refreshLock.withPermit(
-        Effect.gen(function* () {
-          const existing = inFlightScans.get(key);
-          if (existing !== undefined) {
-            return { leader: false as const, done: existing };
-          }
-          const created = yield* Deferred.make<void>();
-          inFlightScans.set(key, created);
-          return { leader: true as const, done: created };
-        }),
-      );
-      if (!active.leader) {
-        yield* Deferred.await(active.done);
-        return false;
-      }
-      let changed = false;
-      try {
-        const result = yield* readAntigravityUsage(dirs, 0, cache).pipe(
+  const runFullScan = (dirs: readonly string[]) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const key = [...dirs].sort().join("\0");
+        const active = yield* refreshLock.withPermit(
+          Effect.sync(() => {
+            const existing = inFlightScans.get(key);
+            if (existing !== undefined) {
+              return { leader: false as const, done: existing };
+            }
+            const created = Deferred.makeUnsafe<FullScanResult>();
+            inFlightScans.set(key, created);
+            return { leader: true as const, done: created };
+          }),
+        );
+        if (!active.leader) {
+          return yield* restore(Deferred.await(active.done));
+        }
+        yield* readAntigravityUsage(dirs, 0, cache).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
+          Effect.tap((result) =>
+            result.changed ? persistDiskCache.pipe(Effect.forkDetach) : Effect.void,
+          ),
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              inFlightScans.delete(key);
+              return Deferred.done(active.done, exit);
+            }),
+          ),
+          Effect.forkDetach,
         );
-        changed = result.changed;
-      } finally {
-        inFlightScans.delete(key);
-        yield* Deferred.succeed(active.done, undefined);
-      }
-      return changed;
-    });
+        return yield* restore(Deferred.await(active.done));
+      }),
+    );
 
   /** `ANTIGRAVITY_DATA_DIR` (comma-separated) or the defaults, canonicalized. */
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
     environment: NodeJS.ProcessEnv,
+    home: string,
   ) {
-    const home = yield* HostProcess.HomeDirectory;
     const configured = environment["ANTIGRAVITY_DATA_DIR"]
       ?.split(",")
       .map((value) => value.trim())
@@ -146,30 +163,26 @@ const make = Effect.gen(function* () {
     instances,
     windowStartMs,
     settings,
+    awaitRefresh,
   }) {
     yield* ensureDiskCacheLoaded;
     const roots: Array<string> = [];
-    // Which instance's work a folder holds, so plans count their own usage. An instance set to
-    // the user's own agy CLI (or given its own data folder) writes there; one on the bundled
-    // runtime writes only to its profile.
+    // Both the original ACP server and the agy CLI can have history for one account.
     const owners = new Map<string, Set<string>>();
     const own = (root: string, instanceId: string) =>
       owners.set(root, (owners.get(root) ?? new Set()).add(instanceId));
+    const platform = yield* HostProcess.Platform;
+    const hostHome = yield* HostProcess.HomeDirectory;
     for (const instance of instances) {
-      const instanceRoots = yield* dataRoots(instance.environment);
+      const home = resolveAntigravityUserHome(platform, instance.environment, hostHome);
+      const instanceRoots = yield* dataRoots(instance.environment, home);
       roots.push(...instanceRoots);
-      const ownsDataRoots =
-        Boolean(instance.config?.binaryPath?.trim()) ||
-        Boolean(instance.environment["ANTIGRAVITY_DATA_DIR"]?.trim());
-      if (instance.configured && ownsDataRoots) {
-        for (const root of instanceRoots) own(root, instance.instanceId);
-      }
-    }
-    // Only configured instances have a profile; the implicit default never ran.
-    for (const { instanceId } of instances.filter((instance) => instance.configured)) {
+      if (!instance.configured) continue;
+      const { instanceId } = instance;
       const directories = yield* resolveAntigravityInstanceDirectories(
         host.paths.stateDir,
         instanceId,
+        home,
       ).pipe(
         Effect.provideService(Crypto.Crypto, crypto),
         Effect.provideService(Path.Path, path),
@@ -182,8 +195,19 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      roots.push(path.join(directories.profile, "antigravity-acp"));
-      own(path.join(directories.profile, "antigravity-acp"), instanceId);
+      if (
+        instance.environment["ANTIGRAVITY_DATA_DIR"]?.trim() ||
+        (!directories.privateCli && instance.config?.binaryPath?.trim())
+      ) {
+        for (const root of instanceRoots) own(root, instanceId);
+      }
+      const acp = path.join(directories.profile, "antigravity-acp");
+      roots.push(acp);
+      own(acp, instanceId);
+      if (directories.privateCli) {
+        roots.push(directories.cliDataDirectory);
+        own(directories.cliDataDirectory, instanceId);
+      }
     }
     // Removed instances no longer own an account, but their managed profiles retain usage.
     const profilesDirectory = path.join(host.paths.stateDir, "providers", "antigravity");
@@ -192,7 +216,10 @@ const make = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
     for (const profile of profiles) {
       if (/^[a-f0-9]{64}$/u.test(profile)) {
-        roots.push(path.join(profilesDirectory, profile, "antigravity-acp"));
+        roots.push(
+          path.join(profilesDirectory, profile, "antigravity-acp"),
+          path.join(profilesDirectory, profile, "antigravity-cli"),
+        );
       }
     }
     const conversationDirs = new Set<string>();
@@ -212,26 +239,45 @@ const make = Effect.gen(function* () {
       }
     }
     const dirs = [...conversationDirs];
-    // Always return authoritative totals: warm restarts hit the disk cache in
-    // milliseconds, while cold starts or large deltas await one deduplicated scan
-    // per root set instead of returning partial totals.
-    const refreshedChanged = yield* ensureRootsLoaded(dirs);
-    const result = yield* readAntigravityUsage(dirs, windowStartMs, cache).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-    );
-    if (refreshedChanged || result.changed) {
-      yield* persistDiskCache(dirs).pipe(Effect.forkDetach);
+    // When we already have cached databases (from disk cache or a prior scan) and
+    // the caller did not ask to wait, return cached totals immediately via stat-only
+    // checks and refresh any changed databases in the background. On full scans,
+    // decode once and filter by `windowStartMs` in memory instead of scanning twice.
+    let files: FullScanResult["files"];
+    let errors: FullScanResult["errors"];
+    let refreshing = false;
+    if (awaitRefresh !== true && cache.size > 0) {
+      const quick = yield* readAntigravityUsage(dirs, windowStartMs, cache, {
+        maxUncachedReads: 0,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      files = quick.files;
+      errors = quick.errors;
+      if (quick.needsRefresh) {
+        refreshing = true;
+        yield* runFullScan(dirs).pipe(Effect.asVoid, Effect.forkDetach);
+      } else if (quick.changed) {
+        yield* persistDiskCache.pipe(Effect.forkDetach);
+      }
+    } else {
+      const full = yield* runFullScan(dirs);
+      errors = full.errors;
+      files =
+        windowStartMs <= 0
+          ? full.files
+          : full.files.map((file) => ({
+              ...file,
+              records: file.records.filter((record) => record.timestampMs >= windowStartMs),
+            }));
     }
-    const refreshing = false;
     const scanned: ProviderUsageScan[] = [];
     for (const dir of conversationDirs) {
       const exists = yield* fileSystem
         .exists(dir)
         .pipe(Effect.catchCause(() => Effect.succeed(false)));
-      const failed = result.errors.some(
-        (error) => error === dir || error.startsWith(`${dir}${path.sep}`),
-      );
+      const failed = errors.some((error) => error === dir || error.startsWith(`${dir}${path.sep}`));
       // A folder two instances share stays unattributed rather than counted twice.
       const dirOwner = dirOwners.get(dir);
       const instanceId = dirOwner?.size === 1 ? [...dirOwner][0]! : undefined;
@@ -243,7 +289,7 @@ const make = Effect.gen(function* () {
         dir,
         ...(instanceId === undefined ? {} : { instanceId }),
         ...(displayName === undefined ? {} : { displayName }),
-        files: !exists && !failed ? null : result.files.filter((file) => file.root === dir),
+        files: !exists && !failed ? null : files.filter((file) => file.root === dir),
         status: failed ? "partial" : "ok",
         ...(refreshing ? { refreshing: true } : {}),
         ...(failed ? { message: "Some Antigravity history could not be read." } : {}),

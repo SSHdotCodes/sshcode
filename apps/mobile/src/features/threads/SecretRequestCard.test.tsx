@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const test = vi.hoisted(() => ({
   access: "unknown" as ConnectionOwnerAccess,
   answer: vi.fn(),
+  keys: [] as Array<Record<string, unknown>>,
 }));
 vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -33,7 +34,13 @@ vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "owner-access" ? test.access : true),
 }));
 vi.mock("../../state/server", () => ({
-  serverEnvironment: { answerSecretRequest: { permissionAtom: () => "permitted" } },
+  serverEnvironment: {
+    answerSecretRequest: { permissionAtom: () => "permitted" },
+    apiKeys: () => "saved-keys",
+  },
+}));
+vi.mock("../../state/query", () => ({
+  useEnvironmentQuery: (atom: unknown) => ({ data: atom === "saved-keys" ? test.keys : null }),
 }));
 vi.mock("../../state/session", () => ({
   environmentSession: { ownerAccessAtom: () => "owner-access" },
@@ -74,15 +81,16 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   test.access = "unknown";
+  test.keys = [];
 });
 
-const render = (access: ConnectionOwnerAccess) => {
+const render = (access: ConnectionOwnerAccess, projectedItem = newKey) => {
   test.access = access;
   act(() =>
     root.render(
       <SecretRequestCard
         environmentId={EnvironmentId.make("mac")}
-        projectedItem={newKey}
+        projectedItem={projectedItem}
         iconColor="black"
       />,
     ),
@@ -104,4 +112,39 @@ it("keeps the form for an owner connection", () => {
   expect(card.addPhone).toBe(false);
   expect(card.inputs).toBe(1);
   expect(card.buttons).toContain("Save");
+});
+
+it("offers a fitting saved key, and one tap answers with its id alone", async () => {
+  test.answer.mockClear().mockResolvedValue({ _tag: "Success" });
+  test.keys = [
+    {
+      id: "saved-key-id",
+      name: "MY_CLAUDE",
+      label: "My Claude",
+      provider: "ANTHROPIC_API_KEY",
+      scope: "all",
+      threadId: null,
+      createdAt: 0,
+      expiresAt: null,
+    },
+  ];
+  const secret = {
+    ...newKey,
+    item: { ...newKey.item, label: "PI_ANTHROPIC_API_KEY", apiKey: undefined, delivery: "file" },
+  } as OrchestrationV2ProjectedTurnItem;
+  render("owner", secret);
+  const use = [...host.querySelectorAll("button")].find((button) =>
+    button.textContent?.startsWith("My Claude"),
+  )!;
+  expect(use.textContent).toContain("MY_CLAUDE · Anthropic · Never expires");
+  // The same words as on the web: this copies the key, it does not approve it.
+  expect(use.textContent).toMatch(/Copy$/);
+  expect(host.textContent).toContain("Copies it to a private file for 24 hours");
+  await act(async () => use.click());
+  expect(test.answer.mock.lastCall?.[0].input.answer).toEqual({
+    type: "use-saved",
+    keyId: "saved-key-id",
+  });
+  // Over T3 Connect the keys are neither asked for nor shown.
+  expect(render("t3-connect", secret).buttons).toEqual([]);
 });

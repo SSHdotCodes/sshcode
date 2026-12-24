@@ -1,7 +1,11 @@
 import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { DraftId } from "../../composerDraftStore";
-import { useRecoveredQueuedEdits } from "./recoveredQueuedEdits";
+import { createEmptyThreadDraft, DraftId } from "../../composerDraftStore";
+import {
+  queuedEditFromNewerMessage,
+  useRecoveredQueuedEdits,
+  type RecoveredQueuedEdit,
+} from "./recoveredQueuedEdits";
 
 describe("recovered queued edit metadata", () => {
   it("survives reload with original attachments and context", async () => {
@@ -46,5 +50,45 @@ describe("recovered queued edit metadata", () => {
     await store.persist.rehydrate();
     expect(store.getState().entries[id]).toEqual(entry);
     store.getState().remove(id);
+  });
+});
+
+describe("an edit whose message another device changed", () => {
+  const file = (id: string) => ({
+    type: "file" as const,
+    id: id as never,
+    name: `${id}.txt`,
+    mimeType: "text/plain",
+    sizeBytes: 4,
+  });
+  const entry: RecoveredQueuedEdit = {
+    draftId: DraftId.make("queued-edit:newer"),
+    threadKey: "env:thread",
+    threadId: ThreadId.make("thread"),
+    runId: RunId.make("run"),
+    messageId: MessageId.make("message"),
+    originalText: "older words",
+    existingAttachments: [file("a"), file("b")],
+    originalAttachmentIds: ["a", "b"],
+  };
+  const typed = (prompt: string) => ({ ...createEmptyThreadDraft(), prompt });
+  const newer = { text: "newer words", attachments: [file("b"), file("c")] };
+
+  it("starts again from the newer words and files when nothing was changed here", () => {
+    expect(queuedEditFromNewerMessage(entry, typed("older words"), newer)).toEqual({
+      ...entry,
+      originalText: "newer words",
+      existingAttachments: newer.attachments,
+      originalAttachmentIds: ["b", "c"],
+      context: undefined,
+    });
+  });
+
+  it("keeps an edit that was typed in, lost a file, or still matches", () => {
+    expect(queuedEditFromNewerMessage(entry, typed("older words, mine"), newer)).toBeNull();
+    const removed = { ...entry, existingAttachments: [file("a")] };
+    expect(queuedEditFromNewerMessage(removed, typed("older words"), newer)).toBeNull();
+    const same = { text: "older words", attachments: entry.existingAttachments };
+    expect(queuedEditFromNewerMessage(entry, typed("older words"), same)).toBeNull();
   });
 });

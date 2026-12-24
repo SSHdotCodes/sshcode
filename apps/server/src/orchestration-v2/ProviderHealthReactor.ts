@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import {
   classifyProviderFailure,
   isModelGoneFailure,
+  isModelUnusable,
   providerAccountFailureReason,
 } from "@t3tools/provider-core/server/failure";
 
@@ -100,7 +101,11 @@ export function providerHealthUpdate(
   if (kind === "transport_error" || kind === "validation_error" || kind === "unknown") return null;
   // The model availability tracker handles this exact selection. A retired
   // model says nothing about other models on the same account.
-  if (kind === "provider_error" && isModelGoneFailure(item.failure)) return null;
+  if (
+    kind === "provider_error" &&
+    (isModelGoneFailure(item.failure) || isModelUnusable(item.failure.message))
+  )
+    return null;
   // A known reset keeps a quota error temporary. Bare 429/rate-limit failures
   // never imply exhausted credit. Reuse the adapters' account classifier.
   const outOfCredit =
@@ -227,13 +232,42 @@ export function makeModelAvailabilityTracker() {
   });
 }
 
+const OUTPUT_REPORT_MS = 2_000;
+
+/**
+ * Model output clears a provider's failure mark, but it streams many times a second. One item
+ * per run every few seconds is enough, and the first one after any error always passes.
+ */
+export function makeHealthEventFilter(now: () => number = () => performance.now()) {
+  const reportedAt = new Map<string, number>();
+  return (event: OrchestrationV2DomainEvent): boolean => {
+    if (event.type !== "turn-item.updated") return true;
+    if (event.payload.type === "error") {
+      reportedAt.clear();
+      return true;
+    }
+    if (event.providerInstanceId === undefined) return false;
+    const key = `${event.providerInstanceId}\n${event.runId ?? event.payload.runId ?? ""}`;
+    const at = now();
+    if (at - (reportedAt.get(key) ?? Number.NEGATIVE_INFINITY) < OUTPUT_REPORT_MS) return false;
+    if (providerHealthUpdate(event) === null) return false;
+    if (reportedAt.size >= MAX_TRACKED_RUNS) reportedAt.clear();
+    reportedAt.set(key, at);
+    return true;
+  };
+}
+
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const providers = yield* ProviderRegistry.ProviderRegistry;
     const modelAvailability = makeModelAvailabilityTracker();
+    const healthEvents = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+      eventTypes: ["run.created", "run.updated", "turn-item.updated"],
+      filter: makeHealthEventFilter(),
+    });
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+      Stream.runForEach(healthEvents, (event) =>
         Effect.gen(function* () {
           let update = providerHealthUpdate(event);
           const availability = modelAvailability(event);

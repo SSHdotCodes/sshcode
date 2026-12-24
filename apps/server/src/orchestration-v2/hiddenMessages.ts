@@ -17,6 +17,7 @@ export const hiddenChatMessage = (sql: SqlClient.SqlClient) => sql`EXISTS (
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_turn_items i
           WHERE i.run_id = r.run_id
+            AND i.type IN ('user_message', 'assistant_message')
             AND json_extract(i.payload_json, '$.messageId') = m.message_id
             AND json_extract(i.payload_json, '$.inputIntent') IS NOT 'queued_turn'
         )

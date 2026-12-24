@@ -93,7 +93,7 @@ export async function downscaleProjectFavicon(
  * The database-backed project favicon cache. Named apart from the shared
  * `createProjectFaviconCache` factory it calls and from the in-flight request
  * registry in `projectFaviconRequests`. Rows live in `client_cache` so
- * Settings → Client storage counts and clears them.
+ * Settings › Client storage counts and clears them.
  */
 export const projectFaviconDatabaseCache = createSharedProjectFaviconCache({
   storage: {

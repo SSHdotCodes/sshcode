@@ -7,7 +7,7 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { SymbolView } from "../../components/AppSymbol";
 import { useEnvironmentServerConfig, useThreadShell } from "../../state/entities";
 import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
-import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { useShownConnectionPhase } from "../../state/presentation";
 import {
   resolveThreadListV2DisplayStatus,
   resolveThreadListV2Status,
@@ -69,14 +69,11 @@ export function DiscordMainMembers(props: {
   const provider = config?.providers.find(
     (candidate) => candidate.instanceId === thread?.modelSelection.instanceId,
   );
-  const connection = useRemoteEnvironmentRuntime(props.environmentId);
+  const connectionPhase = useShownConnectionPhase(props.environmentId);
   const status = thread
-    ? resolveThreadListV2DisplayStatus(
-        resolveThreadListV2Status(thread),
-        connection?.connectionState,
-      )
+    ? resolveThreadListV2DisplayStatus(resolveThreadListV2Status(thread), connectionPhase)
     : "ready";
-  const backgroundConnection = connectionWorkStatus(connection?.connectionState);
+  const backgroundConnection = connectionWorkStatus(connectionPhase);
   const working = status === "working";
   const needsYou = status === "approval" || status === "input";
   const step = thread?.source.currentStep;
@@ -130,9 +127,7 @@ export function DiscordMainMembers(props: {
                       ? "Monitoring"
                       : "Working"
               }
-              color={
-                connection && connection.connectionState !== "connected" ? "#949BA4" : "#23A55A"
-              }
+              color={connectionPhase && connectionPhase !== "connected" ? "#949BA4" : "#23A55A"}
             />
           ))}
         </>

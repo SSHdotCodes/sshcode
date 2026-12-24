@@ -160,7 +160,7 @@ export function ServerUpdatesAction({
       if (desktopTargets.length > 0) {
         const confirmed =
           (await requestConfirmDialog(
-            `Update the SSHCode desktop apps on ${desktopTargets.map((target) => target.serverLabel).join(", ")}? They will close and relaunch on those machines.`,
+            `Update the SSHCode desktop apps on ${desktopTargets.map((target) => target.serverLabel).join(", ")}? They will close and relaunch on those computers.`,
           )) ?? true;
         if (!confirmed) return;
       }
@@ -277,7 +277,7 @@ export function ServerUpdateAction({
       // remote machine installs without asking anyone there.
       const confirmed =
         (await requestConfirmDialog(
-          `Update the SSHCode desktop app that runs the ${serverLabel}? It will close and relaunch on that machine.`,
+          `Update the SSHCode desktop app that runs the ${serverLabel}? It will close and relaunch on that computer.`,
         )) ?? true;
       if (!confirmed) {
         return;
@@ -298,7 +298,7 @@ export function ServerUpdateAction({
   if (selfUpdate === "desktop-managed" && !desktopAppUpdate) {
     return (
       <span className="text-muted-foreground text-xs">
-        Update the desktop app on that machine to update this server.
+        Update the desktop app on that computer to update this server.
       </span>
     );
   }

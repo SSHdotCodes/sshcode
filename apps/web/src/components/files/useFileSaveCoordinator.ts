@@ -1,6 +1,7 @@
 import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
 import { createRef, useEffect, useMemo } from "react";
 
+import { useConnectedEnvironmentIds } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -27,6 +28,7 @@ export function useFileSaveCoordinator({
   onPendingChange,
 }: FileSaveOptions): Pick<FileSaveCoordinator, "change"> {
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
+  const connected = useConnectedEnvironmentIds().includes(environmentId);
   const writeFile = useAtomCommand(projectEnvironment.writeFile);
   const session = useMemo(() => {
     const coordinatorRef = createRef<FileSaveCoordinator>();
@@ -40,7 +42,7 @@ export function useFileSaveCoordinator({
           persist: (nextContents) =>
             writeFile({
               environmentId,
-              input: { cwd, relativePath, contents: nextContents },
+              input: { cwd, relativePath, contents: nextContents, resendAfterSocketLoss: true },
             }),
           onConfirmed: (confirmedContents) =>
             confirmProjectFileQueryData(environmentId, cwd, relativePath, confirmedContents),
@@ -57,8 +59,9 @@ export function useFileSaveCoordinator({
   // StrictMode replays effect setup. Retired file sessions stay inert, while the
   // replay gets a fresh coordinator instead of reusing a disposed one.
   useEffect(session.setup, [session]);
+  // An edit that could not be saved goes out once the computer can take it again.
   useEffect(() => {
-    if (!canWriteFiles) return;
+    if (!canWriteFiles || !connected) return;
     let cancelled = false;
     // Replay must retire the first session before recovery queues a draft to flush.
     queueMicrotask(() => {
@@ -69,6 +72,6 @@ export function useFileSaveCoordinator({
     return () => {
       cancelled = true;
     };
-  }, [canWriteFiles, cwd, environmentId, relativePath, session]);
+  }, [canWriteFiles, connected, cwd, environmentId, relativePath, session]);
   return session;
 }

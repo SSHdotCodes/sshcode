@@ -8,6 +8,7 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   makeAcpRegistryLearnedModelOptions,
@@ -104,6 +105,39 @@ it.layer(NodeServices.layer)("saved ACP model options", (it) => {
         assert.deepEqual(descriptorIds(yield* restarted.withSaved([model("legacy")]))[0], [
           "legacy",
           [],
+        ]);
+      }),
+  );
+
+  it.effect(
+    "counts a read only for what it was read under, for a day, until the sign-in changes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cacheDir = yield* fs.makeTempDirectoryScoped();
+        const input = { cacheDir, instanceId: ProviderInstanceId.make("acpRegistry_devin") };
+        const first = yield* makeAcpRegistryLearnedModelOptions(input);
+        const read = new Set(["swe-2", "adaptive"]);
+        yield* first.remember([model("swe-2", [levels("high")]), model("adaptive")], read, "v1");
+        // A chat's own report has the newer levels but proves nothing about the other models.
+        yield* first.remember([model("swe-2", [levels("max")])], new Set(["swe-2"]));
+
+        const restarted = yield* makeAcpRegistryLearnedModelOptions(input);
+        assert.deepEqual(yield* restarted.readModelIdsFor("v1"), read);
+        assert.deepEqual(yield* restarted.readModelIdsFor("v2"), new Set());
+        yield* TestClock.adjust("23 hours");
+        assert.deepEqual(yield* restarted.readModelIdsFor("v1"), read);
+        yield* TestClock.adjust("1 hour");
+        assert.deepEqual(yield* restarted.readModelIdsFor("v1"), new Set());
+
+        yield* restarted.remember([model("swe-2", [levels("max")])], new Set(["swe-2"]), "v1");
+        assert.deepEqual(yield* restarted.readModelIdsFor("v1"), new Set(["swe-2"]));
+        yield* restarted.expireReads;
+        const signedInAgain = yield* makeAcpRegistryLearnedModelOptions(input);
+        assert.deepEqual(yield* signedInAgain.readModelIdsFor("v1"), new Set());
+        assert.deepEqual(descriptorIds(yield* signedInAgain.withSaved([model("swe-2")]))[0], [
+          "swe-2",
+          ["thought_level"],
         ]);
       }),
   );

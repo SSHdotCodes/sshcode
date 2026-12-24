@@ -16,6 +16,13 @@ import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import { issueKey } from "./workflowGraph";
 
+type Box = {
+  readonly id: string;
+  readonly label?: string | undefined;
+  readonly text?: string | undefined;
+};
+const NO_BOXES: ReadonlyArray<Box> = [];
+
 /** Asks for the task a run should do; blocking issues show instead of the form. */
 export function WorkflowStartDialog({
   open,
@@ -25,6 +32,7 @@ export function WorkflowStartDialog({
   onShowIssues,
   onStart,
   initialTask = "",
+  nodes = NO_BOXES,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -34,11 +42,17 @@ export function WorkflowStartDialog({
   readonly onStart: (task: string) => Promise<string | null>;
   /** Prefills the task, e.g. to run a finished run again. */
   readonly initialTask?: string;
+  /** The boxes on the canvas, so an issue can name the one it is about. */
+  readonly nodes?: ReadonlyArray<Box>;
 }) {
   const [task, setTask] = useState(initialTask);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const blocked = issues.length > 0;
+  const boxName = (id: string) => {
+    const node = nodes.find((entry) => entry.id === id);
+    return node?.label?.trim() || node?.text?.trim().split("\n", 1)[0]?.slice(0, 40);
+  };
   const submit = async () => {
     const trimmed = task.trim();
     if (!trimmed || starting || blocked) return;
@@ -76,7 +90,9 @@ export function WorkflowStartDialog({
                       className="flex items-start gap-2 text-sm text-destructive"
                     >
                       <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-                      {issue.message}
+                      {issue.nodeId && boxName(issue.nodeId)
+                        ? `${boxName(issue.nodeId)}: ${issue.message}`
+                        : issue.message}
                     </li>
                   ))}
                 </ul>

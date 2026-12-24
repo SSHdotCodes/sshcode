@@ -19,6 +19,11 @@ const TabKey = {
 
 /** Desktop -> server. */
 export const DesktopBrowserEvent = Schema.Union([
+  /**
+   * The desktop is creating a `<webview>` for this server tab, so `attached` follows. It only
+   * mounts tabs of chats someone opened there; for any other tab the server hears nothing.
+   */
+  Schema.Struct({ type: Schema.Literal("mounting"), ...TabKey }),
   /** A desktop `<webview>` for this server tab is attached and can be driven. */
   Schema.Struct({ type: Schema.Literal("attached"), ...TabKey }),
   /** Its `<webview>` went away: closed, crashed, swapped, or devtools took the debugger. */

@@ -30,7 +30,7 @@ export class ServerAlreadyRunningError extends Schema.TaggedError<ServerAlreadyR
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A SSHCode server already owns ${this.stateDir}. Stop that server, or use a separate SSHCode home and pair with it, then retry. No server was stopped.`;
+    return `An SSHCode server already owns ${this.stateDir}. Stop that server, or use a separate SSHCode home and pair with it, then retry. No server was stopped.`;
   }
 }
 

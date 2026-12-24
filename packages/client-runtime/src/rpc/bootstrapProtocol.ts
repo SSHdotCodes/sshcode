@@ -302,7 +302,11 @@ export const makeBootstrapProtocolAdapter = Effect.fnUntraced(function* (
           Deferred.doneUnsafe(getHandlerDeferred(clientId), Exit.succeed(onResponse));
           const runner = yield* Effect.forkChild(
             restore(
-              inner.run(clientId, (response) => handleInbound(clientId, response, onResponse)),
+              inner.run(clientId, (response) =>
+                byBootId.size === 0
+                  ? onResponse(response)
+                  : handleInbound(clientId, response, onResponse),
+              ),
             ),
             { startImmediately: true },
           );

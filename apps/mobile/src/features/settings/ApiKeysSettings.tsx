@@ -204,15 +204,32 @@ export function ApiKeysSettings({
     keys.data,
     lookup && !owner.error ? [{ environmentId: lookup, data: owner.data }] : [],
   );
-  const renderKey = (item: ApiKeyMetadata) => (
-    <ApiKeyRow
-      key={item.id + ":" + item.expiresAt}
-      item={item}
-      environmentId={environmentId}
-      refresh={keys.refresh}
-      replace={() => setEditor({ environmentId, item })}
-    />
-  );
+  const renderKey = (item: ApiKeyMetadata) => {
+    const macItem =
+      source.mac && item.macManaged
+        ? source.keys.find(
+            (candidate) =>
+              candidate.id === item.id &&
+              candidate.storedOn === "Mac" &&
+              candidate.macManaged &&
+              !candidate.originalMacCopy,
+          )
+        : undefined;
+    const target = macItem ? source.mac! : environmentId;
+    const managed = macItem ?? item;
+    return (
+      <ApiKeyRow
+        key={target + ":" + managed.id + ":" + managed.expiresAt}
+        item={managed}
+        environmentId={target}
+        refresh={() => {
+          keys.refresh();
+          if (target !== environmentId) owner.refresh();
+        }}
+        replace={() => setEditor({ environmentId: target, item: managed })}
+      />
+    );
+  };
   const pending = catalog.other.some((x) => x.proposals?.length);
   return (
     <>
@@ -222,7 +239,7 @@ export function ApiKeysSettings({
           environmentId={environmentId}
           keys={source.keys}
           mac={source.mac}
-          rows={catalog.rows}
+          rows={source.mac ? projectKeyRows(source.keys, now).rows : catalog.rows}
           refresh={() => {
             keys.refresh();
             if (source.mac) owner.refresh();
@@ -247,13 +264,17 @@ export function ApiKeysSettings({
       ) : (
         keys.data.map(renderKey)
       )}
-      {editor && allowed && editor.environmentId === environmentId ? (
+      {editor &&
+      (editor.environmentId === environmentId
+        ? allowed
+        : editor.environmentId === source.mac && canUseMac) ? (
         <ApiKeyEditor
           {...editor}
           onClose={() => setEditor(null)}
           onSaved={() => {
             setEditor(null);
             keys.refresh();
+            if (editor.environmentId !== environmentId) owner.refresh();
           }}
         />
       ) : null}

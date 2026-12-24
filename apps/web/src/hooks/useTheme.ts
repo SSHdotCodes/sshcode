@@ -9,6 +9,8 @@ import {
 } from "@t3tools/shared/harnessThemes";
 import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useLayoutEffect, useSyncExternalStore } from "react";
+import { isChatWindow } from "../chatWindow/chatWindowRole";
+import { whenIdle } from "../lib/idleWork";
 import {
   applyHarnessThemeView,
   DISCORD_WEB_THEME,
@@ -536,14 +538,14 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
     // The class outlives the next frame's style update, which takes in the new
     // colors with it. A forced reflow here instead would restyle the whole app
     // in the middle of a chat switch, and again when the class went before paint.
+    // Taking the class away restyles everything once more, so that waits for a quiet moment.
     const suppression = ++transitionSuppression;
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        if (suppression === transitionSuppression) {
-          document.documentElement.classList.remove("no-transitions");
-        }
-      }),
-    );
+    const restore = () => {
+      if (suppression === transitionSuppression) {
+        document.documentElement.classList.remove("no-transitions");
+      }
+    };
+    requestAnimationFrame(() => requestAnimationFrame(() => whenIdle(restore)));
   }
 }
 
@@ -589,7 +591,8 @@ export function syncDesktopTheme(
   appearanceMode?: ThemePreferenceMode,
   override?: DesktopTheme,
 ) {
-  if (typeof window === "undefined") return;
+  // The main window hears of every theme change and sets the app's one native appearance.
+  if (typeof window === "undefined" || isChatWindow()) return;
   const bridge = window.desktopBridge;
   const halves = readStoredThemeHalves();
   const desktopTheme = override ?? resolveDesktopTheme(theme, followSystem, appearanceMode, halves);
@@ -621,6 +624,7 @@ export function syncDesktopTheme(
 
 /** Remember a themed chat across reloads and restarts, so it reopens without a flash. */
 function saveHarnessThemeBootHint() {
+  if (isChatWindow()) return;
   const harnessTheme = lastAppliedTheme?.harnessTheme ?? null;
   writeHarnessThemeBootHint(
     harnessTheme && harnessClaim
@@ -757,6 +761,18 @@ function subscribe(listener: () => void): () => void {
       removeWindowListeners = null;
     }
   };
+}
+
+/**
+ * Only light or dark. Unlike useTheme it stays put when another harness's look takes over, so
+ * switching chats does not render every message and code block again.
+ */
+export function useResolvedTheme(): ThemeSnapshot["resolvedTheme"] {
+  return useSyncExternalStore(
+    subscribe,
+    () => getSnapshot().resolvedTheme,
+    () => getServerSnapshot().resolvedTheme,
+  );
 }
 
 export function useTheme() {
@@ -971,6 +987,15 @@ export function useHarnessThemeClaim(driver: string | null): void {
     const restored = harnessClaim?.restored ? harnessClaim : null;
     return restored ? () => releaseHarnessClaim(restored) : undefined;
   }, [driver]);
+}
+
+/**
+ * The claim as an element. Placed first in a chat, its look goes on before the rest of the chat
+ * measures itself, so the page is styled once and not twice.
+ */
+export function HarnessThemeClaim(props: { readonly driver: string | null }): null {
+  useHarnessThemeClaim(props.driver);
+  return null;
 }
 
 /**

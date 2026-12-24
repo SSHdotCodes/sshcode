@@ -9,17 +9,22 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as AnswerSoon from "../utils/answerSoon.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { type McpInvocationScope, requireThreadScope } from "./McpInvocationContext.ts";
 import type { DelegateTaskDetails } from "./delegateTaskDetails.ts";
 
@@ -82,10 +87,17 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const hostEnv = yield* HostProcess.Environment;
   const mergeLocks = yield* KeyedLock.make<string>("mergeTask.repository.wait");
+  /** What each merge under way is doing, for the calls that wait for it. */
+  const doing = new Map<string, string>();
+  const mergeSoon = yield* AnswerSoon.make<OrchestratorMcpMergeTaskResult, OrchestratorMcpFailure>({
+    keep: () => true,
+    keepFor: "30 minutes",
+  });
 
   const orchestrationError = (operation: string, error: unknown) =>
     failure("orchestration_error", `Unable to ${operation}: ${messageOf(error)}`);
@@ -224,6 +236,11 @@ const make = Effect.gen(function* () {
 
   const validateTaskWorktree = (input: MergeRepositoryInput, taskCommit: string) =>
     Effect.gen(function* () {
+      // A finished task's checkout goes after a few idle days, once its branch has all of its work.
+      if (
+        !(yield* fileSystem.exists(input.taskWorktreePath).pipe(Effect.orElseSucceed(() => true)))
+      )
+        return;
       const status = yield* runGit(input.taskWorktreePath, [
         "status",
         "--porcelain=v1",
@@ -257,11 +274,22 @@ const make = Effect.gen(function* () {
         "invalid_request",
         `The task's worktree has uncommitted changes:\n${files.join("\n")}\nNothing changed.`,
       );
-    });
+    }).pipe(
+      // A clean-up may have the folder moved away for a last look, and can still put it back.
+      (check) => withWorkspaceLease(path.resolve(input.taskWorktreePath), check, "shared"),
+    );
+
+  const readTaskRuns = (childThreadId: ThreadId, filter?: ProjectionRecordFilter) =>
+    threadManagement
+      .getThreadRecords(childThreadId, ["runs"], filter)
+      .pipe(Effect.mapError((error) => orchestrationError("read the task thread", error)));
 
   const taskCurrentlyFinished = (childThreadId: ThreadId) =>
-    threadManagement.getThreadRecords(childThreadId, ["runs"]).pipe(
-      Effect.mapError((error) => orchestrationError("read the task thread", error)),
+    readTaskRuns(childThreadId, { activeRunsOnly: true }).pipe(
+      // With no run left to end, the last one has ended. Otherwise ask which run is the last.
+      Effect.flatMap((child) =>
+        child.runs.length === 0 ? Effect.succeed(child) : readTaskRuns(childThreadId),
+      ),
       Effect.map((child) => {
         const thread = child.thread as {
           readonly activeRunId?: unknown;
@@ -335,7 +363,7 @@ const make = Effect.gen(function* () {
       (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
     );
 
-  const validateMerge = (input: MergeRepositoryInput) =>
+  const validateMerge = (input: MergeRepositoryInput, report: (step: string) => void) =>
     Effect.gen(function* () {
       const taskCommit = yield* resolveRef(
         input.repositoryCwd,
@@ -433,6 +461,7 @@ const make = Effect.gen(function* () {
         if (mergeChecks.length > 0) {
           const setup = projectFile?.scripts?.find((script) => script.runOnWorktreeCreate === true);
           if (setup !== undefined) {
+            report("project setup");
             const result = yield* runMergeCheck(setup.command, mergePath, input.projectRoot).pipe(
               Effect.mapError((error) => orchestrationError("run project setup", error)),
             );
@@ -441,6 +470,7 @@ const make = Effect.gen(function* () {
             }
           }
           for (const command of mergeChecks) {
+            report(command);
             const result = yield* runMergeCheck(command, mergePath, input.projectRoot).pipe(
               Effect.mapError((error) => orchestrationError("run a merge check", error)),
             );
@@ -451,7 +481,9 @@ const make = Effect.gen(function* () {
         }
 
         if (!(yield* taskCurrentlyFinished(input.childThreadId))) {
-          return textResult("The task changed while checks ran. Nothing changed.");
+          return textResult(
+            "The task changed while checks ran. Nothing changed; call merge_task again.",
+          );
         }
         const taskCommitAfter = yield* gitStdout(input.repositoryCwd, [
           "rev-parse",
@@ -459,7 +491,9 @@ const make = Effect.gen(function* () {
           `refs/heads/${input.taskBranch}^{commit}`,
         ]).pipe(Effect.catch(() => Effect.succeed("")));
         if (taskCommitAfter !== taskCommit) {
-          return textResult("The task changed while checks ran. Nothing changed.");
+          return textResult(
+            "The task changed while checks ran. Nothing changed; call merge_task again.",
+          );
         }
         const baseCommitAfter = yield* gitStdout(input.repositoryCwd, [
           "rev-parse",
@@ -467,7 +501,7 @@ const make = Effect.gen(function* () {
           `refs/heads/${input.baseBranch}^{commit}`,
         ]).pipe(Effect.catch(() => Effect.succeed("")));
         if (baseCommitAfter !== baseCommit) {
-          return textResult("The base moved. Nothing changed.");
+          return textResult("The base moved. Nothing changed; call merge_task again.");
         }
 
         yield* validateTaskWorktree(input, taskCommit);
@@ -506,14 +540,37 @@ const make = Effect.gen(function* () {
       const repositoryKey = yield* fileSystem
         .realPath(commonGitDir)
         .pipe(Effect.orElseSucceed(() => commonGitDir));
-      return yield* mergeLocks.withLock(
-        repositoryKey,
-        Effect.gen(function* () {
-          // Modes can change while another merge holds this repository's lock.
-          yield* assertFullAccess(callerThreadId);
-          return yield* validateMerge(input);
-        }),
-      );
+      const commitOf = (branch: string) =>
+        gitStdout(input.repositoryCwd, [
+          "rev-parse",
+          "--verify",
+          `refs/heads/${branch}^{commit}`,
+        ]).pipe(Effect.orElseSucceed(() => ""));
+      const key = [callerThreadId, input.taskId, input.message ?? ""].join("\n");
+      const report = (step: string) => void doing.set(key, step);
+      return yield* mergeSoon({
+        key,
+        // A result for commits that are no longer the newest is worth nothing.
+        version: `${yield* commitOf(input.taskBranch)} ${yield* commitOf(input.baseBranch)}`,
+        work: Effect.suspend(() => {
+          report("another merge in this repository");
+          return mergeLocks.withLock(
+            repositoryKey,
+            Effect.gen(function* () {
+              // Modes can change while another merge holds this repository's lock.
+              yield* assertFullAccess(callerThreadId);
+              report("the merge itself");
+              return yield* validateMerge(input, report);
+            }),
+          );
+        }).pipe(Effect.ensuring(Effect.sync(() => doing.delete(key)))),
+        still: (ranMs) =>
+          Effect.sync(() =>
+            textResult(
+              `Still running after ${formatDuration(ranMs)}: ${doing.get(key) ?? "the merge"}\nIt goes on. Do other work, then call merge_task again for the result.`,
+            ),
+          ),
+      });
     });
 
   return MergeTaskMcpService.of({
@@ -527,7 +584,7 @@ const make = Effect.gen(function* () {
           );
         }
         const caller = yield* threadManagement
-          .getThreadRecords(scope.thread.threadId, ["runs"])
+          .getThreadRecords(scope.thread.threadId, [])
           .pipe(Effect.mapError((error) => orchestrationError("read the calling thread", error)));
         if (caller.thread.lineage.relationshipToParent === "subagent") {
           return yield* failure(
@@ -546,9 +603,9 @@ const make = Effect.gen(function* () {
         if (task.worktree?.branch == null) {
           return yield* failure("invalid_request", "The task has no worktree branch to merge.");
         }
-        const child = yield* threadManagement
-          .getThreadRecords(task.childThreadId, ["runs"])
-          .pipe(Effect.mapError((error) => orchestrationError("read the task thread", error)));
+        const child = yield* readTaskRuns(task.childThreadId, {
+          runIds: task.childRunId === null ? [] : [task.childRunId],
+        });
         if (caller.thread.projectId !== child.thread.projectId) {
           return yield* failure(
             "invalid_request",
@@ -559,7 +616,7 @@ const make = Effect.gen(function* () {
         // Follow-ups reuse the checkout created by the child's original run.
         const preparation =
           child.runs.find((candidate) => candidate.id === task.childRunId)?.workspacePreparation ??
-          child.runs[0]?.workspacePreparation;
+          (yield* readTaskRuns(task.childThreadId)).runs[0]?.workspacePreparation;
         if (preparation?.type !== "worktree") {
           return yield* failure("invalid_request", "The task was not started from a base branch.");
         }

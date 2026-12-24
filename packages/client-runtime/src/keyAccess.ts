@@ -1,16 +1,15 @@
 import {
   projectProvider,
   type ApiKeyMetadata,
+  type EnvironmentId,
   type ProjectKeyAccess,
   type ProjectPermission,
 } from "@t3tools/contracts";
 
 export type AccessScope = "chat" | "repo";
 export function accessDetails(access: ProjectKeyAccess, scope: AccessScope) {
-  const defaults = access.keys.some((k) => !k.once);
-  const once = access.keys.some((k) => k.once);
   const env = access.keys.some((k) => k.endpoint === null);
-  const repo = defaults ? access.repo : undefined;
+  const { repo } = access;
   const paths = repo
     ? [
         access.chat.device + " · " + repo.root,
@@ -20,35 +19,34 @@ export function accessDetails(access: ProjectKeyAccess, scope: AccessScope) {
       ]
     : [];
   return {
-    heading: defaults ? "Allow key access?" : "Allow one command?",
+    heading: "Allow key access?",
     rows: access.keys.map((k) => ({
       id: k.id,
       label: k.title,
-      detail:
-        (k.once ? k.savedAs + " · once" : "Default") +
-        (k.endpoint ? " · " + k.endpoint : " · environment"),
+      detail: k.savedAs + (k.endpoint ? " · " + k.endpoint : " · environment"),
     })),
     repo,
     paths,
-    summary: defaults
-      ? scope === "repo" && repo
-        ? "Any command in these repo chats can use the defaults until you revoke access in Settings."
-        : "This chat and its subagents on Mac and Remote can use the defaults in any command until you revoke access in Settings."
-      : "Only the next command in this chat can use these keys.",
+    summary:
+      scope === "repo" && repo
+        ? "Any command in these repo chats can use them until you revoke access in Settings."
+        : "Any command in this chat and its subagents can use them until you revoke access in Settings.",
     notice: env
       ? "Modal reads its ID and secret from the command’s environment. Only run code you trust."
       : undefined,
-    onceNote: once && defaults ? "Other keys apply to one command in this chat only." : undefined,
-    confirm: defaults ? "Allow access" : "Allow once",
+    confirm: scope === "repo" && repo ? "Allow for this repo" : "Allow for this chat",
   };
 }
 
 export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number) {
-  const groups = new Map<string, { grant: ProjectPermission; providers: Set<string> }>();
+  const groups = new Map<
+    string,
+    { grant: ProjectPermission; providers: Set<string>; onMac: boolean; copied: boolean }
+  >();
   for (const key of keys) {
     if (key.expiresAt !== null && key.expiresAt <= now) continue;
     for (const grant of key.projectPermissions ?? []) {
-      if (!key.projectKey || grant.provider !== key.projectKey.provider) continue;
+      if (key.projectKey && grant.provider !== key.projectKey.provider) continue;
       if (
         grant.partnerId &&
         !keys.some(
@@ -59,14 +57,24 @@ export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number)
         )
       )
         continue;
-      const group = groups.get(grant.id) ?? { grant, providers: new Set<string>() };
-      group.providers.add(projectProvider(key.projectKey)?.title ?? key.name);
+      const group = groups.get(grant.id) ?? {
+        grant,
+        providers: new Set<string>(),
+        onMac: false,
+        copied: false,
+      };
+      if (key.macManaged && key.projectKey && !key.projectKey.account) {
+        group.onMac = true;
+        group.copied ||= !!key.originalMacCopy;
+      }
+      const provider = key.projectKey && projectProvider(key.projectKey);
+      group.providers.add((!key.projectKey?.account && provider?.title) || key.name);
       groups.set(grant.id, group);
     }
   }
   return [...groups.values()]
     .sort((a, b) => b.grant.at - a.grant.at)
-    .map(({ grant, providers }) => {
+    .map(({ grant, providers, onMac, copied }) => {
       const date = new Intl.DateTimeFormat(undefined, {
         month: "short",
         day: "numeric",
@@ -79,6 +87,8 @@ export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number)
         title: grant.repo?.name ?? grant.chat.title,
         scope: grant.repo ? "All chats in repo" : "Chat",
         date,
+        onMac,
+        copied,
         keys: [...providers].join(", "),
         paths: grant.repo
           ? [grant.repo.root, ...(grant.repo.otherRoot ? [grant.repo.otherRoot] : [])]
@@ -86,3 +96,11 @@ export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number)
       };
     });
 }
+
+/** The computer that can revoke an approval. The Mac owns those of its default keys; without a
+ * connection to it, a copy of one has none. */
+export const approvalHost = (
+  approval: { readonly onMac: boolean; readonly copied: boolean },
+  environmentId: EnvironmentId,
+  mac: EnvironmentId | undefined,
+) => (approval.onMac ? (mac ?? (approval.copied ? undefined : environmentId)) : environmentId);

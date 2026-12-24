@@ -20,6 +20,7 @@ import type { Dispatch, SetStateAction } from "react";
  *   return {
  *     ...actual,
  *     useCallback: reactHookHarness.useCallback,
+ *     useEffect: reactHookHarness.useEffect,
  *     useMemo: reactHookHarness.useMemo,
  *     useRef: reactHookHarness.useRef,
  *     useState: reactHookHarness.useState,
@@ -61,6 +62,23 @@ function createReactHookHarness() {
         slots[index] = Array.from({ length: size }, () => Symbol.for("react.memo_cache_sentinel"));
       }
       return slots[index] as unknown[];
+    },
+    /**
+     * Runs the effect during the plain-function render whenever its deps change,
+     * since nothing commits. Cleanups are ignored; keep effects in tested
+     * components free of required teardown.
+     */
+    useEffect(effect: () => void | (() => void), deps?: ReadonlyArray<unknown>): void {
+      const index = nextIndex();
+      const previous = slots[index] as ReadonlyArray<unknown> | undefined;
+      const changed =
+        deps === undefined ||
+        previous === undefined ||
+        previous.length !== deps.length ||
+        deps.some((dep, i) => !Object.is(dep, previous[i]));
+      if (!changed) return;
+      slots[index] = deps ?? [];
+      effect();
     },
     useRef<T>(initialValue: T): { current: T } {
       const index = nextIndex();

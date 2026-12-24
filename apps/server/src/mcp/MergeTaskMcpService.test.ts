@@ -14,14 +14,18 @@ import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -29,6 +33,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as MergeTaskMcpService from "./MergeTaskMcpService.ts";
 import type { DelegateTaskDetails } from "./delegateTaskDetails.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
 const tempDir = useTempDirs();
 class TestGitError extends Data.TaggedError("TestGitError")<{ readonly cause: unknown }> {}
@@ -150,6 +155,8 @@ const serviceLayer = (
     runForThread: () => Effect.succeed({ status: "no-script" as const }),
   }),
   followUp = false,
+  getThreadRecords: (threadId: ThreadId, filter?: ProjectionRecordFilter) => never = (threadId) =>
+    recordsFor(threadId, repo, callerKind, followUp),
 ) => {
   const home = serviceHomes.get(repo) ?? tempDir("merge-task-home-");
   serviceHomes.set(repo, home);
@@ -161,8 +168,8 @@ const serviceLayer = (
           interactionMode: "default",
           id: threadId,
         } as never),
-      getThreadRecords: (threadId: ThreadId) =>
-        Effect.succeed(recordsFor(threadId, repo, callerKind, followUp)),
+      getThreadRecords: (threadId, _fields, filter) =>
+        Effect.succeed(getThreadRecords(threadId, filter)),
     }),
     Layer.mock(ProjectService.ProjectService)({
       getById: () =>
@@ -265,6 +272,52 @@ it.effect(
     }),
 );
 
+it.effect("a task whose finished worktree was cleaned up merges from its branch", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const taskCommit = gitSync(repo, ["rev-parse", "task/one"]);
+    gitSync(repo, ["worktree", "remove", worktree]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.match(result.text, /^Validated\. To apply: /u);
+    assert.include(result.text, `Task: ${taskCommit}`);
+    gitSync(repo, [
+      "merge",
+      "--ff-only",
+      gitSync(repo, ["rev-parse", "refs/t3/merge-task/task-1"]),
+    ]);
+    assert.equal(NodeFS.readFileSync(NodePath.join(repo, "file.txt"), "utf8"), "task\n");
+  }),
+);
+
+it.effect("waits for a clean-up that has the task's worktree in its hands", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const merged = yield* withWorkspaceLease(
+      worktree,
+      Effect.gen(function* () {
+        gitSync(repo, ["worktree", "move", worktree, `${worktree}-moved`]);
+        const merge = yield* mergeWith(repo, taskDetails("task/one", worktree)).pipe(
+          Effect.result,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        // A merge that did not wait is long done by then.
+        yield* Effect.raceFirst(
+          Fiber.await(merge),
+          Effect.promise(() => NodeTimersPromises.setTimeout(3000)),
+        );
+        NodeFS.writeFileSync(NodePath.join(`${worktree}-moved`, "late.txt"), "late\n");
+        gitSync(repo, ["worktree", "move", `${worktree}-moved`, worktree]);
+        return merge;
+      }),
+    );
+    const result = yield* Fiber.join(merged);
+    assert.isTrue(Result.isFailure(result));
+    if (Result.isFailure(result)) assert.include(result.failure.message, "late.txt");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("conflict changes nothing", () =>
   Effect.gen(function* () {
     const repo = makeRepo();
@@ -307,7 +360,7 @@ it.effect("base moving during checks reports the base moved and changes nothing"
     const worktree = makeTask(repo);
     const before = gitSync(repo, ["rev-parse", "HEAD"]);
     const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
-    assert.equal(result.text, "The base moved. Nothing changed.");
+    assert.equal(result.text, "The base moved. Nothing changed; call merge_task again.");
     assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));
     assert.notEqual(gitSync(repo, ["rev-parse", "HEAD"]), before);
     assert.equal(NodeFS.readFileSync(NodePath.join(repo, "file.txt"), "utf8"), "base\n");
@@ -554,6 +607,48 @@ it.effect("a finished follow-up can validate the worktree its first run prepared
     );
     assert.match(result.text, /^Validated/u);
   }),
+);
+
+it.effect.each([
+  // The run that started last decides, as before: a run left open before it does not.
+  { name: "ended", statuses: ["completed", "completed"], merges: true, wholeReads: 0 },
+  { name: "at work", statuses: ["completed", "running"], merges: false, wholeReads: 1 },
+  { name: "open earlier", statuses: ["waiting", "completed"], merges: true, wholeReads: 2 },
+])(
+  "a merge reads the task's whole history only while a run is open ($name)",
+  ({ statuses, merges, wholeReads }) =>
+    Effect.gen(function* () {
+      const repo = makeRepo();
+      const worktree = makeTask(repo);
+      let whole = 0;
+      const result = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+        Effect.flatMap((service) =>
+          service.merge(
+            scopeFor(leadId),
+            { taskId: NodeId.make("task-1") },
+            taskDetails("task/one", worktree),
+          ),
+        ),
+        Effect.provide(
+          serviceLayer(repo, "lead", undefined, true, (threadId, filter) => {
+            const records = recordsFor(threadId, repo, "lead", true) as {
+              readonly runs: ReadonlyArray<{ readonly id: RunId }>;
+            };
+            if (threadId === childId && !filter?.activeRunsOnly && !filter?.runIds) whole += 1;
+            const runs = records.runs
+              .map((run, index) => ({ ...run, status: statuses[index]! }))
+              .filter((run) => !filter?.runIds || filter.runIds.includes(run.id))
+              .filter(
+                (run) => !filter?.activeRunsOnly || ["running", "waiting"].includes(run.status),
+              );
+            return { ...records, runs } as never;
+          }),
+        ),
+        Effect.result,
+      );
+      assert.equal(Result.isSuccess(result), merges);
+      assert.equal(whole, wholeReads);
+    }),
 );
 
 it.effect("merge validation cannot silently drop a detached child commit", () =>

@@ -652,6 +652,22 @@ describe("V2 thread find", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("reads no tool calls, so thousands of them cost a search nothing", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      yield* putItems([item("before", 1, "needle"), item("after", 3, "needle")]);
+      const sql = yield* SqlClient.SqlClient;
+      // Whoever reads this row fails on its empty run id.
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('tool', ${threadId}, '', 2, 'command_execution', 'completed', '', '{}')
+      `;
+      const found = yield* projection.searchThread({ threadId, query: "needle" });
+      assert.equal(found.totalMatches, 2);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("finds matches beyond the recent history window", () =>
     Effect.gen(function* () {
       const projection = yield* setup;

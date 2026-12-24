@@ -18,6 +18,7 @@ import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -86,7 +87,8 @@ function EnvironmentHarnessDefaults({
   const update = async (patch: HarnessDefaultsPatch) => {
     setPending(true);
     try {
-      await runUpdate({ environmentId, input: patch });
+      const result = await runUpdate({ environmentId, input: patch });
+      toastCommandFailure(result, "Harness defaults not saved");
     } finally {
       setPending(false);
     }

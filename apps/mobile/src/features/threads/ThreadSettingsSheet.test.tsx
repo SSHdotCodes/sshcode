@@ -135,13 +135,18 @@ vi.mock("../../state/server", () => ({
   },
   serverEnvironment: {},
 }));
+vi.mock("../../state/presentation", () => ({ favoriteConfigsAtom: () => configsAtom }));
 vi.mock("../../state/use-privacy-mode", () => ({ usePrivacyMode: () => false }));
 vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: "prefs" }));
 vi.mock("../../state/workspace", () => ({ workspaceConnections: {} }));
-vi.mock("@effect/atom-react", () => ({
-  RegistryContext: createContext(null),
-  useAtomValue: (atom: unknown) => (atom === configsAtom ? new Map() : { _tag: "Initial" }),
-}));
+vi.mock("@effect/atom-react", async () => {
+  const { pendingFavoritesAtom } = await import("@t3tools/client-runtime/model-favorites");
+  return {
+    RegistryContext: createContext(null),
+    useAtomValue: (atom: unknown) =>
+      atom === configsAtom || atom === pendingFavoritesAtom ? new Map() : { _tag: "Initial" },
+  };
+});
 vi.mock("./use-legacy-plan-mode-enabled", () => ({
   useLegacyPlanModeState: () => ({ enabled: false }),
 }));

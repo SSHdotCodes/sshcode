@@ -4,7 +4,7 @@
  *
  * @module accountRoutes
  */
-import type { ServerProvider } from "@t3tools/contracts";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts";
 import {
   type AccountSelection,
   type AccountStanding,
@@ -12,12 +12,19 @@ import {
   accountStandingForModel,
   accountPool,
   byRoomForNewSessions,
+  isConfirmedReadyProvider,
   pickAccountForNewSession,
 } from "@t3tools/shared/accountBalance";
 
 import {
+  isDevinRoute,
+  isGatewayRoute,
   modelRouteHasSlug,
+  ownHarnessRouteForRememberedModel,
+  runsOnMakersOwnHarness,
+  type MakerModel,
   type ModelRoute,
+  type ModelRouteMemory,
   type ModelRouteRef,
   type ModelRouteSource,
 } from "./modelMakers.ts";
@@ -82,6 +89,27 @@ function compareCanonicalRoutes<T extends ModelRouteSource>(
   );
 }
 
+/** A backup account (`backupFor`) waits until the one it backs up is out, however much room it has. */
+function withoutHeldBackups<T extends ModelRouteSource>(
+  routes: ReadonlyArray<ModelRoute<T>>,
+  providers: ReadonlyArray<ServerProvider>,
+  now: number | undefined,
+): ReadonlyArray<ModelRoute<T>> {
+  if (now === undefined) return routes;
+  const providerOf = (id: string) => providers.find((provider) => provider.instanceId === id);
+  return routes.filter(({ source }) => {
+    const primary = providerOf(source.instanceId)?.backupFor;
+    const route = primary && routes.find((other) => other.source.instanceId === primary);
+    const provider = primary && providerOf(primary);
+    return (
+      !route ||
+      !provider ||
+      !providerCanStartModel(provider, route.source.slug) ||
+      accountStandingForModel(provider, route.source.slug, now).state === "out"
+    );
+  });
+}
+
 /**
  * Picks the single plan route to display and select for a provider-plan group.
  * A running chat or hand-picked pin (`session.instanceId`) always wins when present
@@ -106,7 +134,11 @@ export function pickProviderPlanRoute<T extends ModelRouteSource>(
   }
 
   const runnable = group.filter(isRunnable);
-  const candidates = runnable.length > 0 ? runnable : group;
+  const candidates = withoutHeldBackups(
+    runnable.length > 0 ? runnable : group,
+    providers,
+    session?.now,
+  );
   if (candidates.length === 1) return candidates[0]!;
 
   const ordered = candidates.slice().sort(compareCanonicalRoutes);
@@ -191,7 +223,118 @@ export function foldProviderPlanRoutes<T extends ModelRouteSource>(
   return folded;
 }
 
-/** The `account` step for `defaultModelRoute` — uses the exact same `pickProviderPlanRoute` rule as Search & Favorites, whether balancing is on or off. */
+function providerCanStartModel(provider: ServerProvider, slug: string): boolean {
+  if (
+    !provider.enabled ||
+    !provider.installed ||
+    !isProviderAvailable(provider) ||
+    provider.status === "error" ||
+    provider.status === "disabled" ||
+    provider.auth.status === "unauthenticated"
+  ) {
+    return false;
+  }
+  const model = provider.models.find((entry) => entry.slug === slug);
+  return model !== undefined && model.unavailableReason === undefined;
+}
+
+/** Matches `accountBalance.ts`'s `pickStateRank`: open > confirmed unknown > tight > unconfirmed unknown > out. */
+function fallbackStateRank(provider: ServerProvider, standing: AccountStanding): number {
+  if (standing.state === "open") return 4;
+  if (standing.state === "unknown") return isConfirmedReadyProvider(provider) ? 3 : 1;
+  if (standing.state === "tight") return 2;
+  return 0;
+}
+
+function pickNativeFallbackRoute<T extends ModelRouteSource>(
+  model: MakerModel<T>,
+  candidates: ReadonlyArray<ModelRoute<T>>,
+  pool: ReadonlyArray<ModelRoute<T>>,
+  providers: ReadonlyArray<ServerProvider>,
+  session: AccountRouteSession,
+  isRunnable: (route: ModelRoute<T>) => boolean,
+  preferredInstanceId?: string | null | undefined,
+): ModelRoute<T> | null {
+  const providersById = new Map(
+    providers.map((provider) => [provider.instanceId as string, provider]),
+  );
+  const nativeRoutes = candidates.filter((candidate) => runsOnMakersOwnHarness(model, candidate));
+  if (nativeRoutes.length === 0) return null;
+
+  const startableNative: Array<{
+    readonly provider: ServerProvider;
+    readonly standing: AccountStanding;
+  }> = [];
+  for (const candidate of nativeRoutes) {
+    const provider = providersById.get(candidate.source.instanceId);
+    // Without a provider snapshot we cannot tell whether the native account is nearly out.
+    if (provider === undefined) return null;
+    if (!providerCanStartModel(provider, candidate.source.slug)) continue;
+    const standing = accountStandingForModel(provider, candidate.source.slug, session.now);
+    // Any open or unknown startable native account keeps work on the native harness.
+    if (standing.state !== "tight" && standing.state !== "out") return null;
+    startableNative.push({ provider, standing });
+  }
+
+  const bestNativeRank =
+    startableNative.length === 0
+      ? 0
+      : Math.max(
+          ...startableNative.map((entry) => fallbackStateRank(entry.provider, entry.standing)),
+        );
+
+  const alternatives: Array<{
+    readonly route: ModelRoute<T>;
+    readonly rank: number;
+    readonly spare: number;
+    readonly gateway: number;
+    readonly index: number;
+  }> = [];
+  candidates.forEach((candidate, index) => {
+    if (
+      runsOnMakersOwnHarness(model, candidate) ||
+      (model.family !== "swe" && isDevinRoute(candidate.source))
+    ) {
+      return;
+    }
+    const provider = providersById.get(candidate.source.instanceId);
+    if (!provider || !providerCanStartModel(provider, candidate.source.slug)) return;
+    const standing = accountStandingForModel(provider, candidate.source.slug, session.now);
+    const rank = fallbackStateRank(provider, standing);
+    if (rank <= bestNativeRank) return;
+    alternatives.push({
+      route: candidate,
+      rank,
+      spare: standing.spare,
+      gateway: isGatewayRoute(candidate) ? 1 : 0,
+      index,
+    });
+  });
+
+  if (alternatives.length === 0) return null;
+  alternatives.sort(
+    (left, right) =>
+      right.rank - left.rank ||
+      right.spare - left.spare ||
+      left.gateway - right.gateway ||
+      left.index - right.index,
+  );
+  const winner = alternatives[0]!.route;
+  const winnerKey = providerPlanGroupKey(winner);
+  const winnerGroup = pool.filter((candidate) => providerPlanGroupKey(candidate) === winnerKey);
+  if (winnerGroup.length < 2) return winner;
+  return (
+    pickProviderPlanRoute(winnerGroup, providers, session, isRunnable, preferredInstanceId) ??
+    winner
+  );
+}
+
+/**
+ * The `account` step for `defaultModelRoute` — uses the exact same `pickProviderPlanRoute` rule
+ * as Search & Favorites, whether balancing is on or off. For an unpinned new chat on a model's
+ * native harness, moves to the roomiest other harness only when every startable native account
+ * is `tight` or `out`.
+ */
 export function accountRouteStep<T extends ModelRouteSource>(
   providers: ReadonlyArray<ServerProvider>,
   session: AccountRouteSession,
@@ -200,21 +343,100 @@ export function accountRouteStep<T extends ModelRouteSource>(
   candidates: ReadonlyArray<ModelRoute<T>>,
   allRoutes?: ReadonlyArray<ModelRoute<T>>,
   preferredInstanceId?: string | null | undefined,
+  model?: MakerModel<T> | undefined,
 ) => ModelRoute<T> | null {
-  return (route, candidates, allRoutes, preferredInstanceId) => {
+  return (route, candidates, allRoutes, preferredInstanceId, model) => {
     const key = providerPlanGroupKey(route);
     const pool = allRoutes ?? candidates;
     const group = pool.filter((candidate) => providerPlanGroupKey(candidate) === key);
-    if (group.length < 2) return null;
+    const current = session.instanceId;
+    if (current !== null && current !== undefined) {
+      const kept = group.find((candidate) => candidate.source.instanceId === current);
+      if (kept !== undefined) return kept.key !== route.key ? kept : null;
+    }
+
     const candidateKeys = allRoutes ? new Set(candidates.map((candidate) => candidate.key)) : null;
+    const isRunnable = candidateKeys
+      ? (candidate: ModelRoute<T>) => candidateKeys.has(candidate.key)
+      : () => true;
+
+    if (session.balance !== false && model !== undefined && runsOnMakersOwnHarness(model, route)) {
+      const fallback = pickNativeFallbackRoute(
+        model,
+        candidates,
+        pool,
+        providers,
+        session,
+        isRunnable,
+        preferredInstanceId,
+      );
+      if (fallback !== null) return fallback.key !== route.key ? fallback : null;
+    }
+
+    if (group.length < 2) return null;
     const chosen = pickProviderPlanRoute(
       group,
       providers,
       session,
-      candidateKeys ? (candidate) => candidateKeys.has(candidate.key) : undefined,
+      candidateKeys ? isRunnable : undefined,
       preferredInstanceId,
     );
     return chosen !== null && chosen.key !== route.key ? chosen : null;
+  };
+}
+
+/**
+ * New-chat sticky rerouter that uses the same `defaultModelRoute` + `accountRouteStep` logic as
+ * the web and mobile pickers: models with a preferred native harness start on their native
+ * harness (balanced across its accounts) and move to another harness only when every startable
+ * native account is `tight` or `out`.
+ */
+export function balancedStickyModelRerouter(input: {
+  readonly memory: () => ModelRouteMemory;
+  readonly preferences?:
+    | Readonly<Record<string, { readonly hiddenModels?: ReadonlyArray<string> } | undefined>>
+    | null
+    | undefined;
+}): (
+  selection: { readonly instanceId: string; readonly model: string },
+  providers: ReadonlyArray<ServerProvider>,
+  options?: {
+    readonly balanceAccounts?:
+      | {
+          readonly now: number;
+          readonly accepts?: ((provider: ServerProvider, model: string) => boolean) | undefined;
+        }
+      | null
+      | undefined;
+  },
+) => { readonly instanceId: string; readonly model: string } | null {
+  return (selection, providers, options) => {
+    const providersById = new Map(
+      providers.map((provider) => [provider.instanceId as string, provider]),
+    );
+    const balanceAccounts = options?.balanceAccounts;
+    const route = ownHarnessRouteForRememberedModel(
+      providers,
+      { instanceId: selection.instanceId, slug: selection.model },
+      {
+        memory: input.memory(),
+        isHidden: (ref) =>
+          input.preferences?.[ref.instanceId]?.hiddenModels?.includes(ref.slug) === true,
+        isAvailable: (candidate) => {
+          const provider = providersById.get(candidate.source.instanceId);
+          if (!provider || !providerCanStartModel(provider, candidate.source.slug)) return false;
+          return balanceAccounts?.accepts?.(provider, candidate.source.slug) ?? true;
+        },
+        account: balanceAccounts
+          ? accountRouteStep(providers, {
+              now: balanceAccounts.now,
+              instanceId: null,
+              balance: true,
+            })
+          : undefined,
+      },
+    );
+    return route ? { instanceId: route.instanceId, model: route.slug } : null;
   };
 }
 

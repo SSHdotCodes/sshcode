@@ -21,6 +21,8 @@ import {
 import { makeChildStdio, makeTerminationError } from "./_internal/stdio.ts";
 
 export interface CodexAppServerClientOptions {
+  /** False when nothing reads `raw.notifications`, so none are held for it. */
+  readonly bufferNotifications?: boolean;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (
@@ -175,18 +177,18 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
   const dispatchNotification = (
     notification: CodexProtocol.CodexAppServerIncomingNotification,
   ): Effect.Effect<void, never> => {
-    const schema =
-      notification.method in CodexRpc.SERVER_NOTIFICATION_PARAMS
-        ? CodexRpc.SERVER_NOTIFICATION_PARAMS[
-            notification.method as CodexRpc.ServerNotificationMethod
-          ]
-        : undefined;
-    const handlers = notificationHandlers.get(notification.method) ?? [];
-
-    if (schema) {
+    if (notification.method in CodexRpc.SERVER_NOTIFICATION_PARAMS) {
+      const handlers = notificationHandlers.get(notification.method);
+      if (handlers === undefined) return Effect.void;
+      const schema =
+        CodexRpc.SERVER_NOTIFICATION_PARAMS[
+          notification.method as CodexRpc.ServerNotificationMethod
+        ];
       return decodeNotificationPayload(notification.method, schema, notification.params).pipe(
         Effect.flatMap((decoded) =>
-          Effect.forEach(handlers, (handler) => handler(decoded), { discard: true }),
+          handlers.length === 1
+            ? handlers[0]!(decoded)
+            : Effect.forEach(handlers, (handler) => handler(decoded), { discard: true }),
         ),
         Effect.ignore,
       );
@@ -223,6 +225,9 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.bufferNotifications !== undefined
+      ? { bufferNotifications: options.bufferNotifications }
+      : {}),
     onNotification: dispatchNotification,
     onRequest: dispatchRequest,
   });
@@ -313,6 +318,9 @@ const makeChildProcessClient = Effect.fn(
         )
       )
         return "sign_in_expired" as const;
+      // How Codex's argument parser refuses an option or command it does not have.
+      if (/\berror: (?:unexpected argument|unrecognized subcommand|invalid value) /u.test(tail))
+        return "rejected_launch" as const;
       return undefined;
     }),
     Effect.catch(() => Effect.succeed(undefined)),

@@ -17,6 +17,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { shownPhasesAtom } from "../../state/presentation";
 import { homeThreadShells } from "../../state/threads";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -129,19 +130,15 @@ function BedsideContent(props: {
   // The same shells Home lists, live for as long as the screen shows.
   const allThreads = useWithoutBotThreads(useAtomValue(homeThreadShells.threadShellsAtom));
   const environments = useWorkspaceEnvironments();
+  const connectionPhases = useAtomValue(shownPhasesAtom);
   const snapshot = useMemo(
     () =>
       buildBedsideSnapshot({
         threads: allThreads,
         now,
-        connectionPhases: new Map(
-          environments.map((environment) => [
-            environment.environmentId,
-            environment.connectionState,
-          ]),
-        ),
+        connectionPhases,
       }),
-    [allThreads, environments, now],
+    [allThreads, environments, connectionPhases, now],
   );
 
   const pulse = useSharedValue(1);

@@ -42,7 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { Button } from "~/components/ui/button";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -1128,7 +1128,7 @@ export function TerminalViewport({
   );
 }
 
-interface ThreadTerminalDrawerProps {
+export interface ThreadTerminalDrawerProps {
   mode?: "drawer" | "panel";
   threadRef: ScopedThreadRef;
   threadId: ThreadId;
@@ -1168,7 +1168,7 @@ interface TerminalActionButtonProps {
   disabled?: boolean;
 }
 
-function TerminalActionButton({
+export function TerminalActionButton({
   label,
   className,
   onClick,
@@ -1176,9 +1176,8 @@ function TerminalActionButton({
   disabled,
 }: TerminalActionButtonProps) {
   return (
-    <Popover>
-      <PopoverTrigger
-        openOnHover
+    <Tooltip>
+      <TooltipTrigger
         render={
           <button
             type="button"
@@ -1190,17 +1189,9 @@ function TerminalActionButton({
         }
       >
         {children}
-      </PopoverTrigger>
-      <PopoverPopup
-        tooltipStyle
-        side="bottom"
-        sideOffset={6}
-        align="center"
-        className="pointer-events-none select-none"
-      >
-        {label}
-      </PopoverPopup>
-    </Popover>
+      </TooltipTrigger>
+      <TooltipPopup side="bottom">{label}</TooltipPopup>
+    </Tooltip>
   );
 }
 
@@ -1616,7 +1607,7 @@ export default function ThreadTerminalDrawer({
       data-thread-terminal-drawer
       data-terminal-owner={isPanel ? "right-panel" : "drawer"}
       className={cn(
-        "relative flex min-w-0 flex-col overflow-hidden bg-background",
+        "group/terminal relative flex min-w-0 flex-col overflow-hidden bg-background",
         isPanel ? "h-full flex-1" : "shrink-0 border-t border-border/80",
       )}
       style={isPanel ? undefined : { height: `${drawerHeight}px` }}
@@ -1633,7 +1624,8 @@ export default function ThreadTerminalDrawer({
       ) : null}
 
       {!hasTerminalSidebar && (
-        <div className="pointer-events-none absolute right-2.5 top-2 z-20">
+        // Over the first lines, so only while the mouse is in the terminal.
+        <div className="pointer-events-none absolute right-2.5 top-2 z-20 opacity-0 transition-opacity group-hover/terminal:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-lg border border-border/70 bg-popover/90 shadow-xs backdrop-blur-xs dark:inset-shadow-card-highlight">
             <TerminalActionButton
               disabled={!canOperateTerminal}
@@ -1856,7 +1848,7 @@ export default function ThreadTerminalDrawer({
                         >
                           <GroupIcon className="size-3 shrink-0" />
                           <span className="min-w-0 flex-1 truncate text-left">{groupLabel}</span>
-                          <span className="text-muted-foreground/70 text-3xs tabular-nums">
+                          <span className="text-muted-foreground text-3xs tabular-nums">
                             {terminalCount}
                           </span>
                         </button>

@@ -9,6 +9,14 @@ import {
 } from "@t3tools/provider-core/server/maintenance";
 import { object } from "./NativePreferences.ts";
 
+/** Thrown when staging hits a transient lock or busy condition and should retry later without recording a failure. */
+export class HarnessUpdateDeferredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HarnessUpdateDeferredError";
+  }
+}
+
 type Phase = "checking" | "updated" | "undone" | "restored" | "failed" | "blocked";
 export interface RecordOfUpdate {
   readonly phase: Phase;
@@ -307,6 +315,12 @@ export async function installRelease(
     await save(inst, done);
     return done;
   } catch (error) {
+    if (error instanceof HarnessUpdateDeferredError && !committed && (await selected(inst.entry)) === before) {
+      if (inst.stage) await NodeFSP.rm(folder, { force: true, recursive: true }).catch(() => {});
+      await NodeFSP.unlink(link).catch(() => {});
+      await NodeFSP.unlink(old).catch(() => {});
+      throw error;
+    }
     const reason = failureReason(error);
     if (reason) rec = { ...rec, reason };
     if (!committed && (await selected(inst.entry)) === before) {

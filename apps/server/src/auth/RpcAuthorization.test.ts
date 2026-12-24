@@ -9,6 +9,7 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
   AuthOrchestrationOperateScope,
@@ -39,11 +40,50 @@ import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
   it("requires permission to see both usage data and the chats contributing it", () => {
-    const method = WS_METHODS.serverGetUsageContributors;
     const scopes = [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
-    expect(clientRpcRequiredScopes(method, {})).toEqual(scopes);
-    expect(RpcAuthorization.requiredScopesForRpcCall(method, {})).toEqual(scopes);
+    for (const method of [WS_METHODS.serverGetUsageContributors, WS_METHODS.serverGetThreadUsage])
+      expect(RpcAuthorization.requiredScopesForRpcCall(method, {})).toEqual(scopes);
+    expect(clientRpcRequiredScopes(WS_METHODS.serverGetUsageContributors, {})).toEqual(scopes);
+    // The app's query for one chat never asks for permission first, so a rule here would refuse it.
+    expect(clientRpcRequiredScopes(WS_METHODS.serverGetThreadUsage, {})).toEqual([]);
   });
+
+  it.effect(
+    "rejects server.getThreadUsage for a diagnostics-only token before the handler runs",
+    () =>
+      Effect.gen(function* () {
+        let handled = 0;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RPC_REQUIRED_SCOPES,
+              typeof WS_METHODS.serverGetThreadUsage
+            > => tag !== WS_METHODS.serverGetThreadUsage,
+          ),
+        );
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              group.toLayerHandler(WS_METHODS.serverGetThreadUsage, () =>
+                Effect.sync(() => {
+                  handled++;
+                }).pipe(Effect.andThen(Effect.never)),
+              ),
+              RpcAuthorization.layer([AuthDiagnosticsReadScope]),
+            ),
+          ),
+        );
+        expect(
+          yield* client[WS_METHODS.serverGetThreadUsage]({
+            threadId: ThreadId.make("thread-1"),
+            timeZone: "UTC",
+          }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthOrchestrationReadScope });
+        expect(handled).toBe(0);
+      }).pipe(Effect.scoped),
+  );
 
   it("requires settings write to create a chat with a server or skill enabled", () => {
     for (const group of ["skills", "mcpServers"]) {
@@ -661,6 +701,62 @@ describe("settings mutation authorization", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("saving project scripts needs task operation as well as the settings grant", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-1");
+      const scripts = [
+        {
+          id: "setup",
+          name: "Setup",
+          command: "pnpm install",
+          icon: "play" as const,
+          runOnWorktreeCreate: true,
+        },
+      ];
+      const update = (scopes: Parameters<typeof RpcAuthorization.layer>[0]) => {
+        let handled = 0;
+        return RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+                Effect.sync(() => {
+                  handled++;
+                  return DEFAULT_SERVER_SETTINGS;
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+          Effect.map((client) => ({ client, handled: () => handled })),
+        );
+      };
+      const patches = [
+        { defaultProjectScripts: scripts },
+        { projectScriptOverrides: { [projectId]: scripts } },
+        { projectSettingsOverrides: { [projectId]: { defaultProjectScripts: scripts } } },
+      ];
+
+      const settingsOnly = yield* update([AuthSettingsWriteScope]);
+      for (const patch of patches) {
+        expect(
+          yield* settingsOnly.client[WS_METHODS.serverUpdateSettings]({ patch }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthOrchestrationOperateScope });
+      }
+      expect(settingsOnly.handled()).toBe(0);
+      // Settings that carry no script stay with the settings grant alone.
+      yield* settingsOnly.client[WS_METHODS.serverUpdateSettings]({
+        patch: { projectScriptOverrides: { [projectId]: null } },
+      });
+      expect(settingsOnly.handled()).toBe(1);
+
+      const operator = yield* update([AuthSettingsWriteScope, AuthOrchestrationOperateScope]);
+      for (const patch of patches) {
+        yield* operator.client[WS_METHODS.serverUpdateSettings]({ patch });
+      }
+      expect(operator.handled()).toBe(patches.length);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "requires settings access for guarded ranking writes even alongside a provider mutation",
     () =>
@@ -724,6 +820,44 @@ describe("settings mutation authorization", () => {
         ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
         expect(handled).toBe(1);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("lets only a settings grant change or seed the owner's Auto switch", () =>
+    Effect.gen(function* () {
+      const patches = [
+        { autoModelEnabled: false },
+        { migrateModelPreferences: { autoModelEnabled: false } },
+      ];
+      for (const owner of [false, true]) {
+        const scopes = owner
+          ? [AuthSettingsWriteScope]
+          : [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+        let handled = 0;
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+                Effect.sync(() => {
+                  handled++;
+                  return DEFAULT_SERVER_SETTINGS;
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        for (const patch of patches) {
+          const result = yield* client[WS_METHODS.serverUpdateSettings]({ patch }).pipe(
+            Effect.flip,
+            Effect.option,
+          );
+          if (owner) expect(result._tag).toBe("None");
+          else
+            expect(result).toMatchObject({ value: { requiredPermission: AuthSettingsWriteScope } });
+        }
+        expect(handled).toBe(owner ? 2 : 0);
+      }
+    }).pipe(Effect.scoped),
   );
 
   it.effect("does not let a settings grant create or remove providers", () =>
@@ -995,6 +1129,24 @@ it.effect("withholds outside-agent codes and commands from every incomplete gran
   }).pipe(Effect.scoped),
 );
 
+it("asks for the scopes of every file in a batch of asset URLs", () => {
+  const scopes = (resources: ReadonlyArray<unknown>) =>
+    RpcAuthorization.requiredScopesForRpcCall(WS_METHODS.assetsCreateUrls, { resources });
+  const attachment = { _tag: "attachment", attachmentId: "image" };
+  const file = { _tag: "media-file", threadId: "thread", path: "/repo/image.png" };
+  const picture = {
+    _tag: "attachment",
+    attachmentId: "picture~" + "a".repeat(64) + "~12345678-1234-1234-1234-123456789abc",
+  };
+  expect(scopes([attachment, attachment])).toEqual([AuthOrchestrationReadScope]);
+  expect(scopes([attachment, file])).toEqual([AuthOrchestrationReadScope, AuthFilesystemReadScope]);
+  expect(scopes([attachment, picture])).toEqual([
+    AuthOrchestrationReadScope,
+    AuthOrchestrationOperateScope,
+  ]);
+  expect(() => scopes([])).toThrow();
+});
+
 it("requires an owner operate grant to mint a private picture URL", () => {
   const id = "picture~" + "a".repeat(64) + "~12345678-1234-1234-1234-123456789abc";
   for (const attachmentId of [id, "./" + id]) {
@@ -1004,4 +1156,19 @@ it("requires an owner operate grant to mint a private picture URL", () => {
       }),
     ).toContain(AuthOrchestrationOperateScope);
   }
+});
+
+it("aligns client and server scopes for reading and changing encrypted-only remote connections", () => {
+  expect(requiredScopeForRpcMethod(WS_METHODS.ownerPhonesEncryptedOnlyGet)).toBe(
+    AuthSettingsWriteScope,
+  );
+  expect(clientRpcRequiredScopes(WS_METHODS.ownerPhonesEncryptedOnlyGet, undefined)).toEqual([
+    AuthSettingsWriteScope,
+  ]);
+  expect(requiredScopeForRpcMethod(WS_METHODS.ownerPhonesEncryptedOnlySet)).toBe(
+    AuthAccessWriteScope,
+  );
+  expect(clientRpcRequiredScopes(WS_METHODS.ownerPhonesEncryptedOnlySet, undefined)).toEqual([
+    AuthAccessWriteScope,
+  ]);
 });

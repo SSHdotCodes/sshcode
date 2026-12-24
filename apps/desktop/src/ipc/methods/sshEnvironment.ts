@@ -140,6 +140,7 @@ export const resolveSshHost = DesktopIpc.makeIpcMethod({
 
 export const ensureSshEnvironment = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.ENSURE_SSH_ENVIRONMENT_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: Schema.Struct({
     ...DesktopSshEnvironmentEnsureInputSchema.fields,
     target: SshTargetInput,
@@ -173,6 +174,7 @@ export const disconnectSshEnvironment = DesktopIpc.makeIpcMethod({
 
 export const fetchSshEnvironmentDescriptor = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.FETCH_SSH_ENVIRONMENT_DESCRIPTOR_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: DesktopSshHttpBaseUrlInputSchema,
   result: ExecutionEnvironmentDescriptor,
   handler: Effect.fn("desktop.ipc.sshEnvironment.fetchDescriptor")(function* ({ httpBaseUrl }) {
@@ -184,6 +186,7 @@ export const fetchSshEnvironmentDescriptor = DesktopIpc.makeIpcMethod({
 
 export const bootstrapSshBearerSession = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.BOOTSTRAP_SSH_BEARER_SESSION_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: DesktopSshBearerBootstrapInputSchema,
   result: AuthAccessTokenResult,
   handler: Effect.fn("desktop.ipc.sshEnvironment.bootstrapBearerSession")(function* ({
@@ -201,6 +204,7 @@ export const bootstrapSshBearerSession = DesktopIpc.makeIpcMethod({
 
 export const fetchSshSessionState = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.FETCH_SSH_SESSION_STATE_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: DesktopSshBearerRequestInputSchema,
   result: AuthSessionState,
   handler: Effect.fn("desktop.ipc.sshEnvironment.fetchSessionState")(function* ({
@@ -218,6 +222,7 @@ export const fetchSshSessionState = DesktopIpc.makeIpcMethod({
 
 export const issueSshWebSocketTicket = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.ISSUE_SSH_WEBSOCKET_TOKEN_CHANNEL,
+  callers: DesktopIpc.ANY_APP_WINDOW,
   payload: DesktopSshBearerRequestInputSchema,
   result: AuthWebSocketTicketResult,
   handler: Effect.fn("desktop.ipc.sshEnvironment.issueWebSocketTicket")(function* ({

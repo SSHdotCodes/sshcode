@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { failureNeedsYou, UNOPENED_FAILURE_ATTENTION_MS } from "./state/threadInbox.ts";
+import { effectiveSnoozed } from "./state/threadSettled.ts";
 import { remoteHeldNeedsYouText, remoteLinkPeerName, threadLinksOf } from "./threadLinks.ts";
 
 /**
@@ -236,13 +237,30 @@ function leadShell(
   return current && current !== shell ? current : null;
 }
 
-function isLive(shell: EnvironmentThreadShell | undefined): shell is EnvironmentThreadShell {
-  return (
-    shell !== undefined &&
-    shell.archivedAt === null &&
-    shell.deletedAt === null &&
-    !isHelperThreadId(shell.id)
-  );
+function isLive(
+  shell: EnvironmentThreadShell | undefined,
+  nowIso: string,
+  byId: ReadonlyMap<string, EnvironmentThreadShell>,
+): shell is EnvironmentThreadShell {
+  if (
+    shell === undefined ||
+    shell.archivedAt !== null ||
+    shell.deletedAt !== null ||
+    isHelperThreadId(shell.id) ||
+    effectiveSnoozed(shell, { now: nowIso })
+  )
+    return false;
+  if (isSubagent(shell)) {
+    const lead = leadShell(shell, byId);
+    if (
+      lead !== null &&
+      (lead.archivedAt !== null ||
+        lead.deletedAt !== null ||
+        effectiveSnoozed(lead, { now: nowIso }))
+    )
+      return false;
+  }
+  return true;
 }
 
 /** Pending answers: options as buttons only for one single-select question with at most four. */
@@ -264,7 +282,7 @@ export function answerActions(item: NeedsYouItem): ReadonlyArray<NeedsYouAction>
   return [...actions.filter((a) => a.recommended), ...actions.filter((a) => !a.recommended)];
 }
 
-/** Approve and Deny, limited to the decisions the provider advertised. */
+/** Approve and Decline, limited to the decisions the provider advertised. */
 export function approvalActions(item: NeedsYouItem): ReadonlyArray<NeedsYouAction> {
   if (item.responseCapability !== "live") return [];
   const offered = item.approvalOptions;
@@ -275,7 +293,7 @@ export function approvalActions(item: NeedsYouItem): ReadonlyArray<NeedsYouActio
       ? [{ type: "approval" as const, decision: "accept" as const, label: "Approve" }]
       : []),
     ...(allows("decline")
-      ? [{ type: "approval" as const, decision: "decline" as const, label: "Deny" }]
+      ? [{ type: "approval" as const, decision: "decline" as const, label: "Decline" }]
       : []),
   ];
 }
@@ -347,7 +365,10 @@ export function needsYouEnvironmentRows(
   now: number,
 ): ReadonlyArray<NeedsYouRow> {
   const { environmentId } = environment;
+  const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
   const byId = new Map(environment.shells.map((shell) => [String(shell.id), shell]));
+  const live = (shell: EnvironmentThreadShell | undefined): shell is EnvironmentThreadShell =>
+    isLive(shell, nowIso, byId);
   const rows: NeedsYouRow[] = [];
   const base = {
     environmentId,
@@ -377,7 +398,7 @@ export function needsYouEnvironmentRows(
   };
 
   for (const shell of environment.includeRemoteLinks === true ? environment.shells : []) {
-    if (!isLive(shell)) continue;
+    if (!live(shell)) continue;
     for (const link of threadLinksOf(shell)) {
       const remote = link.remote;
       if (remote === undefined) continue;
@@ -425,14 +446,14 @@ export function needsYouEnvironmentRows(
 
   if (environment.includePausedLinks) {
     for (const shell of environment.shells) {
-      if (!isLive(shell)) continue;
+      if (!live(shell)) continue;
       for (const link of threadLinksOf(shell)) {
         if (link.pausedAt === undefined || link.anchorThreadId !== shell.id) continue;
         const peer = link.memberIds
           .map((id) => byId.get(id))
           .find(
             (candidate) =>
-              isLive(candidate) &&
+              live(candidate) &&
               candidate.id !== shell.id &&
               threadLinksOf(candidate).some((entry) => entry.id === link.id),
           );
@@ -460,7 +481,7 @@ export function needsYouEnvironmentRows(
   for (const item of environment.items ?? []) {
     if (!KIND_RANK.has(item.kind) && item.kind !== "board-question") continue;
     const shell = byId.get(String(item.threadId));
-    if (!isLive(shell)) continue;
+    if (!live(shell)) continue;
     const since = DateTime.toEpochMillis(item.at);
     const key = `${environmentId}:${item.id}`;
     switch (item.kind) {
@@ -564,7 +585,7 @@ export function needsYouEnvironmentRows(
       ? null
       : new Set(environment.items.filter((item) => item.kind === "plan").map((i) => i.threadId));
   for (const shell of environment.shells) {
-    if (!isLive(shell)) continue;
+    if (!live(shell)) continue;
     if (
       failureNeedsYou(shell, now) ||
       (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, byId), now))
@@ -601,7 +622,7 @@ export function needsYouEnvironmentRows(
     // Only when it blocks work: a chat on it still waits to go on.
     const blocked = environment.shells.some(
       (shell) =>
-        isLive(shell) &&
+        live(shell) &&
         !isSubagent(shell) &&
         shell.providerInstanceId === provider.instanceId &&
         shell.settledOverride !== "settled" &&
@@ -743,14 +764,14 @@ export function withoutResolved(
   return resolved.size === 0 ? rows : rows.filter((row) => !resolved.has(row.key));
 }
 
-/** "4 min", "2 h", "3 d": how long a row has waited. */
+/** "4m", "2h", "3d": how long a row has waited, in the same short form as other chat times. */
 export function waitedLabel(since: number, now: number): string {
   const minutes = Math.max(0, Math.floor((now - since) / 60_000));
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours} h`;
-  return `${Math.floor(hours / 24)} d`;
+  if (hours < 48) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
 }
 
 /** A row without answer buttons shows at most this many option pictures; "+N" opens the chat. */

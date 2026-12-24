@@ -3,6 +3,7 @@ import { teamBoardNote } from "@t3tools/client-runtime/work-log/team-board-note"
 import { TeamBoardNoteRow } from "./TeamBoardNoteRow";
 import { formatTranscriptTimestamp } from "../../lib/time";
 import { CreatedChatCard } from "./CreatedChatCard";
+import { noticeIsDivider } from "@t3tools/client-runtime/state/chat-dividers";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 import { SubagentStatusDot } from "./SubagentStatusDot";
 import { ThreadSubagentGroup } from "./thread-subagent-group";
@@ -46,9 +47,6 @@ import {
 import { type ColorValue, Linking, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import {
-  AGENT_MODEL_NOTICE_PREFIX,
-  SUBAGENTS_MOVED_NOTICE_PREFIX,
-  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
   type RunId,
@@ -1093,10 +1091,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
 
   if (
     row.projectedItem.item.type === "system_notice" &&
-    (row.projectedItem.item.id.startsWith("terminal:") ||
-      row.projectedItem.item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
-      row.projectedItem.item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX) ||
-      row.projectedItem.item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX))
+    noticeIsDivider(row.projectedItem.item.id)
   ) {
     return <NoticeDividerRow message={row.projectedItem.item.message} cutText={row.cutText} />;
   }

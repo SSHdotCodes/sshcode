@@ -24,11 +24,11 @@ describe("pickedScratchFolder", () => {
   });
 
   it("hides the app's own worktree folders (subagents, chats moved from another computer)", () => {
-    const worktrees = ["/home/example/.local/share/rtx-pro-apps/sshcode/data/worktrees"];
+    const worktrees = ["/home/example/.local/share/sshcode/data/worktrees"];
     expect(
       pickedScratchFolder(
-        "/home/example/.local/share/rtx-pro-apps/sshcode/data/worktrees/project-a/t3-12345678",
-        "/home/example/.local/share/rtx-pro-apps/sshcode/work/scratch",
+        "/home/example/.local/share/sshcode/data/worktrees/project-a/t3-12345678",
+        "/home/example/.local/share/sshcode/work/scratch",
         worktrees,
       ),
     ).toBeNull();

@@ -1,4 +1,5 @@
 import { AuthFilesystemReadScope, EnvironmentId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -7,12 +8,8 @@ const mocks = vi.hoisted(() => ({
   executeAtomQuery: vi.fn(),
   getProjectFileQueryAtom: vi.fn(() => Atom.make(AsyncResult.initial())),
   resolveProjectFileQueryData: vi.fn(
-    (
-      _environmentId: EnvironmentId,
-      _cwd: string,
-      _relativePath: string | null,
-      data: unknown,
-    ) => data,
+    (_environmentId: EnvironmentId, _cwd: string, _relativePath: string | null, data: unknown) =>
+      data,
   ),
 }));
 
@@ -62,6 +59,11 @@ describe("readT3ProjectFile", () => {
     expect(result).toBeNull();
     expect(mocks.getProjectFileQueryAtom).not.toHaveBeenCalled();
     expect(mocks.executeAtomQuery).not.toHaveBeenCalled();
+  });
+
+  it("uses no project defaults when the file query is interrupted", async () => {
+    mocks.executeAtomQuery.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    await expect(readT3ProjectFile(environmentId, "/repo")).resolves.toBeNull();
   });
 
   it("reads and parses t3.json when filesystem read scope is granted", async () => {

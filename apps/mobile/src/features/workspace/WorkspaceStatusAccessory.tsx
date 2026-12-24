@@ -6,6 +6,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   isUsageWindowAlmostOut,
+  isUsageWindowLimited,
   usedPercentLabel,
   recentUseBySource,
   limitPoolIconUrl,
@@ -94,10 +95,9 @@ function LimitRing(props: { readonly limits: ProviderLimits; readonly size?: num
   const stroke = size > RING_SIZE ? 3 : 2.5;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
-  const used = Math.min(
-    isUsageWindowAlmostOut(tightest) ? 99 : 100,
-    Math.max(0, tightest.usedPercent),
-  );
+  const used = isUsageWindowLimited(tightest)
+    ? 100
+    : Math.min(isUsageWindowAlmostOut(tightest) ? 99 : 100, Math.max(0, tightest.usedPercent));
   return (
     <View style={{ width: size, height: size, opacity: older ? 0.45 : 1 }}>
       <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
@@ -324,7 +324,8 @@ export function WorkspaceStatusAccessory(props: {
   const providers = useMemo(
     () =>
       summarizeProviderLimits(
-        collectLimitPools(collectLimitAccounts(presentations), now, recentUse),
+        collectLimitPools(collectLimitAccounts(presentations, { now }), now, recentUse),
+        now,
       ),
     [now, presentations, recentUse],
   );

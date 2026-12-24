@@ -40,7 +40,8 @@ export function ThreadDetailsControl({
   panel?: boolean;
   part?: keyof typeof parts;
   multiline?: boolean;
-  tone?: "default" | "muted" | "primary" | "destructive";
+  /** `destructive-hover` rests quiet and turns red under the pointer, for a Stop on every row. */
+  tone?: "default" | "muted" | "primary" | "destructive" | "destructive-hover";
 }) {
   const control = useRender({
     defaultTagName: "button",
@@ -53,8 +54,9 @@ export function ThreadDetailsControl({
           parts[part],
           multiline && "h-auto min-h-8 py-0.75 disabled:opacity-100 sm:h-auto",
           tone === "muted" &&
-            "text-muted-foreground hover:text-foreground/80 dark:text-muted-foreground/70 dark:hover:text-foreground/80",
+            "text-muted-foreground hover:text-foreground/80 dark:hover:text-foreground/80",
           tone === "primary" && "text-primary hover:text-primary",
+          tone === "destructive-hover" && "hover:text-destructive",
           tone === "destructive" &&
             "text-destructive hover:text-destructive data-pressed:text-destructive",
           className,

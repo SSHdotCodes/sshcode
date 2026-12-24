@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
  * in its own transient scope, so systemd-oomd (which kills whole leaf cgroups)
  * kills one agent instead of the server and every other agent.
  *
- * On macOS agents (not terminals) run at utility priority instead, so their
+ * On macOS agents (not terminals) start slightly less urgent instead, so their
  * work waits for the window and the server.
  *
  * The server provides the real implementation. The default leaves commands

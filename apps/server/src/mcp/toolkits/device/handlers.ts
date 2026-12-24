@@ -3,12 +3,18 @@ import {
   type DeviceHostId,
   type DeviceId,
   type DevicePlatform,
+  type DeviceServiceState,
   type DeviceSummary,
+  type DeviceToolError,
+  type DeviceToolOpenInput,
+  type DeviceToolOpenResult,
   DeviceToolUnavailableError,
   LOCAL_DEVICE_HOST_ID,
   type OrchestratorMcpFailure,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../../../config.ts";
@@ -18,6 +24,7 @@ import { nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as AnswerSoon from "../../../utils/answerSoon.ts";
 import { loadCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
 
@@ -98,9 +105,11 @@ const pickDevice = (
   Effect.gen(function* () {
     const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
     if (input.deviceId !== undefined) {
-      const match = devices.find(
-        (device) => device.hostId === hostId && device.id === input.deviceId,
-      );
+      const onHost = devices.filter((device) => device.hostId === hostId);
+      const match =
+        onHost.find((device) => device.id === input.deviceId) ??
+        // An emulator is listed by its name until it runs, then by a serial.
+        onHost.find((device) => device.platform === "android" && device.name === input.deviceId);
       if (match) return match;
       return yield* new DeviceToolUnavailableError({
         reason: `No device ${input.deviceId} on host ${hostId}. Call device_list for current ids.`,
@@ -131,19 +140,125 @@ const pickDevice = (
 const toolError = (error: DeviceError | DeviceToolUnavailableError | OrchestratorMcpFailure) =>
   error;
 
+/** What a `device_open` that is not done yet waits for, from what the Device panel shows. */
+const stillOpening = (state: DeviceServiceState, threadId: ThreadId, hostId: DeviceHostId) => {
+  const booting = state.bootingDevices?.find(
+    (device) => device.threadId === threadId && device.hostId === hostId,
+  );
+  const waitsFor =
+    booting !== undefined
+      ? `${booting.name} is booting.`
+      : (DeviceService.whyListIsNotCurrent(state.hostStatuses[hostId]) ??
+        "The device is still opening.");
+  return new DeviceToolUnavailableError({
+    reason: `${waitsFor} It goes on; call device_open again to wait for it.`,
+  });
+};
+
+const openDevice = Effect.fnUntraced(function* (threadId: ThreadId, input: DeviceToolOpenInput) {
+  const devices = yield* DeviceService.DeviceService;
+  const state = yield* devices.listHost(input.hostId ?? LOCAL_DEVICE_HOST_ID);
+  if (state.hostStatus === "disabled") {
+    return yield* new DeviceToolUnavailableError({
+      reason:
+        "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
+    });
+  }
+  const notCurrent = DeviceService.whyListIsNotCurrent(
+    state.hostStatuses[input.hostId ?? LOCAL_DEVICE_HOST_ID],
+  );
+  const target = yield* pickDevice(state.devices, input).pipe(
+    // Missing from a list that did not arrive says nothing about the device.
+    Effect.mapError((missing) =>
+      notCurrent === undefined
+        ? missing
+        : new DeviceToolUnavailableError({
+            reason: `${notCurrent} Call device_open again in a minute.`,
+          }),
+    ),
+  );
+  // Resolve consent and agent connectivity before booting or registering a session.
+  const agentArgs = yield* devices.agentTarget({
+    threadId,
+    hostId: target.hostId,
+    deviceId: target.id,
+  });
+  const session = yield* devices.open({
+    threadId,
+    hostId: target.hostId,
+    deviceId: target.id,
+    platform: target.platform,
+  });
+  const after = yield* devices.state;
+  const device =
+    after.devices.find(
+      (candidate) => candidate.hostId === session.hostId && candidate.id === session.deviceId,
+    ) ?? target;
+  const targetArgs = [...agentDeviceTargetArgs(device), ...agentArgs];
+  const config = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const shimDir = yield* ensureAgentDeviceShim({
+    entryPath: yield* devices.agentCli,
+    stateDir: config.stateDir,
+  }).pipe(
+    Effect.mapError(
+      (error) =>
+        new DeviceToolUnavailableError({
+          reason:
+            error._tag === "NodeRuntimeUnavailableError"
+              ? nodeRuntimeUnavailableMessage("Device automation")
+              : "Could not prepare the agent-device launcher.",
+          cause: error,
+        }),
+    ),
+  );
+  const command = path.join(shimDir, platform === "win32" ? "agent-device.cmd" : "agent-device");
+  return {
+    device,
+    agentDevice: { command, targetArgs },
+    quickStart: agentDeviceQuickStart(device, targetArgs, command),
+  };
+});
+
+/** A finished open is quick to ask for again; after a failed one that would install or boot anew. */
+const makeDeviceOpen = AnswerSoon.make<DeviceToolOpenResult, DeviceToolError>({
+  keep: Exit.isFailure,
+  keepFor: "5 minutes",
+}).pipe(
+  Effect.map((openSoon) =>
+    McpToolAccess.actsAsCaller((input: DeviceToolOpenInput) =>
+      Effect.gen(function* () {
+        const scope = yield* requireDeviceAccess;
+        const { threadId } = scope.thread;
+        const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
+        const devices = yield* DeviceService.DeviceService;
+        return yield* openSoon({
+          key: [threadId, hostId, input.platform ?? "", input.deviceId ?? ""].join("\n"),
+          work: openDevice(threadId, input),
+          still: () =>
+            Effect.flatMap(devices.state, (state) =>
+              Effect.fail(stillOpening(state, threadId, hostId)),
+            ),
+        });
+      }).pipe(Effect.mapError(toolError)),
+    ),
+  ),
+);
+
 const handlers = {
   device_list: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* requireDeviceAccess;
       const devices = yield* DeviceService.DeviceService;
-      const state = yield* devices.list;
+      const hostId = input?.hostId;
+      const state = yield* hostId === undefined ? devices.listSoon : devices.listHost(hostId);
       if (state.hostStatus === "disabled") {
         return yield* new DeviceToolUnavailableError({
           reason:
             "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
         });
       }
-      const hostId = input?.hostId;
       const open = state.sessions
         .filter((session) => session.threadId === scope.thread.threadId)
         .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId }));
@@ -156,65 +271,6 @@ const handlers = {
           ? state.devices.filter((device) => device.hostId === hostId)
           : state.devices,
         open,
-      };
-    }).pipe(Effect.mapError(toolError)),
-  ),
-  device_open: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* requireDeviceAccess;
-      const devices = yield* DeviceService.DeviceService;
-      const state = yield* devices.list;
-      if (state.hostStatus === "disabled") {
-        return yield* new DeviceToolUnavailableError({
-          reason:
-            "Device support is off. Ask the user to enable it in the Device panel before installing or starting device tools.",
-        });
-      }
-      const target = yield* pickDevice(state.devices, input);
-      // Resolve consent and agent connectivity before booting or registering a session.
-      const agentArgs = yield* devices.agentTarget({
-        threadId: scope.thread.threadId,
-        hostId: target.hostId,
-        deviceId: target.id,
-      });
-      const session = yield* devices.open({
-        threadId: scope.thread.threadId,
-        hostId: target.hostId,
-        deviceId: target.id,
-        platform: target.platform,
-      });
-      const after = yield* devices.state;
-      const device =
-        after.devices.find(
-          (candidate) => candidate.hostId === session.hostId && candidate.id === session.deviceId,
-        ) ?? target;
-      const targetArgs = [...agentDeviceTargetArgs(device), ...agentArgs];
-      const config = yield* ServerConfig.ServerConfig;
-      const path = yield* Path.Path;
-      const platform = yield* HostProcess.Platform;
-      const shimDir = yield* ensureAgentDeviceShim({
-        entryPath: yield* devices.agentCli,
-        stateDir: config.stateDir,
-      }).pipe(
-        Effect.mapError(
-          (error) =>
-            new DeviceToolUnavailableError({
-              reason:
-                error._tag === "NodeRuntimeUnavailableError"
-                  ? nodeRuntimeUnavailableMessage("Device automation")
-                  : "Could not prepare the agent-device launcher.",
-              cause: error,
-            }),
-        ),
-      );
-      const command = path.join(
-        shimDir,
-        platform === "win32" ? "agent-device.cmd" : "agent-device",
-      );
-      return {
-        device,
-        agentDevice: { command, targetArgs },
-        quickStart: agentDeviceQuickStart(device, targetArgs, command),
       };
     }).pipe(Effect.mapError(toolError)),
   ),
@@ -263,7 +319,7 @@ const handlers = {
       return {};
     }).pipe(Effect.mapError(toolError)),
   ),
-} satisfies McpToolAccess.Handlers<typeof DeviceToolkit.tools>;
+} satisfies Omit<McpToolAccess.Handlers<typeof DeviceToolkit.tools>, "device_open">;
 
 /** Width and height from the IHDR chunk; a PNG that lacks one reports 0×0. */
 export function pngDimensions(png: Uint8Array): { width: number; height: number } {
@@ -280,7 +336,10 @@ export function pngDimensions(png: Uint8Array): { width: number; height: number 
 
 const { device_screenshot, ...standardHandlers } = handlers;
 
-export const layerStandard = McpToolAccess.toLayer(DeviceStandardToolkit, standardHandlers);
+export const layerStandard = McpToolAccess.toLayer(
+  DeviceStandardToolkit,
+  Effect.map(makeDeviceOpen, (device_open) => ({ ...standardHandlers, device_open })),
+);
 
 export const layerScreenshot = McpToolAccess.toLayer(DeviceScreenshotToolkit, {
   device_screenshot,

@@ -43,6 +43,8 @@ export interface ProcessDelta {
 
 export interface MergeProcessesInput {
   readonly serverPid: number;
+  /** The server's process launcher on Linux. What it started is shown as started by the server. */
+  readonly launcherPid?: number | undefined;
   readonly sidecarPid: Option.Option<number>;
   readonly fallbackSampledAtMs: number;
   readonly nativeSnapshot: Option.Option<ResourceMonitorSnapshotEvent>;
@@ -376,7 +378,12 @@ function aggregate(
 export function mergeProcesses(input: MergeProcessesInput): MergeProcessesResult {
   const nativeProcesses = Option.match(input.nativeSnapshot, {
     onNone: () => [] as ReadonlyArray<ResourceMonitorProcessSample>,
-    onSome: (snapshot) => snapshot.processes,
+    onSome: (snapshot) =>
+      input.launcherPid === undefined
+        ? snapshot.processes
+        : snapshot.processes.map((process) =>
+            process.ppid === input.launcherPid ? { ...process, ppid: input.serverPid } : process,
+          ),
   });
   const electronMetrics = Option.match(input.desktopSnapshot, {
     onNone: () => [] as ReadonlyArray<DesktopElectronProcessMetric>,

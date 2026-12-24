@@ -29,12 +29,16 @@ import {
   orderMakersByUse,
   OTHER_MAKER_ID,
 } from "@t3tools/client-runtime/model-makers";
-import { readThreadShells, useServerConfigs } from "../../state/entities";
+import { readThreadShells } from "../../state/entities";
 import {
   favoriteIdentity,
   favoritesByIdentity,
+  pendingFavoritesAtom,
   planModelFavoriteToggle,
+  setModelFavorite,
+  withPendingFavorites,
 } from "@t3tools/client-runtime/model-favorites";
+import { favoriteConfigsAtom } from "../../state/modelFavorites";
 import { environmentPresentations } from "../../state/presentation";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { pickerFavoriteRefs, favoriteMovePeer } from "./modelPickerFavorites";
@@ -78,8 +82,16 @@ import {
   useLayoutEffect,
   useRef,
 } from "react";
-import { ArrowUpRightIcon, ChevronRightIcon, PlusIcon, SparklesIcon } from "lucide-react";
-import { ModelListRow, SortableModelRow } from "./ModelListRow";
+import { ArrowUpRightIcon, ChevronRightIcon, PlusIcon, RouteIcon } from "lucide-react";
+import {
+  AUTO_MODEL_DESCRIPTION,
+  AUTO_MODEL_FAVORITE,
+  AUTO_MODEL_LABEL,
+  AUTO_MODEL_NEW_CHAT_DESCRIPTION,
+  type AutoModelMenu,
+  autoModelListed,
+} from "@t3tools/client-runtime/auto-model";
+import { ModelFavoriteButton, ModelListRow, SortableModelRow } from "./ModelListRow";
 import {
   makerRailSelection,
   ModelPickerSidebar,
@@ -100,9 +112,12 @@ import {
 } from "@t3tools/client-runtime/account-routes";
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
+  MODEL_PICKER_AUTO_KEY,
+  modelKeyOfRow,
   modelPickerLegacySectionKey,
   modelPickerMacAppKey,
   modelPickerModelKey,
+  modelPickerOfferKey,
   parseModelPickerLegacySectionKey,
   parseModelPickerMacAppKey,
   parseModelPickerModelKey,
@@ -182,7 +197,7 @@ export function modelPickerEmptyState(searching: boolean, favorites: boolean, ca
   }
   return {
     title: "No models available",
-    description: "Check the selected provider in Settings → Providers.",
+    description: "Check the selected provider in Settings › Providers.",
   };
 }
 
@@ -333,8 +348,13 @@ export function resolvePickerBrowsingRoute<T extends ModelRouteSource>(input: {
     const available = input.model.routes.filter(input.isAvailable);
     const candidates = available.length > 0 ? available : input.model.routes;
     return (
-      input.accountStep(activeRoute, candidates, input.model.routes, input.lastUsed?.instanceId) ??
-      activeRoute
+      input.accountStep(
+        activeRoute,
+        candidates,
+        input.model.routes,
+        input.lastUsed?.instanceId,
+        input.model,
+      ) ?? activeRoute
     );
   }
   return modelPickerRowRoute(input.model, {
@@ -493,6 +513,8 @@ export function adjacentModelPickerProvider(input: {
 }
 
 const EMPTY_MODEL_JUMP_LABELS = new Map<string, string>();
+const EMPTY_OFFERS: ReadonlyArray<ModelPickerItem> = [];
+const MAX_OFFERS = 3;
 const MODEL_LIST_ESTIMATED_ITEM_SIZE = 52;
 const FAVORITE_DRAG_MODIFIERS = [restrictToVerticalAxis, restrictToFirstScrollableAncestor];
 
@@ -502,9 +524,14 @@ function ModelListSeparator() {
 
 export const ModelPickerContent = memo(function ModelPickerContent(props: {
   environmentId: EnvironmentId | null;
-  /** With its setter: a small Auto chip in the search row (the composer's picker only). */
-  autoModelEnabled?: boolean;
-  onAutoModelEnabledChange?: (enabled: boolean) => void;
+  /** Offers Auto (`autoModelListed`) on a server that can pick. */
+  onSelectAuto?: (() => void) | undefined;
+  /** This chat already runs, so Auto opens a new one: it answers a search but joins no list. */
+  autoOpensChat?: boolean | undefined;
+  /** The chat is on Auto; `model` is then only what it falls back to. */
+  autoSelected?: boolean | undefined;
+  /** How Auto started this running chat: a line and the other models it could have picked. */
+  autoMenu?: AutoModelMenu | null | undefined;
   /** The instance currently selected in the composer (combobox "value"). */
   activeInstanceId: ProviderInstanceId;
   model: string;
@@ -557,7 +584,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     getModelDisabledReason,
     onInstanceModelChange,
     onToggleModel,
+    onSelectAuto,
   } = props;
+  const autoSelected = onSelectAuto !== undefined && props.autoSelected === true;
   const [searchQuery, setSearchQuery] = useState("");
   // Asks every provider for its current models, so a new release shows up now.
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, "Refresh models");
@@ -586,15 +615,27 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
   const serverSettings = useEnvironmentServerSettings(props.environmentId);
-  const serverConfigs = useServerConfigs();
+  const countedFavoriteConfigs = useAtomValue(favoriteConfigsAtom(props.environmentId));
   const saveModelPreferences = useUpdateEnvironmentModelPreferences(props.environmentId);
   // A dragged favorite keeps its new place until the saved order arrives.
   const [pendingFavoriteOrder, setPendingFavoriteOrder] = useState<{
     readonly base: typeof favorites;
     readonly order: typeof favorites;
   } | null>(null);
-  const orderedFavorites =
+  const favoriteOrderShown =
     pendingFavoriteOrder?.base === favorites ? pendingFavoriteOrder.order : favorites;
+  // A star changes on the click, before every computer has saved it.
+  const pendingFavorites = useAtomValue(pendingFavoritesAtom);
+  const { configs: favoriteConfigs, favorites: orderedFavorites } = useMemo(
+    () =>
+      withPendingFavorites(
+        countedFavoriteConfigs,
+        props.environmentId,
+        favoriteOrderShown,
+        pendingFavorites,
+      ),
+    [countedFavoriteConfigs, favoriteOrderShown, pendingFavorites, props.environmentId],
+  );
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
   );
@@ -611,9 +652,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   );
   const activeModelSlug =
     activeModel?.slug ?? (props.model === ANTIGRAVITY_DEFAULT_MODEL ? "" : props.model);
-  const activeModelKey = activeModelSlug
-    ? modelPickerModelKey(props.activeInstanceId, activeModelSlug)
-    : null;
+  const activeModelKey = autoSelected
+    ? MODEL_PICKER_AUTO_KEY
+    : activeModelSlug
+      ? modelPickerModelKey(props.activeInstanceId, activeModelSlug)
+      : null;
   const selectedModelKeys = useMemo(
     () =>
       props.selectedModels?.map((selection) => {
@@ -693,12 +736,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const favoriteRefs = useMemo(
     () =>
       pickerFavoriteRefs(
-        allRouteSources,
-        favoritesByIdentity(serverConfigs, props.environmentId, favorites),
+        onSelectAuto === undefined ? allRouteSources : [...allRouteSources, AUTO_MODEL_FAVORITE],
+        favoritesByIdentity(favoriteConfigs, props.environmentId, orderedFavorites),
         orderedFavorites,
         props.environmentId,
       ),
-    [allRouteSources, favorites, orderedFavorites, props.environmentId, serverConfigs],
+    [allRouteSources, favoriteConfigs, onSelectAuto, orderedFavorites, props.environmentId],
   );
   const catalog = useMemo(
     () =>
@@ -766,6 +809,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   );
   // Read once per opening, like the rail's order: limits must not move rows under the pointer.
   const [openedAt] = useState(() => Date.now());
+  // Its models stay put while one is picked and its effort is set in the still open menu.
+  const [autoMenu] = useState(() => props.autoMenu ?? null);
   const accountProviders = useMemo(
     () => instanceEntries.map((entry) => entry.snapshot),
     [instanceEntries],
@@ -895,6 +940,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const selectedInstanceId: ModelPickerRailSelection = railOrder.includes(requestedRail)
     ? requestedRail
     : (activeMakerRail ?? "favorites");
+  const [openedRail] = useState(selectedInstanceId);
   const selectedMakerId = selectedInstanceId.startsWith("maker:")
     ? selectedInstanceId.slice("maker:".length)
     : null;
@@ -905,7 +951,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const keybindings = providedKeybindings ?? serverKeybindings;
   const navigate = useNavigate();
   const saveFavorites = useAtomCommand(serverEnvironment.updateSettings, "model favorites update");
-  const pendingFavorites = useRef(new Set<string>());
 
   const focusSearchInput = useCallback(() => {
     searchInputRef.current?.focus({ preventScroll: true });
@@ -942,9 +987,27 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const resolveFavorite = useCallback(
     (ref: ModelRouteRef) => {
       const target = catalog.resolveFavorite(ref);
-      return target ? accountRef(target) : null;
+      if (!target) return null;
+      const hit = routeIndex.get(routeRefKey(target));
+      if (hit && accountStep) {
+        const available = hit.model.routes.filter((route) => routeDisabledReason(route) === null);
+        const candidates = available.length > 0 ? available : hit.model.routes;
+        const chosen = accountStep(
+          hit.route,
+          candidates,
+          hit.model.routes,
+          routeMemory[hit.model.key]?.instanceId,
+          hit.model,
+        );
+        if (chosen) {
+          const source =
+            chosen.sources.find((candidate) => candidate.slug === target.slug) ?? chosen.source;
+          return { instanceId: source.instanceId, slug: source.slug };
+        }
+      }
+      return accountRef(target);
     },
-    [accountRef, catalog],
+    [accountRef, accountStep, catalog, routeDisabledReason, routeIndex, routeMemory],
   );
   const favoriteRoutes = useMemo(
     () => resolveModelPickerFavorites(favoriteRefs.ordered, resolveFavorite),
@@ -1142,6 +1205,41 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     routeSources,
   ]);
 
+  // What Auto could have picked instead, on the account this chat would use. Only on the list
+  // the menu opens with: browsing a maker or searching shows just that.
+  const offeredModels = useMemo((): ReadonlyArray<ModelPickerItem> => {
+    if (autoMenu === null || searchQuery.trim() !== "" || selectedInstanceId !== openedRail)
+      return EMPTY_OFFERS;
+    const offers = new Map<string, ModelPickerItem>();
+    for (const { instanceId, model: slug } of autoMenu.routes) {
+      const hit = routeIndex.get(routeRefKey({ instanceId, slug }));
+      if (!hit || offers.has(hit.model.key)) continue;
+      const route = routeIndex.get(routeRefKey(accountRef(hit.route.source)))?.route ?? hit.route;
+      if (routeDisabledReason(route) !== null) continue;
+      offers.set(hit.model.key, {
+        ...itemForRoute(
+          route.source,
+          hit.model.name,
+          route.label,
+          planGroupMetaByKey.get(hit.planGroupKey)?.favoriteRefs ?? route.sources,
+        ),
+        ...(hit.model.isPreview ? { isPreview: true } : {}),
+      });
+      if (offers.size === MAX_OFFERS) break;
+    }
+    return [...offers.values()];
+  }, [
+    accountRef,
+    autoMenu,
+    itemForRoute,
+    openedRail,
+    planGroupMetaByKey,
+    routeDisabledReason,
+    routeIndex,
+    searchQuery,
+    selectedInstanceId,
+  ]);
+
   // A maker's list: one row per model, picking its best route.
   const makerModels = useMemo(() => {
     const group = orderedMakerGroups.find((candidate) => candidate.maker.id === selectedMakerId);
@@ -1255,9 +1353,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           ? ranked
           : listMakerRoutesFirst(
               ranked,
-              makerRoutesBestFirst(models).map((route) =>
-                providerModelKey(route.source.instanceId, route.source.slug),
-              ),
+              makerRoutesBestFirst(
+                models.map((model) => {
+                  const best = rowRouteFor(model);
+                  return best
+                    ? { routes: [best, ...model.routes.filter((route) => route !== best)] }
+                    : model;
+                }),
+              ).map((route) => providerModelKey(route.source.instanceId, route.source.slug)),
               (item) => providerModelKey(item.instanceId, item.slug),
             );
       return rows;
@@ -1303,6 +1406,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     rankingQuery,
     resolvedFavoritesSet,
     routeIndex,
+    rowRouteFor,
     selectedInstanceId,
   ]);
 
@@ -1382,6 +1486,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // The selected model's harness: its latest run failed. The models still list, with the reason.
   const healthNotice =
     !isSearching &&
+    !autoSelected &&
     activeEntry !== undefined &&
     selectedMakerId !== null &&
     activeMakerModel?.makerId === selectedMakerId
@@ -1478,7 +1583,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   /** A row's key, picked by click, Enter or shortcut. */
   const pickModelKey = useCallback(
     (modelKey: string, additive = false) => {
-      const model = parseModelPickerModelKey(modelKey);
+      if (modelKey === MODEL_PICKER_AUTO_KEY) {
+        onSelectAuto?.();
+        return;
+      }
+      const model = parseModelPickerModelKey(modelKeyOfRow(modelKey));
       if (!model) return;
       const hit = routeIndex.get(routeRefKey(model));
       if (!additive && hit && hit.route.source.slug === model.slug) {
@@ -1487,7 +1596,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       }
       handleModelSelect(model.slug, model.instanceId, additive);
     },
-    [handleModelSelect, routeIndex, selectRoute],
+    [handleModelSelect, onSelectAuto, routeIndex, selectRoute],
   );
 
   const modelJumpCommandByKey = useMemo(() => {
@@ -1513,14 +1622,23 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     () => [...modelJumpCommandByKey.keys()],
     [modelJumpCommandByKey],
   );
+  const offeredKeys = useMemo(
+    () =>
+      offeredModels.map((model) =>
+        modelPickerOfferKey(modelPickerModelKey(model.instanceId, model.slug)),
+      ),
+    [offeredModels],
+  );
   const allItemKeys = useMemo(
     (): string[] => [
       ...new Set([
+        ...offeredKeys,
+        ...(onSelectAuto ? [MODEL_PICKER_AUTO_KEY] : []),
         ...routeSources.map((source) => modelPickerModelKey(source.instanceId, source.slug)),
         ...makerGroups.map((group) => modelPickerLegacySectionKey(group.maker.id)),
       ]),
     ],
-    [makerGroups, routeSources],
+    [makerGroups, offeredKeys, onSelectAuto, routeSources],
   );
   // Skydive is OpenAI's Mac app, not a model: it sits last in OpenAI's list (or answers a
   // search for it) and opens the app on the Mac without touching the chat's model.
@@ -1531,6 +1649,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     (isSearching
       ? skydiveQuery.length >= 2 && "skydive".startsWith(skydiveQuery)
       : selectedMakerId === "openai");
+  const autoStarred = favoritesSet.has(routeRefKey(AUTO_MODEL_FAVORITE));
+  const showAuto =
+    onSelectAuto !== undefined &&
+    (isSearching || props.autoOpensChat !== true) &&
+    autoModelListed({
+      search: searchQuery,
+      inFavorites: selectedInstanceId === "favorites",
+      starred: autoStarred,
+    });
   const filteredItemKeys = useMemo((): string[] => {
     const modelKeys = visibleModels.map((model) =>
       modelPickerModelKey(model.instanceId, model.slug),
@@ -1539,8 +1666,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       modelKeys.splice(legacySection.currentModels.length, 0, legacySection.key);
     }
     if (showSkydive) modelKeys.push(modelPickerMacAppKey("skydive"));
-    return modelKeys;
-  }, [legacySection, showSkydive, visibleModels]);
+    if (showAuto) modelKeys.unshift(MODEL_PICKER_AUTO_KEY);
+    return [...offeredKeys, ...modelKeys];
+  }, [legacySection, offeredKeys, showAuto, showSkydive, visibleModels]);
   // Favorites can be dragged into the order their shortcuts follow.
   const canReorderFavorites =
     selectedInstanceId === "favorites" &&
@@ -1630,7 +1758,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     [moveFavorite],
   );
   /** A model row stars its picked route; unstarring clears the identities shown by the row. */
-  const toggleItemFavorite = async (item: ModelPickerItem) => {
+  const toggleItemFavorite = async (
+    item: ModelRouteRef & Pick<ModelPickerItem, "favoriteRefs">,
+  ) => {
     const environmentId = props.environmentId;
     if (environmentId === null || !serverSettings) return;
     if (serverSettings.favorites === null || serverSettings.providerModelPreferences === null) {
@@ -1641,16 +1771,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         return;
       }
     }
-    const configs = appAtomRegistry.get(environmentServerConfigsAtom);
-    const connectedEnvironmentIds = new Set(
-      [...appAtomRegistry.get(environmentPresentations.presentationsAtom)]
-        .filter(([, environment]) => environment.connection.phase === "connected")
-        .map(([id]) => id),
-    );
     const starred = item.favoriteRefs.filter((ref) => favoritesSet.has(routeRefKey(ref)));
     const refs = starred.length > 0 ? starred : [item];
-    const legacyFavorites = getClientSettings().favorites;
-    await Promise.all(
+    const results = await Promise.all(
       refs.map(async (ref) => {
         const instanceId = ref.instanceId as ProviderInstanceId;
         const providerDriver =
@@ -1658,41 +1781,58 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           serverSettings.providerInstances[instanceId]?.driver ??
           instanceId;
         const key = favoriteIdentity(providerDriver, ref.slug, instanceId);
-        if (pendingFavorites.current.has(key)) return;
-        const patches = planModelFavoriteToggle({
-          option: { providerDriver, selection: { instanceId, model: ref.slug } },
-          configs,
-          pickerEnvironmentId: environmentId,
-          connectedEnvironmentIds,
-          legacyFavorites,
+        return setModelFavorite(appAtomRegistry, {
+          key,
+          ref: { provider: instanceId, model: ref.slug },
           favorite: starred.length === 0,
-        });
-        pendingFavorites.current.add(key);
-        await Promise.all(
-          [...patches].map(async ([id, patch]) => {
-            const prepared =
-              id === environmentId
-                ? await prepareModelPreferencesPatch(
-                    configs.get(id)?.settings ?? serverSettings,
-                    patch.setModelFavorites ? { setModelFavorites: patch.setModelFavorites } : {},
-                  )
-                : patch;
-            await saveFavorites({ environmentId: id, input: { patch: prepared } });
-          }),
-        ).finally(() => {
-          pendingFavorites.current.delete(key);
+          configsAtom: favoriteConfigsAtom(environmentId),
+          save: async (favorite) => {
+            const currentConfigs = appAtomRegistry.get(favoriteConfigsAtom(environmentId));
+            const currentConnected = new Set(
+              [...appAtomRegistry.get(environmentPresentations.presentationsAtom)]
+                .filter(([, environment]) => environment.connection.phase === "connected")
+                .map(([id]) => id),
+            );
+            const patches = planModelFavoriteToggle({
+              option: { providerDriver, selection: { instanceId, model: ref.slug } },
+              configs: currentConfigs,
+              pickerEnvironmentId: environmentId,
+              connectedEnvironmentIds: currentConnected,
+              legacyFavorites: getClientSettings().favorites,
+              favorite,
+            });
+            const results = await Promise.all(
+              [...patches].map(async ([id, patch]) => {
+                const prepared =
+                  id === environmentId
+                    ? await prepareModelPreferencesPatch(
+                        currentConfigs.get(id)?.settings ?? serverSettings,
+                        patch.setModelFavorites
+                          ? { setModelFavorites: patch.setModelFavorites }
+                          : {},
+                      )
+                    : patch;
+                return saveFavorites({ environmentId: id, input: { patch: prepared } });
+              }),
+            );
+            return results.every(AsyncResult.isSuccess);
+          },
         });
       }),
     );
+    if (results.includes(false)) {
+      toastManager.add({ type: "error", title: "Could not save this favorite" });
+    }
   };
   const filteredModelByKey = useMemo(
     (): ReadonlyMap<string, ModelPickerItem> =>
-      new Map(
-        visibleModels.map(
+      new Map([
+        ...visibleModels.map(
           (model) => [modelPickerModelKey(model.instanceId, model.slug), model] as const,
         ),
-      ),
-    [visibleModels],
+        ...offeredModels.map((model, index) => [offeredKeys[index]!, model] as const),
+      ]),
+    [offeredKeys, offeredModels, visibleModels],
   );
   const [modelListContentSize, setModelListContentSize] = useState(
     () => filteredItemKeys.length * MODEL_LIST_ESTIMATED_ITEM_SIZE,
@@ -1787,6 +1927,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       if (event.defaultPrevented || event.repeat || isCommandPaletteOpen()) {
         return;
       }
+      if (
+        event.target instanceof Element &&
+        event.target.closest("[data-model-manager]") !== null
+      ) {
+        return;
+      }
 
       const command = resolveShortcutCommand(event, keybindings, {
         platform: navigator.platform,
@@ -1845,8 +1991,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   }, [filteredItemKeys, updateModelListScrollFades]);
 
   // The side column: where the selected model runs, then its effort. Comparing several models
-  // has no single selection to describe.
-  const comparing = props.selectedModels !== undefined;
+  // has no single selection to describe, and Auto has none yet.
+  const comparing = props.selectedModels !== undefined || autoSelected;
   const activeRoute =
     activeMakerModel?.routes.find((route) => modelRouteHasSlug(route, activeRef)) ?? null;
   const showRunsIn = !comparing && activeMakerModel !== null && activeMakerModel.routes.length > 1;
@@ -1929,6 +2075,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     showRunsIn,
   ]);
   const showSideColumn = showRunsIn || sideReasoning !== null;
+  const emptyState = (
+    <ListState
+      size="compact"
+      align="center"
+      {...modelPickerEmptyState(
+        isSearching,
+        selectedInstanceId === "favorites",
+        searchedModel !== null && modelManagerHarnessEntries.length > 0,
+      )}
+    />
+  );
 
   return (
     <TooltipProvider delay={0}>
@@ -1956,6 +2113,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               inline
               items={allItemKeys}
               filteredItems={filteredItemKeys}
+              // Without it the combobox takes the chosen model as typed text, ignores
+              // filteredItems, and highlights a different row than the one it shows.
+              inputValue={searchQuery}
               filter={null}
               autoHighlight
               open
@@ -2007,33 +2167,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   trailing={
                     props.environmentId !== null ? (
                       <span className="flex items-center gap-0.5">
-                        {props.autoModelEnabled !== undefined && props.onAutoModelEnabledChange ? (
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <button
-                                  type="button"
-                                  aria-label="Auto: suggest a model for a new chat's first message"
-                                  aria-pressed={props.autoModelEnabled}
-                                  className="mr-0.5 inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full px-1.5 text-2xs font-medium text-muted-foreground/60 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-pressed:bg-foreground/8 aria-pressed:text-foreground"
-                                  // Keeps focus, and so keyboard navigation, in the search field.
-                                  onMouseDown={(event) => event.preventDefault()}
-                                  onClick={() =>
-                                    props.onAutoModelEnabledChange?.(!props.autoModelEnabled)
-                                  }
-                                >
-                                  <SparklesIcon className="size-3" aria-hidden />
-                                  Auto
-                                </button>
-                              }
-                            />
-                            <TooltipPopup side="top">
-                              {props.autoModelEnabled
-                                ? "Auto is on: suggests a model for a new chat's first message"
-                                : "Auto is off"}
-                            </TooltipPopup>
-                          </Tooltip>
-                        ) : null}
                         {modelManagerHarnessEntries.length > 0 ? (
                           <Tooltip>
                             <TooltipTrigger
@@ -2136,6 +2269,29 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   onTouchStart={(e) => e.stopPropagation()}
                 />
 
+                {autoMenu !== null && !isSearching ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <p
+                          className="flex shrink-0 items-start gap-1.5 pt-2 pr-3 pb-0.5 pl-5 text-xs leading-snug text-muted-foreground"
+                          data-model-picker-auto={autoMenu.grown ? "grown" : "picked"}
+                        />
+                      }
+                    >
+                      {autoMenu.grown ? (
+                        <span
+                          aria-hidden
+                          className="mt-[5px] size-1.5 shrink-0 rounded-full bg-primary"
+                        />
+                      ) : null}
+                      <span className="min-w-0">{autoMenu.line}</span>
+                    </TooltipTrigger>
+                    {autoMenu.reason === null ? null : (
+                      <TooltipPopup side="top">{autoMenu.reason}</TooltipPopup>
+                    )}
+                  </Tooltip>
+                ) : null}
                 {/* Model list */}
                 <div
                   className="relative min-h-0 overflow-hidden pr-px"
@@ -2158,6 +2314,39 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                           extraData={modelListExtraData}
                           keyExtractor={(modelKey) => modelKey}
                           renderItem={({ item: modelKey, index }) => {
+                            if (modelKey === MODEL_PICKER_AUTO_KEY) {
+                              return (
+                                <ComboboxItem
+                                  hideIndicator
+                                  index={index}
+                                  value={modelKey}
+                                  className="group w-full cursor-pointer"
+                                >
+                                  <div className="min-w-0 flex-1 text-left">
+                                    <div className="text-xs font-medium leading-snug">
+                                      {AUTO_MODEL_LABEL}
+                                    </div>
+                                    <div className="mt-1 flex items-center gap-1.5 text-muted-foreground">
+                                      <RouteIcon className="size-3 shrink-0" aria-hidden />
+                                      <span className="truncate text-xs font-normal leading-snug">
+                                        {props.autoOpensChat
+                                          ? AUTO_MODEL_NEW_CHAT_DESCRIPTION
+                                          : AUTO_MODEL_DESCRIPTION}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <ModelFavoriteButton
+                                    isFavorite={autoStarred}
+                                    onToggle={() =>
+                                      void toggleItemFavorite({
+                                        ...AUTO_MODEL_FAVORITE,
+                                        favoriteRefs: [AUTO_MODEL_FAVORITE],
+                                      })
+                                    }
+                                  />
+                                </ComboboxItem>
+                              );
+                            }
                             if (legacySection?.key === modelKey) {
                               return (
                                 <div
@@ -2174,7 +2363,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                       <div className="text-xs font-medium leading-snug">
                                         Legacy models
                                       </div>
-                                      <div className="mt-1 text-xs font-normal leading-snug text-muted-foreground/70">
+                                      <div className="mt-1 text-xs font-normal leading-snug text-muted-foreground">
                                         {legacySection.legacyModels.length} models
                                       </div>
                                     </div>
@@ -2212,7 +2401,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                             className="size-3 shrink-0"
                                           />
                                         ) : null}
-                                        <span className="truncate text-xs font-normal leading-snug text-muted-foreground dark:text-muted-foreground/70">
+                                        <span className="truncate text-xs font-normal leading-snug text-muted-foreground">
                                           {skydive.status.running ? "Mac app · open" : "Mac app"}
                                         </span>
                                       </div>
@@ -2242,6 +2431,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                               <ModelListRow
                                 key={modelKey}
                                 index={index}
+                                itemKey={modelKey}
                                 model={{ slug: model.slug, name: model.name }}
                                 instanceId={model.instanceId}
                                 driverKind={model.driverKind}
@@ -2272,7 +2462,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                 onToggleFavorite={() => toggleItemFavorite(model)}
                               />
                             );
-                            return reorderableModelKeySet.has(modelKey) ? (
+                            const listed = reorderableModelKeySet.has(modelKey) ? (
                               <SortableModelRow
                                 key={modelKey}
                                 id={modelKey}
@@ -2286,6 +2476,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                               </SortableModelRow>
                             ) : (
                               row()
+                            );
+                            // The usual list starts under what Auto offers.
+                            return index > 0 && index === offeredKeys.length ? (
+                              <div className="mt-1 border-t border-border/60 pt-1">{listed}</div>
+                            ) : (
+                              listed
                             );
                           }}
                           estimatedItemSize={MODEL_LIST_ESTIMATED_ITEM_SIZE}
@@ -2328,18 +2524,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       </div>
                     ))}
                   </div>
+                ) : showAuto && !isSearching && !autoStarred && filteredItemKeys.length === 1 ? (
+                  // Auto alone is not a list of models: what to do about none still shows.
+                  emptyState
                 ) : (
-                  <ComboboxEmpty className="empty:h-0">
-                    <ListState
-                      size="compact"
-                      align="center"
-                      {...modelPickerEmptyState(
-                        isSearching,
-                        selectedInstanceId === "favorites",
-                        searchedModel !== null && modelManagerHarnessEntries.length > 0,
-                      )}
-                    />
-                  </ComboboxEmpty>
+                  <ComboboxEmpty className="empty:h-0">{emptyState}</ComboboxEmpty>
                 )}
                 {healthNotice && !healthNotice.outOfCredit ? (
                   <p

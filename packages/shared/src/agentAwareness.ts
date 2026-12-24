@@ -9,6 +9,9 @@ import * as DateTime from "effect/DateTime";
 
 import { backgroundWorkHoldsCompletion } from "./orchestrationV2PendingBackgroundWork.ts";
 
+/** Recheck a finished chat after short gaps between automatic turns. */
+export const COMPLETION_ALERT_SETTLE_MS = 5_000;
+
 export type AgentAwarenessPhase =
   | "starting"
   | "running"
@@ -112,8 +115,9 @@ function resolveThreadAwarenessPhaseV2(
         : "completed";
     case "failed":
       return "failed";
-    case "idle":
     case "queued":
+      return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ? "running" : null;
+    case "idle":
     case "interrupted":
     case "cancelled":
     case "rolled_back":

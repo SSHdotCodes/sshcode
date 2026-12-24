@@ -3,11 +3,10 @@ import {
   isAgentToolEnabled,
   MessageId,
   isOrchestrationV2WorkActive,
-  type OrchestrationV2AppThread,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type RunId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { SubagentsEnabled } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as Clock from "effect/Clock";
@@ -17,13 +16,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as JoinNext from "../orchestration-v2/joinNext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import * as TeamBoardGit from "./TeamBoardGit.ts";
+import { readRosterChildren, type RosterChild } from "./TeamBoardRoster.ts";
 import { STEER_OFFER_MS } from "./TeamBoardMailbox.ts";
 import {
   overlapEdits,
@@ -61,6 +63,7 @@ export const layer = Layer.effectDiscard(
     const projection = yield* ProjectionStore.ProjectionStoreV2;
     const projects = yield* ProjectStore.ProjectStoreV2;
     const threads = yield* ThreadManagement.ThreadManagementService;
+    const sql = yield* SqlClient.SqlClient;
     const enabled = yield* SubagentsEnabled;
     const rosterLane = yield* Semaphore.make(1);
     const scanLane = yield* Semaphore.make(1);
@@ -81,7 +84,7 @@ export const layer = Layer.effectDiscard(
     const crossChatSeen = new Set<string>();
 
     const locate = Effect.fnUntraced(function* (
-      thread: OrchestrationV2AppThread | OrchestrationV2ThreadShell,
+      thread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
     ) {
       let workspace = thread.worktreePath ?? projectRoots.get(thread.projectId);
       if (workspace === undefined) {
@@ -146,35 +149,28 @@ export const layer = Layer.effectDiscard(
     );
     const readMember = Effect.fnUntraced(function* (
       task: OrchestrationV2Subagent & { childThreadId: ThreadId },
+      child: RosterChild | undefined,
     ) {
-      const child = yield* projection.getThreadRecords(task.childThreadId, ["runs"], {
-        activeRunsOnly: true,
-      });
+      if (child === undefined) return undefined;
       // Remove independent tasks from pending membership too. A saved board
       // from a previous version must not bring them back after a restart.
-      if (!participatesInTeamBoard(child.thread)) return { excluded: task.id };
+      if (!participatesInTeamBoard(child)) return { excluded: task.id };
       // Worktree creation is part of preparation. Wait for its actual path before comparing it.
-      const active = child.runs.findLast(
-        (run) => run.status === "starting" || run.status === "running" || run.status === "waiting",
-      );
-      if (active === undefined) return undefined;
-      const checkout = yield* locate(child.thread);
+      if (child.runId === null) return undefined;
+      const checkout = yield* locate(child);
       if (checkout === undefined) return undefined;
       const existing = watched.get(task.childThreadId);
-      const baseRef =
-        active?.workspacePreparation?.type === "worktree"
-          ? active.workspacePreparation.baseRef
-          : undefined;
+      const baseRef = child.worktreeBaseRef;
       const configuredBase =
-        baseRef !== undefined && /^[a-f0-9]{40,64}$/u.test(baseRef) ? baseRef : undefined;
+        baseRef !== null && /^[a-f0-9]{40,64}$/u.test(baseRef) ? baseRef : undefined;
       const base =
         configuredBase ??
         existing?.base ??
-        (child.thread.worktreePath === null
+        (child.worktreePath === null
           ? undefined
           : ((yield* git.worktreeBase(checkout.cwd)) ?? (yield* git.head(checkout.cwd))));
       const resumedFrom: RunId[] = [];
-      let source = active.restartContinuationOfRunId;
+      let source = child.restartContinuationOfRunId ?? undefined;
       for (let transit = 0; source !== undefined && transit < 32; transit++) {
         resumedFrom.push(source);
         const prior = yield* projection.getThreadRecords(task.childThreadId, ["runs"], {
@@ -187,8 +183,8 @@ export const layer = Layer.effectDiscard(
         taskId: task.id,
         name: memberName(task),
         cwd: checkout.cwd,
-        worktree: child.thread.worktreePath !== null,
-        runId: active.id,
+        worktree: child.worktreePath !== null,
+        runId: child.runId,
         ...(resumedFrom.length === 0 ? {} : { resumedFrom }),
         ...(base === undefined ? {} : { base }),
       };
@@ -204,9 +200,14 @@ export const layer = Layer.effectDiscard(
           : [],
       );
       if (enabled(leadId) && tasks !== undefined && (tasks.size >= 2 || affected.size > 0)) {
+        const local = [...tasks.values()].filter(isLocal);
+        const children = yield* readRosterChildren(local.map((task) => task.childThreadId)).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.orElseSucceed(() => new Map<ThreadId, RosterChild>()),
+        );
         const resolved = yield* Effect.forEach(
-          [...tasks.values()].filter(isLocal),
-          (task) => readMember(task).pipe(Effect.option),
+          local,
+          (task) => readMember(task, children.get(task.childThreadId)).pipe(Effect.option),
           { concurrency: 4 },
         );
         for (const entry of resolved) {
@@ -250,38 +251,44 @@ export const layer = Layer.effectDiscard(
 
     // The task is published before Git prepares its worktree. Recheck when its
     // provider can open so the eager MCP list sees the actual sibling cohort.
+    // Children of one lead that wait for a check together share the next one
+    // instead of all making the others wait.
+    const prepareTogether = yield* JoinNext.make<ThreadId, void, never>((key, begin) =>
+      rosterLane.withPermits(1)(
+        handled(
+          "prepared roster",
+          Effect.gen(function* () {
+            const leadId = ThreadId.make(key);
+            const prepared = yield* begin;
+            const peers = ready.get(leadId) ?? new Set<ThreadId>();
+            for (const threadId of prepared) peers.add(threadId);
+            ready.set(leadId, peers);
+            const current = leads.get(leadId);
+            if (new Set([...peers, ...(current?.keys() ?? [])]).size < 2 && !knownRepos.has(leadId))
+              return;
+            if (
+              current === undefined ||
+              prepared.some((threadId) => !current.has(threadId)) ||
+              current.size < 2
+            ) {
+              const parent = yield* projection.getThreadRecords(leadId, ["subagents"]);
+              leads.set(
+                leadId,
+                new Map(
+                  parent.subagents
+                    .filter(isLocal)
+                    .filter(isLive)
+                    .map((task) => [task.childThreadId, task]),
+                ),
+              );
+            }
+            yield* syncLead(leadId);
+          }),
+        ),
+      ),
+    );
     board.registerChildPreparation((leadId, threadId) =>
-      rosterLane
-        .withPermits(1)(
-          handled(
-            "prepared roster",
-            Effect.gen(function* () {
-              const peers = ready.get(leadId) ?? new Set<ThreadId>();
-              peers.add(threadId);
-              ready.set(leadId, peers);
-              const current = leads.get(leadId);
-              if (
-                new Set([...peers, ...(current?.keys() ?? [])]).size < 2 &&
-                !knownRepos.has(leadId)
-              )
-                return;
-              if (current === undefined || !current.has(threadId) || current.size < 2) {
-                const parent = yield* projection.getThreadRecords(leadId, ["subagents"]);
-                leads.set(
-                  leadId,
-                  new Map(
-                    parent.subagents
-                      .filter(isLocal)
-                      .filter(isLive)
-                      .map((task) => [task.childThreadId, task]),
-                  ),
-                );
-              }
-              yield* syncLead(leadId);
-            }),
-          ),
-        )
-        .pipe(Effect.asVoid),
+      prepareTogether(leadId, threadId).pipe(Effect.flatMap(({ exit }) => exit)),
     );
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => board.registerChildPreparation(() => Effect.void)),

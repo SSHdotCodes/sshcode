@@ -17,6 +17,8 @@ import {
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerSettings,
+  type ThreadUsage,
+  type ThreadUsageInput,
   type UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
@@ -112,6 +114,7 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
     input: UsageSummaryInput,
   ) => Effect.Effect<void, UsageReadError> = () => Effect.void,
   sources: (input: UsageSummaryInput) => readonly UsageSource[] = () => [],
+  onThreadUsage?: (input: ThreadUsageInput) => Effect.Effect<ThreadUsage, UsageReadError>,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   let settings = DEFAULT_SERVER_SETTINGS;
@@ -182,6 +185,10 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
           scanDurationMs: 0,
         } satisfies UsageSummary;
       }),
+    [WS_METHODS.serverGetThreadUsage]: (input: ThreadUsageInput) =>
+      onThreadUsage
+        ? onThreadUsage(input)
+        : Effect.die("unexpected serverGetThreadUsage call"),
   } as unknown as WsRpcProtocolClient;
   const session: RpcSession = {
     client,
@@ -568,6 +575,86 @@ it.effect("finishes a manual usage refresh only after the awaited refresh", () =
       yield* Deferred.succeed(refreshed, undefined);
       yield* Effect.promise(() => refreshing);
       expect(harness.requests()).toBe(2);
+    }),
+  ),
+);
+
+it.effect("shows cached threadUsage immediately and replaces it via awaitRefresh", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const followUpStarted = yield* Deferred.make<void>();
+      const releaseFollowUp = yield* Deferred.make<void>();
+      const threadInputs: ThreadUsageInput[] = [];
+      const baseTotals = (outputTokens: number) => ({
+        tokens: {
+          uncachedInputTokens: 100,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens,
+          reasoningTokens: 0,
+        },
+        costUsd: outputTokens / 100,
+        unpricedTokens: 0,
+      });
+      const harness = yield* makeHarness(undefined, undefined, (input) =>
+        Effect.gen(function* () {
+          threadInputs.push(input);
+          if (input.awaitRefresh === true) {
+            yield* Deferred.succeed(followUpStarted, undefined);
+            yield* Deferred.await(releaseFollowUp);
+            return {
+              readAt: "2026-09-04T12:00:05Z",
+              allTime: baseTotals(250),
+              today: baseTotals(250),
+              compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+              subagentRuns: 0,
+              subagents: [],
+              weeklyShare: null,
+              notes: [],
+            } satisfies ThreadUsage;
+          }
+          return {
+            readAt: "2026-09-04T12:00:00Z",
+            allTime: baseTotals(100),
+            today: baseTotals(100),
+            compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+            subagentRuns: 0,
+            subagents: [],
+            weeklyShare: null,
+            notes: [],
+            refreshing: true,
+          } satisfies ThreadUsage;
+        }),
+      );
+      const threadInput = { threadId: ThreadId.make("t-1"), timeZone: "UTC" };
+      const query = harness.atoms.threadUsage({
+        environmentId: TARGET.environmentId,
+        input: threadInput,
+      });
+      const unmount = harness.registry.mount(query);
+      yield* Deferred.await(followUpStarted);
+
+      const provisional = harness.registry.get(query);
+      expect(AsyncResult.isSuccess(provisional) && provisional.waiting).toBe(true);
+      expect(Option.getOrNull(AsyncResult.value(provisional))?.allTime.tokens.outputTokens).toBe(
+        100,
+      );
+      expect(Option.getOrNull(AsyncResult.value(provisional))?.refreshing).toBe(true);
+      expect(threadInputs).toEqual([threadInput, { ...threadInput, awaitRefresh: true }]);
+
+      yield* Deferred.succeed(releaseFollowUp, undefined);
+      const settled = yield* AtomRegistry.toStream(harness.registry, query).pipe(
+        Stream.filterMap((result) =>
+          AsyncResult.isSuccess(result) && !result.waiting
+            ? Result.succeed(result.value)
+            : Result.failVoid,
+        ),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(settled.allTime.tokens.outputTokens).toBe(250);
+      expect(settled.refreshing).toBeUndefined();
+      unmount();
     }),
   ),
 );

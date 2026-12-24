@@ -1,5 +1,5 @@
 import {
-  clampFileAttachmentUploadBytes,
+  streamedFileUploadBytes,
   fileAttachmentTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
 import {
@@ -370,7 +370,7 @@ export async function createComposerVideoAttachment(input: {
     measuredSize === null || (measuredSize === 0 && input.uri.startsWith("content:"))
       ? input.sizeBytes
       : measuredSize;
-  const maxBytes = clampFileAttachmentUploadBytes(input.maxBytes);
+  const maxBytes = streamedFileUploadBytes(input.maxBytes);
   if (sizeBytes === null || sizeBytes <= maxBytes) {
     return createComposerFileAttachment({ ...input, sizeBytes, maxBytes });
   }
@@ -467,9 +467,7 @@ export async function pickComposerFiles(input: {
     return { files: [], error: null };
   }
 
-  const maxBytes = clampFileAttachmentUploadBytes(
-    input.maxBytes ?? PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  );
+  const maxBytes = streamedFileUploadBytes(input.maxBytes ?? PROVIDER_SEND_TURN_MAX_FILE_BYTES);
   const attachments: DraftComposerFileAttachment[] = [];
   let error: string | null = null;
   let exceededAttachmentLimit = false;

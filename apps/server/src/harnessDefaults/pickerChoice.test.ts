@@ -5,7 +5,9 @@ import {
   AuthOwnerConnectScopes,
   AuthSettingsWriteScope,
   AuthStandardClientScopes,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProviderModel,
   ThreadId,
   CommandId,
   EnvironmentId,
@@ -20,13 +22,8 @@ import {
 } from "@t3tools/contracts";
 import { mergeModelEfforts } from "@t3tools/shared/harnessDefaults";
 import * as DateTime from "effect/DateTime";
-import {
-  selectedByOwner,
-  personalEffort,
-  omittedEffort,
-  sentEffort,
-  sentInOwnChat,
-} from "./pickerChoice.ts";
+import { applyHarnessDefaults } from "../provider/harnessDefaults.ts";
+import { selectedByOwner, personalEffort, sentEffort, sentInOwnChat } from "./pickerChoice.ts";
 const id = ThreadId.make("own");
 const model = "gemini-4-neon";
 const effort = { id: "thought_level", value: "high", pickedAt: 200 };
@@ -230,6 +227,30 @@ const sentRun = (
 });
 const level = (value: string) => [{ id: "effort", value }];
 const empty: HarnessDefaultsState = { harnesses: {} };
+const projectedModel = (
+  model: ServerProviderModel,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  state: HarnessDefaultsState,
+) =>
+  applyHarnessDefaults(
+    [
+      {
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-19T00:00:00Z",
+        models: [model],
+        slashCommands: [],
+        skills: [],
+      },
+    ],
+    state,
+  )[0]!.models[0]!;
 /** What the WS boundary does after an accepted send, in order. */
 const afterSend = (
   state: HarnessDefaultsState,
@@ -238,7 +259,14 @@ const afterSend = (
   thread: Parameters<typeof sentInOwnChat>[0],
   session: Parameters<typeof sentEffort>[0] = ownerDesktop,
 ) => {
-  const effort = sentEffort(session, send, run, haiku, omittedEffort(haiku, claude, state));
+  const driver = ProviderDriverKind.make("claudeAgent");
+  const effort = sentEffort(
+    session,
+    send,
+    run,
+    projectedModel(haiku, claude, driver, state),
+    driver,
+  );
   return effort && run && sentInOwnChat(thread, run.threadId)
     ? mergeModelEfforts(state, effort, Number.MAX_SAFE_INTEGER)
     : state;
@@ -246,6 +274,84 @@ const afterSend = (
 const haikuEffort = (state: HarnessDefaultsState) => state.modelEfforts?.[haiku.slug];
 
 describe("levels in effect on the owner's own sends", () => {
+  it("never learns a Codex mode from a send, even when a stale client sends it explicitly", () => {
+    const model = "gpt-6.3-astra";
+    const instanceId = ProviderInstanceId.make("codex_work");
+    const driver = ProviderDriverKind.make("codex");
+    const id = "reasoningEffort";
+    const raw = {
+      name: model,
+      slug: model,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id,
+            label: "Reasoning",
+            type: "select" as const,
+            options: ["persistent", "auto", "high", "xhigh"].map((id) => ({
+              id,
+              label: id,
+              isDefault: id === "high",
+            })),
+          },
+        ],
+      },
+    };
+    const harness = { harnesses: { [instanceId]: { options: { reasoningEffort: "xhigh" } } } };
+    const selection = (value?: string) => ({
+      instanceId,
+      model,
+      options: value ? [{ id, value }] : [],
+    });
+    const run = (value?: string) => ({
+      ...sentRun(realChat.id, "first", 100, []),
+      modelSelection: selection(value),
+    });
+    for (const [state, current] of [
+      [empty, "high"],
+      [harness, "xhigh"],
+    ] as const) {
+      const projected = projectedModel(raw, instanceId, driver, state);
+      for (const value of [undefined, current, "persistent", "auto"]) {
+        for (const [session, creationSource] of [
+          [ownerDesktop, "web"],
+          [ownerPhone, "mobile"],
+        ] as const) {
+          const send = dispatch(realChat.id, "first", { creationSource });
+          expect(sentEffort(session, send, run(value), projected, driver)).toBeUndefined();
+          const launch = {
+            commandId: send.commandId,
+            projectId: ProjectId.make("project"),
+            creationSource,
+            title: "New chat",
+            modelSelection: selection(value),
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+            initialMessage: { messageId: send.messageId, text: "hello", attachments: [] },
+          } as const;
+          expect(sentEffort(session, launch, run(value), projected, driver)).toBeUndefined();
+        }
+      }
+    }
+    expect(
+      sentEffort(
+        ownerDesktop,
+        dispatch(realChat.id, "first"),
+        run("high"),
+        projectedModel(raw, instanceId, driver, harness),
+        driver,
+      ),
+    ).toEqual({
+      [model]: { value: "high", pickedAt: 100 },
+    });
+    const picked = { id, value: "persistent", pickedAt: 101 };
+    expect(
+      personalEffort({ selection: selection(picked.value), pick: { model, effort: picked } }, raw),
+    ).toEqual({ [model]: { value: "persistent", pickedAt: 101 } });
+  });
+
   it("an Overview chat at high plus the owner's real chat at xhigh gives xhigh", () => {
     const real = (at: number) =>
       [

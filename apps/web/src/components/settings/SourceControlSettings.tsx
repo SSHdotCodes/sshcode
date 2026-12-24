@@ -24,7 +24,7 @@ import { cn } from "../../lib/utils";
 import { useEnvironmentQuery } from "../../state/query";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { Collapsible, CollapsibleContent } from "../ui/collapsible";
 import {
   Empty,
@@ -135,10 +135,10 @@ function authPresentation(auth: SourceControlProviderAuth): {
   readonly badge: "warning" | null;
 } {
   if (auth.status === "authenticated") {
-    return { label: "Authenticated", badge: null };
+    return { label: "Signed in", badge: null };
   }
   if (auth.status === "unauthenticated") {
-    return { label: "Not authenticated", badge: "warning" };
+    return { label: "Not signed in", badge: "warning" };
   }
   return { label: "Status unknown", badge: null };
 }
@@ -200,7 +200,7 @@ function renderInlineCodeText(text: string): ReactNode {
     const code = match[1];
     if (code) {
       nodes.push(
-        <code key={`${start}:${code}`} className="rounded bg-muted px-1 py-px text-2xs">
+        <code key={`${start}:${code}`} className="text-2xs text-foreground">
           {code}
         </code>,
       );
@@ -215,17 +215,20 @@ function itemSummary({
   item,
   auth,
   authAccount,
+  onShowDetails,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
+  /** Opens this row's details, where an API integration's credentials are entered. */
+  readonly onShowDetails: (() => void) | null;
 }) {
   if (isVcsNotReady(item)) {
     return <span>Support for {item.label} is coming soon.</span>;
   }
 
   if (item.status !== "available") {
-    return <span>Not available on this server: {renderInlineCodeText(item.installHint)}</span>;
+    return <span>Not found on this computer. {renderInlineCodeText(item.installHint)}</span>;
   }
 
   if (auth) {
@@ -235,7 +238,7 @@ function itemSummary({
       const authDetail = optionLabel(auth.detail);
       return (
         <>
-          <span>Authenticated</span>
+          <span>Signed in</span>
           {authAccount ? (
             <>
               <span aria-hidden>as</span>
@@ -250,7 +253,17 @@ function itemSummary({
     // API integrations have no CLI to sign in with; an unverified saved credential falls
     // through to the "could not verify" detail instead of repeating the setup hint.
     if (!item.executable && auth.status === "unauthenticated") {
-      return <span>Available. {renderInlineCodeText(item.installHint)}</span>;
+      // The hint names this page; here the token form is in the row's own details.
+      return onShowDetails ? (
+        <span>
+          Available.{" "}
+          <InlineButton tone="muted" onClick={onShowDetails}>
+            Add a token
+          </InlineButton>
+        </span>
+      ) : (
+        <span>Available. {renderInlineCodeText(item.installHint)}</span>
+      );
     }
 
     // Signed in, but every login is turned off here: the fix is the switch below, not the CLI.
@@ -261,9 +274,8 @@ function itemSummary({
     if (auth.status === "unauthenticated") {
       return (
         <span>
-          {item.label} is not authenticated on this server. Sign in or configure credentials using
-          the <code className="rounded bg-muted px-1 py-px text-2xs">{item.executable}</code> tool
-          on the server host to enable change request features.
+          Sign in with the <code className="text-2xs text-foreground">{item.executable}</code> tool
+          on this computer to see and open pull requests from {item.label}.
         </span>
       );
     }
@@ -285,7 +297,9 @@ function DiscoveryItemRow({
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly children?: ReactNode;
 }) {
-  const version = optionLabel(item.version);
+  // Tools answer with a sentence ("git version 2.53.0"); the row only needs the number.
+  const fullVersion = optionLabel(item.version);
+  const version = fullVersion?.match(/\d+(?:\.\d+)+/)?.[0] ?? fullVersion;
   const enabled = isProviderDiscoveryItem(item)
     ? item.status === "available" && item.auth.status === "authenticated"
     : item.status === "available" && item.implemented;
@@ -319,7 +333,9 @@ function DiscoveryItemRow({
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <SourceControlItemMark item={item} />
               <span className="truncate text-sm font-medium text-foreground">{item.label}</span>
-              {version ? <code className="text-xs text-muted-foreground">{version}</code> : null}
+              {version ? (
+                <span className="text-xs text-muted-foreground tabular-nums">{version}</span>
+              ) : null}
               {isVcsNotReady(item) ? (
                 <Badge variant="warning" size="sm">
                   Coming soon
@@ -332,7 +348,12 @@ function DiscoveryItemRow({
               ) : null}
             </div>
             <p className="flex max-w-xl min-w-0 flex-wrap items-center gap-x-1 text-xs leading-normal text-muted-foreground">
-              {itemSummary({ item, auth, authAccount })}
+              {itemSummary({
+                item,
+                auth,
+                authAccount,
+                onShowDetails: hasDetails ? () => setIsExpanded(true) : null,
+              })}
             </p>
           </div>
           <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
@@ -497,14 +518,14 @@ function EmptySourceControlDiscovery({
   const hasError = error !== null;
 
   return (
-    <SettingsSection id={searchableSetting("source-control").id} title="Server environment">
+    <SettingsSection id={searchableSetting("source-control").id} title="Computer">
       <Empty>
         <EmptyMedia variant="icon">
           <PullRequestGlyph.pullRequest />
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>
-            {hasError ? "Could not scan the server environment" : "Nothing detected yet"}
+            {hasError ? "Could not check this computer" : "Nothing detected yet"}
           </EmptyTitle>
           <EmptyDescription>
             {hasError
@@ -572,7 +593,7 @@ export function SourceControlSettingsPanel() {
             variant="ghost-muted"
             onClick={handleScan}
             disabled={discovery.isPending}
-            aria-label="Rescan server environment"
+            aria-label="Check again"
           >
             <RefreshIcon refreshing={discovery.isPending} />
           </Button>
@@ -586,9 +607,9 @@ export function SourceControlSettingsPanel() {
     <SettingsPageContainer>
       <ProjectDefaultsSettings category="source-control" />
       {environmentId === null ? (
-        <SettingsSection id={searchableSetting("source-control").id} title="Server environment">
+        <SettingsSection id={searchableSetting("source-control").id} title="Computer">
           <p className="px-4 py-3 text-sm text-muted-foreground">
-            Connect an environment to inspect its version control tools and hosting integrations.
+            Connect a computer to inspect its version control tools and hosting integrations.
           </p>
         </SettingsSection>
       ) : isInitialScanPending ? (

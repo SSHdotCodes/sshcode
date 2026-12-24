@@ -3,10 +3,12 @@ import {
   CheckpointScopeId,
   ContextHandoffId,
   ContextTransferId,
+  EnvironmentId,
   NodeId,
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
@@ -15,6 +17,7 @@ import {
   TurnItemId,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -387,6 +390,7 @@ it.effect.each(["sqlite", "memory"] as const)(
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [item]);
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, [runId]), []);
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, []), []);
+      assert.equal(yield* store.sumTurnStartHistory(threadId, (items) => items.length, 10), 1);
       // Pairing depends on IDs, not payload decoding or item status.
       const resultId = TurnItemId.make("interrupt-result");
       assert.isTrue(yield* store.hasUnpairedRunInterruptRequest(threadId, item.id, resultId));
@@ -478,6 +482,53 @@ it.effect.each(["sqlite", "memory"] as const)(
         (yield* store.getTurnStartContext(threadId, runId)).messages.map((m) => m.id),
         marker.id,
       );
+      // Late messages route to finished local subagents by id alone; a payload loads only when its
+      // result still has to reach this turn.
+      const task: OrchestrationV2Subagent = {
+        id: NodeId.make("task:finished"),
+        threadId,
+        runId: oldRunId,
+        parentNodeId: NodeId.make("startup:earlier-root"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: instanceId,
+        providerThreadId: ProviderThreadId.make("task:finished:provider"),
+        childThreadId: ThreadId.make("task:finished:chat"),
+        nativeTaskRef: null,
+        prompt: "Look into it",
+        title: "Look into it",
+        model: "test",
+        status: "completed",
+        result: "Done",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      };
+      for (const value of [
+        task,
+        { ...task, id: NodeId.make("task:failed"), status: "failed" as const },
+        { ...task, id: NodeId.make("task:running"), status: "running" as const },
+        {
+          ...task,
+          id: NodeId.make("task:remote"),
+          remote: { environmentId: EnvironmentId.make("other-computer") },
+        },
+      ]) {
+        yield* store.apply({
+          id: EventId.make(`event:${value.id}`),
+          type: "subagent.updated",
+          threadId,
+          occurredAt: now,
+          payload: value,
+        });
+      }
+      const routed = yield* store.getTurnStartContext(threadId, runId);
+      assert.deepEqual(routed.relatedThreadIds, [ThreadId.make("task:finished:chat")]);
+      assert.deepEqual(routed.relatedProviderThreadIds, [
+        ProviderThreadId.make("task:finished:provider"),
+      ]);
+      if (storage === "sqlite") assert.deepEqual(routed.subagents, []);
       const other = ThreadId.make("other");
       yield* putThread({ ...thread, id: other });
       assert.isUndefined(yield* store.getRunAttemptState(other, runId));

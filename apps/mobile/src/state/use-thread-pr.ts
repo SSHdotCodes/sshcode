@@ -1,10 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  createLinkedPullRequestSummaryAtomFamily,
-  pullRequestDetailToVcsStatus,
-} from "@t3tools/client-runtime/state/pull-requests";
+import { createLinkedPullRequestSummaryAtomFamily } from "@t3tools/client-runtime/state/pull-requests";
 import { Atom } from "effect/reactivity";
 import { useCallback, useEffect, useMemo } from "react";
 
@@ -13,8 +10,8 @@ import { appAtomRegistry } from "./atom-registry";
 import { serverEnvironment } from "./server";
 import { useEnvironmentQuery } from "./query";
 import {
+  presentPullRequestSummary,
   resolveThreadPrSource,
-  presentThreadPr,
   type ThreadPrPresentation,
 } from "./thread-pr-presentation";
 
@@ -87,13 +84,7 @@ export function useThreadPr(thread: EnvironmentThreadShell): ThreadPrPresentatio
   const live = useMemo<ThreadPrPresentation | null | undefined>(() => {
     if (pullRequestRef === null) return null;
     const summary = pullRequestSummary.data;
-    return summary === null
-      ? undefined
-      : presentThreadPr(pullRequestDetailToVcsStatus(summary), {
-          kind: summary.provider,
-          name: summary.provider,
-          baseUrl: "",
-        });
+    return summary === null ? undefined : presentPullRequestSummary(summary);
   }, [pullRequestRef, pullRequestSummary.data]);
 
   useEffect(() => {

@@ -1,5 +1,28 @@
 @import "tailwindcss";
 
+/* Base UI writes these on every scroll step. It stops their inheritance in other engines, but in
+   WebKit each step restyled all content. Only the viewport itself reads them. */
+@property --scroll-area-overflow-x-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-x-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-y-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-y-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
 /* Window Controls Overlay: active when Electron exposes native titlebar control geometry. */
@@ -220,10 +243,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     );
   --color-zinc-25: oklch(99.2% 0 0);
   --animate-skeleton: skeleton 2.4s infinite;
-  /* Duty-cycled indicator animations: long holds with stepped ramps, so the
-     compositor updates discrete frames instead of every vsync. */
-  --animate-status-pulse: status-pulse 2s infinite;
-  --animate-status-ping: status-ping 2s infinite;
   /* A subagent team's logos orbit while any of them works; each logo turns back to stay upright.
      Transform-only, so the compositor runs it. */
   --animate-team-orbit: team-orbit 18s linear infinite;
@@ -248,10 +267,16 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-attention-foreground: var(--attention-foreground);
   --color-info: var(--info);
   --color-destructive-foreground: var(--destructive-foreground);
+  /* `text-destructive` is always words or the icon beside them. The fill red is too pale to
+     read at text sizes, so text takes the readable red; fills and borders keep the fill red. */
+  --text-color-destructive: var(--destructive-foreground);
   --color-ring: var(--ring);
   --color-input: var(--contrast-input);
   --color-border: var(--contrast-border);
   --color-destructive: var(--destructive);
+  /* Behind white words, on which the fill red is too pale. */
+  --color-destructive-solid: color-mix(in srgb, var(--destructive) 84%, var(--color-black));
+  --color-destructive-solid-hover: color-mix(in srgb, var(--destructive) 76%, var(--color-black));
   --color-accent-foreground: var(--contrast-accent-foreground);
   --color-accent: var(--accent);
   --color-muted-foreground: var(--contrast-muted-foreground);
@@ -315,35 +340,52 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       transform: rotate(360deg);
     }
   }
-  @keyframes status-pulse {
-    0%,
-    40% {
-      opacity: 1;
-      animation-timing-function: steps(6);
-    }
-    50%,
-    90% {
-      opacity: 0.5;
-      animation-timing-function: steps(6);
-    }
-    100% {
-      opacity: 1;
-    }
+}
+
+/* Duty-cycled indicator animations: long holds with stepped ramps, so the
+   compositor updates discrete frames instead of every vsync. Reduced motion
+   stops them here, so no place that uses one can forget to. */
+@keyframes status-pulse {
+  0%,
+  40% {
+    opacity: 1;
+    animation-timing-function: steps(6);
   }
-  @keyframes status-ping {
-    /* Burst first (immediate feedback for click ripples), then hold
-       invisible for the rest of the cycle. Mirrors animate-ping's
-       75%-scale start. */
-    0% {
-      opacity: 0.9;
-      scale: 0.75;
-      animation-timing-function: steps(8);
-    }
-    40%,
-    100% {
-      opacity: 0;
-      scale: 2;
-    }
+  50%,
+  90% {
+    opacity: 0.5;
+    animation-timing-function: steps(6);
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes status-ping {
+  /* Burst first (immediate feedback for click ripples), then hold
+     invisible for the rest of the cycle. Mirrors animate-ping's
+     75%-scale start. */
+  0% {
+    opacity: 0.9;
+    scale: 0.75;
+    animation-timing-function: steps(8);
+  }
+  40%,
+  100% {
+    opacity: 0;
+    scale: 2;
+  }
+}
+
+@utility animate-status-pulse {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: status-pulse 2s infinite;
+  }
+}
+
+@utility animate-status-ping {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: status-ping 2s infinite;
   }
 }
 
@@ -389,18 +431,19 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
-/* Paint find results without changing rendered markdown or copied text. */
-::highlight(t3-thread-find) {
+/* Paint find results without changing rendered markdown or copied text. Highlight rules wait
+   for data-text-highlights: unscoped, they double the cost of styling every element. */
+:root[data-text-highlights] ::highlight(t3-thread-find) {
   color: var(--app-theme-search-match-foreground, oklch(0.216164 0.028283 77.423));
   background-color: var(--app-theme-search-match-background, oklch(0.915 0.11 85));
-
-  @variant dark {
-    color: var(--app-theme-search-match-foreground, oklch(0.970151 0 0));
-    background-color: var(--app-theme-search-match-background, oklch(0.55 0.1 85));
-  }
 }
 
-::highlight(t3-thread-find-active) {
+:root.dark[data-text-highlights] ::highlight(t3-thread-find) {
+  color: var(--app-theme-search-match-foreground, oklch(0.970151 0 0));
+  background-color: var(--app-theme-search-match-background, oklch(0.55 0.1 85));
+}
+
+:root[data-text-highlights] ::highlight(t3-thread-find-active) {
   color: var(--app-theme-search-match-active-foreground, oklch(0.216164 0.028283 77.423));
   background-color: var(
     --app-theme-search-match-active-background,
@@ -801,6 +844,21 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   margin-left: var(--live-activity-focus-width);
 }
 
+/* The composer overlay's height, set on the chat's canvas. An inherited variable would
+   restyle every element in the chat each time the composer grows or a chat opens, so it is
+   handed down by name to the transcript's scroller only (see "transcript itself fades"). */
+@property --chat-composer-floor {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Built from the height above, so it stays on the scroller for the same reason. */
+@property --chat-floor-fade {
+  syntax: "*";
+  inherits: false;
+}
+
 @property --assistant-citation-highlight-opacity {
   syntax: "<number>";
   inherits: true;
@@ -808,14 +866,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 @layer base {
-  ::highlight(t3-assistant-citation) {
+  :root[data-text-highlights] ::highlight(t3-assistant-citation) {
     background-color: color-mix(
       in oklab,
       var(--primary) calc(var(--assistant-citation-highlight-opacity) * 100%),
       transparent
     );
   }
-  ::highlight(t3-assistant-citation-comment) {
+  :root[data-text-highlights] ::highlight(t3-assistant-citation-comment) {
     background-color: color-mix(in oklab, var(--primary) 45%, transparent);
   }
   :root {
@@ -1084,10 +1142,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     outline: none;
   }
 
-  .surface-subheader {
-    @apply flex h-10 min-h-10 shrink-0 items-center border-b border-border/60 bg-background;
-  }
-
   [data-preview-panel-mode="inline"] [data-right-panel-surface-content] [data-surface-subheader] {
     height: calc(var(--spacing) * 7);
     min-height: calc(var(--spacing) * 7);
@@ -1247,13 +1301,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   background-size: var(--surface-grain-size);
 }
 
-/* Suppress all transitions during theme changes */
+/* Suppress all transitions during theme changes. Running animations carry on: switching to
+   another harness's chat must not blink every working row in the sidebar. */
 .no-transitions,
 .no-transitions *,
 .no-transitions *::before,
 .no-transitions *::after {
   transition-duration: 0s !important;
-  animation-duration: 0s !important;
 }
 
 :root {
@@ -1860,6 +1914,11 @@ html.dark[data-redesign]:not([data-theme-id]) {
   :where(svg.lucide[stroke-width="2"]) {
     stroke-width: 1.75;
   }
+  /* Browsers keep a fieldset as wide as its widest row, which pushed forms out of narrow
+     dialogs. */
+  fieldset {
+    min-width: 0;
+  }
 }
 
 body {
@@ -1874,6 +1933,11 @@ html,
 body {
   min-height: calc(100svh + env(safe-area-inset-top));
   overscroll-behavior: none;
+}
+
+/* Chromium applies the root overscroll policy to nested scroll bounce. */
+html.electron {
+  overscroll-behavior-y: contain;
 }
 
 body {
@@ -1934,6 +1998,7 @@ code {
    Inline code stays relative to its sentence so it never towers over prose;
    diffs and file previews take the size through --diffs-font-size. */
 .chat-markdown .chat-markdown-shiki :is(.shiki, .diffs),
+.chat-markdown .chat-markdown-codeblock pre,
 :is(.chat-markdown, .composer-tiptap) pre code {
   font-size: var(--font-size-code, inherit);
 }
@@ -1969,6 +2034,11 @@ code {
 .drag-region select,
 .drag-region a {
   -webkit-app-region: no-drag;
+}
+
+/* Inert controls are hidden and unclickable, so they must not punch no-drag holes. */
+.drag-region [inert] * {
+  -webkit-app-region: initial;
 }
 
 /* Scrollbar styling */
@@ -2117,6 +2187,15 @@ code {
 }
 
 /* File links are Chips and own their color and focus ring. */
+/* The link or code still wraps; only the break before its punctuation goes. */
+:where(.chat-markdown-tail) {
+  white-space: nowrap;
+}
+
+:where(.chat-markdown-tail > *) {
+  white-space: normal;
+}
+
 .chat-markdown a:not([data-markdown-file-link]) {
   color: var(--info-foreground);
 }
@@ -2196,6 +2275,14 @@ code {
   font-weight: 600;
 }
 
+.chat-markdown kbd {
+  border: 1px solid var(--contrast-border);
+  border-radius: 0.25rem;
+  padding: 0.05em 0.4em;
+  font-family: inherit;
+  font-size: 0.85em;
+}
+
 .chat-markdown pre {
   max-width: 100%;
   overflow-x: auto;
@@ -2240,6 +2327,18 @@ code {
 
 :is(.chat-markdown, .composer-tiptap) .chat-markdown-shiki :is(.shiki, .diffs) {
   background: transparent !important;
+}
+
+/* Code waiting for its colours: hidden for the first moment, then readable. */
+@keyframes chat-markdown-code-pending {
+  from,
+  to {
+    visibility: hidden;
+  }
+}
+
+.chat-markdown-code-pending {
+  animation: chat-markdown-code-pending 1ms 300ms backwards;
 }
 
 /* Paragraphs and code blocks arrive in chunks while a response streams. Fade
@@ -2397,6 +2496,12 @@ code {
 .chat-markdown td {
   padding: 0.45rem 0.75rem;
   text-align: left;
+}
+
+/* The table's own row of buttons already leaves room below it, so what follows needs no
+   second gap: on hover the buttons end exactly where it starts. */
+.chat-markdown .chat-markdown-table-container:not(:last-child) {
+  margin-bottom: -0.65rem;
 }
 
 .chat-markdown thead th {
@@ -2740,6 +2845,12 @@ html[data-harness-density="comfortable"] [data-message-role="assistant"] .chat-m
 /* An open chat's embers glow behind the composer, so instead of a solid floor the
    transcript itself fades out over 32px above the composer (--chat-composer-floor is the
    composer overlay's height). The scrollbar lane stays opaque. */
+[data-chat-canvas] > [data-chat-embers],
+[data-chat-embers] > [data-assistant-citation-viewport],
+[data-chat-embers] .messages-timeline-scroll {
+  --chat-composer-floor: inherit;
+}
+
 [data-chat-embers] .messages-timeline-scroll {
   --chat-floor-fade: linear-gradient(
     to top,

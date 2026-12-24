@@ -316,25 +316,37 @@ describe("DesktopClientSettings", () => {
   );
 
   it.effect.each([
-    { label: "malformed JSON", contents: "{not-json" },
-    { label: "invalid direct settings", contents: '{"fontSizeCode":"large"}' },
-    { label: "invalid legacy settings", contents: '{"settings":{"fontSizeCode":"large"}}' },
-  ])("reports $label without treating the settings file as absent", (document) =>
+    { label: "malformed JSON", contents: "{not-json", timestampFormat: "24-hour" },
+    {
+      label: "invalid direct settings",
+      contents: '{"fontSizeCode":"large","timestampFormat":"12-hour"}',
+      timestampFormat: "12-hour",
+    },
+    {
+      label: "invalid legacy settings",
+      contents: '{"settings":{"fontSizeCode":"large","timestampFormat":"12-hour"}}',
+      timestampFormat: "12-hour",
+    },
+  ])("recovers from $label and keeps the damaged file", (document) =>
     withClientSettings(
       Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         const fileSystem = yield* FileSystem.FileSystem;
         const settings = yield* DesktopClientSettings.DesktopClientSettings;
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* settings.set({ ...clientSettings, fontSizeCode: 17 });
+        yield* settings.get;
         yield* fileSystem.writeFileString(environment.clientSettingsPath, document.contents);
 
-        const error = yield* settings.get.pipe(Effect.flip);
-        assert.instanceOf(error, DesktopClientSettings.DesktopClientSettingsReadError);
-        assert.equal(error.operation, "decode-document");
-        assert.equal(error.path, environment.clientSettingsPath);
-        assert.instanceOf(error.cause, Schema.SchemaError);
+        const recovered = Option.getOrThrow(yield* settings.get);
+        assert.equal(recovered.fontSizeCode, 17);
+        assert.equal(recovered.timestampFormat, document.timestampFormat);
+        assert.deepEqual(yield* settings.get, Option.some(recovered));
+        const damaged = (yield* fileSystem.readDirectory(environment.stateDir)).filter((name) =>
+          name.startsWith("client-settings.damaged-"),
+        );
+        assert.equal(damaged.length, 1);
         assert.equal(
-          yield* fileSystem.readFileString(environment.clientSettingsPath),
+          yield* fileSystem.readFileString(`${environment.stateDir}/${damaged[0]}`),
           document.contents,
         );
       }),

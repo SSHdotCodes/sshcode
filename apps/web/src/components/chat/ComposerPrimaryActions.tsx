@@ -135,6 +135,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     else if (stopPhase === "landed" && canInterrupt) setStopPhase(null);
   }
   const isStopDisabled = stopPhase === "pending" || stopPhase === "landed";
+  const canStop = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
+  const isStopPrimary = canStop && !hasSendableContent && !isEditingQueuedMessage;
+  // Typing during a run turns the button into Send. A small Stop then stands before it, so the
+  // run can still be stopped without clearing the box. A clicked Stop keeps its side of Send.
+  const [stopBeforeSend, setStopBeforeSend] = useState(false);
   const stopLabel =
     stopPhase === "landed" ? "Stopped" : stopPhase === "pending" ? "Stopping" : "Stop generation";
   // Re-enables Stop if the interrupt never settles.
@@ -151,7 +156,14 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const stopEverything = () => {
     if (!canOperateThread || isStopDisabled) return;
     setStopPhase("pending");
+    setStopBeforeSend(!isStopPrimary);
     onInterrupt();
+  };
+  // Stop takes Send's place as soon as a message goes out, so the second click of a
+  // double click on Send lands here. Only a fresh click stops.
+  const stopOnClick: MouseEventHandler<HTMLButtonElement> = (event) => {
+    if (event.detail > 1) return;
+    stopEverything();
   };
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
@@ -172,20 +184,23 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     environmentIdentificationMode === "artwork",
   );
 
-  const renderStopGenerationButton = (insidePendingAction: boolean) => {
+  const renderStopGenerationButton = (place: "question" | "primary" | "beforeSend") => {
     const stopButton = (
       <button
         type="button"
         className={cn(
-          // Neutral, like the native apps: stopping is routine, not an alarm.
-          "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground text-background shadow-xs inset-shadow-control-highlight transition-[background-color,box-shadow,scale] duration-120 ease-out motion-reduce:transition-none hover:bg-foreground/85",
+          "flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-[background-color,box-shadow,opacity,scale] duration-120 ease-out motion-reduce:transition-none",
+          place === "beforeSend"
+            ? "bg-foreground/10 text-foreground hover:bg-foreground/16 starting:scale-75 starting:opacity-0"
+            : // Neutral, like the native apps: stopping is routine, not an alarm.
+              "bg-foreground text-background shadow-xs inset-shadow-control-highlight hover:bg-foreground/85",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
           "active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:active:scale-100 disabled:cursor-default disabled:opacity-50 disabled:active:scale-100 [&_svg]:pointer-events-none",
-          insidePendingAction ? "size-8 sm:size-7" : "size-8 sm:h-8 sm:w-8",
+          place === "question" ? "size-8 sm:size-7" : "size-8",
         )}
         {...pointerFocusProps}
         disabled={!canOperateThread || isStopDisabled}
-        onClick={stopHelperSummary && onStopReply ? undefined : stopEverything}
+        onClick={stopHelperSummary && onStopReply ? undefined : stopOnClick}
         aria-label={stopLabel}
       >
         <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
@@ -224,7 +239,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   if (pendingAction) {
     return (
       <div className={cn("flex items-center justify-end", compact ? "gap-1.5" : "gap-2")}>
-        {canInterrupt || stopPhase !== null ? renderStopGenerationButton(true) : null}
+        {canInterrupt || stopPhase !== null ? renderStopGenerationButton("question") : null}
         {pendingAction.questionIndex > 0 ? (
           compact ? (
             <Button
@@ -326,14 +341,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     );
   }
 
-  const isStopPrimary =
-    (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") &&
-    !hasSendableContent &&
-    !isEditingQueuedMessage;
   const stopOpensMenu = isStopPrimary && Boolean(stopHelperSummary && onStopReply);
 
   if (stopOpensMenu) {
-    return renderStopGenerationButton(false);
+    return renderStopGenerationButton("primary");
   }
 
   const showResume = canResume && !hasSendableContent && !isEditingQueuedMessage;
@@ -348,7 +359,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           ? "Steer message"
           : "Submit message";
   const submitStatus = isEnvironmentUnavailable
-    ? "Environment disconnected"
+    ? "Computer disconnected"
     : (sendDisabledReason ??
       (isConnecting
         ? "Connecting"
@@ -398,7 +409,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             ),
       )}
       {...pointerFocusProps}
-      onClick={isStopPrimary ? stopEverything : showResume ? onResume : onSubmitMessage}
+      onClick={isStopPrimary ? stopOnClick : showResume ? onResume : onSubmitMessage}
       disabled={primaryDisabled}
       aria-label={isStopPrimary ? stopLabel : (submitStatus ?? submitLabel)}
     >
@@ -459,12 +470,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     </Tooltip>
   );
   // Keep the clicked Stop at the right edge even when typing turns the primary action into Send.
-  return isStopPrimary || stopPhase === null ? (
-    primaryControl
-  ) : (
+  const stopAfterSend = !isStopPrimary && stopPhase !== null && !stopBeforeSend;
+  const showStopBeforeSend =
+    !isStopPrimary &&
+    !stopAfterSend &&
+    (stopPhase !== null || (canStop && !isEditingQueuedMessage));
+  return (
     <>
+      {showStopBeforeSend ? (
+        <span key="stop-before-send" className="me-1.5 inline-flex">
+          {renderStopGenerationButton("beforeSend")}
+        </span>
+      ) : null}
       {primaryControl}
-      {renderStopGenerationButton(false)}
+      {stopAfterSend ? renderStopGenerationButton("primary") : null}
     </>
   );
 });

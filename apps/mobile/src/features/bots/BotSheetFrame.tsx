@@ -77,7 +77,9 @@ export function BotSheetFrame(props: {
               {
                 type: "button",
                 title: action.label,
-                variant: "done",
+                // A disabled "done" item keeps its filled tint and reads as enabled in dark
+                // mode; a disabled plain item gets the system's greyed-out text.
+                variant: action.disabled === true ? "plain" : "done",
                 disabled: action.disabled === true,
                 accessibilityLabel: action.label,
                 identifier: `bot-sheet-action-${screenId}`,

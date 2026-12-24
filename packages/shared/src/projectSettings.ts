@@ -445,6 +445,17 @@ export function resolveNewChatModelSelection(input: {
     | ((
         selection: { readonly instanceId: ProviderInstanceId; readonly model: string },
         providers: ReadonlyArray<ServerProvider>,
+        options?: {
+          readonly balanceAccounts?:
+            | {
+                readonly now: number;
+                readonly accepts?:
+                  | ((provider: ServerProvider, model: string) => boolean)
+                  | undefined;
+              }
+            | null
+            | undefined;
+        },
       ) => { readonly instanceId: string; readonly model: string } | null)
     | undefined;
   /**
@@ -529,6 +540,7 @@ export function resolveNewChatModelSelection(input: {
     const better = input.rerouteSticky(
       { instanceId: provider.instanceId, model: model.slug },
       input.providers,
+      input.balanceAccounts ? { balanceAccounts: input.balanceAccounts } : undefined,
     );
     const betterProvider = better
       ? available.find((entry) => entry.instanceId === better.instanceId)

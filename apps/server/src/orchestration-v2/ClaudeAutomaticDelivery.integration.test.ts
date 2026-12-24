@@ -37,6 +37,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ClaudeAdapterV2 from "./Adapters/ClaudeAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX } from "./NotificationMailbox.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -1029,6 +1030,268 @@ it.effect.each([
                     ]
                   : [],
             },
+          ),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      ),
+    ),
+  ),
+);
+
+// Another chat's answer joins the turn that is running. Claude can drop it unread, and nothing
+// else tells the agent about it.
+it.effect.each([
+  "Claude cancels it",
+  "the Claude process exits",
+  "the user stops",
+  "the server restarts",
+  "a restart continuation carries on",
+] as const)("handles news that joined a turn unread when %s", (outcome) =>
+  Effect.gen(function* () {
+    const cwd = yield* checkpointWorkspace("claude-unread-news");
+    const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+    const offers: SDKUserMessage[] = [];
+    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      instanceId: modelSelection.instanceId,
+      settings,
+      environment: {},
+      attachmentsDir: cwd,
+      fileSystem: yield* FileSystem.FileSystem,
+      path: yield* Path.Path,
+      crypto: yield* Crypto.Crypto,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      queryRunner: {
+        allocateSessionId: Effect.succeed(sessionId),
+        open: () =>
+          Effect.succeed({
+            messages: Stream.fromQueue(sdkMessages),
+            offer: (message) => Effect.sync(() => void offers.push(message)),
+            setModel: () => Effect.void,
+            applyFlagSettings: () => Effect.void,
+            setPermissionMode: () => Effect.void,
+            backgroundTasks: () => Effect.succeed(false),
+            stopTask: () => Effect.void,
+            interrupt: Queue.shutdown(sdkMessages),
+            close: Effect.void,
+          }),
+        forkSession: () => Effect.die("unused"),
+        subagentLaunchToolUseId: () => Effect.succeed(null),
+        assertComplete: Effect.void,
+      },
+    });
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = ThreadId.make("thread:unread-news");
+      const newsId = MessageId.make(`${THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX}peer`);
+      const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+        orchestrator.streamDomainEvents.pipe(
+          Stream.filter(predicate),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+      const newsRuns = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+        runs.filter((run) => run.userMessageId === newsId),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId: ProjectId.make("project:unread-news"),
+        title: "Unread news",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const running = yield* watch(
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("first"),
+        threadId,
+        messageId: MessageId.make("first"),
+        text: "Message first",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      yield* Fiber.join(running);
+      const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const unread = yield* watch(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "notification" &&
+          event.payload.status === "pending",
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("news"),
+        threadId,
+        messageId: newsId,
+        text: "The peer answered",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "The peer answered",
+        },
+      });
+      yield* worker.drain();
+      yield* Fiber.join(unread);
+      assert.deepEqual(
+        offers.map((offer) => offer.priority),
+        [undefined, "next"],
+      );
+
+      if (outcome === "Claude cancels it" || outcome === "the Claude process exits") {
+        const requeued = yield* watch(
+          (event) =>
+            (event.type === "run.created" || event.type === "run.updated") &&
+            event.payload.userMessageId === newsId,
+        );
+        if (outcome === "Claude cancels it") {
+          const ended = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === parent.id &&
+              event.payload.status === "waiting",
+          );
+          yield* Queue.offer(
+            sdkMessages,
+            frame({
+              ...(result(`result-${offers[0]!.uuid}`, false) as object),
+              user_message_uuid: offers[0]!.uuid,
+            }),
+          );
+          yield* Queue.offer(
+            sdkMessages,
+            frame({
+              type: "command_lifecycle",
+              command_uuid: offers[1]!.uuid,
+              state: "cancelled",
+              uuid: "cancelled-news",
+              session_id: sessionId,
+            }),
+          );
+          yield* Fiber.join(ended);
+          yield* worker.drain();
+        } else {
+          yield* Queue.shutdown(sdkMessages);
+        }
+        yield* Fiber.join(requeued);
+        yield* worker.drain();
+        assert.lengthOf(yield* newsRuns, 1);
+        assert.lengthOf(
+          (yield* orchestrator.getThreadProjection(threadId)).messages.filter(
+            (message) => message.id === newsId,
+          ),
+          1,
+        );
+        return;
+      }
+
+      const now = yield* DateTime.now;
+      if (outcome === "the user stops") {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop"),
+          threadId,
+          runId: parent.id,
+        });
+        yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+          id: EventId.make("stop-before-process-loss"),
+          type: "run.updated",
+          threadId,
+          runId: parent.id,
+          occurredAt: now,
+          payload: { ...parent, status: "interrupted", completedAt: now },
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.isEmpty(yield* newsRuns);
+        return;
+      }
+
+      // Recovery cancels the run and leaves the unread news pending.
+      const continuing = outcome === "a restart continuation carries on";
+      if (continuing) {
+        yield* (yield* EffectOutbox.EffectOutboxV2).enqueue([
+          {
+            id: `effect:restart-continuation:${parent.id}`,
+            commandId: CommandId.make("command:runtime-reconcile:startup:unread-news"),
+            threadId,
+            request: { type: "provider-runtime.continue", sourceRunId: parent.id },
+          },
+        ]);
+      }
+      yield* (yield* EventSink.EventSinkV2).write({
+        commandId: CommandId.make("command:runtime-reconcile:startup:unread-news"),
+        events: [
+          {
+            id: EventId.make("recovered-run"),
+            type: "run.updated",
+            threadId,
+            runId: parent.id,
+            occurredAt: now,
+            payload: { ...parent, status: "cancelled", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      if (continuing) {
+        const restart = continueRestartedRun({ threadId, sourceRunId: parent.id }).pipe(
+          Effect.provide(
+            Layer.merge(
+              ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: orchestrator.getThreadRecords,
+                recoverDelegatedTask: orchestrator.recoverDelegatedTask,
+                dispatch: orchestrator.dispatch,
+              }),
+            ),
+          ),
+        );
+        yield* restart;
+        yield* restart;
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const continuations = after.runs.filter(
+        (run) => run.restartContinuationOfRunId === parent.id,
+      );
+      assert.lengthOf(continuations, continuing ? 1 : 0);
+      const embedded = after.messages.filter(
+        (message) => message.id !== newsId && message.text.includes("The peer answered"),
+      );
+      assert.equal((yield* newsRuns).length + embedded.length, 1);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+          EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "claude-unread-news" },
+            ProviderAdapterRegistry.layerSingle(adapter),
+            { runEffectWorker: false },
           ),
         ),
       ),

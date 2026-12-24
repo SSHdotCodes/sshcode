@@ -28,6 +28,7 @@ import { MediaActionButtons, MediaActions, type MediaActionSource } from "../med
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import { useDesktopMedia } from "../media/useDesktopMedia";
 import { isContextMenuOpen } from "../../contextMenuFallback";
+import { isConfirmDialogActive, requestConfirmDialog } from "../../confirmDialog";
 import {
   SnapShotAccessibilityData,
   SnapShotContentsButton,
@@ -120,6 +121,22 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
     restoreMarkupFocus.current = true;
     setMarkup(null);
   }, []);
+  const unsavedMarks = useRef(false);
+  const onUnsavedChange = useCallback((unsaved: boolean) => {
+    unsavedMarks.current = unsaved;
+  }, []);
+  // Escape, the close button, and a click outside are easy to hit by accident,
+  // so they ask before dropping a drawing. The editor's Cancel is already a choice.
+  const leaveMarkup = useCallback((leave: () => void) => {
+    if (isConfirmDialogActive()) return;
+    if (!unsavedMarks.current) return leave();
+    const answer = requestConfirmDialog("Discard your drawing?", { variant: "destructive" });
+    if (!answer) return leave();
+    void answer.then((discard) => {
+      if (discard) leave();
+    });
+  }, []);
+  const close = useCallback(() => leaveMarkup(onClose), [leaveMarkup, onClose]);
   // The offset accumulates without bound, so wrap it into range in both directions:
   // JavaScript `%` keeps the sign of the dividend, and a negative index blanks the dialog.
   const imageCount = preview.images.length;
@@ -224,15 +241,18 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
 
   useEffect(() => {
     const onEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || isContextMenuOpen()) return;
+      // An open question takes Escape itself.
+      if (event.key !== "Escape" || isContextMenuOpen() || isConfirmDialogActive()) return;
+      // Escape in a label being typed ends the label, not the whole markup.
+      if (markup && event.target instanceof HTMLInputElement) return;
       event.preventDefault();
       event.stopPropagation();
-      if (markup) exitMarkup();
+      if (markup) leaveMarkup(exitMarkup);
       else onClose();
     };
     window.addEventListener("keydown", onEscape, { capture: true });
     return () => window.removeEventListener("keydown", onEscape, { capture: true });
-  }, [onClose, markup, exitMarkup]);
+  }, [onClose, markup, exitMarkup, leaveMarkup]);
 
   if (!item) return null;
   const mediaLabel = item.type === "video" ? "video" : "image";
@@ -254,7 +274,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) close();
       }}
     >
       <DialogPopup
@@ -286,7 +306,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
           size="icon"
           variant="media-close"
           className="absolute end-0 top-0 z-20"
-          onClick={onClose}
+          onClick={close}
           aria-label={`Close ${mediaLabel} preview`}
           title={`Close ${mediaLabel} preview`}
         >
@@ -310,6 +330,8 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
             source={markup.source}
             onCancel={exitMarkup}
             onClose={onClose}
+            onBack={() => leaveMarkup(exitMarkup)}
+            onUnsavedChange={onUnsavedChange}
             onReplace={(replacement) => {
               setReplacedImages((images) => new Map(images).set(markup.originalItem, replacement));
               setFailedImageSrc(null);

@@ -78,8 +78,8 @@ vi.mock("react-native-screens", () => ({
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn() }));
-vi.mock("../../state/use-remote-environment-registry", () => ({
-  useRemoteEnvironmentRuntime: () => ({ connectionState: harness.connectionState }),
+vi.mock("../../state/presentation", () => ({
+  useShownConnectionPhase: () => harness.connectionState,
 }));
 vi.mock("../discord/useUiMode", () => ({ useUiMode: () => ["default", () => {}] }));
 vi.mock("../discord/DiscordMembers", () => ({

@@ -20,6 +20,7 @@ import {
   sanitizeSealedProfileStateWithReport,
   type SealedOwnerProfileStore,
   type SealedProfileCookie,
+  type SealedProfileOrigin,
   type SealedProfileState,
 } from "./SealedOwnerProfileStore.ts";
 
@@ -92,6 +93,28 @@ const captureContextStorageState = async (
     }
     return null;
   }
+};
+
+/**
+ * Gives a capture that could not read IndexedDB each origin's IndexedDB from
+ * the last saved snapshot, so saving it does not erase that data.
+ */
+const withSavedIndexedDb = (
+  state: SealedProfileState,
+  saved: ReadonlyArray<SealedProfileOrigin>,
+): SealedProfileState => {
+  const kept = new Map(
+    saved.flatMap((origin) =>
+      origin.indexedDB?.length ? [[origin.origin, origin.indexedDB] as const] : [],
+    ),
+  );
+  const origins = state.origins.map((origin) => {
+    const indexedDB = kept.get(origin.origin);
+    kept.delete(origin.origin);
+    return indexedDB ? { ...origin, indexedDB } : origin;
+  });
+  for (const [origin, indexedDB] of kept) origins.push({ origin, localStorage: [], indexedDB });
+  return { cookies: state.cookies, origins };
 };
 
 interface Options {
@@ -354,6 +377,7 @@ export class ServerBrowserContexts {
     let seq = initialSeq;
     let lastCookieDigest = sealedProfiles.cookieDigest(initialState.cookies);
     let lastFullDigest = sealedProfiles.stateDigest(initialState);
+    let lastSavedOrigins = initialState.origins;
     let cookieDeltaPending = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let discarding = false;
@@ -404,15 +428,19 @@ export class ServerBrowserContexts {
         this.warnOnce(
           profileId,
           "indexeddb_collection_failed",
-          "Could not read IndexedDB for an owner browser profile; cookies and localStorage were preserved.",
+          "Could not read IndexedDB for an owner browser profile; saved cookies and localStorage and kept its last saved IndexedDB.",
         );
       }
-      const nextFullDigest = sealedProfiles.stateDigest(captured.state);
+      const state = captured.degradedIndexedDb
+        ? withSavedIndexedDb(captured.state, lastSavedOrigins)
+        : captured.state;
+      const nextFullDigest = sealedProfiles.stateDigest(state);
       if (!force && !cookieDeltaPending && nextFullDigest === lastFullDigest) return;
       seq += 1;
       try {
-        const result = await sealedProfiles.save(profileId, captured.state, seq);
+        const result = await sealedProfiles.save(profileId, state, seq);
         lastFullDigest = nextFullDigest;
+        lastSavedOrigins = state.origins;
         lastCookieDigest = sealedProfiles.cookieDigest(captured.state.cookies);
         cookieDeltaPending = false;
         if (result.omittedLossyIndexedDbCount > 0) {

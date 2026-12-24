@@ -17,7 +17,7 @@ const stopReply = vi.fn();
 async function render(
   summary: string | null,
   canOperateThread = true,
-  run: { canInterrupt?: boolean; runId?: string | null } = {},
+  run: { canInterrupt?: boolean; runId?: string | null; draft?: boolean } = {},
 ) {
   await act(async () =>
     root.render(
@@ -35,7 +35,7 @@ async function render(
         isConnecting={false}
         isEnvironmentUnavailable={false}
         isPreparingWorktree={false}
-        hasSendableContent={false}
+        hasSendableContent={run.draft === true}
         onPreviousPendingQuestion={() => {}}
         onInterrupt={stop}
         onStopReply={stopReply}
@@ -80,6 +80,35 @@ it("stops immediately when there are no helpers", async () => {
   expect(stop).toHaveBeenCalledOnce();
   expect(stopReply).not.toHaveBeenCalled();
   expect(document.querySelector('[role="menu"]')).toBeNull();
+});
+it("keeps a Stop before Send while the box has text, and in place once clicked", async () => {
+  const labels = () =>
+    Array.from(container.querySelectorAll("button")).map((button) =>
+      button.getAttribute("aria-label"),
+    );
+  await render(null, true, { draft: true });
+  expect(labels()).toEqual(["Stop generation", "Steer message"]);
+  await openStop();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(labels()).toEqual(["Stopping", "Steer message"]);
+  await render(null, true, { draft: true, canInterrupt: false });
+  expect(labels()).toEqual(["Stopped", "Steer message"]);
+});
+it("keeps a Stop clicked in an empty box at the edge when typing brings Send back", async () => {
+  await render(null);
+  await openStop();
+  await render(null, true, { draft: true });
+  expect(Array.from(container.querySelectorAll("button")).at(-1)?.getAttribute("aria-label")).toBe(
+    "Stopping",
+  );
+});
+it("ignores the second click of a double click on Send, which lands on Stop", async () => {
+  await render(null);
+  await act(async () =>
+    stopButton().dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 })),
+  );
+  expect(stop).not.toHaveBeenCalled();
+  expect(stopButton().getAttribute("aria-label")).toBe("Stop generation");
 });
 it("offers Stop reply with named helpers and preserves Stop everything", async () => {
   await render("Keeps 2 subagents running: Review, Build");

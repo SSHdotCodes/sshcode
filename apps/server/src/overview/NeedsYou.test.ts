@@ -26,6 +26,8 @@ const threadId = ThreadId.make("thread-a");
 const nodeId = NodeId.make("node-a");
 const encodeRequest = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2RuntimeRequestJson));
 const encodeItem = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+const decodeNeedsYouSnapshot = Schema.decodeUnknownSync(NeedsYouSnapshot);
+const encodeNeedsYouSnapshot = Schema.encodeSync(NeedsYouSnapshot);
 
 const request = (
   id: string,
@@ -312,8 +314,8 @@ it("keeps a question card's pictures, so Overview never offers blind answers", (
   };
   const row = NeedsYou.requestRow(threadId, request("pics", "user_input"), item);
   // The row crosses the wire as a snapshot; pictures must survive its schema.
-  const wire = Schema.decodeUnknownSync(NeedsYouSnapshot)(
-    Schema.encodeSync(NeedsYouSnapshot)({ items: row === null ? [] : [row] }),
+  const wire = decodeNeedsYouSnapshot(
+    encodeNeedsYouSnapshot({ items: row === null ? [] : [row] }),
   );
   const [listed] = wire.items[0]?.questions ?? [];
   assert.strictEqual(listed?.image?.name, "context.png");

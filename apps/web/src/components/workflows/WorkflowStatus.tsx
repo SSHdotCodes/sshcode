@@ -135,7 +135,7 @@ export const WorkflowMiniPreview = memo(function WorkflowMiniPreview({
   if (nodes.length === 0 && marks.length === 0) {
     return (
       <div className={cn("flex items-center justify-center", className)}>
-        <span className={`${styles.hand} text-lg text-muted-foreground/70`}>Empty canvas</span>
+        <span className={`${styles.hand} text-lg text-muted-foreground`}>Empty canvas</span>
       </div>
     );
   }

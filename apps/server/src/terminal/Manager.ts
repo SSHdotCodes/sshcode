@@ -112,6 +112,8 @@ const DEFAULT_HISTORY_BYTE_LIMIT = 8 * 1024 * 1024;
 const INACTIVE_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_HISTORY_CHUNK_LENGTH = 16 * 1024;
 const DEFAULT_PERSIST_DEBOUNCE_MS = 250;
+/** Up to this size a history file is written whole each time; above it, new output is added to its end. */
+const WHOLE_HISTORY_WRITE_BYTES = 64 * 1024;
 const DEFAULT_SUBPROCESS_POLL_INTERVAL_MS = 1_000;
 const MAX_SUBPROCESS_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
@@ -275,6 +277,10 @@ export class TerminalManager extends Context.Service<
     readonly subscribeMetadata: (
       listener: (event: TerminalMetadataStreamEvent) => Effect.Effect<void>,
     ) => Effect.Effect<() => void>;
+    /** Hears the terminal's folder once a typed command is done, also one too short to be seen. */
+    readonly subscribeCommandEnd?: (
+      listener: (cwd: string) => Effect.Effect<void>,
+    ) => Effect.Effect<() => void>;
   }
 >()("t3/terminal/Manager/TerminalManager") {}
 
@@ -337,6 +343,8 @@ interface TerminalSessionState {
   eventSequence: number;
   /** Counts writes, so closeIdle can see input that has not echoed yet. */
   inputCount: number;
+  /** Set by Enter: "new" until the next activity check, cleared when that command is done. */
+  enteredCommand: "new" | "seen" | null;
   cols: number;
   rows: number;
   process: PtyAdapter.PtyProcess | null;
@@ -897,6 +905,10 @@ export class BoundedTerminalHistory {
   // Reading the old string's tail on each append can force chunk concatenation.
   private lastCodeUnit: number | undefined;
   private cachedValue: string | null = "";
+  /** Bytes in the history file, or null when only a whole write leaves it right. */
+  private savedBytes: number | null = null;
+  private unsaved: Array<string> = [];
+  private unsavedBytes = 0;
 
   constructor(maxLines: number, initial: string, maxBytes = DEFAULT_HISTORY_BYTE_LIMIT) {
     this.maxLines = maxLines;
@@ -907,6 +919,11 @@ export class BoundedTerminalHistory {
   append(text: string): void {
     if (text.length === 0) return;
     this.cachedValue = null;
+    if (this.savedBytes !== null) {
+      this.unsaved.push(text);
+      this.unsavedBytes += Buffer.byteLength(text);
+      if (this.unsavedBytes > this.maxBytes) this.saveWholeNext();
+    }
     if (this.maxBytes <= 0 || this.maxLines <= 0) {
       this.clear();
       // Preserve the existing zero-line limit's trailing newline behavior.
@@ -1047,6 +1064,7 @@ export class BoundedTerminalHistory {
   }
 
   clear(): void {
+    this.saveWholeNext();
     this.chunks = [];
     this.start = 0;
     this.byteLength = 0;
@@ -1062,6 +1080,32 @@ export class BoundedTerminalHistory {
       .map((chunk) => chunk!.data)
       .join("");
     return this.cachedValue;
+  }
+
+  /** Makes the next save write the whole file, as after a failed one. */
+  saveWholeNext(): void {
+    this.savedBytes = null;
+    this.unsaved = [];
+    this.unsavedBytes = 0;
+  }
+
+  /**
+   * What to write so the history file is up to date, counted as saved. A busy terminal saves four
+   * times a second for days, so a large file only gets the new output. It is written whole again
+   * once it is twice as long as the history; reading it back cuts it to the limits.
+   */
+  takeUnsaved(): { readonly text: string; readonly whole: boolean } {
+    const lastCode = this.lastCodeUnit ?? 0;
+    const whole =
+      this.savedBytes === null ||
+      this.byteLength <= WHOLE_HISTORY_WRITE_BYTES ||
+      this.savedBytes + this.unsavedBytes > this.byteLength * 2;
+    const text = whole ? this.value() : this.unsaved.join("");
+    const savedBytes = whole ? this.byteLength : this.savedBytes! + this.unsavedBytes;
+    this.saveWholeNext();
+    // Half of a split character cannot be completed by adding to the file.
+    if (lastCode < 0xd800 || lastCode > 0xdbff) this.savedBytes = savedBytes;
+    return { text, whole };
   }
 }
 
@@ -1437,6 +1481,11 @@ function createTerminalSpawnEnv(
       );
     }
   }
+  // launchd starts the background service with no locale; shells in the C locale mismeasure
+  // non-ASCII prompts.
+  if (platform === "darwin" && !spawnEnv.LC_ALL && !spawnEnv.LC_CTYPE && !spawnEnv.LANG) {
+    spawnEnv.LC_CTYPE = "en_US.UTF-8";
+  }
   // An explicit empty override opts out for terminals started without a client.
   // Otherwise both PTY backends feed truecolor-capable terminal clients.
   if (!spawnEnv.COLORTERM && runtimeEnv?.COLORTERM === undefined) {
@@ -1793,6 +1842,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
+  const commandEndListeners = new Set<(cwd: string) => Effect.Effect<void>>();
   const sessionStarted = yield* Latch.make();
   const workerScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
@@ -2007,16 +2057,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         return;
       }
 
+      if (request.immediate) request.history.saveWholeNext();
+      const { text, whole } = request.history.takeUnsaved();
       yield* fileSystem
-        .writeFileString(historyPath(threadId, terminalId), request.history.value())
+        .writeFileString(historyPath(threadId, terminalId), text, whole ? {} : { flag: "a" })
         .pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("failed to persist terminal history", {
+          Effect.catch((error) => {
+            request.history.saveWholeNext();
+            return Effect.logWarning("failed to persist terminal history", {
               threadId,
               terminalId,
               error,
-            }),
-          ),
+            });
+          }),
         );
     }),
   });
@@ -2817,6 +2870,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       if (Option.isSome(event)) {
         yield* publishEvent(event.value);
       }
+
+      if (session.enteredCommand === null) return;
+      if (next.hasRunningSubprocess || session.enteredCommand === "new") {
+        // Typed a moment ago, it may not have started yet: the next check decides.
+        session.enteredCommand = "seen";
+        return;
+      }
+      session.enteredCommand = null;
+      yield* Effect.forEach(commandEndListeners, (listener) => listener(session.cwd), {
+        discard: true,
+      }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(workerScope));
     });
 
     yield* Effect.forEach(runningSessions, checkSubprocessActivity, {
@@ -2913,6 +2977,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         updatedAt: yield* nowIso,
         eventSequence: 0,
         inputCount: 0,
+        enteredCommand: null,
         cols,
         rows,
         process: null,
@@ -3108,6 +3173,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       };
     });
 
+  const subscribeCommandEnd: TerminalManager["Service"]["subscribeCommandEnd"] = (listener) =>
+    Effect.sync(() => {
+      commandEndListeners.add(listener);
+      return () => {
+        commandEndListeners.delete(listener);
+      };
+    });
+
   const streamSession = (
     input: TerminalObserveInput,
     initial: Effect.Effect<TerminalSessionSnapshot, TerminalError>,
@@ -3290,6 +3363,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       });
     }
     session.inputCount += 1;
+    if (/[\r\n]/u.test(input.data)) session.enteredCommand = "new";
     yield* Effect.try({
       try: () => process.write(input.data),
       catch: (cause) =>
@@ -3372,6 +3446,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           updatedAt: yield* nowIso,
           eventSequence: 0,
           inputCount: 0,
+          enteredCommand: null,
           cols,
           rows,
           process: null,
@@ -3514,6 +3589,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     closeIdle,
     subscribe,
     subscribeMetadata,
+    subscribeCommandEnd,
     hasOpenInWorkspace: (directory) =>
       Effect.gen(function* () {
         // Canonical on-disk names on both sides, a missing tail resolved through its deepest

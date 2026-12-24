@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import {
   accountRouteStep,
   foldProviderPlanRoutes,
+  providerPlanGroupKey,
   type AccountRouteSession,
 } from "@t3tools/client-runtime/account-routes";
 import {
@@ -214,12 +215,62 @@ function makerCatalogItems(
           isRunnable,
           session.routeMemory[model.key]?.instanceId,
         );
-        return folded.flatMap(({ route, routes: planRoutes }): Row[] => {
+        if (favoritesOnly) {
+          const available = model.routes.filter(isRunnable);
+          const candidates = available.length > 0 ? available : model.routes;
+          const seen = new Set<string>();
+          const favoriteRows: Row[] = [];
+          for (const { route, routes: planRoutes } of folded) {
+            const allOptions = planRoutes.flatMap((entry) =>
+              entry.sources.map((source) => source.option),
+            );
+            if (!allOptions.some((option) => session.favoriteKeys.has(option.key))) continue;
+            const resolved =
+              account(
+                route,
+                candidates,
+                model.routes,
+                session.routeMemory[model.key]?.instanceId,
+                model,
+              ) ?? route;
+            const slotKey = providerPlanGroupKey(resolved);
+            if (seen.has(slotKey)) continue;
+            seen.add(slotKey);
+            const resolvedOptions =
+              resolved === route
+                ? allOptions
+                : [...allOptions, ...resolved.sources.map((source) => source.option)];
+            const option = routeRowOption(model, resolved, 0, session.displayedOption);
+            const providerLabels = [
+              ...new Set(
+                [...planRoutes, resolved].map((entry) => entry.source.option.providerLabel),
+              ),
+            ].join(" ");
+            const matches = modelMatchesCatalogQuery({
+              model: option,
+              providerLabel: `${modelMakerSearchNames(group.maker)} ${providerLabels}`,
+              query: session.searchQuery,
+            });
+            if (!matches) continue;
+            favoriteRows.push({ option, routes: resolvedOptions });
+          }
+          return favoriteRows;
+        }
+        const preferredRoute =
+          folded.length > 1
+            ? makerModelRoute(model, session.displayedOption, session.routeMemory, account)
+            : null;
+        const orderedFolded =
+          preferredRoute !== null
+            ? [
+                ...folded.filter((entry) => entry.route.key === preferredRoute.key),
+                ...folded.filter((entry) => entry.route.key !== preferredRoute.key),
+              ]
+            : folded;
+        return orderedFolded.flatMap(({ route, routes: planRoutes }): Row[] => {
           const allOptions = planRoutes.flatMap((entry) =>
             entry.sources.map((source) => source.option),
           );
-          const hasFavorite = allOptions.some((option) => session.favoriteKeys.has(option.key));
-          if (favoritesOnly && !hasFavorite) return [];
           const option = routeRowOption(model, route, 0, session.displayedOption);
           const providerLabels = [
             ...new Set(planRoutes.map((entry) => entry.source.option.providerLabel)),

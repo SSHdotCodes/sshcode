@@ -10,19 +10,24 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase } from "../connection/model.ts";
+import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
+import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
@@ -96,7 +101,14 @@ function withoutDeferredPullRequests(value: DeferredShellSnapshot): Orchestratio
   return snapshot;
 }
 
-const SHELL_SYNCHRONIZATION_ERROR_MESSAGE = "Could not synchronize environment data.";
+const SHELL_SYNCHRONIZATION_ERROR_MESSAGE = "Could not load this computer's chats.";
+/**
+ * Leading-edge + trailing-edge frame coalescing for live shell deltas: the first
+ * update applies with zero delay, while burst updates arriving within one frame
+ * (e.g. 10 chats working at once) fold into a single reducer/atom commit.
+ */
+const SHELL_EVENT_COALESCE_MS = 16;
+const SHELL_EVENT_MAX_BATCH = 64;
 
 export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")(function* (
   retainedSnapshot?: OrchestrationV2ShellSnapshot,
@@ -203,7 +215,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   // those fibers first and this flush sees a stable latestLiveSnapshot.
   yield* Effect.addFinalizer(() => flushLiveShellSnapshot);
 
-  yield* runCachePersistence(persistence, persist).pipe(Effect.forkScoped);
+  // One write holds every row, about 7 MB for a heavy user, and rows change all day. The next
+  // start catches up from the saved sequence, so a copy that is a minute old costs it nothing.
+  yield* runCachePersistence(persistence, persist, "1 minute").pipe(Effect.forkScoped);
 
   const setDisconnected = Ref.set(awaitingCompletion, false).pipe(
     Effect.andThen(
@@ -546,6 +560,158 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             ),
         });
 
+  const resolveSessionPrepared = (
+    session: RpcSession,
+  ): Effect.Effect<Option.Option<PreparedConnection>> =>
+    session.prepared !== undefined
+      ? Effect.succeed(Option.some(session.prepared))
+      : SubscriptionRef.get(supervisor.prepared).pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: Effect.succeed,
+              onNone: () =>
+                SubscriptionRef.changes(supervisor.prepared).pipe(
+                  Stream.filter(Option.isSome),
+                  Stream.map((value) => value.value),
+                  Stream.runHead,
+                  Effect.map(Option.getOrThrow),
+                ),
+            }),
+          ),
+          Effect.map((prepared) =>
+            session.httpBaseUrl === undefined || prepared.httpBaseUrl === session.httpBaseUrl
+              ? Option.some(prepared)
+              : Option.none(),
+          ),
+        );
+
+  // Prefetch the cold HTTP shell snapshot as soon as `supervisor.prepared` is set (during
+  // `stage: "opening"`, in parallel with the WebSocket handshake and `subscribeServerConfig`)
+  // so mobile cold connect doesn't serialize `initialConfig` -> HTTP snapshot -> `subscribeShell`.
+  // Results are held in memory and NEVER applied or persisted until `session.initialConfig`
+  // proves the environment identity while the same session is still active.
+  const canPrefetchColdHttpFor = (prepared: PreparedConnection) =>
+    prepared.e2e === true ||
+    prepared.descriptor !== undefined ||
+    addressAuthenticatesByTlsDnsName(prepared.httpBaseUrl);
+  const prefetchedColdHttp = new Map<string, Fiber.Fiber<Option.Option<DeferredShellSnapshot>>>();
+  const clearPrefetchedColdHttp = Effect.fnUntraced(function* (keepKey?: string) {
+    const fibers: Array<Fiber.Fiber<Option.Option<DeferredShellSnapshot>>> = [];
+    for (const [key, fiber] of prefetchedColdHttp) {
+      if (key === keepKey) continue;
+      prefetchedColdHttp.delete(key);
+      fibers.push(fiber);
+    }
+    if (fibers.length > 0) {
+      yield* Fiber.interruptAll(fibers);
+    }
+  });
+  const startColdHttpPrefetch = Effect.fnUntraced(function* () {
+    if (snapshotLoader.resumeCachedSnapshot !== true || hasBootShellCursor) return;
+    const current = yield* SubscriptionRef.get(state);
+    if (Option.isSome(current.snapshot)) {
+      yield* clearPrefetchedColdHttp();
+      return;
+    }
+    const connState = yield* SubscriptionRef.get(supervisor.state);
+    if (connState.phase !== "connecting") {
+      yield* clearPrefetchedColdHttp();
+      return;
+    }
+    const preparedOpt = yield* SubscriptionRef.get(supervisor.prepared);
+    if (Option.isNone(preparedOpt)) return;
+    const prepared = preparedOpt.value;
+    if (!canPrefetchColdHttpFor(prepared)) return;
+    const key = prepared.httpBaseUrl;
+    if (prefetchedColdHttp.has(key)) return;
+    const httpStartedAt = performance.now();
+    const fiber = yield* snapshotLoader
+      .load(prepared, {
+        omitIdleSubagents: true,
+        omitIdleAppOwnedSubagents: true,
+      })
+      .pipe(
+        Effect.tap((httpSnapshot) =>
+          Effect.sync(() =>
+            markLoad("shell.http", {
+              ms: Math.round(performance.now() - httpStartedAt),
+              threads: Option.match(httpSnapshot, {
+                onNone: () => 0,
+                onSome: (value) => value.threads.length,
+              }),
+            }),
+          ),
+        ),
+        Effect.forkIn(stateScope, { startImmediately: true }),
+      );
+    prefetchedColdHttp.set(key, fiber);
+  });
+  if (snapshotLoader.resumeCachedSnapshot === true && !hasBootShellCursor) {
+    yield* Stream.merge(
+      SubscriptionRef.changes(supervisor.prepared),
+      SubscriptionRef.changes(supervisor.state),
+    ).pipe(
+      Stream.runForEach(() => startColdHttpPrefetch()),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  }
+
+  let pendingColdHttp:
+    | { readonly session: RpcSession; readonly snapshot: DeferredShellSnapshot }
+    | undefined;
+  const coldHttpApplyLock = yield* Semaphore.make(1);
+  const applyPendingColdHttp = (targetSession: RpcSession, config: ServerConfig) =>
+    coldHttpApplyLock.withPermits(1)(
+      Effect.gen(function* () {
+        const currentActive = yield* Ref.get(activeSubscriptionSession);
+        const live = Option.getOrNull(yield* SubscriptionRef.get(supervisor.session));
+        const opening =
+          supervisor.openingSession === undefined
+            ? null
+            : Option.getOrNull(yield* SubscriptionRef.get(supervisor.openingSession));
+        // Defense in depth alongside `Effect.forkScoped` cancellation on session switch.
+        const stillActive =
+          currentActive === targetSession && (live === targetSession || opening === targetSession);
+        if (!stillActive) {
+          if (pendingColdHttp?.session === targetSession) pendingColdHttp = undefined;
+          return;
+        }
+        const pending = pendingColdHttp;
+        if (pending?.session === targetSession) {
+          pendingColdHttp = undefined;
+          yield* cancelActiveFill;
+          const previous = yield* SubscriptionRef.get(state);
+          const snapshot = reuseUnchangedThreadShells(
+            Option.getOrNull(previous.snapshot),
+            withoutDeferredPullRequests(pending.snapshot),
+          );
+          const pendingLinkIds = new Set(
+            pending.snapshot.loadPullRequests === undefined
+              ? []
+              : pending.snapshot.threads.map((thread) => thread.id),
+          );
+          yield* applyItems([{ kind: "snapshot", snapshot }], pendingLinkIds);
+          const updated = yield* SubscriptionRef.get(state);
+          if (Option.isSome(updated.snapshot)) {
+            yield* fillDeferredPullRequests(pending.snapshot, updated.snapshot.value);
+          }
+        }
+        if (config.shellResumeCompletionMarker !== true) {
+          yield* snapshotWriteLock.withPermit(
+            Effect.gen(function* () {
+              if ((yield* Ref.get(activeSubscriptionSession)) !== targetSession) return;
+              yield* Ref.set(awaitingCompletion, false);
+              yield* SubscriptionRef.update(state, (currentState) =>
+                Option.isSome(currentState.snapshot) && currentState.status !== "live"
+                  ? { ...currentState, status: "live" as const, error: Option.none() }
+                  : currentState,
+              );
+            }),
+          );
+        }
+      }),
+    );
+
   yield* setSynchronizing;
   // A defect ends the whole subscription, whether it came over the socket or
   // while applying an update. Back off and subscribe again, or the thread
@@ -555,12 +721,17 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     subscribeDynamic(
       ORCHESTRATION_V2_WS_METHODS.subscribeShell,
       Effect.fn("EnvironmentShellState.makeSubscribeInput")(function* (session) {
-        yield* Ref.set(activeSubscriptionSession, session);
-        const isOpeningSession =
-          Option.getOrNull(yield* SubscriptionRef.get(supervisor.session)) !== session;
+        const liveSession = Option.getOrNull(yield* SubscriptionRef.get(supervisor.session));
+        const isOpeningSession = liveSession !== session;
+        const prewarmingReplacement = isOpeningSession && liveSession !== null;
+        if (!prewarmingReplacement) {
+          yield* Ref.set(activeSubscriptionSession, session);
+        }
         let current = yield* SubscriptionRef.get(state);
         const useBootCursorPipeline =
-          (yield* Ref.get(pendingBootCursor)) && bootCursor?.shellSequence !== undefined;
+          !prewarmingReplacement &&
+          (yield* Ref.get(pendingBootCursor)) &&
+          bootCursor?.shellSequence !== undefined;
         if (useBootCursorPipeline) {
           yield* Ref.set(awaitingCompletion, true);
           yield* setSynchronizing;
@@ -591,9 +762,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             (thread.longRunningWork?.monitorCount ?? 0) > 0 ? [thread.id] : [],
           );
           if (refreshMonitorThreadIds.length <= SHELL_RESUME_MONITOR_THREAD_LIMIT) {
-            yield* Ref.set(awaitingCompletion, true);
-            yield* setSynchronizing;
-            awaitingIncrementalDecorationCursor = snapshot.decorationCursor !== undefined;
+            if (!prewarmingReplacement) {
+              yield* Ref.set(awaitingCompletion, true);
+              yield* setSynchronizing;
+              awaitingIncrementalDecorationCursor = snapshot.decorationCursor !== undefined;
+            }
             return {
               afterSequence: snapshot.snapshotSequence,
               ...(snapshot.decorationCursor === undefined
@@ -611,27 +784,108 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             };
           }
         }
-        const { supportsCompletionMarker, omitIdleSubagents, omitIdleAppOwnedSubagents } =
+        if (
+          isOpeningSession &&
+          !prewarmingReplacement &&
+          snapshotLoader.resumeCachedSnapshot === true &&
+          Option.isNone(current.snapshot)
+        ) {
+          yield* Ref.set(synchronizedSnapshot, false);
+          yield* Ref.set(awaitingCompletion, true);
+          yield* setSynchronizing;
+          awaitingIncrementalDecorationCursor = false;
+          // Join this session's prefetched HTTP snapshot in memory (keyed to the session's
+          // own route, never to a competing hedged route in `supervisor.prepared`), but defer
+          // applying and persisting it until `session.initialConfig` proves the environment id.
+          const preparedOpt = yield* SubscriptionRef.get(supervisor.prepared);
+          const sessionPrepared =
+            session.prepared ??
+            (Option.isSome(preparedOpt) &&
+            (session.httpBaseUrl === undefined ||
+              preparedOpt.value.httpBaseUrl === session.httpBaseUrl)
+              ? preparedOpt.value
+              : undefined);
+          const sessionRouteKey = sessionPrepared?.httpBaseUrl ?? session.httpBaseUrl;
+          let httpSnapshot: Option.Option<DeferredShellSnapshot> = Option.none();
+          if (sessionRouteKey !== undefined) {
+            const claimed = prefetchedColdHttp.get(sessionRouteKey);
+            if (claimed !== undefined) {
+              prefetchedColdHttp.delete(sessionRouteKey);
+              yield* clearPrefetchedColdHttp();
+              httpSnapshot = yield* Fiber.join(claimed);
+            } else {
+              yield* clearPrefetchedColdHttp();
+              if (sessionPrepared !== undefined && canPrefetchColdHttpFor(sessionPrepared)) {
+                const httpStartedAt = performance.now();
+                httpSnapshot = yield* snapshotLoader.load(sessionPrepared, {
+                  omitIdleSubagents: true,
+                  omitIdleAppOwnedSubagents: true,
+                });
+                markLoad("shell.http", {
+                  ms: Math.round(performance.now() - httpStartedAt),
+                  threads: Option.match(httpSnapshot, {
+                    onNone: () => 0,
+                    onSome: (value) => value.threads.length,
+                  }),
+                });
+              }
+            }
+          }
+          let resumedAfterSequence: number | undefined;
+          let resumedDecorationCursor: OrchestrationV2ShellSnapshot["decorationCursor"];
+          if (Option.isSome(httpSnapshot)) {
+            pendingColdHttp = { session, snapshot: httpSnapshot.value };
+            resumedAfterSequence = httpSnapshot.value.snapshotSequence;
+            resumedDecorationCursor = httpSnapshot.value.decorationCursor;
+          }
+          // Apply the prefetched snapshot (and clear legacy awaitingCompletion) ONLY after
+          // `initialConfig` succeeds and proves environment identity while this session is active.
+          // Fork into the subscription stream's scope (not `stateScope`) so withdrawing a losing
+          // opening session interrupts this waiter and drops its held snapshot immediately.
           yield* session.initialConfig.pipe(
-            Effect.map((config) => ({
-              supportsCompletionMarker: config.shellResumeCompletionMarker === true,
-              omitIdleSubagents: config.shellThreadFamilies === true,
-              omitIdleAppOwnedSubagents:
-                config.shellThreadFamilies === true &&
-                config.shellAppOwnedSubagentOmission === true,
-            })),
-            Effect.orElseSucceed(() => ({
-              supportsCompletionMarker: false,
-              omitIdleSubagents: false,
-              omitIdleAppOwnedSubagents: false,
-            })),
+            Effect.flatMap((config) => applyPendingColdHttp(session, config)),
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit)
+                ? Effect.sync(() => {
+                    if (pendingColdHttp?.session === session) pendingColdHttp = undefined;
+                  })
+                : Effect.void,
+            ),
+            Effect.ignore,
+            Effect.forkScoped,
           );
+          awaitingIncrementalDecorationCursor = resumedDecorationCursor !== undefined;
+          return {
+            ...(resumedAfterSequence === undefined ? {} : { afterSequence: resumedAfterSequence }),
+            ...(resumedDecorationCursor === undefined
+              ? {}
+              : { decorationCursor: resumedDecorationCursor }),
+            ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
+            omitIdleSubagents: true as const,
+            omitIdleAppOwnedSubagents: true as const,
+            requestCompletionMarker: true as const,
+          };
+        }
+        const configResult = yield* Effect.result(session.initialConfig);
+        if (Result.isFailure(configResult)) {
+          // Never swallow an `initialConfig` failure (including environment mismatch) and
+          // proceed to issue a credentialed HTTP shell load against an unproven host.
+          return yield* Effect.never;
+        }
+        const initialConfigValue = configResult.success;
+        const supportsCompletionMarker = initialConfigValue.shellResumeCompletionMarker === true;
+        const omitIdleSubagents = initialConfigValue.shellThreadFamilies === true;
+        const omitIdleAppOwnedSubagents =
+          initialConfigValue.shellThreadFamilies === true &&
+          initialConfigValue.shellAppOwnedSubagentOmission === true;
         const omission = {
           ...(omitIdleSubagents ? { omitIdleSubagents: true as const } : {}),
           ...(omitIdleAppOwnedSubagents ? { omitIdleAppOwnedSubagents: true as const } : {}),
         };
-        yield* Ref.set(awaitingCompletion, supportsCompletionMarker);
-        yield* setSynchronizing;
+        if (!prewarmingReplacement) {
+          yield* Ref.set(awaitingCompletion, supportsCompletionMarker);
+          yield* setSynchronizing;
+        }
 
         // Mobile can also resume its validated disk cache. The server bounds
         // replay and replaces stale/ahead cursors with a snapshot. Require its
@@ -648,51 +902,40 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
               ((yield* Ref.get(synchronizedSnapshot)) ||
                 (snapshotLoader.resumeCachedSnapshot === true &&
                   Option.isSome(current.snapshot)))));
-        if (!canResume || Option.isNone(current.snapshot)) {
+        if ((!canResume || Option.isNone(current.snapshot)) && !prewarmingReplacement) {
           yield* Ref.set(synchronizedSnapshot, false);
-          const prepared = yield* SubscriptionRef.get(supervisor.prepared).pipe(
-            Effect.flatMap(
-              Option.match({
-                onSome: Effect.succeed,
-                onNone: () =>
-                  SubscriptionRef.changes(supervisor.prepared).pipe(
-                    Stream.filter(Option.isSome),
-                    Stream.map((value) => value.value),
-                    Stream.runHead,
-                    Effect.map(Option.getOrThrow),
-                  ),
+          const preparedOpt = yield* resolveSessionPrepared(session);
+          if (Option.isSome(preparedOpt)) {
+            const httpStartedAt = performance.now();
+            const httpSnapshot = yield* snapshotLoader.load(preparedOpt.value, {
+              omitIdleSubagents,
+              ...omission,
+            });
+            markLoad("shell.http", {
+              ms: Math.round(performance.now() - httpStartedAt),
+              threads: Option.match(httpSnapshot, {
+                onNone: () => 0,
+                onSome: (value) => value.threads.length,
               }),
-            ),
-          );
-          const httpStartedAt = performance.now();
-          const httpSnapshot = yield* snapshotLoader.load(prepared, {
-            omitIdleSubagents,
-            ...omission,
-          });
-          markLoad("shell.http", {
-            ms: Math.round(performance.now() - httpStartedAt),
-            threads: Option.match(httpSnapshot, {
-              onNone: () => 0,
-              onSome: (value) => value.threads.length,
-            }),
-          });
-          if (Option.isSome(httpSnapshot) && matchesSelection(httpSnapshot.value)) {
-            yield* cancelActiveFill;
-            const previous = yield* SubscriptionRef.get(state);
-            const snapshot = reuseUnchangedThreadShells(
-              Option.getOrNull(previous.snapshot),
-              withoutDeferredPullRequests(httpSnapshot.value),
-            );
-            const pendingLinkIds = new Set(
-              httpSnapshot.value.loadPullRequests === undefined
-                ? []
-                : httpSnapshot.value.threads.map((thread) => thread.id),
-            );
-            yield* applyItems([{ kind: "snapshot", snapshot }], pendingLinkIds);
-            canResume = true;
-            current = yield* SubscriptionRef.get(state);
-            if (Option.isSome(current.snapshot)) {
-              yield* fillDeferredPullRequests(httpSnapshot.value, current.snapshot.value);
+            });
+            if (Option.isSome(httpSnapshot) && matchesSelection(httpSnapshot.value)) {
+              yield* cancelActiveFill;
+              const previous = yield* SubscriptionRef.get(state);
+              const snapshot = reuseUnchangedThreadShells(
+                Option.getOrNull(previous.snapshot),
+                withoutDeferredPullRequests(httpSnapshot.value),
+              );
+              const pendingLinkIds = new Set(
+                httpSnapshot.value.loadPullRequests === undefined
+                  ? []
+                  : httpSnapshot.value.threads.map((thread) => thread.id),
+              );
+              yield* applyItems([{ kind: "snapshot", snapshot }], pendingLinkIds);
+              canResume = true;
+              current = yield* SubscriptionRef.get(state);
+              if (Option.isSome(current.snapshot)) {
+                yield* fillDeferredPullRequests(httpSnapshot.value, current.snapshot.value);
+              }
             }
           }
         }
@@ -713,13 +956,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           snapshot === null ||
           refreshMonitorThreadIds.length > SHELL_RESUME_MONITOR_THREAD_LIMIT
         ) {
-          awaitingIncrementalDecorationCursor = false;
+          if (!prewarmingReplacement) {
+            awaitingIncrementalDecorationCursor = false;
+          }
           return {
             ...omission,
             ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
           };
         }
-        if (!supportsCompletionMarker) {
+        if (!supportsCompletionMarker && !prewarmingReplacement) {
           // Without a completion marker there is no synchronized signal for a
           // resumed subscription, so report live immediately, like threads.
           yield* SubscriptionRef.update(state, (value) => ({
@@ -728,8 +973,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             error: Option.none(),
           }));
         }
-        awaitingIncrementalDecorationCursor =
-          supportsCompletionMarker && snapshot.decorationCursor !== undefined;
+        if (!prewarmingReplacement) {
+          awaitingIncrementalDecorationCursor =
+            supportsCompletionMarker && snapshot.decorationCursor !== undefined;
+        }
         return {
           afterSequence: snapshot.snapshotSequence,
           ...(snapshot.decorationCursor === undefined
@@ -749,15 +996,123 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         holdUntilPublished: true,
       },
     ).pipe(
-      Stream.runForEachArray((items) =>
-        applyItems(items).pipe(
-          Effect.andThen(
-            Effect.sync(() => {
+      (stream) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const applyBatch = Effect.fnUntraced(function* (
+              items: ReadonlyArray<OrchestrationV2ShellStreamItem>,
+            ) {
+              if (pendingColdHttp !== undefined) {
+                const active = yield* Ref.get(activeSubscriptionSession);
+                if (active !== null && pendingColdHttp.session === active) {
+                  const configResult = yield* Effect.result(active.initialConfig);
+                  if (Result.isSuccess(configResult)) {
+                    yield* applyPendingColdHttp(active, configResult.success);
+                  }
+                }
+              }
+              yield* applyItems(items);
               defectRetries = 0;
-            }),
-          ),
+            });
+
+            const flushLock = yield* Semaphore.make(1);
+            const flushFailure = yield* Deferred.make<never, never>();
+            let flushFailed = false;
+            let pending: OrchestrationV2ShellStreamItem[] = [];
+            let lastDeltaFlushAt: number | undefined;
+            let activeTimerToken: number | undefined;
+            let nextTimerToken = 0;
+
+            const scheduleTrailingFlush = (delayMs: number) =>
+              Effect.gen(function* () {
+                const token = ++nextTimerToken;
+                activeTimerToken = token;
+                yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+                  Effect.andThen(
+                    flushLock.withPermit(
+                      Effect.gen(function* () {
+                        if (flushFailed || activeTimerToken !== token) return;
+                        activeTimerToken = undefined;
+                        if (pending.length === 0) return;
+                        const batch = pending;
+                        pending = [];
+                        yield* applyBatch(batch);
+                        lastDeltaFlushAt = yield* Clock.currentTimeMillis;
+                      }).pipe(
+                        Effect.onExit((exit) => {
+                          if (Exit.isFailure(exit) && !Cause.hasInterrupts(exit.cause)) {
+                            flushFailed = true;
+                            return Deferred.failCause(flushFailure, exit.cause);
+                          }
+                          return Effect.void;
+                        }),
+                      ),
+                    ),
+                  ),
+                  Effect.forkScoped,
+                );
+              });
+
+            const consumeStream = Effect.gen(function* () {
+              yield* Stream.runForEachArray(stream, (items) =>
+                flushLock.withPermit(
+                  Effect.gen(function* () {
+                    if (flushFailed) return yield* Effect.never;
+                    const hasImmediate = items.some(
+                      (item) => item.kind === "snapshot" || item.kind === "synchronized",
+                    );
+                    if (hasImmediate) {
+                      activeTimerToken = undefined;
+                      const batch = pending.length === 0 ? items : [...pending, ...items];
+                      pending = [];
+                      yield* applyBatch(batch);
+                      lastDeltaFlushAt = undefined;
+                      return;
+                    }
+                    const now = yield* Clock.currentTimeMillis;
+                    const elapsed =
+                      lastDeltaFlushAt === undefined
+                        ? Number.POSITIVE_INFINITY
+                        : now - lastDeltaFlushAt;
+                    if (pending.length === 0 && elapsed >= SHELL_EVENT_COALESCE_MS) {
+                      yield* applyBatch(items);
+                      lastDeltaFlushAt = yield* Clock.currentTimeMillis;
+                      return;
+                    }
+                    for (let i = 0; i < items.length; i++) {
+                      pending.push(items[i]!);
+                    }
+                    if (pending.length >= SHELL_EVENT_MAX_BATCH) {
+                      activeTimerToken = undefined;
+                      const batch = pending;
+                      pending = [];
+                      yield* applyBatch(batch);
+                      lastDeltaFlushAt = yield* Clock.currentTimeMillis;
+                      return;
+                    }
+                    if (activeTimerToken === undefined) {
+                      const delayMs = Math.max(1, SHELL_EVENT_COALESCE_MS - Math.max(0, elapsed));
+                      yield* scheduleTrailingFlush(delayMs);
+                    }
+                  }),
+                ),
+              );
+              // Flush any trailing buffered items if the stream ends cleanly.
+              yield* flushLock.withPermit(
+                Effect.gen(function* () {
+                  if (flushFailed) return yield* Effect.never;
+                  activeTimerToken = undefined;
+                  if (pending.length === 0) return;
+                  const batch = pending;
+                  pending = [];
+                  yield* applyBatch(batch);
+                }),
+              );
+            });
+
+            yield* Effect.raceFirst(consumeStream, Deferred.await(flushFailure));
+          }),
         ),
-      ),
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt

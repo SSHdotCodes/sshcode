@@ -31,6 +31,7 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SharedRead from "./sharedRead.ts";
 
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
@@ -208,6 +209,11 @@ export class VcsStatusBroadcaster extends Context.Service<
       cwd: string,
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
     readonly refreshStatus: (cwd: string) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
+    /**
+     * Publish the branch a switch landed on without waiting for the fetch and PR lookup of
+     * `refreshStatus`. What was known about the previous branch's remote is dropped.
+     */
+    readonly publishSwitchedRef: (cwd: string) => Effect.Effect<void, GitManagerServiceError>;
     /**
      * Refresh a loaded cwd after a turn if background policy allows it.
      * GitManager retries missing PRs for the current branch and keeps known
@@ -409,13 +415,16 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const refreshLocalStatusCore = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(
-    function* (cwd: string) {
-      yield* workflow.invalidateLocalStatus(cwd);
-      const local = yield* workflow.localStatus({ cwd });
-      return yield* updateCachedLocalStatus(cwd, local, { publish: true });
-    },
-  );
+  const readLocalStatus = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(function* (
+    cwd: string,
+  ) {
+    yield* workflow.invalidateLocalStatus(cwd);
+    const local = yield* workflow.localStatus({ cwd });
+    return yield* updateCachedLocalStatus(cwd, local, { publish: true });
+  });
+  // Every turn that ends refreshes its folder, and a read takes about eight git commands.
+  const shareLocalRefresh = yield* SharedRead.make<VcsStatusLocalResult, GitManagerServiceError>();
+  const refreshLocalStatusCore = (cwd: string) => shareLocalRefresh(cwd, readLocalStatus(cwd));
 
   const refreshLocalStatus: VcsStatusBroadcaster["Service"]["refreshLocalStatus"] = Effect.fn(
     "VcsStatusBroadcaster.refreshLocalStatus",
@@ -499,13 +508,28 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const publishSwitchedRef: VcsStatusBroadcaster["Service"]["publishSwitchedRef"] = Effect.fn(
+    "VcsStatusBroadcaster.publishSwitchedRef",
+  )(function* (rawCwd) {
+    const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+    const previous = yield* getCachedStatus(cwd);
+    yield* workflow.invalidateLocalStatus(cwd);
+    const local = yield* workflow.localStatus({ cwd });
+    if (previous?.local?.value.refName === local.refName) {
+      yield* updateCachedLocalStatus(cwd, local, { publish: true });
+    } else {
+      yield* updateCachedStatus(cwd, local, null, { publish: true });
+    }
+  });
+
+  const shareRefresh = yield* SharedRead.make<VcsStatusResult, GitManagerServiceError>();
   const refreshStatus: VcsStatusBroadcaster["Service"]["refreshStatus"] = Effect.fn(
     "VcsStatusBroadcaster.refreshStatus",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     // invalidateStatus (not the two partial invalidations) so an explicit
     // refresh also bypasses GitManager's slow PR-lookup cache.
-    return yield* withRemoteWriteLock(
+    const refresh = withRemoteWriteLock(
       cwd,
       Effect.gen(function* () {
         const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
@@ -519,12 +543,18 @@ export const make = Effect.gen(function* () {
         return yield* updateCachedStatus(cwd, local, remote, { publish: true });
       }),
     );
+    // The project whose auto-pull setting applies is found by the path as given.
+    return yield* shareRefresh(`${cwd}\0${rawCwd}`, refresh);
   });
 
+  const sharePullRequestRefresh = yield* SharedRead.make<
+    VcsStatusRemoteResult | null,
+    GitManagerServiceError
+  >();
   const refreshPullRequestStatus: VcsStatusBroadcaster["Service"]["refreshPullRequestStatus"] =
     Effect.fn("VcsStatusBroadcaster.refreshPullRequestStatus")(function* (rawCwd) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
-      return yield* withRemoteWriteLock(
+      const refresh = withRemoteWriteLock(
         cwd,
         Effect.gen(function* () {
           const cached = yield* getCachedStatus(cwd);
@@ -547,6 +577,7 @@ export const make = Effect.gen(function* () {
           return yield* updateCachedRemoteStatus(cwd, remote, { publish: true });
         }),
       );
+      return yield* sharePullRequestRefresh(`${cwd}\0${rawCwd}`, refresh);
     });
 
   const makeRemoteRefreshLoop = (
@@ -755,6 +786,7 @@ export const make = Effect.gen(function* () {
     getStatus,
     refreshLocalStatus,
     refreshStatus,
+    publishSwitchedRef,
     refreshPullRequestStatus,
     streamStatus,
   });

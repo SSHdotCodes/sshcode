@@ -819,4 +819,41 @@ describe("ConnectionResolver", () => {
       expect(error).toBe(authorizationError);
     }),
   );
+
+  it.effect(
+    "preserves skipDescriptor on PreparedConnection so downstream protocol compatibility checks still run",
+    () =>
+      Effect.gen(function* () {
+        const target = new BearerConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Mac",
+          connectionId: "tailnet",
+        });
+        const profile = new BearerConnectionProfile({
+          connectionId: "tailnet",
+          environmentId: ENVIRONMENT_ID,
+          label: "Mac",
+          httpBaseUrl: "https://mac.tailnet.ts.net:3773",
+          wsBaseUrl: "wss://mac.tailnet.ts.net:3773",
+        });
+        const layerBroker = yield* makeDependencies({
+          credentials: [["tailnet", new BearerConnectionCredential({ token: "tok" })]],
+          authorizeBearer: (input) =>
+            Effect.succeed({
+              environmentId: input.expectedEnvironmentId,
+              httpBaseUrl: input.httpBaseUrl,
+              socketUrl: "wss://mac.tailnet.ts.net:3773/ws",
+              socketHeaders: { authorization: "Bearer tok" },
+              httpAuthorization: { _tag: "Bearer" as const, token: "tok" },
+              skipDescriptor: true as const,
+            }),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(layerBroker),
+        );
+        const prepared = yield* broker.prepare(catalogEntry(target, Option.some(profile)));
+        expect(prepared.skipDescriptor).toBe(true);
+        expect(prepared.descriptor).toBeUndefined();
+      }),
+  );
 });

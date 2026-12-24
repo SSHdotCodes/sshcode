@@ -169,13 +169,21 @@ describe("subagent rankings", () => {
       ),
     ).toEqual([models[0]]);
     expect(modelRankingRunEvidence({ id: "new", family: "new", label: "New" }, models)).toEqual([]);
-    const details = modelRankingRunDetails(family);
-    expect(details).toContain("gpt-6.1 · codex: 14 tasks, 86% done");
+    const details = modelRankingRunDetails(family, [
+      {
+        instanceId: provider,
+        displayName: "Work",
+        models: [{ slug: "gpt-6.1", name: "GPT-6.1" }],
+      },
+    ] as unknown as Parameters<typeof modelRankingRunDetails>[1]);
+    expect(details).toContain("GPT-6.1 · Work: 14 tasks, 86% done");
+    // A model its harness no longer lists still reads as a name.
+    expect(details).toContain("GPT 6.2 · Work: ");
     expect(details).toContain("code: 10 tasks, 90% done");
-    expect(details).toContain("gpt-6.1 · other-account: 2 tasks, 50% done");
+    expect(details).toContain("GPT 6.1 · other-account: 2 tasks, 50% done");
     expect(details).not.toContain("opus");
     expect(details).toContain("Last 60 days. Your thumbs weigh more than parent grades.");
-    expect(modelRankingRunDetails([])).toBe("");
+    expect(modelRankingRunDetails([], [])).toBe("");
   });
 
   it("only offers feedback for terminal app-owned tasks", () => {

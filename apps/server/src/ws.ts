@@ -8,6 +8,11 @@ import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
+import * as AutoModel from "./modelRouting/AutoModel.ts";
+import * as AutoModelReport from "./modelRouting/AutoModelReport.ts";
+import * as ModelRoutingHook from "./modelRouting/ModelRoutingHook.ts";
+import { withOutgrownCheck } from "./modelRouting/outgrown.ts";
+import { withOwnerRoutingSignals } from "./modelRouting/ownerSignals.ts";
 import { getBenchmarkFeed } from "./benchmarks/BenchmarkFeed.ts";
 import { getXPostPreview } from "./xPost/XPostPreviews.ts";
 import * as ProviderCredentials from "./provider/ProviderCredentials.ts";
@@ -21,7 +26,6 @@ import * as ModelManager from "./modelManager/ModelManager.ts";
 import {
   selectedByOwner,
   personalEffort,
-  omittedEffort,
   sentEffort,
   sentInOwnChat,
 } from "./harnessDefaults/pickerChoice.ts";
@@ -33,6 +37,8 @@ import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Cache from "effect/Cache";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
 import * as Effect from "effect/Effect";
@@ -43,6 +49,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Clock from "effect/Clock";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -51,7 +58,7 @@ import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
-import { rpcSerializationLayerFor, withChunkedMessages } from "./wsMessageCompression.ts";
+import { ownerRpcSerializationLayerFor, withChunkedMessages } from "./wsMessageCompression.ts";
 import {
   providerRefreshReply,
   serverConfigTransport,
@@ -68,6 +75,7 @@ import {
   CommandId,
   authScopeResponse,
   AuthAccessStreamError,
+  type AuthAccessSnapshot,
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
   type AuthEnvironmentScope,
@@ -89,6 +97,7 @@ import {
   type GitActionProgressEvent,
   type GitManagerServiceError,
   type MessageId,
+  NodeId,
   type AcpRegistryDeleteSessionInput,
   type AcpRegistryDisableProviderInput,
   type AcpRegistryListProvidersInput,
@@ -103,6 +112,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
@@ -136,9 +146,11 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
   type FilesystemBrowseFailure,
+  type FilesystemBrowseInput,
   type FilesystemGetMetadataInput,
   FilesystemBrowseError,
   type AssetCreateUrlInput,
+  type AssetCreateUrlsInput,
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
   AssetWorkspacePathValidationError,
@@ -197,18 +209,12 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import { isOwnerSession } from "./auth/ownerAccess.ts";
 import { privateToolChat } from "./bots/botsRuntime.ts";
 import { canManageApiKeys } from "./secrets/ApiKeyAccess.ts";
-import {
-  claimOwnerPhonePairing,
-  currentOwnerPhonePairing,
-  listOwnerKeys,
-  ownerKeySessions,
-  removeOwnerKey,
-  startOwnerPhonePairing,
-  noteOwnerPhoneSession,
-} from "./auth/TrustedOwnerKeys.ts";
+import { ownerPhoneRpcHandlers } from "./auth/ownerPhoneRpcHandlers.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as E2eRequestSession from "./auth/E2eRequestSession.ts";
 import * as E2eDeviceStore from "./e2e/E2eDeviceStore.ts";
+import * as E2eRequireSwitch from "./e2e/E2eRequireSwitch.ts";
+import { ownerKeyForSession } from "./auth/TrustedOwnerKeys.ts";
 import { listE2eDevices, removeE2eDevice } from "./e2e/E2eDevicesRpc.ts";
 import {
   archivedShellStreamItemFromThreadShell,
@@ -219,18 +225,34 @@ import {
   dedupeShellEnrichment,
   idleSubagentOmissionMarkers,
   type IdleSubagentOmission,
+  newestOfProjects,
+  newestOfThreadFamily,
   loadShellSnapshotParts,
+  makeSentThreadRows,
+  subagentRunsSince,
   projectIdentitiesDigest,
   shellStreamItemFromEnrichmentRefresh,
+  readShellSnapshotInOrder,
+  readThreadRowInOrder,
+  readThreadRowsInOrder,
+  rereadOlderThreadRows,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
   shellStreamItemsFromResumeSnapshot,
+  liveShellOverflow,
+  makeLiveShellBacklog,
+  shellEventKey,
+  type LiveShellBacklog,
   skipUnchangedThreadShells,
   toShellApplicationEvent,
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
-import { bufferLiveStream, resyncLiveTailOnOverflow } from "./orchestration-v2/LiveStreamBudget.ts";
+import {
+  bufferLiveStream,
+  LIVE_STREAM_MAX_ITEMS,
+  resyncLiveTailOnOverflow,
+} from "./orchestration-v2/LiveStreamBudget.ts";
 import {
   shellDecorationChangesAfter,
   shellDecorationCursor,
@@ -259,12 +281,14 @@ import {
 import {
   makeLiveBodyDeduper,
   projectDomainEventForWire,
+  threadEventItemForWire,
   projectThreadProjectionForWire,
 } from "./orchestration-v2/WireProjection.ts";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
+import { subagentRootThreadIdSql, subagentThreadSql } from "./persistence/shellReadSql.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import { refreshPickerCatalogs } from "./provider/refreshPickerCatalogs.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
@@ -360,7 +384,11 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionInvalidation from "./auth/SessionInvalidation.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { httpRequestProvenance, noteOwnerPhone } from "./requestProvenance.ts";
+import {
+  httpRequestProvenance,
+  isDirectNetworkRequest,
+  noteOwnerPhone,
+} from "./requestProvenance.ts";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   sameUsageLimitCommandCoverage,
@@ -681,7 +709,7 @@ export const workspaceFileRpcHandlers = (deps: {
   readonly workspaceScope: WorkspaceScope.WorkspaceScope["Service"];
   readonly workspaceEntries: Pick<
     WorkspaceEntries.WorkspaceEntries["Service"],
-    "search" | "searchContents" | "list"
+    "browse" | "search" | "searchContents" | "list"
   >;
   readonly workspaceFileSystem: Pick<
     WorkspaceFileSystem.WorkspaceFileSystem["Service"],
@@ -696,7 +724,7 @@ export const workspaceFileRpcHandlers = (deps: {
   readonly projectService: Pick<ProjectService.ProjectService["Service"], "getById">;
 }) => {
   const canAccessOutsideWorkspace = deps.sessionScopes.includes(AuthOrchestrationOperateScope);
-  return {
+  const handlers = {
     [WS_METHODS.projectsSearchEntries]: (input: ProjectSearchEntriesInput) => {
       const search = deps.workspaceEntries.search(input).pipe(
         Effect.mapError(
@@ -868,6 +896,29 @@ export const workspaceFileRpcHandlers = (deps: {
               entries: input.paths.map((requestedPath) => byPath.get(requestedPath) ?? null),
             };
           }),
+    [WS_METHODS.filesystemBrowse]: (input: FilesystemBrowseInput) =>
+      Effect.gen(function* () {
+        const toBrowseError = (cause: WorkspaceEntries.WorkspaceEntriesBrowseError) =>
+          new FilesystemBrowseError({
+            ...input,
+            ...filesystemBrowseFailureContext(cause),
+            cause,
+          });
+        // Like the reads above: without operate, only folders inside a workspace it may read.
+        // It lists the real folder the check resolved, not the path again.
+        if (!canAccessOutsideWorkspace) {
+          const parentPath = yield* WorkspaceEntries.browseParentPath(input, yield* Path.Path).pipe(
+            Effect.mapError(toBrowseError),
+          );
+          const resolvedParentPath = yield* deps.workspaceScope.resolveReadPath(parentPath);
+          if (resolvedParentPath === null)
+            return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+          return yield* deps.workspaceEntries
+            .browse(input, { resolvedParentPath })
+            .pipe(Effect.mapError(toBrowseError));
+        }
+        return yield* deps.workspaceEntries.browse(input).pipe(Effect.mapError(toBrowseError));
+      }),
     [WS_METHODS.assetsCreateUrl]: (input: AssetCreateUrlInput) =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -960,6 +1011,7 @@ export const workspaceFileRpcHandlers = (deps: {
         const thread = yield* deps.threadManagement
           .getThreadRecords(input.resource.threadId, [])
           .pipe(
+            NodeSqliteClient.readOnly,
             Effect.mapError(
               (cause) =>
                 new AssetWorkspaceContextResolutionError({
@@ -1001,9 +1053,26 @@ export const workspaceFileRpcHandlers = (deps: {
         });
       }),
   };
+  return {
+    ...handlers,
+    [WS_METHODS.assetsCreateUrls]: ({ resources }: AssetCreateUrlsInput) =>
+      Effect.forEach(
+        resources,
+        (resource) =>
+          handlers[WS_METHODS.assetsCreateUrl]({ resource }).pipe(
+            Effect.match({
+              onSuccess: (url) => ({ _tag: "url" as const, url }),
+              onFailure: (error) => ({ _tag: "error" as const, error }),
+            }),
+          ),
+        { concurrency: 8 },
+      ).pipe(Effect.map((answers) => ({ answers }))),
+  };
 };
 
-export const AllWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation);
+export const AllWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation).merge(
+  ModelRoutingHook.extensionRpcGroup,
+);
 const ServerOperationsRpcGroup = WsServerRpcGroups[0].middleware(RpcInstrumentation);
 const ServerWorkspaceRpcGroup = WsServerRpcGroups[1].middleware(RpcInstrumentation);
 const ServerSessionRpcGroup = WsServerRpcGroups[2].middleware(RpcInstrumentation);
@@ -1011,12 +1080,96 @@ const ServerWsRpcGroup = ServerOperationsRpcGroup.merge(
   ServerWorkspaceRpcGroup,
   ServerSessionRpcGroup,
 );
+export const layerModelRoutingExtensionRpc = (session: EnvironmentAuth.AuthenticatedSession) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const hook = Option.getOrUndefined(
+        yield* Effect.serviceOption(ModelRoutingHook.ModelRoutingHook),
+      );
+      const providers = yield* ProviderRegistry.ProviderRegistry;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const rankings = yield* Effect.serviceOption(SubagentRankings);
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const getSubagentTask = (taskId: string) =>
+        Effect.gen(function* () {
+          const id = NodeId.make(taskId);
+          const owner = yield* threads.getSubagentOwnerThreadId?.(id) ?? Effect.succeed(null);
+          if (owner === null) return null;
+          const agent = (yield* threads.getThreadProjection(owner)).subagents.find(
+            (candidate) => candidate.id === id && candidate.origin === "app_owned",
+          );
+          return agent
+            ? {
+                brief: agent.prompt,
+                title: agent.title,
+                role: agent.role,
+                instanceId: agent.providerInstanceId,
+                model: agent.modelSelection?.model ?? agent.model,
+              }
+            : null;
+        }).pipe(Effect.orElseSucceed(() => null));
+      return ModelRoutingHook.makeExtensionRpcLayer({
+        isOwner: isOwnerSession(session),
+        hook,
+        getSubagentTask,
+        getProviders: providers.getProviders,
+        getModelPreferences: settings.getSettings.pipe(
+          Effect.map((s) => s.providerModelPreferences ?? undefined),
+          Effect.orElseSucceed(() => undefined),
+        ),
+        getSubagentRankings: Option.isSome(rankings)
+          ? rankings.value.getSnapshot().pipe(Effect.orElseSucceed(() => undefined))
+          : Effect.succeed(undefined),
+      });
+    }),
+  );
 // Catch-up reads event headers. Bound the range scanned, then bound the number
 // of shell rows fetched, so a burst in one chat still costs one shell read.
 const SHELL_RESUME_MAX_GAP = 50_000;
 const SHELL_RESUME_MAX_CHANGED_ROWS = 512;
 const LEGACY_SHELL_RESUME_MAX_GAP = 1_000;
 const LEGACY_SHELL_RESUME_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The snapshot, then every change after it. Changes are buffered from before the snapshot is
+ * read, so a revocation published while it loads is not lost until the client reconnects.
+ */
+export const authAccessEvents = <E>(
+  loadSnapshot: Effect.Effect<AuthAccessSnapshot, E>,
+  changes: ReadonlyArray<
+    Stream.Stream<
+      PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange
+    >
+  >,
+  currentSessionId: AuthSessionId,
+): Stream.Stream<AuthAccessStreamEvent, E> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const buffered = yield* Queue.unbounded<
+        PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange
+      >();
+      for (const stream of changes)
+        yield* Effect.forkScoped(
+          stream.pipe(Stream.runForEach((change) => Queue.offer(buffered, change))),
+          { startImmediately: true },
+        );
+      const initialSnapshot = yield* loadSnapshot;
+      const revisionRef = yield* Ref.make(1);
+      const liveEvents: Stream.Stream<AuthAccessStreamEvent> = Stream.fromQueue(buffered).pipe(
+        Stream.mapEffect((change) =>
+          Ref.updateAndGet(revisionRef, (revision) => revision + 1).pipe(
+            Effect.map((revision) => toAuthAccessStreamEvent(change, revision, currentSessionId)),
+          ),
+        ),
+      );
+      return Stream.concat(
+        rpcInitialItems([
+          { version: 1 as const, revision: 1, type: "snapshot" as const, payload: initialSnapshot },
+        ]),
+        liveEvents,
+      );
+    }),
+  );
 
 function toAuthAccessStreamEvent(
   change: PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange,
@@ -1244,11 +1397,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           afterSequence,
         })
         .pipe(
-          Stream.map((stored) => ({
-            kind: "event" as const,
-            sequence: stored.sequence,
-            event: projectDomainEventForWire(stored.event),
-          })),
+          Stream.map(threadEventItemForWire),
           coalesceThreadLiveStream,
           Stream.mapError(
             (cause) =>
@@ -1543,17 +1692,15 @@ type SharedThreadShellCache = Cache.Cache<
 const sharedThreadShellCaches = new WeakMap<ThreadShellReader, SharedThreadShellCache>();
 const SHARED_SHELL_KEY_SEPARATOR = "\u0000";
 
-const readSharedThreadShell = Effect.fn("ws.orchestrationV2.readSharedThreadShell")(function* (
-  threadManagement: ThreadShellReader,
-  threadId: ThreadId,
-  sequence: number,
-) {
+const sharedThreadShellCache = Effect.fnUntraced(function* (threadManagement: ThreadShellReader) {
   let cache = sharedThreadShellCaches.get(threadManagement);
   if (cache === undefined) {
     cache = yield* Cache.makeWith(
       (key: string) =>
-        threadManagement.getThreadShell(
-          ThreadId.make(key.slice(0, key.indexOf(SHARED_SHELL_KEY_SEPARATOR))),
+        readThreadRowInOrder(
+          threadManagement.getThreadShell(
+            ThreadId.make(key.slice(0, key.indexOf(SHARED_SHELL_KEY_SEPARATOR))),
+          ),
         ),
       {
         capacity: 512,
@@ -1563,8 +1710,387 @@ const readSharedThreadShell = Effect.fn("ws.orchestrationV2.readSharedThreadShel
     );
     sharedThreadShellCaches.set(threadManagement, cache);
   }
+  return cache;
+});
+
+const readSharedThreadShell = Effect.fn("ws.orchestrationV2.readSharedThreadShell")(function* (
+  threadManagement: ThreadShellReader,
+  threadId: ThreadId,
+  sequence: number,
+) {
+  const cache = yield* sharedThreadShellCache(threadManagement);
   return yield* Cache.get(cache, `${threadId}${SHARED_SHELL_KEY_SEPARATOR}${sequence}`);
 });
+
+const setReadsPausedUntil = new WeakMap<ThreadShellReader, number>();
+
+/**
+ * Puts the rows of many changed chats in the shared cache with one read, so that the per-chat
+ * reads after it find them there. A chat it leaves out (not running, or with a long history) is
+ * read on its own as always, and so is every chat when this read fails.
+ */
+const readRunningShellsTogether = Effect.fn("ws.orchestrationV2.readRunningShellsTogether")(
+  function* (input: {
+    readonly sql: SqlClient.SqlClient;
+    readonly threadManagement: ThreadShellReader;
+    readonly events: ReadonlyArray<ShellApplicationEvent>;
+  }) {
+    const { sql, threadManagement, events } = input;
+    if (events.length < SHELL_SET_READ_MIN_CHATS) return;
+    const now = yield* Clock.currentTimeMillis;
+    if (now < (setReadsPausedUntil.get(threadManagement) ?? 0)) return;
+    const cache = yield* sharedThreadShellCache(threadManagement);
+    const wanted = new Map<ThreadId, string>();
+    for (const stored of events) {
+      if ("aggregateKind" in stored) continue;
+      const key = `${stored.event.threadId}${SHARED_SHELL_KEY_SEPARATOR}${stored.sequence}`;
+      if (!(yield* Cache.has(cache, key))) wanted.set(stored.event.threadId, key);
+    }
+    if (wanted.size < SHELL_SET_READ_MIN_CHATS) return;
+    const running = yield* sql
+      .withTransaction(
+        threadManagement.readShellSnapshot({ location: "active", interruptibleRunsOnly: true }),
+      )
+      .pipe(NodeSqliteClient.readOnly, Effect.flatten, readThreadRowsInOrder);
+    let used = 0;
+    let long = 0;
+    for (const shell of running.threads) {
+      const key = wanted.get(shell.id);
+      if (key === undefined) continue;
+      if (shell.itemCount >= SHELL_SET_READ_MAX_ITEMS) {
+        long += 1;
+        continue;
+      }
+      used += 1;
+      yield* Cache.set(cache, key, shell);
+    }
+    if (used < long || used * SHELL_SET_READ_ROWS_PER_CHAT < running.threads.length)
+      setReadsPausedUntil.set(threadManagement, now + SHELL_SET_READ_PAUSE_MS);
+  },
+  (effect) => Effect.ignoreCause(effect),
+);
+
+const FAMILY_CACHE_MAX = 64;
+const FAMILY_MEMBER_ROOT_MAX = 4_096;
+const FAMILY_INCREMENTAL_MAX_GAP = 4_096;
+const FAMILY_INCREMENTAL_MAX_SCAN = 256;
+const FAMILY_INCREMENTAL_MAX_CHANGED = 32;
+
+const isShellSnapshotError = Schema.is(OrchestrationV2GetShellSnapshotError);
+
+interface SharedLiveShellHub {
+  readonly subscribers: Set<LiveShellBacklog<OrchestrationV2GetShellSnapshotError>>;
+  pump:
+    | {
+        fiber: Fiber.Fiber<void, never> | undefined;
+        readonly ready: Deferred.Deferred<number, OrchestrationV2GetShellSnapshotError>;
+      }
+    | undefined;
+  /** Set while the pump waits for a change and for a client that is ready to take it. */
+  resumePump: (() => void) | undefined;
+}
+
+// One coalesced live shell projector per server instance: fan-out DB reads and
+// picture checks happen once per batch regardless of connected client count,
+// and stop completely when no client is subscribed, or while none is ready for more.
+const sharedLiveShellHubs = new WeakMap<ThreadShellReader, SharedLiveShellHub>();
+// A batch waits this long for more changes. A costly or large one makes the next wait longer, so
+// many busy chats cannot fill the main thread, or a phone's link, while a single change still
+// shows at once.
+const SHELL_COALESCE_MS = 50;
+const SHELL_COALESCE_MAX_MS = 250;
+const SHELL_COALESCE_COST_FACTOR = 5;
+const SHELL_COALESCE_MS_PER_ROW = 8;
+
+// Reading one chat's row takes about as long as fifteen rows of a set, so a batch with many
+// changed chats reads every running chat at once and looks up only the others.
+const SHELL_SET_READ_MIN_CHATS = 4;
+const SHELL_SET_READ_ROWS_PER_CHAT = 10;
+// Long chats' rows reuse an item count for a while (`getThreadShell`). A set read counts afresh,
+// so theirs are still read one by one: a count must never go back.
+const SHELL_SET_READ_MAX_ITEMS = 1_000;
+/** How long a server whose running chats are mostly long ones goes without set reads. */
+const SHELL_SET_READ_PAUSE_MS = 60_000;
+
+type ThreadShellRow = NonNullable<Effect.Success<ReturnType<ThreadShellReader["getThreadShell"]>>>;
+type ShellDecorationCursor = ReturnType<typeof shellDecorationCursor>;
+
+interface CachedThreadFamily {
+  readonly rootThreadId: ThreadId | null;
+  snapshotSequence: number;
+  decorationCursor: ShellDecorationCursor;
+  readonly threadsById: Map<ThreadId, ThreadShellRow>;
+  threads: ReadonlyArray<ThreadShellRow>;
+}
+
+interface ThreadFamilyCacheState {
+  readonly families: Map<string, CachedThreadFamily>;
+  readonly memberToRoot: Map<ThreadId, ThreadId>;
+  readonly inFlight: Map<
+    string,
+    Deferred.Deferred<
+      { readonly snapshotSequence: number; readonly threads: ReadonlyArray<ThreadShellRow> },
+      OrchestrationV2GetShellSnapshotError
+    >
+  >;
+}
+
+const threadFamilyCaches = new WeakMap<ThreadShellReader, ThreadFamilyCacheState>();
+
+function getThreadFamilyCache(threadManagement: ThreadShellReader): ThreadFamilyCacheState {
+  let state = threadFamilyCaches.get(threadManagement);
+  if (state === undefined) {
+    state = { families: new Map(), memberToRoot: new Map(), inFlight: new Map() };
+    threadFamilyCaches.set(threadManagement, state);
+  }
+  return state;
+}
+
+function compareFamilyShellOrder(left: ThreadShellRow, right: ThreadShellRow): number {
+  const byUpdated =
+    DateTime.toEpochMillis(left.updatedAt) - DateTime.toEpochMillis(right.updatedAt);
+  return byUpdated !== 0 ? byUpdated : String(left.id).localeCompare(String(right.id));
+}
+
+function rememberFamilyMemberRoot(
+  state: ThreadFamilyCacheState,
+  threadId: ThreadId,
+  rootId: ThreadId,
+) {
+  state.memberToRoot.delete(threadId);
+  state.memberToRoot.set(threadId, rootId);
+  if (state.memberToRoot.size > FAMILY_MEMBER_ROOT_MAX) {
+    const oldest = state.memberToRoot.keys().next().value;
+    if (oldest !== undefined) state.memberToRoot.delete(oldest);
+  }
+}
+
+function rememberCachedFamily(
+  state: ThreadFamilyCacheState,
+  key: string,
+  entry: CachedThreadFamily,
+) {
+  state.families.delete(key);
+  state.families.set(key, entry);
+  while (state.families.size > FAMILY_CACHE_MAX) {
+    const oldest = state.families.keys().next().value;
+    if (oldest !== undefined) state.families.delete(oldest);
+  }
+}
+
+export const readCachedThreadFamily = Effect.fn("ws.orchestrationV2.readCachedThreadFamily")(
+  function* (input: {
+    readonly sql: SqlClient.SqlClient;
+    readonly threadManagement: ThreadShellReader;
+    readonly applicationEvents: OrchestrationEventStore.OrchestrationEventStore["Service"];
+    readonly options:
+      | { readonly subagentFamilyOf: ThreadId }
+      | { readonly allSubagentThreads: true };
+    readonly message: string;
+  }) {
+    const { sql, threadManagement, applicationEvents, options, message } = input;
+    const state = getThreadFamilyCache(threadManagement);
+    const cacheKey =
+      "subagentFamilyOf" in options
+        ? `family:${state.memberToRoot.get(options.subagentFamilyOf) ?? options.subagentFamilyOf}`
+        : "all";
+
+    const runLoad = Effect.gen(function* () {
+      const highWater = yield* applicationEvents.latestApplicationSequence.pipe(
+        Effect.mapError((cause) => new OrchestrationV2GetShellSnapshotError({ message, cause })),
+      );
+      const decorationCursor = shellDecorationCursor();
+      const cached = state.families.get(cacheKey);
+      if (cached !== undefined) {
+        const decorationChanges = shellDecorationChangesAfter(cached.decorationCursor);
+        const gap = highWater - cached.snapshotSequence;
+        if (gap === 0 && decorationChanges !== null && decorationChanges.threadIds.length === 0) {
+          rememberCachedFamily(state, cacheKey, cached);
+          return { snapshotSequence: highWater, threads: cached.threads };
+        }
+        if (
+          gap >= 0 &&
+          gap <= FAMILY_INCREMENTAL_MAX_GAP &&
+          decorationChanges !== null &&
+          typeof applicationEvents.readShellChanges === "function" &&
+          (gap === 0 || (yield* EventLogCompaction.canReplayAfter(cached.snapshotSequence)))
+        ) {
+          const changes =
+            gap === 0
+              ? []
+              : yield* applicationEvents
+                  .readShellChanges({
+                    afterSequence: cached.snapshotSequence,
+                    throughSequence: highWater,
+                    limit: FAMILY_INCREMENTAL_MAX_SCAN + 1,
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
+                    ),
+                  );
+          const changedSeqByThreadId = new Map<ThreadId, number>();
+          for (const item of changes) {
+            if ("event" in item) {
+              const prev = changedSeqByThreadId.get(item.event.threadId) ?? -1;
+              if (item.sequence > prev)
+                changedSeqByThreadId.set(item.event.threadId, item.sequence);
+            }
+          }
+          for (const id of decorationChanges.threadIds) {
+            const tid = ThreadId.make(id);
+            if (!changedSeqByThreadId.has(tid)) changedSeqByThreadId.set(tid, highWater);
+          }
+          if (changes.length <= FAMILY_INCREMENTAL_MAX_SCAN) {
+            // Unrelated chats churn global sequences constantly; skip candidates that SQLite
+            // confirms are not active subagents of this cached root before fetching shells.
+            const candidates: ThreadId[] = [];
+            for (const id of changedSeqByThreadId.keys()) {
+              if (cached.rootThreadId !== null && !cached.threadsById.has(id)) {
+                candidates.push(id);
+              }
+            }
+            const knownNonMembers = new Set<ThreadId>();
+            if (cached.rootThreadId !== null && candidates.length > 0) {
+              const rows = yield* sql<{ readonly thread_id: string; readonly is_member: number }>`
+                SELECT t.thread_id,
+                  CASE
+                    WHEN t.deleted_at IS NULL
+                      AND t.archived_at IS NULL
+                      AND ${sql.literal(subagentThreadSql("t"))}
+                      AND ${sql.literal(subagentRootThreadIdSql("t"))} = ${cached.rootThreadId}
+                    THEN 1
+                    ELSE 0
+                  END AS is_member
+                FROM orchestration_v2_projection_threads t
+                  INDEXED BY sqlite_autoindex_orchestration_v2_projection_threads_1
+                WHERE t.thread_id IN ${sql.in(candidates)}
+              `.pipe(
+                NodeSqliteClient.readOnly,
+                Effect.mapError(
+                  (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
+                ),
+              );
+              for (const row of rows) {
+                if (row.is_member === 0) knownNonMembers.add(ThreadId.make(row.thread_id));
+              }
+            }
+            const toFetch: Array<readonly [ThreadId, number]> = [];
+            for (const entry of changedSeqByThreadId.entries()) {
+              if (!knownNonMembers.has(entry[0])) toFetch.push(entry);
+            }
+            if (toFetch.length <= FAMILY_INCREMENTAL_MAX_CHANGED) {
+              if (toFetch.length === 0) {
+                cached.snapshotSequence = highWater;
+                cached.decorationCursor = decorationCursor;
+                rememberCachedFamily(state, cacheKey, cached);
+                return { snapshotSequence: highWater, threads: cached.threads };
+              }
+              const touched: ThreadShellRow[] = [];
+              let mutated = false;
+              const fetched = yield* Effect.forEach(
+                toFetch,
+                ([id, seq]) =>
+                  readSharedThreadShell(threadManagement, id, seq).pipe(
+                    Effect.map((shell) => [id, shell] as const),
+                    Effect.mapError(
+                      (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
+                    ),
+                  ),
+                { concurrency: 4 },
+              );
+              for (const [id, shell] of fetched) {
+                const belongs =
+                  shell !== null &&
+                  shell.archivedAt === null &&
+                  shell.lineage.relationshipToParent === "subagent" &&
+                  (cached.rootThreadId === null ||
+                    shell.lineage.rootThreadId === cached.rootThreadId);
+                if (belongs && shell !== null) {
+                  cached.threadsById.set(id, shell);
+                  rememberFamilyMemberRoot(state, id, shell.lineage.rootThreadId);
+                  touched.push(shell);
+                  mutated = true;
+                } else if (cached.threadsById.delete(id)) {
+                  mutated = true;
+                }
+              }
+              if (mutated) {
+                cached.threads = [...cached.threadsById.values()].sort(compareFamilyShellOrder);
+              }
+              cached.snapshotSequence = highWater;
+              cached.decorationCursor = decorationCursor;
+              rememberCachedFamily(state, cacheKey, cached);
+              if (touched.length > 0) {
+                yield* ThreadAppearance.scheduleShellPictures(touched);
+              }
+              return { snapshotSequence: highWater, threads: cached.threads };
+            }
+          }
+        }
+      }
+
+      const fullCursor = shellDecorationCursor();
+      const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
+        sql,
+        readThreads: threadManagement.readShellSnapshot({
+          location: "active",
+          ...options,
+        }),
+        listProjects: Effect.succeed([]),
+        latestSequence: applicationEvents.latestApplicationSequence,
+      }).pipe(
+        Effect.mapError((cause) => new OrchestrationV2GetShellSnapshotError({ message, cause })),
+      );
+      const resolvedRoot =
+        "subagentFamilyOf" in options
+          ? (threads.threads[0]?.lineage.rootThreadId ?? options.subagentFamilyOf)
+          : null;
+      const storeKey = resolvedRoot === null ? "all" : `family:${resolvedRoot}`;
+      const threadsById = new Map(threads.threads.map((shell) => [shell.id, shell] as const));
+      for (const shell of threads.threads) {
+        rememberFamilyMemberRoot(state, shell.id, shell.lineage.rootThreadId);
+      }
+      if ("subagentFamilyOf" in options && resolvedRoot !== null) {
+        rememberFamilyMemberRoot(state, options.subagentFamilyOf, resolvedRoot);
+      }
+      // Only a row says which root a chat's family shares: a fork keeps its source's.
+      if (resolvedRoot === null || threads.threads.length > 0) {
+        rememberCachedFamily(state, storeKey, {
+          rootThreadId: resolvedRoot,
+          snapshotSequence,
+          decorationCursor: fullCursor,
+          threadsById,
+          threads: threads.threads,
+        });
+      }
+      yield* ThreadAppearance.scheduleShellPictures(threads.threads);
+      return { snapshotSequence, threads: threads.threads };
+    });
+
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const existing = state.inFlight.get(cacheKey);
+        if (existing !== undefined) return yield* restore(Deferred.await(existing));
+        const created = Deferred.makeUnsafe<
+          { readonly snapshotSequence: number; readonly threads: ReadonlyArray<ThreadShellRow> },
+          OrchestrationV2GetShellSnapshotError
+        >();
+        state.inFlight.set(cacheKey, created);
+        yield* runLoad.pipe(
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              if (state.inFlight.get(cacheKey) === created) state.inFlight.delete(cacheKey);
+              return Deferred.done(created, exit);
+            }),
+          ),
+          Effect.forkDetach,
+        );
+        return yield* restore(Deferred.await(created));
+      }),
+    );
+  },
+);
 
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
   function* (input: OrchestrationV2SubscribeShellInput) {
@@ -1607,7 +2133,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         };
       },
     );
-    const loadSnapshot = Effect.fn("ws.orchestrationV2.loadShellSnapshot")(function* () {
+    const loadSnapshotOnce = Effect.fn("ws.orchestrationV2.loadShellSnapshot")(function* () {
       const decorationCursor = shellDecorationCursor();
       const base = buildActiveShellSnapshot(
         yield* loadShellSnapshotParts({
@@ -1632,6 +2158,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         resolvedRepositoryIdentityRoots: enriched.resolvedRepositoryIdentityRoots,
       };
     });
+    const loadSnapshot = () => readShellSnapshotInOrder(loadSnapshotOnce());
     const projectItem = Effect.fn("ws.orchestrationV2.projectShellItem")(function* (
       stored: Extract<ShellApplicationEvent, { readonly aggregateKind: "project" }>,
     ) {
@@ -1664,6 +2191,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems")(function* (
       events: ReadonlyArray<ShellApplicationEvent>,
     ) {
+      yield* readRunningShellsTogether({ sql, threadManagement, events });
       return yield* Effect.forEach(
         events,
         (stored) =>
@@ -1685,26 +2213,168 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       );
     });
 
-    const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
-      stream.pipe(
-        Stream.groupedWithin(512, Duration.millis(50)),
-        Stream.mapEffect((events) => projectShellItems(coalesceShellApplicationEvents(events))),
-        Stream.flatMap(Stream.fromIterable),
-        skipUnchangedThreadShells,
+    const sentRows = makeSentThreadRows();
+    const subscribeSharedLiveTail = (after: number) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          let hub = sharedLiveShellHubs.get(threadManagement);
+          if (hub === undefined) {
+            hub = { subscribers: new Set(), pump: undefined, resumePump: undefined };
+            sharedLiveShellHubs.set(threadManagement, hub);
+          }
+          const currentHub = hub;
+          const backlog = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const created = makeLiveShellBacklog<OrchestrationV2GetShellSnapshotError>({
+                onWaiting: () => currentHub.resumePump?.(),
+              });
+              currentHub.subscribers.add(created);
+              return created;
+            }),
+            (created) =>
+              Effect.gen(function* () {
+                currentHub.subscribers.delete(created);
+                if (currentHub.subscribers.size === 0 && currentHub.pump !== undefined) {
+                  const active = currentHub.pump;
+                  currentHub.pump = undefined;
+                  if (active.fiber !== undefined) yield* Fiber.interrupt(active.fiber);
+                }
+              }),
+          );
+          const forkPump = Effect.runForkWith(yield* Effect.context<never>());
+          const startPump = () => {
+            const ready = Deferred.makeUnsafe<number, OrchestrationV2GetShellSnapshotError>();
+            const pump = Effect.gen(function* () {
+              const startSequence = yield* applicationEvents.latestApplicationSequence;
+              // The newest event of each chat that changed since the last batch.
+              const changed = new Map<string, ShellApplicationEvent>();
+              const isWanted = () =>
+                changed.size > 0 &&
+                (changed.size > LIVE_STREAM_MAX_ITEMS ||
+                  [...currentHub.subscribers].some((subscriber) => subscriber.isWaiting()));
+              const awaitWanted = Effect.callback<void>((resume) => {
+                if (isWanted()) return resume(Effect.void);
+                const own = () => {
+                  if (!isWanted()) return;
+                  currentHub.resumePump = undefined;
+                  resume(Effect.void);
+                };
+                currentHub.resumePump = own;
+                return Effect.sync(() => {
+                  // The next pump can already be waiting when this one is stopped.
+                  if (currentHub.resumePump === own) currentHub.resumePump = undefined;
+                });
+              });
+              const follow = applicationEvents
+                .streamProjectedApplicationEvents({
+                  afterSequence: startSequence,
+                  project: toShellApplicationEvent,
+                })
+                .pipe(
+                  Stream.runForEachArray((events) =>
+                    Effect.sync(() => {
+                      for (const stored of events) changed.set(shellEventKey(stored), stored);
+                      currentHub.resumePump?.();
+                    }),
+                  ),
+                  Effect.andThen(
+                    Effect.fail(
+                      new OrchestrationV2GetShellSnapshotError({
+                        message: "Live shell stream ended.",
+                      }),
+                    ),
+                  ),
+                );
+              const project = Effect.gen(function* () {
+                let waitMs = SHELL_COALESCE_MS;
+                while (currentHub.subscribers.size > 0) {
+                  yield* awaitWanted;
+                  if (changed.size > LIVE_STREAM_MAX_ITEMS) {
+                    // Nobody took anything while this many chats changed: a fresh list is less.
+                    for (const subscriber of currentHub.subscribers)
+                      subscriber.fail(liveShellOverflow());
+                    currentHub.subscribers.clear();
+                    break;
+                  }
+                  yield* Effect.sleep(Duration.millis(waitMs));
+                  const events = coalesceShellApplicationEvents(changed.values());
+                  changed.clear();
+                  const startedAt = performance.now();
+                  const items = yield* projectShellItems(events);
+                  for (const subscriber of currentHub.subscribers) {
+                    if (!subscriber.offer(items)) currentHub.subscribers.delete(subscriber);
+                  }
+                  waitMs = Math.min(
+                    SHELL_COALESCE_MAX_MS,
+                    Math.max(
+                      SHELL_COALESCE_MS,
+                      items.length * SHELL_COALESCE_MS_PER_ROW,
+                      (performance.now() - startedAt) * SHELL_COALESCE_COST_FACTOR,
+                    ),
+                  );
+                }
+                // Clients that need a fresh list start the next pump themselves.
+                if (currentHub.pump?.ready === ready) currentHub.pump = undefined;
+              });
+              yield* Deferred.succeed(ready, startSequence);
+              yield* Effect.raceFirst(follow, project);
+            }).pipe(
+              Effect.scoped,
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  // The last client to leave takes the pump out before it stops it. Any other
+                  // end, an interrupt too, must reach the clients, or they wait for good.
+                  if (Cause.hasInterruptsOnly(cause) && currentHub.pump?.ready !== ready) return;
+                  const raw = Cause.squash(cause);
+                  const error = isShellSnapshotError(raw)
+                    ? raw
+                    : new OrchestrationV2GetShellSnapshotError({
+                        message: "Live shell stream failed.",
+                        cause: raw,
+                      });
+                  if (currentHub.pump?.ready === ready) currentHub.pump = undefined;
+                  // In one step with that: whoever comes later has a pump of its own.
+                  const subscribers = [...currentHub.subscribers];
+                  yield* Deferred.fail(ready, error).pipe(Effect.ignore);
+                  for (const subscriber of subscribers) subscriber.fail(error);
+                }),
+              ),
+            );
+            // Known to the hub before it runs, as it can end before the fork returns.
+            const started: NonNullable<SharedLiveShellHub["pump"]> = { fiber: undefined, ready };
+            currentHub.pump = started;
+            started.fiber = forkPump(pump);
+            return started;
+          };
+          // Checked and set in one step, so two clients connecting together share one pump.
+          const activePump = currentHub.pump ?? startPump();
+          const pumpStartSequence = yield* Deferred.await(activePump.ready);
+          const highWater = yield* applicationEvents.latestApplicationSequence;
+          const replayThrough = Math.max(pumpStartSequence, highWater);
+          // Everything up to here is one row per chat that changed, read without the events' bodies.
+          const replay =
+            after < replayThrough
+              ? Stream.fromIterableEffect(
+                  applicationEvents
+                    .readShellChanges({
+                      afterSequence: after,
+                      throughSequence: replayThrough,
+                      limit: replayThrough - after,
+                    })
+                    .pipe(Effect.flatMap(projectShellItems)),
+                )
+              : Stream.empty;
+          const live = backlog.stream.pipe(
+            Stream.filter((item) => item.sequence > Math.max(after, replayThrough)),
+          );
+          return skipUnchangedThreadShells(Stream.concat(replay, live), sentRows);
+        }),
       );
 
     const liveFrom = (afterSequence: number) =>
       resyncLiveTailOnOverflow({
         afterSequence,
-        live: (after: number) =>
-          bufferLiveStream(
-            toShellStream(
-              applicationEvents.streamProjectedApplicationEvents({
-                afterSequence: after,
-                project: toShellApplicationEvent,
-              }),
-            ),
-          ),
+        live: subscribeSharedLiveTail,
         snapshot: Effect.suspend(loadSnapshot).pipe(
           Effect.provideService(
             ProjectEnrichmentService.ProjectEnrichmentService,
@@ -1763,7 +2433,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         const shells = yield* Effect.forEach(
           new Set(threadIds),
           (threadId) => {
-            const read = threadManagement.getThreadShell(ThreadId.make(threadId));
+            const read = readThreadRowInOrder(
+              threadManagement.getThreadShell(ThreadId.make(threadId)),
+            );
             return requireAll ? read : read.pipe(Effect.orElseSucceed(() => null));
           },
           { concurrency: 4 },
@@ -1919,7 +2591,11 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ),
     );
 
-    return stream.pipe(
+    return rereadOlderThreadRows(
+      stream,
+      (threadId) => threadManagement.getThreadShell(threadId),
+      sentRows,
+    ).pipe(
       dedupeShellEnrichment,
       Stream.mapError(
         (cause) =>
@@ -1941,6 +2617,8 @@ export const layerWsRpc = (
   localTerminalClient = false,
   privateKeyAccess = false,
   serverScope?: Scope.Scope,
+  /** A direct plain connection. Encrypted sessions carry large files on every route. */
+  directNetwork = false,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
@@ -1970,6 +2648,9 @@ export const layerWsRpc = (
           }),
       );
       const autoModelFeedback = yield* AutoModelFeedback.AutoModelFeedback;
+      const modelRouting = yield* Effect.serviceOption(ModelRoutingHook.ModelRoutingHook);
+      const autoModel = yield* Effect.serviceOption(AutoModel.AutoModel);
+      const autoModelReport = yield* Effect.serviceOption(AutoModelReport.AutoModelReport);
       const chatTabs = yield* ChatTabs.ChatTabs;
       const chatControls = yield* ChatControls.ChatControls;
       const firstSubagentVerdicts = yield* FirstSubagentVerdicts.FirstSubagentVerdicts;
@@ -1984,6 +2665,8 @@ export const layerWsRpc = (
           ),
         ).pipe(Effect.map((failed) => failed.reduce((sum, one) => sum + one, 0)));
       const e2eDeviceStore = yield* Effect.serviceOption(E2eDeviceStore.E2eDeviceStore);
+      const e2eRequireSwitch = yield* Effect.serviceOption(E2eRequireSwitch.E2eRequireSwitch);
+      const e2eAvailable = yield* E2eRequire.e2eSocketEnabled;
       const e2eRequestSession = yield* Effect.serviceOption(E2eRequestSession.E2eRequestSession);
       const outsideAgents = yield* OutsideAgents.OutsideAgents;
       const monitors = yield* Effect.serviceOption(MonitorService.MonitorService);
@@ -2416,17 +3099,24 @@ export const layerWsRpc = (
               ? yield* remoteLinkInvites.value.status
               : "no-guest-address",
           });
-          const environment =
-            linkCapabilities.threadLinksRemote === true
-              ? {
-                  ...descriptor,
-                  capabilities: {
-                    ...descriptor.capabilities,
-                    ...linkCapabilities,
-                    threadLinksWrite: true,
-                  },
-                }
-              : descriptor;
+          const largeFiles =
+            (directNetwork || Option.isSome(e2eRequestSession)) &&
+            descriptor.capabilities.fileAttachments !== undefined;
+          const environment = {
+            ...descriptor,
+            capabilities: {
+              ...descriptor.capabilities,
+              ...(largeFiles
+                ? { fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES } }
+                : {}),
+              ...(linkCapabilities.threadLinksRemote === true
+                ? { ...linkCapabilities, threadLinksWrite: true }
+                : {}),
+              ...(Option.isSome(autoModel) && (yield* autoModel.value.available)
+                ? { autoModelRouting: true }
+                : {}),
+            },
+          };
           const auth = yield* serverAuth.getDescriptor();
           // Each discovery may spawn a CLI. They are independent, and every
           // client connect waits for all of them before its snapshot.
@@ -2488,6 +3178,7 @@ export const layerWsRpc = (
               : {}),
             shellResumeCompletionMarker: true,
             shellThreadFamilies: true,
+            assetUrlBatches: true,
             attachmentReceiptReplay: true,
             shellAppOwnedSubagentOmission: true,
             threadResumeCompletionMarker: true,
@@ -2515,6 +3206,11 @@ export const layerWsRpc = (
         vcsStatusBroadcaster
           .refreshStatus(cwd)
           .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
+      // Clients show the picked branch until the reply, so the new status has to be out first.
+      const showSwitchedRef = (cwd: string) =>
+        vcsStatusBroadcaster
+          .publishSwitchedRef(cwd)
+          .pipe(Effect.ignoreCause({ log: true }), Effect.andThen(refreshGitStatus(cwd)));
 
       const getOrchestrationV2ArchivedShellSnapshot = Effect.gen(function* () {
         const { threads, projects, snapshotSequence } = yield* loadShellSnapshotParts({
@@ -2556,9 +3252,20 @@ export const layerWsRpc = (
             | { readonly worktreePath: string },
           message: string,
         ) {
+          if ("subagentFamilyOf" in options || "allSubagentThreads" in options) {
+            return yield* readCachedThreadFamily({
+              sql,
+              threadManagement,
+              applicationEvents,
+              options,
+              message,
+            });
+          }
           const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
             sql,
-            readThreads: threadManagement.readShellSnapshot({ location: "active", ...options }),
+            // A worktree stays in use while an archived thread is on it, so that lookup
+            // reads both.
+            readThreads: threadManagement.readShellSnapshot({ ...options }),
             listProjects: Effect.succeed([]),
             latestSequence: applicationEvents.latestApplicationSequence,
           }).pipe(
@@ -2567,7 +3274,7 @@ export const layerWsRpc = (
             ),
           );
           yield* ThreadAppearance.scheduleShellPictures(threads.threads);
-          return { snapshotSequence, threads: threads.threads };
+          return { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] };
         },
       );
 
@@ -2630,12 +3337,14 @@ export const layerWsRpc = (
           )
             return;
           const { instanceId, model } = run.modelSelection;
-          const available = (yield* providerRegistry.getProviders)
-            .find((p) => p.enabled && p.instanceId === instanceId)
-            ?.models.find((m) => m.slug === model && !m.isLegacy && !m.unavailableReason);
-          if (!available) return;
-          const current = omittedEffort(available, instanceId, yield* harnessDefaults.get);
-          const effort = sentEffort(currentSession, send, run, available, current);
+          const provider = (yield* providerRegistry.getProviders).find(
+            (p) => p.enabled && p.instanceId === instanceId,
+          );
+          const available = provider?.models.find(
+            (m) => m.slug === model && !m.isLegacy && !m.unavailableReason,
+          );
+          if (!provider || !available) return;
+          const effort = sentEffort(currentSession, send, run, available, provider.driver);
           if (effort && sentInOwnChat(yield* chat, run.threadId))
             yield* harnessDefaults.rememberEfforts(effort);
         }).pipe(Effect.catchCause(() => Effect.logWarning("Could not save the level of a send.")));
@@ -2823,6 +3532,21 @@ export const layerWsRpc = (
               ? { subagentFamilyOf: input.threadId }
               : { allSubagentThreads: true },
             "Failed to load the thread family",
+          ).pipe(
+            Effect.map((family) => {
+              if ("threadId" in input) {
+                return input.newest === true
+                  ? { ...family, ...newestOfThreadFamily(family.threads, input.threadId) }
+                  : family;
+              }
+              if (input.ranSince !== undefined) {
+                const since = DateTime.makeUnsafe(input.ranSince);
+                return { ...family, threads: [], runs: subagentRunsSince(family.threads, since) };
+              }
+              return input.newestOfProjects === true
+                ? { ...family, threads: newestOfProjects(family.threads) }
+                : family;
+            }),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
           readOmittableShellRows(
@@ -2934,6 +3658,20 @@ export const layerWsRpc = (
                       ? {}
                       : { generateTitle: input.generateTitle }),
                     modelSelection: input.modelSelection,
+                    ...(input.autoModel === true &&
+                    input.initialMessage !== undefined &&
+                    Option.isSome(autoModel)
+                      ? {
+                          pickModel: autoModel.value.pickForNewChat({
+                            projectId: input.projectId,
+                            text: input.initialMessage.text,
+                            attachments: input.initialMessage.attachments,
+                            fallback: input.modelSelection,
+                            runtimeMode: input.runtimeMode,
+                            interactionMode: input.interactionMode,
+                          }),
+                        }
+                      : {}),
                     runtimeMode: input.runtimeMode,
                     interactionMode: input.interactionMode,
                     workspaceStrategy: input.workspaceStrategy,
@@ -3071,68 +3809,84 @@ export const layerWsRpc = (
             directOwner: privateKeyAccess,
             devicePublicKey: Option.getOrUndefined(e2eRequestSession)?.devicePublicKey,
           }),
-        // Phones never manage phone keys, even an added one: only the Mac app or the
-        // Local host's own owner connection to a paired remote host, both direct.
-        [WS_METHODS.ownerPhonesList]: () =>
-          privateKeyAccess && currentSession.subject !== "cloud-connect"
-            ? Effect.sync(() => {
-                const pairing = currentOwnerPhonePairing();
-                return {
-                  phones: listOwnerKeys().map(({ thumbprint, label, trustedAt }) => ({
-                    id: thumbprint,
-                    label,
-                    trustedAt,
-                  })),
-                  ...(pairing ? { pairing } : {}),
-                };
-              })
-            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
-        [WS_METHODS.ownerPhonesStartPairing]: () =>
-          privateKeyAccess && currentSession.subject !== "cloud-connect"
-            ? Effect.sync(() => startOwnerPhonePairing())
-            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
-        [WS_METHODS.ownerPhonesRemove]: (input) =>
-          privateKeyAccess && currentSession.subject !== "cloud-connect"
-            ? Effect.gen(function* () {
-                const sessions = ownerKeySessions(input.id);
-                const removed = removeOwnerKey(input.id);
-                // End its live connections now; it signs in again with plain rights.
-                if (removed && (yield* endOwnerPhoneSessions(sessions)) > 0)
-                  return yield* new OwnerPhoneError({
-                    message:
-                      "Removed, but some of its connections are still open. Try Remove again.",
-                  });
-                return { removed };
-              })
-            : Effect.fail(new OwnerPhoneError({ message: "Manage phones from the Mac app." })),
-        // The phone's own key, by the code shown on the Mac. The proof is bound to this
-        // session's key, so even a relay that read it could not use it for another key.
-        // Only inside the encrypted socket: outside it a relay could hold the proof and
-        // guess the code offline before the phone's claim arrives.
-        [WS_METHODS.ownerPhonesClaim]: (input) =>
-          Option.isSome(e2eRequestSession) &&
-          isOwnerSession(currentSession) &&
-          currentSession.subject === "cloud-connect" &&
-          currentSession.method === "dpop-access-token" &&
-          currentSession.proofKeyThumbprint
-            ? Effect.gen(function* () {
-                const key = currentSession.proofKeyThumbprint!;
-                const result = claimOwnerPhonePairing(key, input.proof);
-                // This session is the one to end, even if others pushed it out of memory.
-                if (result === "trusted") noteOwnerPhoneSession(key, currentSession.sessionId);
-                // Reconnect it so its next connection carries owner rights.
-                if (result === "trusted")
-                  yield* Effect.sleep("3 seconds").pipe(
-                    Effect.andThen(endOwnerPhoneSessions(ownerKeySessions(key))),
-                    Effect.forkIn(takeOverBackgroundScope),
-                  );
-                return { result };
-              })
-            : Effect.fail(
-                new OwnerPhoneError({
-                  message: "Add this phone from the phone app over its encrypted connection.",
-                }),
-              ),
+        ...ownerPhoneRpcHandlers({
+          session: currentSession,
+          directOwner: privateKeyAccess,
+          encrypted: Option.isSome(e2eRequestSession),
+          endSessions: endOwnerPhoneSessions,
+          scope: takeOverBackgroundScope,
+          ...(Option.isSome(e2eDeviceStore) && Option.isSome(e2eRequireSwitch)
+            ? {
+                encryptedOnly: {
+                  available: e2eAvailable,
+                  requireState: e2eDeviceStore.value.requireState,
+                  canEnable: e2eRequireSwitch.value.canEnable,
+                  setRequire: e2eRequireSwitch.value.setRequire,
+                  reset: e2eRequireSwitch.value.reset,
+                  impact: Effect.gen(function* () {
+                    const [
+                      activeSessions,
+                      activeLinks,
+                      currentSettings,
+                      taskList,
+                      guestState,
+                      cloudCount,
+                    ] = yield* Effect.all([
+                      sessions.listActive().pipe(Effect.orElseSucceed(() => [])),
+                      bootstrapCredentials.listActive().pipe(Effect.orElseSucceed(() => [])),
+                      serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)),
+                      scheduledTasks.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] }))),
+                      Effect.succeed(null),
+                      Effect.succeed(0),
+                    ]);
+                    const mcpSessions = activeSessions.filter((s) => s.subject === "mcp-client");
+                    const otherSessions = activeSessions.filter((s) => {
+                      if (s.subject === E2eRequire.DESKTOP_BOOTSTRAP_SUBJECT) return false;
+                      if (s.subject === "mcp-client") return false;
+                      if (s.subject.startsWith("guest:")) return false;
+                      if (
+                        s.subject === "cloud-connect" &&
+                        ownerKeyForSession(s.sessionId) !== undefined
+                      ) {
+                        return false;
+                      }
+                      return true;
+                    }).length;
+                    const pairingLinks = activeLinks.filter(
+                      (link) =>
+                        !link.subject.startsWith("guest:") &&
+                        link.subject !== "cloud-connect" &&
+                        link.subject !== EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
+                    ).length;
+                    const liveShares: ReadonlyArray<{ readonly kind?: string }> = [];
+                    const guestShareCount = liveShares.filter((s) => s.kind !== "link").length;
+                    const guestSessionFallback = activeSessions.filter((s) =>
+                      s.subject.startsWith("guest:"),
+                    ).length;
+                    const guestLinks = Math.max(guestShareCount, guestSessionFallback > 0 ? 1 : 0);
+                    const remoteLinks = liveShares.filter((s) => s.kind === "link").length;
+                    const unsignedWebhooks = taskList.tasks.filter(
+                      (task) =>
+                        task.enabled &&
+                        task.schedule.type === "webhook" &&
+                        task.schedule.signature === null,
+                    ).length;
+                    const outsideAgents =
+                      currentSettings?.outsideAgents === true || mcpSessions.length > 0;
+                    return {
+                      otherSessions,
+                      pairingLinks,
+                      guestLinks,
+                      remoteLinks,
+                      unsignedWebhooks,
+                      outsideAgents,
+                      cloudSessions: cloudCount,
+                    };
+                  }),
+                },
+              }
+            : {}),
+        }),
         [WS_METHODS.secretsAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -3308,6 +4062,7 @@ export const layerWsRpc = (
                   })
                 : providerRegistry.refresh(undefined, {
                     freshUsage: input.fresh === true && !input.refreshModels,
+                    limitsOnly: input.limitsOnly === true && !input.refreshModels,
                   });
             if (input.refreshModels) {
               const instances = yield* providerInstances.listInstances;
@@ -3585,17 +4340,31 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetBenchmarkFeed]: () => getBenchmarkFeed,
         [WS_METHODS.serverRecordAutoModelFeedback]: (input) =>
           autoModelFeedback.record(currentSession, input),
+        [WS_METHODS.serverPrepareAutoModel]: () =>
+          Option.isSome(autoModel) ? autoModel.value.prepare : Effect.void,
+        [WS_METHODS.serverGetAutoModelReport]: ({ since }) =>
+          Option.isSome(autoModelReport)
+            ? autoModelReport.value.since(since)
+            : Effect.succeed(null),
         [WS_METHODS.serverDecideAutoModelTask]: (input) =>
-          decideAutoModelTask(
-            currentSession,
-            input,
-            serverSettings.getSettings.pipe(
-              Effect.map((settings) => settings.autoModelDecision),
-              Effect.orElseSucceed(() => false),
-            ),
-          ).pipe(
-            Effect.flatMap((answer) =>
-              input.personalize
+          Effect.gen(function* () {
+            // Unreadable settings keep decisions local; the owner's switch off answers nothing.
+            const settings = yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            return {
+              settings,
+              answer: yield* decideAutoModelTask(currentSession, input, settings),
+            };
+          }).pipe(
+            (effect) =>
+              Option.isSome(modelRouting)
+                ? effect.pipe(
+                    Effect.provideService(ModelRoutingHook.ModelRoutingHook, modelRouting.value),
+                  )
+                : effect,
+            Effect.flatMap(({ settings, answer }) =>
+              input.personalize && settings?.autoModelEnabled !== false
                 ? autoModelFeedback
                     .preferences(currentSession)
                     .pipe(
@@ -3918,17 +4687,6 @@ export const layerWsRpc = (
         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
         [WS_METHODS.shellMacAppStatus]: (input) => macApps.status(input.app),
         [WS_METHODS.shellOpenMacApp]: (input) => macApps.open(input.app),
-        [WS_METHODS.filesystemBrowse]: (input) =>
-          workspaceEntries.browse(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new FilesystemBrowseError({
-                  ...input,
-                  ...filesystemBrowseFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
         [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
         [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
         ...nativeSessionRpcHandlers(agentSessionImporter),
@@ -4008,9 +4766,9 @@ export const layerWsRpc = (
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           gitWorkflow.removeWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.vcsCreateRef]: (input) =>
-          gitWorkflow.createRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+          gitWorkflow.createRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
         [WS_METHODS.vcsSwitchRef]: (input) =>
-          gitWorkflow.switchRef(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+          gitWorkflow.switchRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
         [WS_METHODS.vcsInit]: (input) =>
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
@@ -4297,36 +5055,10 @@ export const layerWsRpc = (
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
-          Stream.unwrap(
-            Effect.gen(function* () {
-              const initialSnapshot = yield* loadAuthAccessSnapshot();
-              const revisionRef = yield* Ref.make(1);
-              const accessChanges: Stream.Stream<
-                PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange
-              > = Stream.merge(bootstrapCredentials.streamChanges, sessions.streamChanges);
-
-              const liveEvents: Stream.Stream<AuthAccessStreamEvent> = accessChanges.pipe(
-                Stream.mapEffect((change) =>
-                  Ref.updateAndGet(revisionRef, (revision) => revision + 1).pipe(
-                    Effect.map((revision) =>
-                      toAuthAccessStreamEvent(change, revision, currentSessionId),
-                    ),
-                  ),
-                ),
-              );
-
-              return Stream.concat(
-                rpcInitialItems([
-                  {
-                    version: 1 as const,
-                    revision: 1,
-                    type: "snapshot" as const,
-                    payload: initialSnapshot,
-                  },
-                ]),
-                liveEvents,
-              );
-            }),
+          authAccessEvents(
+            loadAuthAccessSnapshot(),
+            [bootstrapCredentials.streamChanges, sessions.streamChanges],
+            currentSessionId,
           ),
         [WS_METHODS.subscribeBackgroundPolicy]: (_input) =>
           Stream.unwrap(
@@ -4366,18 +5098,55 @@ export const layerWsRpc = (
           const effort = personalEffort(selected, available);
           if (effort && harnessDefaults.rememberEfforts)
             yield* harnessDefaults.rememberEfforts(effort);
+          // A new chat of his own teaches the model router about new models.
+          const startedChat =
+            threadId !== undefined || ("type" in input && input.type === "thread.create");
+          if (startedChat && Option.isSome(modelRouting) && modelRouting.value.observeChatStarted)
+            yield* modelRouting.value
+              .observeChatStarted({ threadId: id, model })
+              .pipe(Effect.ignoreCause);
         }).pipe(
           Effect.catchCause(() => Effect.logWarning("Could not save the personal picker choice.")),
         );
       const dispatchUnmarked = unmarkedHandlers[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
       const launchUnmarked = unmarkedHandlers[ORCHESTRATION_V2_WS_METHODS.launchThread];
+      const withOutgrown = (command: OrchestrationV2Command) =>
+        withOutgrownCheck(dispatchUnmarked(command), {
+          session: currentSession,
+          command,
+          auto: Option.getOrUndefined(autoModel),
+          getThread: (threadId) =>
+            threadManagement
+              .getThreadRecords(threadId, [])
+              .pipe(Effect.map(({ thread }) => thread)),
+          dispatch: threadManagement.dispatch,
+        });
       const handlers: typeof unmarkedHandlers = {
         ...unmarkedHandlers,
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.tap(dispatchUnmarked(command), () => rememberChoice(command)),
+          withOwnerRoutingSignals(withOutgrown(command), {
+            session: currentSession,
+            command,
+            getThreadShell: threadManagement.getThreadShell,
+            getProviders: providerRegistry.getProviders,
+            getRunStart: (threadId, runId) =>
+              threadManagement
+                .getThreadRecords(threadId, ["messages"], {
+                  messageRoles: ["user"],
+                  messageRunIds: [runId],
+                })
+                .pipe(
+                  Effect.map(({ thread, messages }) => ({
+                    autoModel: thread.autoModel,
+                    messages,
+                  })),
+                ),
+            hook: Option.getOrUndefined(modelRouting),
+          }).pipe(Effect.tap(() => rememberChoice(command))),
         [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
           Effect.tap(launchUnmarked(input), (result) =>
-            result.resumed
+            // Auto chose this chat's model and level, so neither is a choice to learn from.
+            result.resumed || input.autoModel === true
               ? Effect.void
               : rememberChoice(input, result.threadId).pipe(
                   Effect.andThen(
@@ -4470,6 +5239,7 @@ export const layer = Layer.unwrap(
           yield* RpcServer.make(AllWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provide(
               Layer.mergeAll(
+                layerModelRoutingExtensionRpc(session),
                 RpcAuthorization.layer(session.scopes, directOwner),
                 rpcInstrumentationLayer,
               ),
@@ -4501,10 +5271,11 @@ export const layer = Layer.unwrap(
               }),
               directOwner,
               serverScope,
+              isDirectNetworkRequest(request),
             ).pipe(
               Layer.provide(Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage)),
               Layer.provide(Layer.succeed(AgentTokenCost.AgentTokenCost, agentTokenCost)),
-              Layer.provideMerge(rpcSerializationLayerFor(requestUrl.value)),
+              Layer.provideMerge(ownerRpcSerializationLayerFor(requestUrl.value)),
               // Request fibers run in the handlers' context, so this reporter sees
               // their defects, not the rest of the server's.
               Layer.provide(DefectReporter.layer),

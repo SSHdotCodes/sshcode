@@ -1,3 +1,4 @@
+import { subagentUsageLimitStatusLine } from "@t3tools/client-runtime/state/subagent-display";
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
@@ -20,6 +21,7 @@ import {
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
+  antigravityCommandWaitLine,
   antigravityCommandWaitMinutes,
   presentBackgroundWaitInThreadRow,
   waitingChatProgress,
@@ -149,7 +151,8 @@ export function resolveThreadListV2Status(
   thread: Pick<
     EnvironmentThreadShell,
     "hasPendingApprovals" | "hasPendingUserInput" | "pendingSubagentRequest" | "runtime"
-  >,
+  > &
+    Partial<Pick<EnvironmentThreadShell, "limitRecovery" | "latestRun">>,
 ): ThreadListV2Status {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
     return "approval";
@@ -167,6 +170,12 @@ export function resolveThreadListV2Status(
     return "waiting";
   }
   if (thread.runtime?.status === "failed") {
+    if (
+      thread.limitRecovery?.autoResume &&
+      thread.limitRecovery.delegated &&
+      thread.limitRecovery.runId === thread.latestRun?.runId
+    )
+      return "ready";
     return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
   }
   return "ready";
@@ -207,6 +216,13 @@ function threadRowWaitingLine(
   thread: EnvironmentThreadShell,
   nowMs: number,
 ): Pick<ThreadListV2Item, "longRunningStatus" | "longRunningProgress"> | null {
+  const recovery = thread.limitRecovery;
+  if (recovery?.autoResume && recovery.delegated && recovery.runId === thread.latestRun?.runId) {
+    return {
+      longRunningStatus: subagentUsageLimitStatusLine(recovery.delegated),
+      longRunningProgress: true,
+    };
+  }
   const facts = longRunningRowFacts(thread, nowMs);
   if (facts.needsYou || thread.runtime?.status === "failed") return null;
   const quietMinutes = antigravityCommandWaitMinutes(
@@ -215,7 +231,7 @@ function threadRowWaitingLine(
   );
   if (quietMinutes !== null) {
     return {
-      longRunningStatus: `Command quiet for ${quietMinutes} min`,
+      longRunningStatus: antigravityCommandWaitLine(quietMinutes),
       longRunningProgress: true,
     };
   }
@@ -301,7 +317,14 @@ export function threadListV2WaitsOnYou(
     if (thread.lastVisitedAt === undefined) return false;
     return failureNeedsYou(thread, nowMs);
   }
-  if (status === "working" || status === "waiting") return false;
+  if (
+    status === "working" ||
+    status === "waiting" ||
+    (thread.limitRecovery?.autoResume &&
+      thread.limitRecovery.delegated &&
+      thread.limitRecovery.runId === thread.latestRun?.runId)
+  )
+    return false;
   if (thread.hasActionableProposedPlan) return true;
   return threadHasUnseenCompletion(thread) && !finishedWithin(thread, status, nowMs);
 }
@@ -737,6 +760,7 @@ export function mergeMobileThreadSearchResults(input: {
       titleOf: ({ item: { thread } }) => thread.title,
       activityAt: ({ item }) => resolveThreadSearchActivityAt(item.thread),
       contextTerms: ({ item }) => input.contextOf(item.thread),
+      movesOf: ({ item }) => item.thread.source,
       fromMatch: (match): ThreadListV2SearchListItem => ({
         type: "v2-search-match",
         key: threadSearchMatchKey(match),

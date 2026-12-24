@@ -32,7 +32,12 @@ const fallbackStorage: Storage = (() => {
 const getStorage = (): Storage =>
   typeof window !== "undefined" ? window.localStorage : fallbackStorage;
 
+// Values kept in memory for this tab when localStorage rejects a write (e.g. quota or private mode).
+const unsavedValues = new Map<string, string>();
+
 const read = (key: string) => {
+  const unsaved = unsavedValues.get(key);
+  if (unsaved !== undefined) return unsaved;
   try {
     return getStorage().getItem(key);
   } catch (cause) {
@@ -65,12 +70,14 @@ export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.
   const valueToSet = encode(key, schema, value);
   try {
     getStorage().setItem(key, valueToSet);
+    unsavedValues.delete(key);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "write", storageKey: key, cause });
   }
 };
 
 export const removeLocalStorageItem = (key: string) => {
+  unsavedValues.delete(key);
   try {
     getStorage().removeItem(key);
   } catch (cause) {
@@ -78,13 +85,68 @@ export const removeLocalStorageItem = (key: string) => {
   }
 };
 
+export function writeLocalStorageValue<T, E>(
+  key: string,
+  value: T | ((val: T) => T),
+  initialValue: T,
+  schema: Schema.Codec<T, E>,
+  options?: { readonly keepRejected?: boolean },
+): void {
+  const hadUnsaved = unsavedValues.has(key);
+  let serialized: string | null = null;
+  try {
+    let valueToStore: T;
+    if (typeof value === "function") {
+      let currentValue = initialValue;
+      try {
+        currentValue = getLocalStorageItem(key, schema) ?? initialValue;
+      } catch (error) {
+        console.error("[LOCALSTORAGE] Could not read stored value.", error);
+      }
+      try {
+        valueToStore = (value as (val: T) => T)(currentValue);
+      } catch (cause) {
+        throw new LocalStorageOperationError({
+          operation: "update",
+          storageKey: key,
+          cause,
+        });
+      }
+    } else {
+      valueToStore = value;
+    }
+    if (valueToStore === null) {
+      removeLocalStorageItem(key);
+    } else {
+      serialized = encode(key, schema, valueToStore);
+      try {
+        getStorage().setItem(key, serialized);
+        unsavedValues.delete(key);
+      } catch (cause) {
+        if (options?.keepRejected) {
+          unsavedValues.set(key, serialized);
+        }
+        throw new LocalStorageOperationError({ operation: "write", storageKey: key, cause });
+      }
+    }
+  } catch (error) {
+    console.error("[LOCALSTORAGE] Could not update stored value.", error);
+    if (!hadUnsaved && !unsavedValues.has(key)) return;
+  }
+  try {
+    dispatchLocalStorageChange(key);
+  } catch (error) {
+    console.error("[LOCALSTORAGE] Could not update stored value.", error);
+  }
+}
+
 const LOCAL_STORAGE_CHANGE_EVENT = "t3code:local_storage_change";
 
 interface LocalStorageChangeDetail {
   key: string;
 }
 
-function dispatchLocalStorageChange(key: string) {
+export function dispatchLocalStorageChange(key: string) {
   if (typeof window === "undefined") return;
   try {
     window.dispatchEvent(
@@ -149,38 +211,7 @@ export function useLocalStorage<T, E>(
 
   const setValue = useCallback(
     (value: T | ((val: T) => T)) => {
-      try {
-        let valueToStore: T;
-        if (typeof value === "function") {
-          // Like the read path, treat an unreadable stored value as the initial
-          // value, so a corrupt blob cannot block every later write.
-          let currentValue = initialValue;
-          try {
-            currentValue = getLocalStorageItem(key, schema) ?? initialValue;
-          } catch (error) {
-            console.error("[LOCALSTORAGE] Could not read stored value.", error);
-          }
-          try {
-            valueToStore = (value as (val: T) => T)(currentValue);
-          } catch (cause) {
-            throw new LocalStorageOperationError({
-              operation: "update",
-              storageKey: key,
-              cause,
-            });
-          }
-        } else {
-          valueToStore = value;
-        }
-        if (valueToStore === null) {
-          removeLocalStorageItem(key);
-        } else {
-          setLocalStorageItem(key, valueToStore, schema);
-        }
-        dispatchLocalStorageChange(key);
-      } catch (error) {
-        console.error("[LOCALSTORAGE] Could not update stored value.", error);
-      }
+      writeLocalStorageValue(key, value, initialValue, schema);
     },
     [initialValue, key, schema],
   );

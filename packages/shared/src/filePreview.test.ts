@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  filePreviewKind,
-  decodeFilePreviewText,
   FILE_TEXT_PREVIEW_MAX_BYTES,
+  decodeFilePreviewText,
+  filePreviewKind,
   hostPreviewMimeTypeFromExtension,
+  isAuthoredAudio,
   isWorkspaceAudioPreviewPath,
   isWorkspaceBrowserPreviewPath,
   isWorkspaceImagePreviewPath,
@@ -136,4 +137,16 @@ describe("attachment preview classification", () => {
     expect(preview.text.endsWith("�")).toBe(false);
     expect(preview.text.length).toBe(FILE_TEXT_PREVIEW_MAX_BYTES - 1);
   });
+});
+
+it("knows a recording by its authored path or URL", () => {
+  for (const path of [
+    "/tmp/First-Light.wav",
+    "</tmp/First Light.MP3>",
+    "file:///tmp/First%20Light.m4a",
+    "https://example.com/rain.ogg?token=1#t=2",
+  ])
+    expect(isAuthoredAudio(path)).toBe(true);
+  for (const path of ["/tmp/a.png", "/tmp/clip.mp4", "/tmp/wav", "data:audio/wav;base64,AA"])
+    expect(isAuthoredAudio(path)).toBe(false);
 });

@@ -158,6 +158,22 @@ it("normalizes empty successful notification responses to accepted", () => {
   expect(resultResponse.status).toBe(200);
 });
 
+// Claude Code cuts its own request short when tool text holds a raw DEL beside a quote.
+it.effect.each(["whole", "streamed"])("sends no DEL byte in a %s response", (kind) =>
+  Effect.gen(function* () {
+    const json = `{"text":"x${String.fromCharCode(127)} \\"y\\""}`;
+    const normalized = McpHttpServer.normalizeMcpHttpResponse(
+      kind === "whole"
+        ? HttpServerResponse.text(json, { contentType: "application/json" })
+        : HttpServerResponse.stream(Stream.succeed(new TextEncoder().encode(json)), {
+            contentType: "application/json",
+          }),
+    );
+    const sent = yield* Effect.promise(() => HttpServerResponse.toWeb(normalized).text());
+    expect(sent).toBe(`{"text":"x  \\"y\\""}`);
+  }),
+);
+
 it.effect.each([{}, { includeImage: false }])(
   "returns bounded structural preview snapshot failures %#",
   (input) =>
@@ -402,9 +418,9 @@ it.effect("rejects invalid snapshot options with the reason, before selecting a 
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     for (const [argument, value] of [
-      ["includeImage", "false"],
+      ["includeImage", "maybe"],
       ["includeImage", 0],
-      ["includeImage", null],
+      ["includeImage", {}],
     ] as const) {
       const result = yield* server
         .callTool({
@@ -1278,6 +1294,105 @@ it.effect("admits provider and OAuth client credentials and points only clients 
       expect((yield* foreignOrigin("OPTIONS", undefined)).status).toBe(403);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+// A dropped key starts the child on a fallback provider or model without saying so.
+it.effect.each([
+  {
+    name: "delegate_task",
+    arguments: { task: "review", target: { providerInstanceId: "codex", modelName: "gpt" } },
+    mistyped: "modelName",
+  },
+  {
+    name: "delegate_task",
+    arguments: { task: "review", target: JSON.stringify({ providerInstance: "codex" }) },
+    mistyped: "providerInstance",
+  },
+  {
+    name: "create_threads",
+    arguments: { threads: [{ target: { model: "gpt" } }, { target: { effort: "low" } }] },
+    mistyped: "effort",
+  },
+])("refuses the mistyped $mistyped in a $name target", (call) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const calls: Array<unknown> = [];
+      const echo = {
+        parameters: Schema.Struct({ task: Schema.optional(Schema.String) }),
+        success: Schema.String,
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+      } as const;
+      const toolkit = Toolkit.make(
+        Tool.make("delegate_task", echo),
+        Tool.make("create_threads", echo),
+      );
+      const record = McpToolAccess.reads(() => Effect.sync(() => String(calls.push(true))));
+      const handlers = McpToolAccess.toLayer(toolkit, {
+        delegate_task: record,
+        create_threads: record,
+      });
+      const ctx = yield* Layer.build(
+        McpHttpServer.toolkitRegistration(toolkit, handlers).pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(ServerSettings.layerTest({})),
+        ),
+      );
+      const server = yield* McpServer.McpServer.pipe(Effect.provide(ctx));
+      const result = yield* server
+        .callTool({ name: call.name, arguments: call.arguments })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([
+        { type: "text", text: expect.stringContaining(`"${call.mistyped}"`) },
+      ]);
+      expect(calls).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("asks for an object, not JSON text, when a word arrives for one", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const target = Schema.Struct({ model: Schema.String });
+      const toolkit = Toolkit.make(
+        Tool.make("delegate_task", {
+          parameters: Schema.Struct({
+            target: Schema.Union([target, Schema.fromJsonString(target)]),
+          }),
+          success: Schema.String,
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        }),
+      );
+      const ctx = yield* Layer.build(
+        McpHttpServer.toolkitRegistration(
+          toolkit,
+          McpToolAccess.toLayer(toolkit, {
+            delegate_task: McpToolAccess.reads(({ target }) => Effect.succeed(target.model)),
+          }),
+        ).pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(ServerSettings.layerTest({})),
+        ),
+      );
+      const server = yield* McpServer.McpServer.pipe(Effect.provide(ctx));
+      const error = yield* server
+        .callTool({ name: "delegate_task", arguments: { target: "opus" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.flip,
+        );
+      expect(error).toMatchObject({
+        _tag: "InvalidParams",
+        message: expect.stringMatching(/Expected object\s+at \["target"\]/),
+      });
+    }),
+  ),
 );
 
 it.effect(

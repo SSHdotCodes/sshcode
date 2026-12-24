@@ -425,6 +425,8 @@ function SettingsIndexEntryRow(props: {
           target="SettingsUsage"
         />
       );
+    case "mac-only":
+      return null;
     case "about":
       return (
         <SettingsRow

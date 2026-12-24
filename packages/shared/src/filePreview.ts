@@ -1,5 +1,5 @@
 import { matchesCsvMimeType } from "./delimitedPreview.ts";
-import { videoMimeType } from "./video.ts";
+import { fileMimeType, videoMimeType } from "./video.ts";
 
 const ICON_EXTENSION_BY_MIME_TYPE: Readonly<Record<string, string>> = {
   "image/png": "png",
@@ -37,7 +37,7 @@ export function filePreviewKind(file: {
   readonly name: string;
   readonly mimeType?: string;
 }): FilePreviewKind {
-  const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  const mime = fileMimeType(file);
   const name = file.name.toLowerCase();
   const extension = name.slice(name.lastIndexOf("."));
   const basename = name.split(/[\\/]/).at(-1) ?? "";
@@ -172,13 +172,8 @@ export function hostPreviewMimeTypeFromExtension(extension: string): string | nu
   );
 }
 
-/** Classifies an authored media path or URL. Filesystem validation uses the literal extension. */
-export function mediaMimeType(path: string): string | null {
-  const trimmed = path.trim();
-  const source = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed;
-  const dataMimeType = /^data:((?:image|video)\/[\w.+-]+)[;,]/i.exec(source)?.[1];
-  if (dataMimeType) return dataMimeType.toLowerCase();
-
+/** The extension an authored media path or URL names, without its query, fragment or encoding. */
+function authoredExtension(source: string): string | null {
   let sourcePath = source.split(/[?#]/, 1)[0] ?? "";
   if (/^(?:https?:|file:|\/\/)/i.test(source)) {
     try {
@@ -194,7 +189,27 @@ export function mediaMimeType(path: string): string | null {
   }
   const basename = sourcePath.split(/[\\/]/).at(-1) ?? "";
   const extensionIndex = basename.lastIndexOf(".");
-  return extensionIndex < 0 ? null : mediaMimeTypeFromExtension(basename.slice(extensionIndex));
+  return extensionIndex < 0 ? null : basename.slice(extensionIndex);
+}
+
+function authoredSource(path: string): string {
+  const trimmed = path.trim();
+  return trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed;
+}
+
+/** Classifies an authored media path or URL. Filesystem validation uses the literal extension. */
+export function mediaMimeType(path: string): string | null {
+  const source = authoredSource(path);
+  const dataMimeType = /^data:((?:image|video)\/[\w.+-]+)[;,]/i.exec(source)?.[1];
+  if (dataMimeType) return dataMimeType.toLowerCase();
+  const extension = authoredExtension(source);
+  return extension === null ? null : mediaMimeTypeFromExtension(extension);
+}
+
+/** Whether an authored path or URL names a recording. Codex embeds its sounds like pictures. */
+export function isAuthoredAudio(path: string): boolean {
+  const extension = authoredExtension(authoredSource(path));
+  return extension !== null && audioMimeTypeFromExtension(extension) !== null;
 }
 
 export function mediaKindFromPath(path: string): "image" | "video" | null {

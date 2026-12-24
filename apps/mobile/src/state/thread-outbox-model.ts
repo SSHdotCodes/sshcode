@@ -2,7 +2,7 @@ import { ModelPickerChoice } from "@t3tools/contracts";
 import { PreparedThreadTurn } from "@t3tools/client-runtime/operations";
 import { isTransportConnectionErrorMessage } from "@t3tools/client-runtime/errors";
 import {
-  clampFileAttachmentUploadBytes,
+  streamedFileUploadBytes,
   fileAttachmentTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
 import type { EnvironmentShellStatus } from "@t3tools/client-runtime/state/shell";
@@ -312,7 +312,7 @@ export function resolveThreadOutboxDispatchStep(input: {
   if (maxBytes === undefined) {
     return { step: "restore", reason: "This server does not support file attachments." };
   }
-  const effectiveMaxBytes = clampFileAttachmentUploadBytes(maxBytes);
+  const effectiveMaxBytes = streamedFileUploadBytes(maxBytes);
   const oversized = input.fileAttachments.find(
     (attachment) => attachment.sizeBytes > effectiveMaxBytes,
   );

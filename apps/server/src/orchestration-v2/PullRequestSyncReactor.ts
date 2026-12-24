@@ -425,7 +425,18 @@ export const make = Effect.gen(function* () {
   const start: PullRequestSyncReactor["Service"]["start"] = Effect.fn(
     "PullRequestSyncReactor.start",
   )(function* () {
-    const events = engine.streamDomainEvents;
+    const events = Orchestrator.streamDomainEventsFiltered(engine, {
+      eventTypes: [
+        "thread.pull-request-link-updated",
+        "thread.pull-request-synced",
+        "turn-item.updated",
+        "run.updated",
+      ],
+      filter: (event) =>
+        event.type !== "turn-item.updated" ||
+        (event.payload.type === "command_execution" &&
+          PULL_REQUEST_CLOSE_COMMAND.test(event.payload.input)),
+    });
     // A client reading a pull request, or its branch status, can see it merge or close before
     // the next sweep does.
     const stateChanges = Stream.merge(

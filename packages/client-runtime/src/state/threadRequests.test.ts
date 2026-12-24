@@ -14,8 +14,12 @@ import {
 } from "./orchestrationV2Projection.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
+  appendUnsentAnswers,
+  carryDisplacedCustomAnswerIntoPrompt,
+  carryUnsentAnswersIntoPrompt,
   createQuestionHistoryProjector,
   derivePendingThreadRequests,
+  displacedCustomAnswer,
   hasPendingUserInputWithoutItem,
   questionTileAspectRatio,
   seedUserInputDraftAnswers,
@@ -283,5 +287,76 @@ describe("questionTileAspectRatio", () => {
     expect(questionTileAspectRatio([{ width: 3000, height: 500 }])).toBe(2);
     expect(questionTileAspectRatio([undefined, { width: 900, height: 900 }])).toBe(1);
     expect(questionTileAspectRatio([undefined])).toBe(16 / 10);
+  });
+});
+
+describe("displacedCustomAnswer", () => {
+  it("hands back typed text an option replaced and appends it to the draft", () => {
+    const before = { customAnswer: "Neither. Use a deep teal gradient. " };
+    const after = { customAnswer: "" };
+    expect(displacedCustomAnswer(before, after)).toBe("Neither. Use a deep teal gradient.");
+    expect(displacedCustomAnswer(before, before)).toBe("");
+    expect(displacedCustomAnswer({ customAnswer: "  " }, after)).toBe("");
+    expect(appendUnsentAnswers("Existing draft", ["Saved answer"])).toBe(
+      "Existing draft\n\nSaved answer",
+    );
+    expect(appendUnsentAnswers("", ["Saved answer"])).toBe("Saved answer");
+  });
+});
+
+describe("carryDisplacedCustomAnswerIntoPrompt", () => {
+  it("keeps the thread draft when nothing was typed into the answer", () => {
+    expect(carryDisplacedCustomAnswerIntoPrompt("draft", undefined)).toBe("draft");
+    expect(carryDisplacedCustomAnswerIntoPrompt("draft", "   ")).toBe("draft");
+  });
+
+  it("moves the typed answer into an empty thread draft", () => {
+    expect(carryDisplacedCustomAnswerIntoPrompt("", "also rename the flag ")).toBe(
+      "also rename the flag",
+    );
+  });
+
+  it("appends the typed answer after an existing thread draft", () => {
+    expect(carryDisplacedCustomAnswerIntoPrompt("first half\n", "second half")).toBe(
+      "first half\n\nsecond half",
+    );
+  });
+});
+
+describe("carryUnsentAnswersIntoPrompt", () => {
+  const questions = [
+    { id: "scope", initialAnswer: "Only the parser" },
+    { id: "deadline" },
+    { id: "notes" },
+  ];
+
+  it("appends typed answers after the existing draft, in question order", () => {
+    expect(
+      carryUnsentAnswersIntoPrompt("Draft so far", questions, {
+        notes: { customAnswer: "Keep the old API" },
+        deadline: { customAnswer: "  Friday  " },
+      }),
+    ).toEqual({
+      prompt: "Draft so far\n\nFriday\n\nKeep the old API",
+      carriedQuestionIds: ["deadline", "notes"],
+    });
+  });
+
+  it("leaves untouched suggestions, picked options and blank answers behind", () => {
+    expect(
+      carryUnsentAnswersIntoPrompt("", questions, {
+        scope: { customAnswer: "Only the parser" },
+        deadline: { customAnswer: "", selectedOptionValues: ["Friday"] },
+        notes: { customAnswer: "   " },
+      }),
+    ).toEqual({ prompt: "", carriedQuestionIds: [] });
+  });
+
+  it("keeps a suggestion the user edited", () => {
+    expect(
+      carryUnsentAnswersIntoPrompt("", questions, {
+        scope: { customAnswer: "Only the parser and lexer" },
+      }),
+    ).toEqual({ prompt: "Only the parser and lexer", carriedQuestionIds: ["scope"] });
   });
 });

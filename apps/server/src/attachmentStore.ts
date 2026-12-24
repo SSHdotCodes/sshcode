@@ -228,12 +228,6 @@ export function parseAttachmentFileThreadSegment(fileName: string): string | nul
   return classified.kind === "thread" ? classified.threadSegment : null;
 }
 
-/** Whether a file name in the attachments folder is one of `threadId`'s own attachments. */
-export function isThreadAttachmentFileName(threadId: string, fileName: string): boolean {
-  const segment = toSafeThreadAttachmentSegment(threadId);
-  return segment !== null && parseAttachmentFileThreadSegment(fileName) === segment;
-}
-
 /**
  * A private sibling to write before renaming onto `filePath`, so readers never see half a file.
  * One left behind by a crash is swept like a stale partial upload.

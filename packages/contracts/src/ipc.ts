@@ -398,6 +398,18 @@ export const DesktopEnvironmentBootstrapSchema = Schema.Struct({
   bootstrapToken: Schema.optionalKey(Schema.String),
 });
 
+/** Why the desktop app's own server is not there, in the words the user reads. */
+export const DesktopServerTroubleSchema = Schema.Struct({
+  /**
+   * It keeps failing to start and is tried again by itself, it runs but answers nothing, or it
+   * works on a disk too full to save anything.
+   */
+  kind: Schema.Literals(["not-starting", "not-answering", "disk-full"]),
+  title: Schema.String,
+  detail: Schema.String,
+});
+export type DesktopServerTrouble = typeof DesktopServerTroubleSchema.Type;
+
 export const DesktopSshEnvironmentTargetSchema = Schema.Struct({
   alias: Schema.String,
   hostname: Schema.String,
@@ -1157,6 +1169,8 @@ export const DesktopNotification = Schema.Struct({
   id: TrimmedNonEmptyString,
   tag: TrimmedNonEmptyString,
   title: Schema.String,
+  /** The chat, when the body says what it asks. */
+  subtitle: Schema.optionalKey(Schema.String),
   body: Schema.String,
   actions: Schema.Array(TrimmedNonEmptyString),
   hasReply: Schema.Boolean,
@@ -1172,7 +1186,47 @@ export const DESKTOP_MEDIA_MAX_BYTES = 32 * 1024 * 1024;
 
 export type DesktopConnectionWakeupReason = "resume" | "unlock-screen" | "network-changed";
 
+/** A chat, as the desktop app names it when it opens or lists chat windows. */
+export interface DesktopChatRef {
+  readonly environmentId: string;
+  readonly threadId: string;
+}
+
+/** A chat window that is open now, with the chat it shows and whether it has the focus. */
+export interface DesktopChatWindow extends DesktopChatRef {
+  readonly focused: boolean;
+}
+
+/** Chats in windows of their own. */
+export interface DesktopChatWindowsBridge {
+  /**
+   * Opens the chat in a window of its own, or brings the window it already has forward.
+   * With `existingOnly` nothing new opens. Resolves to whether a window shows the chat now.
+   */
+  readonly open: (
+    chat: DesktopChatRef,
+    options?: { readonly existingOnly?: boolean },
+  ) => Promise<boolean>;
+  /** The open chat windows. The main window only; it also delivers a path waiting to be shown. */
+  readonly list: () => Promise<readonly DesktopChatWindow[]>;
+  readonly onChange: (listener: (windows: readonly DesktopChatWindow[]) => void) => () => void;
+  /** A chat window asked for a page only the main window shows, such as Settings. */
+  readonly onOpenPath: (listener: (path: string) => void) => () => void;
+}
+
+/** What a chat window's page can ask for its own window. */
+export interface DesktopOwnChatWindowBridge {
+  /** Brings the main window forward on this in-app path. */
+  readonly openInMainWindow: (path: string) => Promise<void>;
+  readonly getKeepOnTop: () => Promise<boolean>;
+  readonly setKeepOnTop: (keepOnTop: boolean) => Promise<void>;
+}
+
 export interface DesktopBridge {
+  /** Absent on desktop builds predating chat windows. */
+  chatWindows?: DesktopChatWindowsBridge;
+  /** Present only in a chat window, where the parts that belong to the main window are absent. */
+  chatWindow?: DesktopOwnChatWindowBridge;
   /**
    * OS sleep/resume, screen unlock, and network interface changes from the
    * desktop shell so connections probe or reconnect immediately instead of
@@ -1225,6 +1279,13 @@ export interface DesktopBridge {
   getLocalEnvironmentBootstraps: () => readonly DesktopEnvironmentBootstrap[];
   /** Fired by Electron main whenever a local backend starts, restarts, stops, or changes config. */
   onLocalEnvironmentBootstrapsChanged?: (listener: () => void) => () => void;
+  /** What is wrong with this app's own server; null while it is fine or only starting. */
+  getServerTrouble?: () => Promise<DesktopServerTrouble | null>;
+  onServerTrouble?: (listener: (trouble: DesktopServerTrouble | null) => void) => () => void;
+  /** Stops this app's own server if it runs and starts it again. */
+  restartServer?: () => Promise<void>;
+  /** What was put right in damaged settings files, said once across windows. */
+  takeSettingsRepairs?: () => Promise<ReadonlyArray<string>>;
   getLocalEnvironmentEnabled?: () => boolean;
   setLocalEnvironmentEnabled?: (enabled: boolean) => Promise<void>;
   /** The environment ID recorded in this app's SSHCode home, such as its own machine's background service. */
@@ -1344,7 +1405,7 @@ export interface DesktopBridge {
   /** Stops waiting to install; the update stays downloaded. */
   cancelUpdateWhenIdle?: () => Promise<DesktopUpdateState>;
   onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
-  /** Settings → `sshcode` command. Optional: older desktop builds lack it. */
+  /** Settings › `sshcode` command. Optional: older desktop builds lack it. */
   cliCommand?: {
     getState: () => Promise<DesktopCliCommandState>;
     install: () => Promise<DesktopCliCommandState>;

@@ -28,6 +28,9 @@ vi.mock("~/lib/openPullRequestLink", () => ({
   findProjectOnChangeRequestHost: () => undefined,
 }));
 
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { toastManager } from "../ui/toast";
 import { ThreadDetailsPrRows } from "./ThreadDetailsPrRows";
 
 function link(
@@ -126,7 +129,7 @@ it("keeps the single row untouched when the thread links one pull request", () =
   expect(toggleLabel()).toBeUndefined();
 });
 
-it("lets only watched pull requests stop their watch", () => {
+it("lets only watched pull requests stop their watch, and says so when that is refused", async () => {
   const watched: ThreadPullRequestLink = {
     ...bottom,
     watch: {
@@ -150,7 +153,11 @@ it("lets only watched pull requests stop their watch", () => {
       .map((node) => node.props["data-row"]),
   ).toEqual(["1"]);
 
-  act(() => spans.find((node) => node.props["data-row"] === "1")!.props.onClick());
+  const notices = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  watchCommand.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("GitHub is unreachable."))),
+  );
+  await act(async () => spans.find((node) => node.props["data-row"] === "1")!.props.onClick());
   expect(watchCommand).toHaveBeenCalledWith({
     environmentId: EnvironmentId.make("environment"),
     input: {
@@ -161,4 +168,6 @@ it("lets only watched pull requests stop their watch", () => {
       watching: false,
     },
   });
+  expect(notices.mock.calls).toMatchObject([[{ description: "GitHub is unreachable." }]]);
+  notices.mockRestore();
 });

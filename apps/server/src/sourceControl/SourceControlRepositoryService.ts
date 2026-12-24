@@ -126,6 +126,9 @@ function toRepositoryInfo(
  * original.
  */
 function redactRemoteUrl(remoteUrl: string): string {
+  // Some credentials parse as a host, port, path or hash, so look at the raw text first.
+  const userinfo = rawUserinfo(remoteUrl);
+  if (userinfo !== undefined) return remoteUrl.replace(`${userinfo}@`, "").split("?")[0]!;
   try {
     const url = new URL(remoteUrl);
     // Clone URLs have no legitimate query; when one is present it is a token.
@@ -139,6 +142,22 @@ function redactRemoteUrl(remoteUrl: string): string {
   } catch {
     return remoteUrl;
   }
+}
+
+/**
+ * A clone URL's raw `user:password`, as git echoes it when a `/` or space in
+ * the password keeps git from removing it. A raw `#`, `?` or `/` in a password
+ * makes the URL unparseable, or parse with the secret in its host, port, path
+ * or hash, so a `user:…@` shape counts even where the parser sees no password.
+ * A plain URL with an `@` in its path has no `:` before it and is left alone.
+ */
+function rawUserinfo(remoteUrl: string): string | undefined {
+  const raw = /^[a-z][a-z0-9+.-]*:\/\/([^]*)@/i.exec(remoteUrl)?.[1];
+  if (raw === undefined) return undefined;
+  const parsed = URL.parse(remoteUrl);
+  if (parsed && parsed.username.length === 0 && parsed.password.length === 0 && !raw.includes(":"))
+    return undefined;
+  return raw;
 }
 
 // Userinfo may itself contain `@`; everything up to the last one before the
@@ -307,6 +326,7 @@ export const make = Effect.gen(function* () {
     // last non-progress lines are what explain a failure ("Repository not
     // found", "Permission denied"), so keep them for the error detail.
     const stderrTail: Array<string> = [];
+    const userinfo = rawUserinfo(prepared.cloneUrl);
     const onStderrLine = (line: string) => {
       const parsed = parseGitCloneProgressLine(line);
       if (parsed) return onProgress ? onProgress(parsed) : Effect.void;
@@ -314,11 +334,16 @@ export const make = Effect.gen(function* () {
         const trimmed = line.trim();
         if (trimmed.length === 0 || trimmed.startsWith("Cloning into")) return;
         // Git echoes the remote in some failures; the tail becomes user-facing text.
-        stderrTail.push(redactUrlCredentials(trimmed));
+        stderrTail.push(
+          redactUrlCredentials(
+            userinfo === undefined ? trimmed : trimmed.replaceAll(`${userinfo}@`, ""),
+          ),
+        );
         if (stderrTail.length > 4) stderrTail.shift();
       });
     };
-    yield* git
+    const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
+    const clone = git
       .execute({
         operation: "SourceControlRepositoryService.cloneRepository",
         cwd: path.dirname(prepared.destinationPath),
@@ -329,7 +354,8 @@ export const make = Effect.gen(function* () {
           prepared.cloneUrl,
           path.basename(prepared.destinationPath),
         ],
-        timeoutMs: options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs,
+        // The deadline is kept below, where it can say what happened.
+        timeoutMs: null,
         // Progress redraws add up on a slow multi-GB clone. The buffered copy
         // is never read (the tail is kept by hand above), so keep it small
         // and let the line callbacks keep flowing past the cap.
@@ -353,6 +379,21 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
+    yield* timeoutMs === null
+      ? clone
+      : clone.pipe(
+          Effect.timeoutOrElse({
+            duration: timeoutMs,
+            orElse: () =>
+              Effect.fail(
+                new SourceControlRepositoryError({
+                  operation: "cloneRepository",
+                  provider: input.provider ?? SourceControlProviderKind.make("unknown"),
+                  detail: `The clone took longer than ${timeoutMs / 60_000} minutes and was stopped. Clone a large repository with git in a terminal.`,
+                }),
+              ),
+          }),
+        );
 
     return {
       cwd: prepared.destinationPath,

@@ -7,13 +7,14 @@ import {
   selectHappeningNow,
 } from "@t3tools/client-runtime/new-chat-dashboard";
 
+import { bringChatWindowForward } from "../chatWindow/chatWindows";
 import { isElectron } from "../env";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { usePrivacyMode } from "../hooks/usePrivacyMode";
 import { useClientSettings, useClientSettingsHydrated } from "../hooks/useSettings";
 import { buildMenuBarStatus } from "../menuBarStatus";
 import { questPanelRole } from "../questBridge";
-import { useServerConfigs, useThreadShells } from "../state/entities";
+import { useServerConfigs, useTopLevelThreadShells } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useHiddenWorkflowChatKeys } from "./workflows/WorkflowRunChatsTracker";
 
@@ -28,7 +29,7 @@ export function MenuBarStatusCoordinator() {
   const supported =
     isElectron && questPanelRole() === null && window.desktopBridge?.setMenuBarStatus !== undefined;
   const active = supported && settingsHydrated && enabled;
-  const threads = useThreadShells(active);
+  const threads = useTopLevelThreadShells(active);
   const hideTitles = usePrivacyMode();
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
@@ -67,6 +68,7 @@ export function MenuBarStatusCoordinator() {
         accountLabel: window.accountLabel,
         label: window.label,
         usedPercent: window.usedPercent,
+        ...(window.limited === undefined ? {} : { limited: window.limited }),
         resets: window.resetsAt ? formatQuotaReset(window.resetsAt) : null,
       })),
       hideTitles,
@@ -95,13 +97,12 @@ export function MenuBarStatusCoordinator() {
   useEffect(
     () =>
       window.desktopBridge?.onMenuBarOpenChat?.((chat) => {
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: {
-            environmentId: chat.environmentId as EnvironmentId,
-            threadId: chat.threadId as ThreadId,
-          },
-        });
+        const threadRef = {
+          environmentId: chat.environmentId as EnvironmentId,
+          threadId: chat.threadId as ThreadId,
+        };
+        if (bringChatWindowForward(threadRef)) return;
+        void navigate({ to: "/$environmentId/$threadId", params: threadRef });
       }),
     [navigate],
   );

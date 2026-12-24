@@ -15,6 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "../config.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { loadStateFile } from "../persistence/stateFile.ts";
 import { makeWebhookCredentials } from "./WebhookCredentials.ts";
 
 export const PendingWebhookDelivery = Schema.Struct({
@@ -52,12 +53,11 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const filePath = path.join(config.stateDir, "scheduled-task-state.json");
-  const initial = yield* fs.readFileString(filePath).pipe(
-    Effect.flatMap(decodeStored),
-    Effect.catchIf(
-      (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
-      () => Effect.succeed<StoredState>({ version: 1, deliveries: [], runs: [] }),
-    ),
+  const initial = yield* loadStateFile({
+    filePath,
+    decode: decodeStored,
+    empty: { version: 1, deliveries: [], runs: [] },
+  }).pipe(
     Effect.mapError(
       (cause) => new ScheduledTaskError({ message: "Could not load scheduled task state.", cause }),
     ),

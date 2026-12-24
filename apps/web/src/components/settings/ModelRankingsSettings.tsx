@@ -2,6 +2,7 @@ import {
   modelRankingRunEvidence,
   modelRankingUsedFamilies,
   modelRankingRunDetails,
+  modelRankingRunName,
 } from "@t3tools/client-runtime/state/subagent-rankings";
 import type { SubagentRankingsSnapshot } from "@t3tools/contracts";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
@@ -61,13 +62,13 @@ export function ModelRankingsSettings() {
   if (!environment?.serverConfig)
     return (
       <SettingsPageContainer>
-        Connect an environment to edit model family rankings.
+        Connect a computer to edit model family rankings.
       </SettingsPageContainer>
     );
   if (environment.serverConfig.modelFamilyRankings !== true)
     return (
       <SettingsPageContainer>
-        Update this environment to save model family rankings safely across clients.
+        Update SSHCode on this computer to change model family rankings.
       </SettingsPageContainer>
     );
   return (
@@ -87,7 +88,7 @@ function SubagentGradingRow() {
     <SettingsRow
       serverScoped
       {...searchableSetting("subagent-grading")}
-      description="Leads flag subagent work that fell short, 1 to 6 with a reason; work they don't flag counts as fine. Flags show on the subagent's card and feed these rankings. Off removes grading from agents, so it costs no tokens."
+      description="The lead agent gives subagent work that fell short a grade from 1 to 6 and a reason. Work without a grade counts as fine. Grades show on the subagent's card and shape these rankings. Turned off, it costs no tokens."
       settingKeys={["subagentGrading"]}
       control={
         <ScopedSwitch
@@ -155,6 +156,7 @@ function ModelRankingsEditor({
           key={row.entry.id}
           row={row}
           evidence={modelRankingRunEvidence(row.entry, evidence?.models ?? [])}
+          providers={providers}
           disabled={
             disabled ||
             (!category.entries.some((entry) => entry.id === row.entry.id) &&
@@ -183,9 +185,7 @@ function ModelRankingsEditor({
           </span>
         </p>
         {!canWrite ? (
-          <p className="text-xs text-muted-foreground">
-            Settings access is required to edit rankings.
-          </p>
+          <p className="text-xs text-muted-foreground">This connection can't change rankings.</p>
         ) : null}
         {error ? (
           <p role="alert" className="text-xs text-destructive">
@@ -306,7 +306,7 @@ function ModelRankingsEditor({
         }
       >
         {!ordered.length && rows.length ? (
-          <p className="px-3 text-xs text-muted-foreground sm:px-4">
+          <p className="px-3 pb-2.5 text-xs text-muted-foreground sm:px-4">
             Drag families into a tier, or use their menus. Left comes first within each tier.
           </p>
         ) : null}
@@ -464,9 +464,11 @@ function RankingChip({
   lastIndex,
   onPosition,
   onEditNote,
+  providers,
 }: {
   row: ModelRankingRow;
   evidence: SubagentRankingsSnapshot["models"];
+  providers: Parameters<typeof modelRankingRunName>[1];
   disabled: boolean;
   lastIndex: number;
   onPosition: (tier: ModelRankingTier | null, index?: number) => void;
@@ -481,7 +483,8 @@ function RankingChip({
       style={{ transform: CSS.Translate.toString(transform) }}
       className={cn(
         "flex max-w-full items-center rounded-md border border-border bg-background p-1 shadow-xs",
-        tier === null && "opacity-60",
+        // Quieter than a ranked family, but its runs stay readable.
+        tier === null && "bg-transparent shadow-none",
         isDragging && "relative z-40 opacity-90 shadow-md",
       )}
       aria-description={row.unavailableReason ?? undefined}
@@ -512,7 +515,9 @@ function RankingChip({
             />
           ) : null}
           <span className="max-w-64 truncate">
-            <span className="font-medium">{entry.label}</span>
+            <span className={cn("font-medium", tier === null && "text-muted-foreground")}>
+              {entry.label}
+            </span>
             <span className="text-xs text-muted-foreground">
               {" "}
               · {row.modelLabel ?? "Unavailable"}
@@ -522,28 +527,33 @@ function RankingChip({
         {evidence.length ? (
           <div className="max-w-96 px-1.5 pb-1 text-2xs text-muted-foreground">
             {evidence.length > 1 ? <span className="block">From your runs</span> : null}
-            {evidence.map((model) => (
-              <Tooltip key={`${model.instanceId}:${model.model}`}>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="block text-left underline-offset-2 hover:underline focus-visible:underline"
-                    />
-                  }
-                >
-                  {evidence.length === 1
-                    ? `From your runs · ${model.model}: `
-                    : `${model.model} · ${model.instanceId}: `}
-                  {model.yourRuns}
-                </TooltipTrigger>
-                <TooltipPopup>
-                  <div className="max-w-sm whitespace-pre-line">
-                    {modelRankingRunDetails([model])}
-                  </div>
-                </TooltipPopup>
-              </Tooltip>
-            ))}
+            {evidence.map((model) => {
+              const name = modelRankingRunName(model, providers);
+              return (
+                <Tooltip key={`${model.instanceId}:${model.model}`}>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        className="block text-left underline-offset-2 hover:underline focus-visible:underline"
+                      />
+                    }
+                  >
+                    {evidence.length === 1 ? "From your runs · " : null}
+                    <span className="text-foreground/85">
+                      {name.model} · {name.account}
+                    </span>
+                    {" · "}
+                    {model.yourRuns}
+                  </TooltipTrigger>
+                  <TooltipPopup>
+                    <div className="max-w-sm whitespace-pre-line">
+                      {modelRankingRunDetails([model], providers)}
+                    </div>
+                  </TooltipPopup>
+                </Tooltip>
+              );
+            })}
           </div>
         ) : null}
       </div>

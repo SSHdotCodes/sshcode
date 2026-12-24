@@ -3,6 +3,7 @@ import {
   isTerminalRunStatus,
   MessageId,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -12,7 +13,10 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
-import { clipCompletionWake } from "./NotificationMailbox.ts";
+import {
+  clipCompletionWake,
+  THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX,
+} from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { restartContinuationMessageId } from "./RestartBackgroundNote.ts";
 import type { ThreadManagementService } from "./ThreadManagementService.ts";
@@ -61,10 +65,13 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
   threadId: ThreadId,
   commandId: CommandId,
   request: Extract<OrchestrationEffectRequestV2, { type: "thread-send.complete" }>,
+  /** Whether the sender may read this chat now: it can have been linked since it asked for the wake. */
+  mayStillRead: (sender: OrchestrationV2ThreadShell, threadId: ThreadId) => Effect.Effect<boolean>,
   fileSystem?: FileSystem.FileSystem,
 ) {
   const sender = yield* threads.getThreadShell(request.senderThreadId);
   if (sender === null || sender.archivedAt !== null || sender.deletedAt !== null) return;
+  if (!(yield* mayStillRead(sender, threadId))) return;
   // A finished subagent whose isolated workspace/helper folder has already been cleaned up
   // cannot start a wake turn; skip the zombie completion instead of crashing repeatedly.
   if (
@@ -107,6 +114,8 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
           report.text,
           () => `t3_thread_read({threadId:${JSON.stringify(threadId)}})`,
         );
+  // The agent needs the id; the person reading the chat needs the name.
+  const title = (yield* threads.getThreadShell(threadId))?.title.trim();
   // threadSendCompletionEffects keys commandId by (runId, senderThreadId) rather than messageId
   // so multiple sends/steers from the same sender into the same target run produce one completion
   // wake instead of N identical wakes, while distinct senders, follow-up runs, and restart
@@ -116,7 +125,7 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
     type: "message.dispatch",
     commandId,
     threadId: request.senderThreadId,
-    messageId: MessageId.make(`message:thread-send-completion:${deliveryKey}`),
+    messageId: MessageId.make(`${THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX}${deliveryKey}`),
     threadSendCompletion: true,
     text,
     attachments: [],
@@ -126,7 +135,7 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
     notification: {
       source: { kind: "background_task" },
       outcome: run.status === "completed" || run.status === "failed" ? run.status : "cancelled",
-      summary,
+      summary: title ? `“${title}” ${run.status}` : summary,
       detail: text,
     },
   });

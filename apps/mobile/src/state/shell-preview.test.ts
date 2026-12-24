@@ -97,7 +97,7 @@ it("drops an offline failed-hydration preview and its counts across retries with
 
   registry.set(state(id), {
     ...EMPTY_SHELL_STATE,
-    error: Option.some("Could not synchronize environment data."),
+    error: Option.some("Could not load this computer's chats."),
   });
   expect(registry.get(display.snapshotAtom(id))).toBeNull();
   expect(registry.get(display.countsAtom).has(id)).toBe(false);

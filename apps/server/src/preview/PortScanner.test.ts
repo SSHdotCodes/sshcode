@@ -923,3 +923,45 @@ effectIt.effect("ignores a partial Windows netstat snapshot when one query exits
     expect(yield* scanner.scan()).toEqual([]);
   }).pipe(Effect.provide(layer));
 });
+
+effectIt.effect("runs lsof under a 256 fd soft limit and caches exit 127 as missing", () => {
+  const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
+  const fetchFn: typeof globalThis.fetch = async () =>
+    new Response("<html><title>App</title></html>", {
+      headers: { "content-type": "text/html" },
+    });
+  const layer = PortScanner.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerNoProc,
+        Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: (input) => {
+            calls.push({ command: input.command, args: input.args });
+            return Effect.succeed({
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(127),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            });
+          },
+        }),
+        Layer.succeed(HostProcess.Platform, "darwin"),
+        FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchFn))),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    const scanner = yield* PortScanner.PortDiscovery;
+    expect(yield* scanner.scan()).toEqual([]);
+    expect(yield* scanner.scan()).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.command).toBe("/bin/sh");
+    expect(calls[0]?.args[1]).toContain("ulimit -n 256");
+    expect(calls[0]?.args[1]).toContain("exec lsof");
+  }).pipe(Effect.provide(layer));
+});

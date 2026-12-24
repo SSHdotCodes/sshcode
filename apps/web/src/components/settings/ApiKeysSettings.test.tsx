@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   rows: [] as ApiKeyMetadata[],
   mac: [] as ApiKeyMetadata[],
   allowed: true,
+  allowedByEnv: {} as Record<string, boolean>,
   command: vi.fn(),
 }));
 
@@ -38,7 +39,10 @@ vi.mock("@effect/atom-react", async () => {
   };
 });
 vi.mock("../../state/server", () => {
-  const command = { permissionAtom: () => state.allowed };
+  const command = {
+    permissionAtom: (envId: string | null) =>
+      envId !== null && envId in state.allowedByEnv ? state.allowedByEnv[envId]! : state.allowed,
+  };
   return {
     serverEnvironment: {
       apiKeys: () => null,
@@ -203,7 +207,7 @@ describe("ApiKeysSettings", () => {
     expect(state.command.mock.calls[0]?.[0].input).not.toHaveProperty("secret");
   });
   it("opens Gemini unassigned and saves a pasted key with its chosen one-year expiry in one call", async () => {
-    state.rows = [key({ name: "GEMINI_API_KEY_ULTRA" })];
+    state.rows = [key({ name: "GEMINI_API_KEY_AUTO" })];
     render();
     expect(host.textContent).not.toMatch(/who made you|US-lab|special-token/i);
     expect(named("Choose Google Gemini")).toBeUndefined();
@@ -342,4 +346,59 @@ it("keeps chosen keys visible and submits Modal's two masked fields in one expir
     selection: { kind: "paste", expiresAt: expect.any(Number) },
   });
   expect(JSON.stringify(input)).not.toMatch(/fixture-id|fixture-secret/);
+});
+
+it("clears a Mac-managed Modal default on the Mac instead of the other computer", async () => {
+  const pair = { provider: "MODAL_TOKEN_ID" as const, pairId: "pair-1" };
+  const secretPair = { provider: "MODAL_TOKEN_SECRET" as const, pairId: "pair-1" };
+  const idRow = key({
+    id: "modal-id",
+    name: "MODAL_TOKEN_ID",
+    macManaged: true,
+    storedOn: "Mac",
+    projectKey: pair,
+  });
+  const secretRow = key({
+    id: "modal-secret",
+    name: "MODAL_TOKEN_SECRET",
+    macManaged: true,
+    storedOn: "Mac",
+    projectKey: secretPair,
+  });
+  state.rows = [
+    { ...idRow, storedOn: "Remote", originalMacCopy: true },
+    { ...secretRow, storedOn: "Remote", originalMacCopy: true },
+  ];
+  state.mac = [idRow, secretRow];
+  render();
+  act(() => named("Change Modal")!.click());
+  state.command.mockResolvedValue({ _tag: "Success" });
+  await act(async () => {
+    [...document.body.querySelectorAll("button")]
+      .find((b) => b.textContent === "Clear default")!
+      .click();
+  });
+  expect(state.command).toHaveBeenCalledWith({
+    environmentId: "mac",
+    input: { action: "modal-default", previous: "pair-1", selection: { kind: "clear" } },
+  });
+});
+
+it("opens Replace for a Mac-owned key even when the other computer is read-only", async () => {
+  state.allowedByEnv = { tower: false, mac: true };
+  try {
+    const macKey = key({ id: "mac-key", name: "MAC_KEY", storedOn: "Mac", scope: "all" });
+    state.rows = [];
+    state.mac = [macKey];
+    render();
+    act(() => {
+      [...host.querySelectorAll("button")].find((b) => b.textContent === "Manage")!.click();
+    });
+    act(() => {
+      [...host.querySelectorAll("button")].find((b) => b.textContent === "Replace key")!.click();
+    });
+    expect(document.body.textContent).toContain("Replace API key");
+  } finally {
+    state.allowedByEnv = {};
+  }
 });

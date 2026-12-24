@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Generate ephemeral Ed25519 fixtures using Node’s signing API.
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Inspects the staged runner file on disk.
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 
 import { assert, describe, it } from "@effect/vitest";
@@ -2161,6 +2163,38 @@ exit 8
 // Reuse decisions also live in generated shell. Drive the real launch script
 // against a fake server that answers readiness probes and writes the default
 // runtime file the way `sshcode serve` does.
+describe("pairing script", () => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "replaces the runner a launch may be running instead of rewriting it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pairing-script-" });
+        const home = `${root}/home`;
+        const stateDir = `${home}/.t3/ssh-launch/test-state`;
+        const fakeServer = `${root}/fake-t3.cjs`;
+        const pairing = `${root}/pairing.sh`;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(`${stateDir}/run-t3.sh`, "# runner in use\n");
+        yield* fs.writeFileString(fakeServer, 'console.log(JSON.stringify({ pairing: "ok" }));\n');
+        yield* fs.writeFileString(
+          pairing,
+          SshTunnel.buildRemotePairingScript("test-state", { nodeScriptPath: fakeServer }),
+        );
+        // A shell running the current runner keeps reading it through its open descriptor.
+        const running = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.openSync(`${stateDir}/run-t3.sh`, "r")),
+          (fd) => Effect.sync(() => NodeFS.closeSync(fd)),
+        );
+        const result = yield* runScript(home, [pairing]);
+        assert.equal(result.exitCode, 0, result.stderr);
+        assert.include(result.stdout, '{"pairing":"ok"}');
+        assert.equal(NodeFS.readFileSync(running, "utf8"), "# runner in use\n");
+        assert.deepEqual(yield* fs.readDirectory(stateDir), ["run-t3.sh"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
 describe("launch script", () => {
   const windowsHost = HostProcess.Platform.defaultValue() === "win32";
   const FAKE_SERVER = `const fs = require("node:fs");

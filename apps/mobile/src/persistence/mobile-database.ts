@@ -384,20 +384,6 @@ export function getSharedMobileDatabaseSync(): SQLiteDatabase | null {
 
 setBootSnapshotDatabaseProvider(getSharedMobileDatabaseSync);
 
-/** Releases an early boot handle if tests swap the underlying SQLite mock. */
-export function resetSharedMobileDatabaseForTests(): void {
-  if (earlyBootDatabase !== null) {
-    try {
-      earlyBootDatabase.database.closeSync?.();
-    } catch {
-      // Ignore close failures in test teardown.
-    }
-    earlyBootDatabase = null;
-  }
-  managedDatabase = null;
-  closingDatabase = null;
-}
-
 const acquireDatabase = Effect.gen(function* () {
   if (earlyBootDatabase !== null) {
     const adopted = earlyBootDatabase;

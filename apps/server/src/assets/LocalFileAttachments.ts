@@ -14,6 +14,7 @@ import {
 import { isKnownBotThread } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import { fileMimeType } from "@t3tools/shared/video";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readImageDimensions } from "@t3tools/shared/imageDimensions";
 import * as Context from "effect/Context";
@@ -32,7 +33,7 @@ import {
   classifyAttachmentStoreRelativeSegments,
   createAttachmentId,
   createDeterministicAttachmentId,
-  isThreadAttachmentFileName,
+  parseAttachmentFileThreadSegment,
   partialAttachmentPath,
   resolveAttachmentPath,
   toSafeThreadAttachmentSegment,
@@ -293,6 +294,13 @@ export class LocalFileAttachments extends Context.Service<
        * The owner's other chats may also show a picture from a temp folder or one of his folders.
        */
       readonly shared: boolean;
+      /**
+       * Chats whose stored attachments this call may read (the caller's own tree), evaluated
+       * only when a path resolves inside `attachmentsDir`. Defaults to `[threadId]`.
+       */
+      readonly allowedAttachmentThreadIds?: AllowedAttachmentThreadIds;
+      /** Combined `shared` + `allowedThreadIds` check, evaluated lazily for `attachmentsDir` files. */
+      readonly attachmentAccess?: AttachmentAccessInput;
     }) => Effect.Effect<ReadonlyArray<UserInputImage>, AttachmentClaimError>;
   }
 >()("t3/assets/LocalFileAttachments") {}
@@ -367,7 +375,23 @@ const make = Effect.gen(function* () {
               : resolveAttachmentPath({ attachmentsDir: store, attachment: requested });
           if (!requestedPath || !requestedRoots.some((root) => contains(root, requestedPath)))
             return yield* unreadable();
-          const source = yield* fs.realPath(requestedPath).pipe(Effect.mapError(unreadable));
+          /** Why a file the caller may read cannot be attached. Staged copies add the path below. */
+          const unusable = (why: string) =>
+            new AttachmentClaimError({
+              message:
+                input.stagingDirectory === undefined && typeof requested === "string"
+                  ? `Could not attach "${requested}": ${why}`
+                  : why,
+            });
+          const source = yield* fs
+            .realPath(requestedPath)
+            .pipe(
+              Effect.mapError((error) =>
+                error.reason._tag === "NotFound" && contains(input.workspaceRoot, requestedPath)
+                  ? unusable("It does not exist.")
+                  : unreadable(),
+              ),
+            );
           if (!canonicalRoots.some((root) => contains(root, source))) return yield* unreadable();
           const decision = yield* checkAttachmentSourceAccess({
             path,
@@ -382,13 +406,19 @@ const make = Effect.gen(function* () {
           if (decision === "private") return yield* privateAttachment();
           if (decision === "shared_only_own") return yield* sharedOnlyOwn();
           const file = yield* openMediaFile(source).pipe(Effect.mapError(unreadable));
-          if (!file || file.info.nlink !== 1n || file.info.size < 1n) return yield* unreadable();
+          if (!file) return yield* unusable("It is not a regular file.");
+          if (file.info.nlink !== 1n)
+            return yield* unusable("It has a second hard link; attach a copy.");
+          if (file.info.size < 1n) return yield* unusable("It is empty.");
           const name =
             typeof requested === "string" ? path.basename(requestedPath) : requested.name;
           const extension = attachmentFileExtension(name);
           const mimeType =
             hostPreviewMimeTypeFromExtension(extension) ??
-            Option.getOrElse(Mime.getType(name), () => "application/octet-stream");
+            fileMimeType({
+              name,
+              mimeType: Option.getOrElse(Mime.getType(name), () => "application/octet-stream"),
+            });
           const image = isProviderSendTurnSupportedImageMimeType(mimeType);
           const sizeBytes = Number(file.info.size);
           total += sizeBytes;
@@ -450,6 +480,15 @@ const make = Effect.gen(function* () {
     ]);
     const workspace =
       input.workspaceRoot === null ? null : yield* directoryIdentity(input.workspaceRoot);
+    const ownerSegment = toSafeThreadAttachmentSegment(input.threadId);
+    const loadAccess = makeAttachmentAccessLoader({
+      ownerThreadId: input.threadId,
+      shared: input.shared,
+      ...(input.allowedAttachmentThreadIds === undefined
+        ? {}
+        : { allowedAttachmentThreadIds: input.allowedAttachmentThreadIds }),
+      ...(input.attachmentAccess === undefined ? {} : { attachmentAccess: input.attachmentAccess }),
+    });
     // Distinct paths copy once; an image reused on the card shares its attachment.
     const stored = new Map<string, UserInputImage>();
     for (const requested of input.paths) {
@@ -463,8 +502,18 @@ const make = Effect.gen(function* () {
       const bytes = yield* Effect.scoped(
         Effect.gen(function* () {
           const above = yield* directoryIdentitiesAbove(source);
-          const own =
-            above[0] === store && isThreadAttachmentFileName(input.threadId, path.basename(source));
+          let own = false;
+          if (store !== null && above[0] === store) {
+            const fileSegment = parseAttachmentFileThreadSegment(path.basename(source));
+            if (fileSegment !== null) {
+              if (ownerSegment !== null && fileSegment === ownerSegment) {
+                own = true;
+              } else {
+                const { allowedSegments } = yield* loadAccess;
+                own = allowedSegments.has(fileSegment);
+              }
+            }
+          }
           if (!own) {
             const inWorkspace = workspace === null ? -1 : above.indexOf(workspace);
             if (input.shared && inWorkspace < 0)

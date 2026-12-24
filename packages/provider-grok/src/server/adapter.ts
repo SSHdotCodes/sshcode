@@ -55,7 +55,7 @@ import {
   extractXAiMonitorTaskId,
   isXAiPersistentMonitor,
   extractXAiExitPlanMarkdown,
-  registerXAiSubagentFinished,
+  registerXAiSessionUpdates,
   makeXAiAskUserQuestionCancelledResponse,
   makeXAiAskUserQuestionResponse,
   makeXAiExitPlanModeCapturedResponse,
@@ -153,16 +153,12 @@ export interface GrokAdapterV2Options {
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
-const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensions"]> = ({
-  runtime,
-  requestUserInput,
-  applyBackgroundTaskMutation,
-  finishSubagent,
-  captureProposedPlan,
-  lastProposedPlanMarkdown,
-}) =>
-  registerXAiBackgroundTaskTracking(runtime, applyBackgroundTaskMutation).pipe(
-    Effect.andThen(registerXAiSubagentFinished(runtime, finishSubagent)),
+const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensions"]> = (
+  context,
+) => {
+  const { runtime, requestUserInput, captureProposedPlan, lastProposedPlanMarkdown } = context;
+  return registerXAiBackgroundTaskTracking(runtime, context.applyBackgroundTaskMutation).pipe(
+    Effect.andThen(registerXAiSessionUpdates(context)),
     Effect.andThen(registerGrokAskUserQuestionExtensions({ runtime, requestUserInput })),
     Effect.andThen(
       registerGrokExitPlanModeExtensions({
@@ -172,6 +168,7 @@ const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensi
       }),
     ),
   );
+};
 
 /**
  * Grok intercepts exit_plan_mode and reverse-requests client approval. Capture
@@ -390,6 +387,7 @@ export function makeGrokAcpAdapterFlavor(
     runtimeHarness: "Grok",
     capabilities: GrokProviderCapabilitiesV2,
     supportsImageSteering: true,
+    steerWaitsForNextReply: true,
     steer: ({ runtime, sessionId, text, images, messageId, providerThreadId, providerTurnId }) =>
       Effect.gen(function* () {
         const unsupported = new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({

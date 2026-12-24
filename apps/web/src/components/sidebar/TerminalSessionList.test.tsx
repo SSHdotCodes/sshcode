@@ -240,7 +240,7 @@ async function typeDraft(value: string) {
 
 it("does not ask an older host for sessions", async () => {
   await render({ claudeRemoteControl: undefined });
-  expect(container!.textContent).toContain("Update SSHCode on this machine");
+  expect(container!.textContent).toContain("Update SSHCode on this computer");
   expect(queried.sessions).toBe(0);
   expect(queried.watch).toBe(0);
 });
@@ -363,6 +363,6 @@ it("keeps terminal-only controls in both layouts", async () => {
   expect(main.querySelector('[data-slot="composer-shell"]')).not.toBeNull();
   expect(
     [...main.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent),
-  ).toEqual(["Toggle sidebar", "Ran 1 command and read 1 file", "Allow", "Deny", "Send"]);
+  ).toEqual(["Ran 1 command and read 1 file", "Allow", "Deny", "Send"]);
   expect(main.querySelector('input[type="file"], select, [role="combobox"]')).toBeNull();
 });

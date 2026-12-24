@@ -62,6 +62,44 @@ describe("ACP account failures", () => {
     expect(failure.resetAt).toBe(resetAt);
   });
 
+  it.each([
+    [
+      "custom rejected your API key, so the model can't be reached. Update it in Settings › Providers, or run `hermes setup` in a terminal.\n\nProvider said: HTTP 401: Incorrect API key provided: sk-fake.\n\nYour request was not processed. Send it again if you still want me to carry it out.",
+      "HTTP 401: Incorrect API key provided: sk-fake.",
+      "authentication_error",
+    ],
+    [
+      "Billing or credits exhausted: HTTP 429: You exceeded your current quota, please check your plan and billing details.\n\nCustom reported that billing is exhausted for fake-model.\n\nYour request was not processed. Send it again if you still want me to carry it out.",
+      "Billing or credits exhausted: HTTP 429: You exceeded your current quota, please check your plan and billing details.",
+      "usage_limit",
+    ],
+    [
+      "Model 'fake-model' isn't available on custom.\n\nProvider said: HTTP 404: The model `fake-model` does not exist or you do not have access to it.",
+      "HTTP 404: The model `fake-model` does not exist or you do not have access to it.",
+      "provider_error",
+    ],
+    [
+      "Something else went wrong.",
+      "Hermes could not finish this turn. Its last message says why.",
+      "provider_error",
+    ],
+    [undefined, "Hermes could not finish this turn, so retry it.", "provider_error"],
+  ])("shows Hermes's reason instead of its admitted_turn_failed: %s", (reply, message, kind) => {
+    const failure = acpRegistryPromptFailure(
+      "local",
+      new AcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Internal error",
+        data: { details: "admitted_turn_failed" },
+      }),
+      false,
+      undefined,
+      reply,
+    );
+    expect(failure.message).toBe(message);
+    expect(failure.class).toBe(kind);
+  });
+
   it("marks an explicitly model-specific limit", () => {
     const failure = acpRegistryPromptFailure(
       "devin",

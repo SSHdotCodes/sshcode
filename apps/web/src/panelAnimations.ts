@@ -1,10 +1,19 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { type PanelAnimationDurationMs } from "@t3tools/contracts/settings";
 
 import { useMediaQuery } from "./hooks/useMediaQuery";
 import { useClientSettings } from "./hooks/useSettings";
 
-const PanelAnimationSuppressionContext = createContext(false);
+type ReadPanelSuppression = () => boolean;
+
+const PanelAnimationSuppressionContext = createContext<ReadPanelSuppression>(() => false);
 
 export const PanelAnimationSuppressionProvider = PanelAnimationSuppressionContext.Provider;
 
@@ -17,16 +26,27 @@ export function resolvePanelExitDurationMs(durationMs: number): number {
 /**
  * Suppresses panel motion for the first painted frame of an initial route or navigation.
  * State restored by a route must be visible immediately; later user actions can animate.
+ *
+ * `suppressed` renders the caller again when the page has painted. `readSuppressed` answers for
+ * the moment it is called and never changes identity, so it can go through
+ * PanelAnimationSuppressionProvider without a navigation rendering every chat under it.
  */
-export function usePanelNavigationSuppression(navigationKey: string): boolean {
+export function usePanelNavigationSuppression(
+  navigationKey: string,
+  readNavigationKey: () => string,
+): { suppressed: boolean; readSuppressed: ReadPanelSuppression } {
   const [paintedNavigationKey, setPaintedNavigationKey] = useState<string | null>(null);
+  const paintedNavigationKeyRef = useRef<string | null>(null);
   const suppressed = paintedNavigationKey !== navigationKey;
 
   useEffect(() => {
     if (!suppressed) return;
     let releaseFrame = 0;
     const paintFrame = window.requestAnimationFrame(() => {
-      releaseFrame = window.requestAnimationFrame(() => setPaintedNavigationKey(navigationKey));
+      releaseFrame = window.requestAnimationFrame(() => {
+        paintedNavigationKeyRef.current = navigationKey;
+        setPaintedNavigationKey(navigationKey);
+      });
     });
     return () => {
       window.cancelAnimationFrame(paintFrame);
@@ -34,9 +54,18 @@ export function usePanelNavigationSuppression(navigationKey: string): boolean {
     };
   }, [navigationKey, suppressed]);
 
-  return suppressed;
+  const [readSuppressed] = useState<ReadPanelSuppression>(
+    () => () => paintedNavigationKeyRef.current !== readNavigationKey(),
+  );
+  return { suppressed, readSuppressed };
 }
 
+const neverNotifies = () => () => {};
+
+/**
+ * Whether panels may move, as of this render. The end of a navigation does not render the
+ * caller: `active` only matters to the render that opens or closes something.
+ */
 export function usePanelAnimationSettings(): {
   active: boolean;
   durationMs: PanelAnimationDurationMs;
@@ -44,7 +73,10 @@ export function usePanelAnimationSettings(): {
 } {
   const durationMs = useClientSettings((settings) => settings.panelAnimationDurationMs);
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
-  const suppressed = useContext(PanelAnimationSuppressionContext);
+  const suppressed = useSyncExternalStore(
+    neverNotifies,
+    useContext(PanelAnimationSuppressionContext),
+  );
   const active = durationMs > 0 && !prefersReducedMotion && !suppressed;
   return {
     active,

@@ -1,6 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import type {
   ExecutionEnvironmentCapabilities,
+  PullRequestSummary,
   ThreadPullRequestLink,
   VcsStatusResult,
 } from "@t3tools/contracts";
@@ -53,6 +55,15 @@ export function presentThreadPr(
     accessibilityLabel: `#${pr.number} ${changeRequest.singular} ${isDraft ? "draft" : pr.state}`,
     textClassName: isDraft ? "text-foreground-muted" : PR_STATE_TEXT_CLASS[pr.state],
   };
+}
+
+/** A pull request that is not a saved link, read from its host. */
+export function presentPullRequestSummary(summary: PullRequestSummary): ThreadPrPresentation {
+  return presentThreadPr(pullRequestDetailToVcsStatus(summary), {
+    kind: summary.provider,
+    name: summary.provider,
+    baseUrl: "",
+  });
 }
 
 /** Persisted links render immediately, including links awaiting their first host sync. */

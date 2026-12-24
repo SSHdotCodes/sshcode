@@ -1,3 +1,4 @@
+import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
 import {
   CommandId,
   MessageId,
@@ -35,7 +36,6 @@ import {
   selectHandoffImageResources,
   selectMessageImageResources,
   createMessageAttachmentPreviewProjector,
-  providerErrorPresentation,
   type TimelineEntry,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
@@ -723,6 +723,23 @@ describe("V2 session presentation", () => {
       expect(promotedEntries[0].message.senderThreadId).toBe("thread-agent-sender");
       expect(promotedEntries[0].message).not.toHaveProperty("linkedPeer");
     }
+
+    const { senderThreadId, ...movedItem } = dispatchedItem;
+    const [movedEntry] = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: projection.thread.id,
+          sourceItemId: movedItem.id,
+          item: { ...movedItem, awaySender: { threadId: senderThreadId, title: "Release chat" } },
+        },
+      ],
+      optimisticMessages: [],
+    });
+    // The sending chat is on the computer this chat moved from: named, with nothing to open here.
+    expect(movedEntry).toMatchObject({ message: { senderLabel: "Release chat" } });
+    expect(movedEntry).not.toHaveProperty("message.senderThreadId");
 
     const linkedPeer = {
       title: "Review",
@@ -2241,7 +2258,7 @@ it("renders automatic completion as a work entry instead of a user bubble", () =
   expect(entries).toHaveLength(1);
   expect(entries[0]).toMatchObject({
     kind: "work",
-    entry: { label: "Delegated task finished", tone: "info", projectedItem: row },
+    entry: { label: "Subagent finished", tone: "info", projectedItem: row },
   });
   expect(
     deriveTimelineEntriesFromVisibleTurnItems({

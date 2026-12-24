@@ -268,9 +268,7 @@ export function getProviderUpdateProgressToastView(input: {
         unchangedProviders.length === 1
           ? "Provider still needs an update"
           : "Providers still need updates",
-      description: `${formatProviderList(unchangedProviders)} ${
-        unchangedProviders.length === 1 ? "still appears" : "still appear"
-      } outdated. Check provider settings for details.`,
+      description: getUnchangedProviderUpdateDescription(unchangedProviders),
     };
   }
 
@@ -516,9 +514,7 @@ export function getProviderUpdateSidebarPillView(
         unchangedProviders.length === 1
           ? `${unchangedProviderName} still needs an update`
           : `${unchangedProviders.length} providers still need updates`,
-      description: `${formatProviderList(unchangedProviders)} ${
-        unchangedProviders.length === 1 ? "still appears" : "still appear"
-      } outdated. Review provider settings for details.`,
+      description: getUnchangedProviderUpdateDescription(unchangedProviders),
       dismissible: true,
     });
   }
@@ -582,13 +578,25 @@ function getProviderUpdateInitialToastTitle(
 }
 
 function getFailedProviderUpdateDescription(providers: ReadonlyArray<ServerProvider>): string {
-  if (providers.length === 1) {
-    const provider = providers[0]!;
-    if (provider.updateState?.message) {
-      return provider.updateState.message;
-    }
-  }
-  return `${formatProviderList(providers)} failed to update. Check provider settings for details.`;
+  return (
+    soleUpdateMessage(providers) ??
+    `${formatProviderList(providers)} failed to update. Check provider settings for details.`
+  );
+}
+
+/** Nothing was replaced, and only the server knows why: chats still running, no newer release. */
+function getUnchangedProviderUpdateDescription(providers: ReadonlyArray<ServerProvider>): string {
+  return (
+    soleUpdateMessage(providers) ??
+    `${formatProviderList(providers)} ${
+      providers.length === 1 ? "still appears" : "still appear"
+    } outdated. Check provider settings for details.`
+  );
+}
+
+/** The server's own reason. Several providers have several, which the settings page lists. */
+function soleUpdateMessage(providers: ReadonlyArray<ServerProvider>): string | null {
+  return providers.length === 1 ? providers[0]!.updateState?.message || null : null;
 }
 
 // ===========================================================================

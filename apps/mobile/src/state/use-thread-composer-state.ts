@@ -31,7 +31,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
+import { streamedFileUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { nextPastedTextFileName, pastedTextDisposition } from "@t3tools/client-runtime/text-paste";
 import {
   parseCodexFeedbackCommand,
@@ -938,8 +938,7 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
         capabilities?.attachmentUploads === true
           ? capabilities.fileAttachments?.maxUploadBytes
           : undefined;
-      const maxBytes =
-        advertisedMax === undefined ? null : clampFileAttachmentUploadBytes(advertisedMax);
+      const maxBytes = advertisedMax === undefined ? null : streamedFileUploadBytes(advertisedMax);
       const wouldExceedInputLimit =
         currentDraft.text.length -
           (currentDraft.text === insertion.text
@@ -1077,7 +1076,7 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
             threadKey,
             currentAttachments.map((item) => item.name),
           ),
-          maxBytes: clampFileAttachmentUploadBytes(advertisedMax),
+          maxBytes: streamedFileUploadBytes(advertisedMax),
         });
         // The chip is how a folded paste stays visible: without it the attachment is in the
         // draft but nothing in the composer says so until the message is sent. Web folds

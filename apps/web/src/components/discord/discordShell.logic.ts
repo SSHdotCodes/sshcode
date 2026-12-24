@@ -8,6 +8,7 @@ import * as DateTime from "effect/DateTime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { hasUnseenCompletion, resolveThreadLastVisitedAt } from "../Sidebar.logic";
 
 type AttentionThread = Pick<
@@ -23,7 +24,11 @@ type AttentionThread = Pick<
   | "lineage"
   | "lastVisitedAt"
   | "hasActionableProposedPlan"
->;
+> & {
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+  readonly snoozedUntil?: string | null;
+};
 
 type Visits = Readonly<Record<string, string | undefined>>;
 
@@ -34,10 +39,19 @@ export function threadNeedsYouCount(
   localLastVisitedAt: string | undefined,
   now = Date.now(),
 ): number {
+  if (
+    thread.archivedAt != null ||
+    thread.deletedAt != null ||
+    (thread.snoozedUntil != null &&
+      effectiveSnoozed({ snoozedUntil: thread.snoozedUntil }, { now: new Date(now).toISOString() }))
+  )
+    return 0;
   const requests = Number(thread.hasPendingApprovals) + Number(thread.hasPendingUserInput);
   // A parent carries its children's request when those children aren't shown.
   if (requests > 0) return requests;
   if (thread.pendingSubagentRequest != null || thread.hasActionableProposedPlan) return 1;
+  // Asked of every chat at once; nearly all of them never failed.
+  if (thread.runtime?.status !== "failed") return 0;
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   return Number(failureNeedsYou({ ...thread, lastVisitedAt }, now));
 }
@@ -45,12 +59,37 @@ export function threadNeedsYouCount(
 export function threadIsUnread(
   thread: EnvironmentThreadShell,
   visits: Readonly<Record<string, string | undefined>>,
+  now = Date.now(),
 ): boolean {
-  const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, visits[key]);
-  if (hasUnseenCompletion({ ...thread, lastVisitedAt })) return true;
+  if (
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null ||
+    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
+  )
+    return false;
+  // Asked of every chat, subagents too, on each update of the list: no copies or needless keys.
+  const lastVisitedAt =
+    thread.lastVisitedAt === undefined
+      ? visits[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))]
+      : thread.lastVisitedAt;
+  if (!lastVisitedAt) return false;
+  const known = unreadByThread.get(thread);
+  if (known !== undefined && known.lastVisitedAt === lastVisitedAt) return known.unread;
+  const unread = isUnreadSince(thread, lastVisitedAt);
+  unreadByThread.set(thread, { lastVisitedAt, unread });
+  return unread;
+}
+
+/** The last answer for each chat, which stands until the chat changes or is visited again. */
+const unreadByThread = new WeakMap<
+  EnvironmentThreadShell,
+  { readonly lastVisitedAt: string; readonly unread: boolean }
+>();
+
+function isUnreadSince(thread: EnvironmentThreadShell, lastVisitedAt: string): boolean {
+  if (hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })) return true;
   const message = thread.source.latestVisibleMessage;
-  if (!lastVisitedAt || message?.role !== "assistant") return false;
+  if (message?.role !== "assistant") return false;
   const visitedAt = Date.parse(lastVisitedAt);
   return Number.isNaN(visitedAt) || DateTime.toEpochMillis(message.updatedAt) > visitedAt;
 }
@@ -59,29 +98,35 @@ export function machineFilterVisible(threads: readonly { environmentId: string }
   return new Set(threads.map((thread) => thread.environmentId)).size > 1;
 }
 
-/** Counts per `environmentId`, which a caller may have remapped to the
-    machine a chat is shown under; `visitKey` then carries the chat's own key. */
-export function machineAttentionCounts(
-  threads: readonly (AttentionThread & { readonly visitKey?: string })[],
+/** Chats waiting for the user per machine; `machineOf` names the machine a chat is shown under. */
+export function machineAttentionCounts<T extends AttentionThread>(
+  threads: readonly T[],
   visits: Visits,
   now = Date.now(),
+  machineOf: (thread: T) => string = (thread) => thread.environmentId,
 ): Map<string, number> {
   const counts = new Map<string, number>();
-  const parentsWithChildren = new Set(
-    threads
-      .filter((thread) => thread.lineage.relationshipToParent === "subagent")
-      .map((thread) => `${thread.environmentId}:${thread.lineage.parentThreadId}`),
-  );
-  for (const thread of threads) {
-    const own = parentsWithChildren.has(`${thread.environmentId}:${thread.id}`)
-      ? { ...thread, pendingSubagentRequest: null }
-      : thread;
-    const visitKey =
-      thread.visitKey ?? scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    counts.set(
-      thread.environmentId,
-      (counts.get(thread.environmentId) ?? 0) + threadNeedsYouCount(own, visits[visitKey], now),
+  let parentsWithChildren: Set<string> | null = null;
+  const showsItsChildren = (thread: T) => {
+    parentsWithChildren ??= new Set(
+      threads
+        .filter((entry) => entry.lineage.relationshipToParent === "subagent")
+        .map((entry) => `${machineOf(entry)}:${entry.lineage.parentThreadId}`),
     );
+    return parentsWithChildren.has(`${machineOf(thread)}:${thread.id}`);
+  };
+  for (const thread of threads) {
+    const machine = machineOf(thread);
+    const own =
+      thread.pendingSubagentRequest != null && showsItsChildren(thread)
+        ? { ...thread, pendingSubagentRequest: null }
+        : thread;
+    // Only a failure asks when the chat was last opened.
+    const visitedAt =
+      thread.runtime?.status === "failed"
+        ? visits[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))]
+        : undefined;
+    counts.set(machine, (counts.get(machine) ?? 0) + threadNeedsYouCount(own, visitedAt, now));
   }
   return counts;
 }
@@ -95,14 +140,6 @@ export const DISCORD_CATEGORIES = [
   "settled",
 ] as const;
 export type DiscordCategory = (typeof DISCORD_CATEGORIES)[number];
-export const DISCORD_CATEGORY_LABELS: Record<DiscordCategory, string> = {
-  pinned: "Pinned",
-  needsYou: "Needs you",
-  working: "Working",
-  recent: "Chats",
-  snoozed: "Snoozed",
-  settled: "Settled",
-};
 
 export function discordCategory(input: {
   section: "pinned" | "active" | "working" | "snoozed" | "settled";

@@ -1,3 +1,4 @@
+import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
 import {
   type ChatAttachment,
   CommandId,
@@ -135,13 +136,18 @@ export function isNativeMaintenanceCommand(message: {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
   readonly linkedPeer?: import("@t3tools/contracts").ThreadLinkPeer | undefined;
+  readonly senderLabel?: string | undefined;
 }): boolean {
   return (
-    message.linkedPeer === undefined &&
+    !fromLinkedChat(message) &&
     message.attachments.length === 0 &&
     /^\/(?:compact|logout)(?:\s|$)/iu.test(message.text.trim())
   );
 }
+
+/** A native /compact turn. Nobody waits for its answer. */
+export const isCompactionCommand = (message: Parameters<typeof isNativeMaintenanceCommand>[0]) =>
+  isNativeMaintenanceCommand(message) && /^\/compact/iu.test(message.text.trim());
 
 /** Resolve client intent from the state serialized by the thread dispatch lock. */
 export function resolveMessageDispatchIntent(

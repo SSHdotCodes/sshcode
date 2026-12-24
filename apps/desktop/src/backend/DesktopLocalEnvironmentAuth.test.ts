@@ -349,4 +349,49 @@ describe("DesktopLocalEnvironmentAuth", () => {
         assert.strictEqual(yield* Ref.get(requestCount), 2);
       }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect(
+    "never sends the bootstrap token when the primary backend has not proven readiness",
+    () =>
+      Effect.gen(function* () {
+        const requestCount = yield* Ref.make(0);
+        const layerHttpClient = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Ref.update(requestCount, (count) => count + 1).pipe(Effect.as(tokenResponse(request))),
+          ),
+        );
+        const unreadyPoolLayer = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+          list: Effect.succeed([
+            {
+              id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+              label: Effect.succeed("Primary"),
+              currentConfig: Effect.succeedSome({
+                ...config,
+                bootstrap: { ...config.bootstrap, desktopBootstrapSecret: "desktop-secret" },
+              }),
+              snapshot: Effect.succeed({
+                activePid: Option.some(1001),
+                desiredRunning: true,
+                ready: false,
+                restartAttempt: 0,
+                restartScheduled: false,
+              }),
+              waitForReady: () => Effect.succeed(false),
+            },
+          ]),
+        } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+        const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+          Effect.provide(
+            DesktopLocalEnvironmentAuth.layer.pipe(
+              Layer.provide(Layer.mergeAll(unreadyPoolLayer, layerHttpClient)),
+            ),
+          ),
+        );
+
+        const error = yield* Effect.flip(auth.getBearerToken);
+        assert.strictEqual(error._tag, "DesktopLocalEnvironmentAuthSessionBootstrapError");
+        assert.strictEqual(yield* Ref.get(requestCount), 0);
+      }),
+  );
 });

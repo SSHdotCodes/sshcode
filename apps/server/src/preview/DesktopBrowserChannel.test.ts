@@ -54,6 +54,10 @@ it("receives desktop messages and exits while the parent keeps both input pipes 
         write(5, { version: 1, type: "desktopTelemetryHello", electronPid: process.pid });
       } else if (line === "attached") {
         write(3, { type: "detached", ...key });
+      } else if (line === "mounts") {
+        write(3, { type: "mounting", ...key, tabId: "slow" });
+        // @effect-diagnostics-next-line globalTimers:off -- Longer than a tab nobody mounts is waited for.
+        setTimeout(() => write(3, { type: "attached", ...key, tabId: "slow" }), 2_000);
       } else if (line === "verified") {
         verified = true;
       }

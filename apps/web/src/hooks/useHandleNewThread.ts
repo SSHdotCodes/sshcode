@@ -4,11 +4,12 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { draftUsesAutoModel } from "@t3tools/client-runtime/auto-model";
 import { DEFAULT_SERVER_SETTINGS, type ScopedProjectRef, type ThreadId } from "@t3tools/contracts";
 import { useParams, useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+import * as Exit from "effect/Exit";
 import { AtomRegistry } from "effect/reactivity";
 import {
   composerDraftHasUserContent,
@@ -19,6 +20,7 @@ import {
   useComposerDraftStore,
 } from "../composerDraftStore";
 import { useComposerHandleContext } from "../composerHandleContext";
+import { carryTypingToNextField } from "../lib/carryTyping";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import {
@@ -61,6 +63,17 @@ interface NewThreadWorkspaceOptions {
   startFromOrigin?: boolean;
 }
 
+interface NewThreadOptions extends NewThreadWorkspaceOptions {
+  replace?: boolean;
+  /** Another WebView may still be promoting the stored draft. */
+  fresh?: boolean;
+  /**
+   * Leaves an empty draft in the store for the next New chat to open, without going
+   * there. That call still applies the defaults and carried settings of its own moment.
+   */
+  prepareOnly?: boolean;
+}
+
 // The workspace options the caller passed explicitly, shaped for the draft
 // store: absent keys stay absent so they never overwrite existing draft
 // state. Every reuse path applies exactly this set.
@@ -73,23 +86,19 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
   };
 }
 
-// The defaults are a live subscription, which never settles, so this takes its
-// first value rather than waiting for the stream to end. A server slow to answer
-// falls back to the other model sources instead of blocking the new chat.
-export function readHarnessDefaults(environmentId: ScopedProjectRef["environmentId"]) {
-  const atom = serverEnvironment.harnessDefaultsState({ environmentId, input: {} });
-  return Effect.runPromise(
+// Take the first available defaults. An interrupted subscription or a slow server
+// must still let the draft use its other model sources.
+export async function readHarnessDefaults(environmentId: ScopedProjectRef["environmentId"]) {
+  const result = await Effect.runPromiseExit(
     Effect.scoped(
       Effect.gen(function* () {
+        const atom = serverEnvironment.harnessDefaultsState({ environmentId, input: {} });
         yield* AtomRegistry.mount(appAtomRegistry, atom);
         return yield* AtomRegistry.getResult(appAtomRegistry, atom, { suspendOnWaiting: false });
       }),
-    ).pipe(
-      Effect.timeoutOption("3 seconds"),
-      Effect.map(Option.getOrNull),
-      Effect.orElseSucceed(() => null),
-    ),
+    ).pipe(Effect.timeout("3 seconds")),
   );
+  return Exit.isSuccess(result) ? result.value : null;
 }
 
 export function useNewThreadHandler() {
@@ -102,18 +111,10 @@ export function useNewThreadHandler() {
     return resolveThreadRouteTarget(currentRouteParams);
   }, [router]);
 
-  return useCallback(
+  const openNewThread = useCallback(
     async (
       projectRef: ScopedProjectRef,
-      options?: {
-        branch?: string | null;
-        worktreePath?: string | null;
-        envMode?: DraftThreadEnvMode;
-        startFromOrigin?: boolean;
-        replace?: boolean;
-        /** Another WebView may still be promoting the stored draft. */
-        fresh?: boolean;
-      },
+      options?: NewThreadOptions,
       // Which draft the thread ended up in, so a caller that has something to put in it — a
       // prepared checkout, a task to write — addresses that one rather than looking the project
       // up again and finding whichever draft it happens to hold.
@@ -169,6 +170,7 @@ export function useNewThreadHandler() {
           candidate.id === projectRef.projectId &&
           candidate.environmentId === projectRef.environmentId,
       );
+      if (options?.prepareOnly && !project) return null;
       // Removal can land while the project file is read; a draft opened
       // after that belongs to a project that no longer exists.
       const abandonedSinceRequest = () =>
@@ -212,12 +214,26 @@ export function useNewThreadHandler() {
                   accepts: accountAcceptsModel(targetServerSettings, project?.id ?? null),
                 },
         });
+      // Decided once here, as the model is, so a later change to what was last used leaves an
+      // open draft alone. The draft keeps it on a computer that cannot pick: see `draftOnAuto`.
+      const startOnAuto = () =>
+        draftUsesAutoModel({
+          available: true,
+          draft: undefined,
+          lastUsed: useComposerDraftStore.getState().stickyAutoModel,
+          providers: targetServerConfig?.providers ?? [],
+          harnessDefaults,
+        });
       // The shared resolver owns the priority order. The t3.json read is
       // skipped entirely when a higher-priority source decides, and its
       // query atom caches per project after the first call.
       const resolveDefaultEnvMode = async (): Promise<DraftThreadEnvMode> => {
+        // The app's own folder for chats without a project is no repository, so no file in it
+        // can ask for a worktree. Reading it held up the window's first new chat.
         const consultProjectFile =
-          project !== undefined && projectSettings.settings.defaultThreadEnvMode === null;
+          project !== undefined &&
+          project.isScratch !== true &&
+          projectSettings.settings.defaultThreadEnvMode === null;
         const projectFile = consultProjectFile
           ? await readT3ProjectFile(project.environmentId, project.workspaceRoot)
           : null;
@@ -280,6 +296,12 @@ export function useNewThreadHandler() {
           : getDraftSession(currentRouteTarget.draftId)
         : null;
       if (emptyStoredDraftThread) {
+        if (options?.prepareOnly) {
+          return {
+            draftId: emptyStoredDraftThread.draftId,
+            threadId: emptyStoredDraftThread.threadId,
+          };
+        }
         return (async () => {
           const isDraftAlreadyOpen =
             currentRouteTarget?.kind === "draft" &&
@@ -366,6 +388,7 @@ export function useNewThreadHandler() {
               // not "keep the stale draft's options".
               setModelSelection(emptyStoredDraftThread.draftId, modelSelectionOverride, {
                 replaceOptions: true,
+                auto: startOnAuto(),
               });
             }
           }
@@ -380,7 +403,10 @@ export function useNewThreadHandler() {
             {
               threadId: emptyStoredDraftThread.threadId,
               ...workspaceContext,
-              ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
+              // It may have waited here for hours; the chat starts now.
+              ...(!isDraftAlreadyOpen
+                ? { createdAt: new Date().toISOString(), runtimeMode: defaultRuntimeMode }
+                : {}),
               ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
             },
           );
@@ -454,6 +480,9 @@ export function useNewThreadHandler() {
         // too would evict that draft while its navigation is in flight —
         // reuse the winner instead, like the synchronous path above does.
         const racedDraft = getDraftSessionByLogicalProjectKey(logicalProjectKey);
+        if (options?.prepareOnly && racedDraft?.draftId !== storedDraftThread?.draftId) {
+          return null;
+        }
         if (
           !options?.fresh &&
           racedDraft &&
@@ -505,8 +534,12 @@ export function useNewThreadHandler() {
         const modelSelectionOverride = resolveModelSelectionOverride(draftId);
         if (modelSelectionOverride) {
           // The shared resolver layers explicit defaults over device history.
-          setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });
+          setModelSelection(draftId, modelSelectionOverride, {
+            replaceOptions: true,
+            auto: startOnAuto(),
+          });
         }
+        if (options?.prepareOnly) return { draftId, threadId };
         await router.navigate({
           to: "/draft/$draftId",
           params: { draftId },
@@ -516,6 +549,20 @@ export function useNewThreadHandler() {
       })();
     },
     [composerRef, environmentServerConfigs, getCurrentRouteTarget, projectGroupingSettings, router],
+  );
+
+  return useCallback<typeof openNewThread>(
+    async (projectRef, options) => {
+      if (options?.prepareOnly) return openNewThread(projectRef, options);
+      const releaseTyping = carryTypingToNextField();
+      const requestedFrom = router.state.location.href;
+      try {
+        return await openNewThread(projectRef, options);
+      } finally {
+        if (router.state.location.href === requestedFrom) releaseTyping();
+      }
+    },
+    [openNewThread, router],
   );
 }
 

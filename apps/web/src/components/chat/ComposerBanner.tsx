@@ -118,11 +118,12 @@ function Attachment({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
+/** Hidden without any banner. Floating banners alone clear the composer instead of tucking under it. */
 function Dock({ className, ...props }: ComponentProps<"div">) {
   return (
     <Attachment
       className={cn(
-        "flex items-end gap-1 not-has-data-[composer-banner-surface=attached]:hidden",
+        "flex items-end gap-1 not-has-data-[composer-banner-surface]:hidden not-has-data-[composer-banner-surface=attached]:mb-2",
         className,
       )}
       {...props}

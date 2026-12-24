@@ -202,7 +202,10 @@ const awaitCursor = (through: number, retainedFrom = 0) =>
   Effect.gen(function* () {
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const cursor = yield* readCursor.pipe(Effect.orElseSucceed(() => null));
-      if (JSON.stringify(cursor) === JSON.stringify({ through, retainedFrom, agedThrough: 0 })) {
+      if (
+        JSON.stringify(cursor) ===
+        JSON.stringify({ through, retainedFrom, agedThrough: 0, shortenedThrough: 0 })
+      ) {
         return cursor;
       }
       yield* attempt < 100 ? Effect.yieldNow : TestClock.withLive(Effect.sleep("10 millis"));
@@ -235,7 +238,12 @@ it.effect("compacts an unfinished window after restarting the background compact
           stored[0],
           stored[3],
         ]);
-        expect(yield* awaitCursor(4)).toEqual({ through: 4, retainedFrom: 0, agedThrough: 0 });
+        expect(yield* awaitCursor(4)).toEqual({
+          through: 4,
+          retainedFrom: 0,
+          agedThrough: 0,
+          shortenedThrough: 0,
+        });
       }),
     );
   }).pipe(Effect.provide(layerCompaction)),
@@ -304,7 +312,12 @@ it.effect("starts over when the saved cursor belongs to another database", () =>
           }),
         );
         const cursor = Context.get(context, EventLogCompaction.EventLogCursor);
-        expect(yield* cursor.get).toEqual({ through: 0, retainedFrom: 0, agedThrough: 0 });
+        expect(yield* cursor.get).toEqual({
+          through: 0,
+          retainedFrom: 0,
+          agedThrough: 0,
+          shortenedThrough: 0,
+        });
         yield* Deferred.succeed(startBacklog, undefined);
         yield* Deferred.await(cursorSaved);
         expect((yield* readSavedCursor).through).toBe(4);
@@ -331,7 +344,12 @@ it.effect("keeps the floor offline maintenance wrote, sweeps below it and compac
         expect(yield* canReplayAfter(2)).toBe(true);
         yield* TestClock.adjust("3 minutes");
         // Compaction saved its progress without losing the floor.
-        expect(yield* awaitCursor(4, 3)).toEqual({ through: 4, retainedFrom: 3, agedThrough: 0 });
+        expect(yield* awaitCursor(4, 3)).toEqual({
+          through: 4,
+          retainedFrom: 3,
+          agedThrough: 0,
+          shortenedThrough: 0,
+        });
       }),
     );
     // Below the floor only the full prompt stays; the window after it holds
@@ -361,11 +379,16 @@ it.effect("ignores a floor past the end, which belongs to another database", () 
 );
 
 it("reads every cursor field and treats anything else as empty", () => {
-  const empty = { through: 0, retainedFrom: 0, agedThrough: 0 };
-  expect(EventLogCompaction.parseCursor('{"through":7,"retainedFrom":5,"agedThrough":3}')).toEqual({
+  const empty = { through: 0, retainedFrom: 0, agedThrough: 0, shortenedThrough: 0 };
+  expect(
+    EventLogCompaction.parseCursor(
+      '{"through":7,"retainedFrom":5,"agedThrough":3,"shortenedThrough":2}',
+    ),
+  ).toEqual({
     through: 7,
     retainedFrom: 5,
     agedThrough: 3,
+    shortenedThrough: 2,
   });
   // The offline slim may write only the floor.
   expect(EventLogCompaction.parseCursor('{"retainedFrom":5}')).toEqual({
@@ -396,7 +419,12 @@ it.effect("deletes expired events in the background, saving the floor first", ()
           EventLogCompaction.canReplayAfter(sequence).pipe(Effect.provideContext(context));
         expect(yield* canReplayAfter(0)).toBe(true);
         yield* TestClock.adjust("2 minutes");
-        expect(yield* awaitCursor(4, 4)).toEqual({ through: 4, retainedFrom: 4, agedThrough: 0 });
+        expect(yield* awaitCursor(4, 4)).toEqual({
+          through: 4,
+          retainedFrom: 4,
+          agedThrough: 0,
+          shortenedThrough: 0,
+        });
         expect(yield* canReplayAfter(2)).toBe(false);
         expect(yield* canReplayAfter(3)).toBe(true);
         let left = stored;

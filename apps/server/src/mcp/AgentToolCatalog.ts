@@ -11,6 +11,8 @@ import {
   modelPreferencesInUse,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { ModelPreferencesToolkit } from "./toolkits/modelPreferences/tools.ts";
+import { ModelRoutingExtensionToolkit } from "./toolkits/modelRoutingExtension/tools.ts";
+import * as ModelRoutingHook from "../modelRouting/ModelRoutingHook.ts";
 import { ProgressToolkit } from "./toolkits/progress/tools.ts";
 import { ComputerToolkit } from "./toolkits/computer/tools.ts";
 import {
@@ -200,10 +202,21 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   watch_chats: "Wake on chat events",
   webhook_preview: "Test a webhook template",
   workflow: "Run multi-phase workflow",
+  ...(ModelRoutingHook.extensionMcpTools === null
+    ? {}
+    : {
+        [ModelRoutingHook.extensionMcpTools.toolName]: ModelRoutingHook.extensionMcpTools.purpose,
+      }),
 };
 
 /** The native discovery prompt uses the purpose of each tool as its index. */
-const discoveryTools = [...agentToolCatalog, ...descriptorsFrom("bots", BotToolkit)];
+const discoveryTools = [
+  ...agentToolCatalog,
+  ...descriptorsFrom("bots", BotToolkit),
+  ...(ModelRoutingExtensionToolkit === null
+    ? []
+    : descriptorsFrom("models", ModelRoutingExtensionToolkit)),
+];
 export const agentToolDiscoveryCatalog = (visible: (name: string) => boolean) =>
   discoveryTools
     .filter(({ name }) => visible(name))
@@ -286,6 +299,16 @@ export const agentToolListVisible = (
       scope?.thread !== undefined &&
       scope.capabilities.has("orchestration") &&
       modelPreferencesInUse()
+    );
+  }
+  if (
+    ModelRoutingHook.extensionMcpTools !== null &&
+    name === ModelRoutingHook.extensionMcpTools.toolName
+  ) {
+    return (
+      scope?.thread !== undefined &&
+      scope.capabilities.has("orchestration") &&
+      ModelRoutingHook.isPreferenceToolActive()
     );
   }
   if (name === "report_progress") {
@@ -411,6 +434,51 @@ export const withoutGrades: ToolsListTransform = (tool) => {
   const { grades: _grades, ...rest } = properties;
   return { ...tool, inputSchema: { ...schema, properties: rest } };
 };
+
+/**
+ * Where a router picks, delegate_task says that leaving `target` out means Auto, and what Auto
+ * knows. Elsewhere nobody asks why a lead names a model.
+ */
+export const withAutoTarget =
+  (routerOn: boolean): ToolsListTransform =>
+  (tool) => {
+    if (tool.name !== "delegate_task") return tool;
+    const schema = tool.inputSchema;
+    if (!isRecord(schema) || !isRecord(schema.properties)) return tool;
+    if (!routerOn) {
+      const { modelReason: _modelReason, ...properties } = schema.properties;
+      return { ...tool, inputSchema: { ...schema, properties } };
+    }
+    const { target } = schema.properties;
+    if (!isRecord(target)) return tool;
+    const fields = isRecord(target.properties) ? target.properties : undefined;
+    const model = fields?.model;
+    return {
+      ...tool,
+      inputSchema: {
+        ...schema,
+        properties: {
+          ...schema.properties,
+          target: {
+            ...target,
+            description:
+              "Omit: Auto knows the user's preferences, each model's results and live plan limits, and reads the brief, images and audio.",
+            ...(isRecord(model) && typeof model.description === "string"
+              ? {
+                  properties: {
+                    ...fields,
+                    model: {
+                      ...model,
+                      description: model.description.replace(" Omit to inherit.", ""),
+                    },
+                  },
+                }
+              : {}),
+          },
+        },
+      },
+    };
+  };
 
 export const withTeamBoardHandOffs =
   (enabled: boolean): ToolsListTransform =>

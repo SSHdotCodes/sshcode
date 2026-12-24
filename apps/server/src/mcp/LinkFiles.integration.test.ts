@@ -567,6 +567,28 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               message: LINK_FILE_DENIED_MESSAGE,
             });
 
+            // A wrong link id names the right one, and the chat list carries the same address.
+            const wrongLink = declaredFailure(
+              yield* callFiles(scopeFor(hostThreadId), { op: "list", link: "unknown" }),
+            );
+            expect(wrongLink).toMatchObject({ code: "invalid_request" });
+            const chats = yield* server
+              .callTool({ name: "t3_thread_list", arguments: {} })
+              .pipe(
+                Effect.provideService(McpSchema.McpServerClient, client),
+                Effect.provideService(
+                  McpInvocationContext.McpInvocationContext,
+                  scopeFor(hostThreadId),
+                ),
+              );
+            const linkedChats = (
+              chats.structuredContent as { linkedChats?: ReadonlyArray<{ threadId: string }> }
+            ).linkedChats;
+            expect(linkedChats).toHaveLength(1);
+            expect(wrongLink?.message).toBe(
+              `Unknown link. This chat's: ${linkedChats![0]!.threadId}.`,
+            );
+
             // 6. Negative test: subagent of the linked chat is refused.
             yield* decodeDelegateResult(
               (yield* server

@@ -23,6 +23,8 @@ import * as Projects from "../orchestration-v2/ProjectStore.ts";
 import { createAttachmentId, resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as Appearance from "./ThreadAppearance.ts";
 
+const isChatAttachmentId = Schema.is(ChatAttachmentId);
+
 it.effect(
   "stores only sniffed bytes, restricts picks to this chat and publishes lazy scans on the host",
   () =>
@@ -72,7 +74,7 @@ it.effect(
         if (picked?.kind !== "image") throw new Error("Expected an image");
         expect(picked.mimeType).toBe("image/svg+xml");
         expect(picked.assetId).not.toBe(source);
-        expect(Schema.is(ChatAttachmentId)(picked.assetId)).toBe(false);
+        expect(isChatAttachmentId(picked.assetId)).toBe(false);
         const file = resolveAttachmentPathById({
           attachmentsDir: config.attachmentsDir,
           attachmentId: picked.assetId,
@@ -131,6 +133,7 @@ it.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const config = yield* Config.ServerConfig;
       const cwd = yield* fs.makeTempDirectoryScoped();
       const alphaSvg =
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect fill="#fa1573"/></svg>';
@@ -178,8 +181,22 @@ it.effect(
         appearance: { picture: { kind: "none" as const } },
       });
 
+      const fileGone = makeThread("file-gone", {
+        title: "Beta moved logo",
+        detectedPicture: {
+          assetId: "picture~abc~2" as never,
+          mimeType: "image/png" as const,
+          color: "#4eecaa" as never,
+        },
+      });
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fs.writeFileString(path.join(config.attachmentsDir, "picture~abc~1.svg"), alphaSvg);
+
       const store = new Map<ThreadId, typeof v2Projection.thread>(
-        [alphaChat, betaChat, archived, stale, alreadyFound, alreadyChosen].map((t) => [t.id, t]),
+        [alphaChat, betaChat, archived, stale, alreadyFound, alreadyChosen, fileGone].map((t) => [
+          t.id,
+          t,
+        ]),
       );
       const changes =
         yield* Queue.unbounded<
@@ -228,6 +245,13 @@ it.effect(
         expect([first.threadId, second.threadId]).toEqual([alphaChat.id, betaChat.id]);
         expect(first.detectedPicture?.color).toBe("#fa1573");
         expect(second.detectedPicture?.color).toBe("#1533ff");
+
+        // A chat whose found picture lost its file gets a new one without being opened.
+        yield* service.schedule([alreadyFound, fileGone]);
+        const repaired = yield* Queue.take(changes);
+        expect(repaired.threadId).toBe(fileGone.id);
+        expect(repaired.detectedPicture?.color).toBe("#1533ff");
+        expect(yield* Queue.size(changes)).toBe(0);
 
         // 2. Hand-picked chat is never replaced even on onDemand scan.
         yield* service.schedule([alreadyChosen], [], { onDemand: true });

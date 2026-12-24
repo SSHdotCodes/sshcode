@@ -30,6 +30,7 @@ import { useState } from "react";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { environmentCatalog } from "~/connection/catalog";
 import { cn } from "~/lib/utils";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { usePreparedConnection } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -83,10 +84,11 @@ export function EnvironmentRoutesList({
       { variant: "destructive" },
     );
     if (confirmed !== true) return;
-    await removeRoute({
+    const result = await removeRoute({
       environmentId: environment.environmentId,
       routeId: connectionRouteId(route.target),
     });
+    toastCommandFailure(result, "Could not remove the route");
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -99,6 +101,7 @@ export function EnvironmentRoutesList({
     setPending(next);
     void reorder({ environmentId: environment.environmentId, routeIds: next }).then((result) => {
       if (result._tag === "Failure") setPending(null);
+      toastCommandFailure(result, "Could not change the route order");
     });
   };
 

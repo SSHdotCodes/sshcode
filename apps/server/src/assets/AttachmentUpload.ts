@@ -1,11 +1,16 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Effect's FileSystem does not report free disk space.
+import * as NodeFSP from "node:fs/promises";
+
 import {
   ATTACHMENT_UPLOAD_URL_TTL_MS,
   type AttachmentCreateUploadUrlInput,
   AttachmentUploadSigningKeyError,
   IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -40,6 +45,8 @@ export const ATTACHMENT_UPLOAD_ROUTE_PREFIX = "/api/attachments/upload";
 // Asset download tokens share this key, but their signed claim kind is different.
 const SIGNING_SECRET_NAME = "asset-access-signing-key";
 const PENDING_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60_000;
+/** 1 Mbit/s: a large upload on a slow link may resume for as long as it needs at this rate. */
+const SLOWEST_UPLOAD_BYTES_PER_MS = 125;
 const lastPendingSweepByDirectory = new Map<string, number>();
 
 const AttachmentUploadClaims = Schema.Struct({
@@ -49,6 +56,8 @@ const AttachmentUploadClaims = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed("image" as const)),
   ),
   attachmentId: Schema.String,
+  /** Per-mint identifier so two upload URLs for the same attachmentId (e.g. originals) never share a `.part` file. */
+  uploadId: Schema.optionalKey(Schema.String),
   name: Schema.String,
   mimeType: Schema.String,
   sizeBytes: Schema.Number,
@@ -103,7 +112,10 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
       : createPendingAttachmentId(
           attachmentType === "file" ? attachmentFileExtension(input.name) : undefined,
         );
-  const expiresAt = nowMs + ATTACHMENT_UPLOAD_URL_TTL_MS;
+  const crypto = yield* Crypto.Crypto;
+  const uploadId = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
+  const expiresAt =
+    nowMs + ATTACHMENT_UPLOAD_URL_TTL_MS + Math.ceil(input.sizeBytes / SLOWEST_UPLOAD_BYTES_PER_MS);
   // Minted inside an end-to-end session: usable only inside one (§8.5).
   const encodedPayload = base64UrlEncode(
     E2eRequestSession.flagPayload(
@@ -112,6 +124,7 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
         kind: "attachment-upload",
         type: attachmentType,
         attachmentId,
+        uploadId,
         name: input.name,
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
@@ -159,31 +172,141 @@ export const validateAttachmentUploadToken = Effect.fn("AttachmentUpload.validat
   return claims;
 });
 
-export type StoreAttachmentUploadResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly status: number; readonly detail: string };
+const LARGE_UPLOAD_FREE_SPACE_RESERVE_BYTES = 1024 * 1024 * 1024;
 
-export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(function* (
-  claims: AttachmentUploadClaims,
-  body: Uint8Array | HttpServerRequest.HttpServerRequest["stream"],
-) {
-  if (claims.type === "original" && claims.sizeBytes > IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES) {
-    return { ok: false, status: 413, detail: "Original image exceeds the 50 MB limit." };
-  }
-  if (body instanceof Uint8Array && body.byteLength !== claims.sizeBytes) {
-    return {
-      ok: false,
-      status: 400,
-      detail: `Body was ${body.byteLength} bytes, expected ${claims.sizeBytes}.`,
-    } satisfies StoreAttachmentUploadResult;
-  }
+/** Disk room held for the large uploads in progress, by attachments directory. */
+const largeUploadClaimedBytes = new Map<string, number>();
 
-  const config = yield* ServerConfig.ServerConfig;
+/**
+ * Holds disk room for a large upload until the scope closes, or gives false when there is none.
+ * A send copies the upload into its thread, so a file needs its size twice, plus a reserve.
+ * The check and the claim are one synchronous step, so two requests cannot take the same room.
+ */
+const reserveLargeUploadSpace = (directory: string, sizeBytes: number) => {
+  const claimBytes = sizeBytes * 2;
+  const claimedBytes = () => largeUploadClaimedBytes.get(directory) ?? 0;
+  return Effect.acquireRelease(
+    Effect.suspend(() => {
+      const claimedAtSample = claimedBytes();
+      return Effect.promise(() =>
+        NodeFSP.statfs(directory).then(
+          (disk) => disk.bavail * disk.bsize,
+          // A file system that does not report free space must not block uploads.
+          () => Number.POSITIVE_INFINITY,
+        ),
+      ).pipe(
+        Effect.map((freeBytes) => {
+          // An upload that ended during the sample may not show in it, so its claim still counts.
+          const claimed = Math.max(claimedAtSample, claimedBytes());
+          if (freeBytes < LARGE_UPLOAD_FREE_SPACE_RESERVE_BYTES + claimed + claimBytes) {
+            return false;
+          }
+          largeUploadClaimedBytes.set(directory, claimedBytes() + claimBytes);
+          return true;
+        }),
+      );
+    }),
+    (reserved) =>
+      Effect.sync(() => {
+        if (reserved) largeUploadClaimedBytes.set(directory, claimedBytes() - claimBytes);
+      }),
+  );
+};
+
+/** The request writing each resumable upload's partial file, by its path. */
+const resumableWriters = new Map<
+  string,
+  { readonly stop: Deferred.Deferred<void>; readonly stopped: Deferred.Deferred<void> }
+>();
+
+/**
+ * Makes this request the only writer of a partial file until the scope closes. A client resumes
+ * before the server can tell that its old connection is gone, so the older request gives way.
+ */
+const takeOverPartialUpload = (partPath: string) =>
+  Effect.acquireRelease(
+    Effect.gen(function* () {
+      const previous = resumableWriters.get(partPath);
+      const writer = { stop: yield* Deferred.make<void>(), stopped: yield* Deferred.make<void>() };
+      resumableWriters.set(partPath, writer);
+      if (previous) {
+        yield* Deferred.succeed(previous.stop, undefined);
+        yield* Deferred.await(previous.stopped);
+      }
+      return writer;
+    }),
+    (writer) =>
+      Effect.suspend(() => {
+        if (resumableWriters.get(partPath) === writer) resumableWriters.delete(partPath);
+        return Deferred.succeed(writer.stopped, undefined);
+      }),
+  );
+
+const uploadRelativePath = (claims: AttachmentUploadClaims) => {
   const extension =
     claims.type === "file"
       ? attachmentFileExtension(claims.name)
       : inferImageExtension({ mimeType: claims.mimeType, fileName: claims.name });
-  const relativePath = `${claims.attachmentId}${claims.type === "original" ? ".original" : ""}${extension}`;
+  return `${claims.attachmentId}${claims.type === "original" ? ".original" : ""}${extension}`;
+};
+
+const resumablePartRelativePath = (claims: AttachmentUploadClaims) => {
+  const relativePath = uploadRelativePath(claims);
+  return claims.uploadId ? `${relativePath}.${claims.uploadId}.part` : `${relativePath}.part`;
+};
+
+/** How many bytes of a resumable upload the server holds; the whole size once it is stored. */
+export const attachmentUploadReceivedBytes = Effect.fn("AttachmentUpload.receivedBytes")(function* (
+  claims: AttachmentUploadClaims,
+) {
+  const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const sizeOf = (relativePath: string) => {
+    const path = resolveAttachmentRelativePath({
+      attachmentsDir: config.attachmentsDir,
+      relativePath,
+    });
+    return path === null
+      ? Effect.succeed(0)
+      : fileSystem.stat(path).pipe(
+          Effect.map((info) => Number(info.size)),
+          Effect.orElseSucceed(() => 0),
+        );
+  };
+  const relativePath = uploadRelativePath(claims);
+  if ((yield* sizeOf(relativePath)) === claims.sizeBytes) return claims.sizeBytes;
+  // Only the final file counts as stored. When every byte arrived but the server stopped before
+  // the rename, ask for the last byte again so the retry finishes the file.
+  return Math.min(yield* sizeOf(resumablePartRelativePath(claims)), claims.sizeBytes - 1);
+});
+
+export type StoreAttachmentUploadResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status: number; readonly detail: string };
+
+/**
+ * Stores an upload's bytes. With `offset`, the body holds the bytes from there to the end, and an
+ * interrupted request keeps what arrived so the client can send only the rest.
+ */
+export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(function* (
+  claims: AttachmentUploadClaims,
+  body: Uint8Array | HttpServerRequest.HttpServerRequest["stream"],
+  offset?: number,
+) {
+  if (claims.type === "original" && claims.sizeBytes > IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES) {
+    return { ok: false, status: 413, detail: "Original image exceeds the 50 MB limit." };
+  }
+  const expectedBytes = claims.sizeBytes - (offset ?? 0);
+  if (body instanceof Uint8Array && body.byteLength !== expectedBytes) {
+    return {
+      ok: false,
+      status: 400,
+      detail: `Body was ${body.byteLength} bytes, expected ${expectedBytes}.`,
+    } satisfies StoreAttachmentUploadResult;
+  }
+
+  const config = yield* ServerConfig.ServerConfig;
+  const relativePath = uploadRelativePath(claims);
   const finalPath = resolveAttachmentRelativePath({
     attachmentsDir: config.attachmentsDir,
     relativePath,
@@ -192,7 +315,8 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
   const partId = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
   const partPath = resolveAttachmentRelativePath({
     attachmentsDir: config.attachmentsDir,
-    relativePath: `${relativePath}.${partId}.part`,
+    relativePath:
+      offset === undefined ? `${relativePath}.${partId}.part` : resumablePartRelativePath(claims),
   });
   if (!finalPath || !partPath) {
     return { ok: false, status: 500, detail: "Failed to resolve attachment path." };
@@ -200,24 +324,87 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  let receivedBytes = 0;
-  const bodyStream = body instanceof Uint8Array ? Stream.make(body) : body;
+  let receivedBytes = offset ?? 0;
+  const bodyStream = (body instanceof Uint8Array ? Stream.make(body) : body).pipe(
+    Stream.takeWhile((chunk) => {
+      receivedBytes += chunk.byteLength;
+      return receivedBytes <= claims.sizeBytes;
+    }),
+  );
   return yield* Effect.gen(function* () {
-    yield* fileSystem.makeDirectory(path.dirname(finalPath), { recursive: true });
-    yield* Stream.run(
-      bodyStream.pipe(
-        Stream.takeWhile((chunk) => {
-          receivedBytes += chunk.byteLength;
-          return receivedBytes <= claims.sizeBytes;
-        }),
-      ),
-      fileSystem.sink(partPath),
-    );
+    const directory = path.dirname(finalPath);
+    // Made first, so a new attachments directory still gets its free space checked.
+    yield* fileSystem.makeDirectory(directory, { recursive: true });
+    if (
+      claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES &&
+      !(yield* reserveLargeUploadSpace(directory, claims.sizeBytes))
+    ) {
+      return {
+        ok: false,
+        status: 507,
+        detail: "Not enough disk space for this file.",
+      } satisfies StoreAttachmentUploadResult;
+    }
+    if (offset === undefined) {
+      yield* Stream.run(bodyStream, fileSystem.sink(partPath));
+    } else {
+      const writer = yield* takeOverPartialUpload(partPath);
+      // A previous request for this same upload may have already finished and renamed the file
+      // while we waited to take over; treat it as complete without creating a stray `.part` file.
+      const completedBytes = yield* fileSystem.stat(finalPath).pipe(
+        Effect.map((info) => Number(info.size)),
+        Effect.orElseSucceed(() => -1),
+      );
+      if (completedBytes === claims.sizeBytes) {
+        return { ok: true } satisfies StoreAttachmentUploadResult;
+      }
+      if (offset > 0) {
+        const heldBytes = yield* fileSystem.stat(partPath).pipe(
+          Effect.map((info) => Number(info.size)),
+          Effect.orElseSucceed(() => 0),
+        );
+        if (heldBytes < offset) {
+          return {
+            ok: false,
+            status: 409,
+            detail: `The upload continues at byte ${heldBytes}.`,
+          } satisfies StoreAttachmentUploadResult;
+        }
+        yield* fileSystem.truncate(partPath, offset);
+      }
+      yield* Stream.run(
+        bodyStream.pipe(Stream.interruptWhen(Deferred.await(writer.stop))),
+        fileSystem.sink(partPath, { flag: offset === 0 ? "w" : "a" }),
+      );
+      if (yield* Deferred.isDone(writer.stop)) {
+        return {
+          ok: false,
+          status: 409,
+          detail: "The upload was resumed by a newer request.",
+        } satisfies StoreAttachmentUploadResult;
+      }
+    }
     if (receivedBytes !== claims.sizeBytes) {
+      if (offset !== undefined && receivedBytes > claims.sizeBytes) {
+        yield* fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => {}));
+      }
       return {
         ok: false,
         status: 400,
         detail: `Body was ${receivedBytes} bytes, expected ${claims.sizeBytes}.`,
+      } satisfies StoreAttachmentUploadResult;
+    }
+    // Verify the bytes actually reached disk before renaming, so an interrupted sink can never
+    // commit a truncated file as complete.
+    const writtenBytes = yield* fileSystem.stat(partPath).pipe(
+      Effect.map((info) => Number(info.size)),
+      Effect.orElseSucceed(() => -1),
+    );
+    if (writtenBytes !== claims.sizeBytes) {
+      return {
+        ok: false,
+        status: 400,
+        detail: `Stored ${writtenBytes} bytes, expected ${claims.sizeBytes}.`,
       } satisfies StoreAttachmentUploadResult;
     }
     if (claims.type === "original") {
@@ -238,6 +425,7 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     }
     return { ok: true } satisfies StoreAttachmentUploadResult;
   }).pipe(
+    Effect.scoped,
     Effect.catch((cause) =>
       Effect.logError("Failed to persist attachment upload.", {
         attachmentId: claims.attachmentId,
@@ -251,7 +439,10 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
       ),
     ),
     Effect.ensuring(
-      fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => undefined)),
+      // The next request resumes from a partial file; one nobody resumes is swept later.
+      offset === undefined
+        ? fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => undefined))
+        : Effect.void,
     ),
   );
 });
@@ -264,11 +455,23 @@ export const deletePendingAttachment = Effect.fn("AttachmentUpload.deletePending
   }
 
   const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const partEntries = yield* fileSystem
+    .readDirectory(config.attachmentsDir)
+    .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+  const partialPaths = partEntries
+    .filter((entry) => entry.startsWith(`${attachmentId}.`) && entry.endsWith(".part"))
+    .map((entry) =>
+      resolveAttachmentRelativePath({
+        attachmentsDir: config.attachmentsDir,
+        relativePath: entry,
+      }),
+    );
   const paths = [
+    ...partialPaths,
     resolveAttachmentPathById({ attachmentsDir: config.attachmentsDir, attachmentId }),
     resolveAttachmentOriginalPathById({ attachmentsDir: config.attachmentsDir, attachmentId }),
   ];
-  const fileSystem = yield* FileSystem.FileSystem;
   yield* Effect.forEach(
     paths,
     (path) =>

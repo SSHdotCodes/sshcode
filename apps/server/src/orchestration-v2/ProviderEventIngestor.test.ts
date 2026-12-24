@@ -333,6 +333,178 @@ it.effect("records accepted billed turn usage once without billing the context w
   }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerAnalytics))));
 });
 
+/** The rows of a running turn as an adapter reports them, on one stored chat. */
+const streamedRows = Effect.gen(function* () {
+  const now = yield* DateTime.now;
+  const ids = yield* IdAllocator.IdAllocatorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const events = yield* EventStore.EventStoreV2;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const threadEvent = yield* threadCreatedEvent(now);
+  const { threadId } = threadEvent;
+  yield* eventSink.write({ events: [threadEvent] });
+  const input = {
+    providerSessionId: yield* ids.allocate.providerSession({
+      providerInstanceId: modelSelection.instanceId,
+      threadId,
+    }),
+    providerInstanceId: modelSelection.instanceId,
+    threadId,
+  };
+  const nodeId = NodeId.make("node:together");
+  const message = (
+    index: number,
+    text = `answer ${index}`,
+  ): ProviderEventIngestor.ProviderEventIngestInput => ({
+    ...input,
+    event: {
+      type: "message.updated",
+      driver: CODEX_DRIVER,
+      message: {
+        createdBy: "agent",
+        creationSource: "provider",
+        id: MessageId.make(`message:together:${index}`),
+        threadId,
+        runId: null,
+        nodeId,
+        role: "assistant",
+        text,
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+  });
+  const node = (status: "running" | "waiting"): ProviderEventIngestor.ProviderEventIngestInput => ({
+    ...input,
+    event: {
+      type: "node.updated",
+      driver: CODEX_DRIVER,
+      node: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: null,
+        rootNodeId: nodeId,
+        kind: "tool_call",
+        status,
+        countsForRun: false,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    },
+  });
+  /** What the chat's log holds after its creation. */
+  const stored = events.read({ threadId }).pipe(
+    Stream.runCollect,
+    Effect.map((all) =>
+      [...all].slice(1).map(({ event }) => {
+        if (event.type === "message.updated") return event.payload.text;
+        return event.type === "node.updated" ? event.payload.status : event.type;
+      }),
+    ),
+  );
+  return { threadId, input, message, node, stored, projections };
+});
+
+/** Counts the ingestor's writes by how many events each holds. */
+const layerCountingWrites = (writes: Array<number>) =>
+  makeLayerTest(
+    Layer.effect(
+      EventSink.EventSinkV2,
+      Effect.map(EventSink.EventSinkV2, (eventSink) =>
+        EventSink.EventSinkV2.of({
+          ...eventSink,
+          write: (input) => {
+            writes.push(input.events.length);
+            return eventSink.write(input);
+          },
+        }),
+      ),
+    ).pipe(Layer.provide(layerTestEventSink)),
+  );
+
+it.effect("stores rows that arrived together in few writes, in the order they came", () => {
+  const writes: Array<number> = [];
+  return Effect.gen(function* () {
+    const { message, node, stored } = yield* streamedRows;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    yield* ingestor.ingestTogether([message(1), node("running"), message(2), message(3)]);
+    assert.deepEqual(yield* stored, ["answer 1", "running", "answer 2", "answer 3"]);
+    assert.deepEqual(writes, [4]);
+    // A long row of them leaves room for others, such as a Stop, in between.
+    yield* ingestor.ingestTogether([4, 5, 6, 7, 8, 9].map((index) => message(index)));
+    assert.deepEqual(
+      (yield* stored).slice(4),
+      [4, 5, 6, 7, 8, 9].map((index) => `answer ${index}`),
+    );
+    assert.deepEqual(writes, [4, 4, 2]);
+  }).pipe(Effect.provide(layerCountingWrites(writes)));
+});
+
+it.effect("rows that arrive together keep every state of a node, also one that comes back", () => {
+  const writes: Array<number> = [];
+  return Effect.gen(function* () {
+    const { threadId, message, node, stored, projections } = yield* streamedRows;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    yield* ingestor.ingestTogether([node("running")]);
+    // Compared with the stored row alone, the last "running" would look like a repeat.
+    yield* ingestor.ingestTogether([
+      message(1),
+      node("waiting"),
+      message(2),
+      node("running"),
+      node("running"),
+    ]);
+    assert.deepEqual(yield* stored, ["running", "answer 1", "waiting", "answer 2", "running"]);
+    const projection = yield* projections.getThreadProjection(threadId);
+    assert.deepEqual(
+      projection.nodes.map((entry) => entry.status),
+      ["running"],
+    );
+  }).pipe(Effect.provide(layerCountingWrites(writes)));
+});
+
+it.effect("a row that cannot be stored does not take its neighbours along", () =>
+  Effect.gen(function* () {
+    const { message, stored } = yield* streamedRows;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const failed = yield* Effect.exit(
+      ingestor.ingestTogether([message(1), message(2), message(3, "refused"), message(4)]),
+    );
+    assert.isTrue(Exit.isFailure(failed));
+    // As when each was stored alone: the run ends at the bad row.
+    assert.deepEqual(yield* stored, ["answer 1", "answer 2"]);
+  }).pipe(
+    Effect.provide(
+      layerFailingWrites([constraintFailure, constraintFailure], (events) =>
+        events.some(
+          (event) => event.type === "message.updated" && event.payload.text === "refused",
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("the rows before one that cannot be read are stored", () =>
+  Effect.gen(function* () {
+    const { message, stored } = yield* streamedRows;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const unreadable = message(3, 7 as unknown as string);
+    const failed = yield* Effect.exit(
+      ingestor.ingestTogether([message(1), message(2), unreadable, message(4)]),
+    );
+    assert.isTrue(Exit.isFailure(failed));
+    assert.deepEqual(yield* stored, ["answer 1", "answer 2"]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 layer("ProviderEventIngestorV2", (it) => {
   it.effect("normalizes provider events through the real event log and projection store", () =>
     Effect.gen(function* () {

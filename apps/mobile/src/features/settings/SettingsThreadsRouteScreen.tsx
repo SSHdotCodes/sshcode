@@ -318,7 +318,7 @@ function AutoSettleSettingsRows() {
 
 /**
  * Device-local legacy toggles. Mobile has no client-settings sync, so this is
- * the counterpart of web's Settings → General → Legacy features backed by
+ * the counterpart of web's Settings › General › Legacy features backed by
  * mobile preferences.
  */
 function LegacySettingsSection() {

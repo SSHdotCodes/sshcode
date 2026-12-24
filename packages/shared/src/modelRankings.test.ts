@@ -552,6 +552,34 @@ describe("family inventories and late metadata", () => {
     ]);
   });
 
+  it("names a harness-only family by its display name, never its instance id", async () => {
+    const { modelRankingCatalog, modelRankingRows } = await import("./modelRankings.ts");
+    const registry = {
+      ...snapshot("acpRegistry_qa", [model("qa-fast"), model("qa-large")]),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "QA Fixture",
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: { [registry.instanceId]: { driver: registry.driver, enabled: true } },
+    };
+    const catalog = modelRankingCatalog(settings, [registry]);
+    const fresh = modelRankingRows(emptyModelRankingCategory("review", "Review"), catalog, [
+      registry,
+    ]);
+    // A family saved before this fix kept the id as its label.
+    const saved: ModelRankingCategory = {
+      ...emptyModelRankingCategory("review", "Review"),
+      entries: [{ id: "qa", family: "instance:acpRegistry_qa", label: "acpRegistry_qa" }],
+      order: ["qa"],
+    };
+    const ranked = modelRankingRows(saved, catalog, [registry]);
+    expect([...fresh, ...ranked].map((row) => row.entry.label)).toEqual([
+      "QA Fixture",
+      "QA Fixture",
+    ]);
+  });
+
   it("files registry and Claude-compatible models by maker and retires older releases", async () => {
     const {
       modelRankingFamily,

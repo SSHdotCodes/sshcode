@@ -68,10 +68,7 @@ vi.mock("./query", () => ({
   }),
 }));
 
-import { useProjectContentSearch, useProjectPathSearch } from "./queries";
-
-const useComposerPathSearch = (input: Parameters<typeof useProjectPathSearch>[0]) =>
-  useProjectPathSearch(input, 20);
+import { useComposerPathSearch, useProjectContentSearch } from "./queries";
 
 const target = {
   environmentId: EnvironmentId.make("test-environment"),
@@ -102,6 +99,13 @@ it("keeps a file search pending until its grant loads, then shows matches", () =
   });
 });
 
+it("lists files for a bare @, before anything is typed after it", () => {
+  state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
+  expect(useComposerPathSearch({ ...target, query: "" }).entries).toEqual([
+    { path: "src/index.ts", kind: "file" },
+  ]);
+});
+
 it("shows a confirmed denial and a connection failure separately", () => {
   state.session = { authenticated: true, scopes: [] };
   expect(useComposerPathSearch(target)).toMatchObject({
@@ -113,7 +117,7 @@ it("shows a confirmed denial and a connection failure separately", () => {
   state.phase = "offline";
   expect(useComposerPathSearch(target)).toMatchObject({
     entries: [],
-    error: "This environment is not connected.",
+    error: "This computer is not connected.",
     isPending: false,
   });
 });
@@ -235,7 +239,7 @@ it("keeps inactive content search idle and reports a disconnected target without
   expect(result).toMatchObject({
     canReadFiles: false,
     matches: [],
-    error: "This environment is not connected.",
+    error: "This computer is not connected.",
     isPending: false,
   });
   expect(state.contentRequests).not.toHaveBeenCalled();

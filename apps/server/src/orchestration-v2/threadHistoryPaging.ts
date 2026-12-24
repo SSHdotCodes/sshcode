@@ -105,17 +105,19 @@ export function projectedRowEncodedBytes(row: HistoryRow): number {
 /**
  * Bounded-snapshot cost: local rows also land in `projection.turnItems`, so
  * charge the nested item a second time. Inherited rows only appear in the
- * visible list.
+ * visible list. A local checkpoint's files are charged with `checkpoints`, the
+ * one place they travel in: a turn that changed thousands of files would fill
+ * the window with a row that shows nothing, and the chat would open empty.
  */
 export function projectedRowBoundedSnapshotEncodedBytes(
   row: OrchestrationV2ProjectedTurnItem,
   threadId: ThreadId | string,
 ): number {
-  const rowBytes = projectedRowEncodedBytes(row);
-  if (row.visibility === "local" || String(row.sourceThreadId) === String(threadId)) {
-    return rowBytes + bytesOfJson(row.item);
+  if (row.visibility !== "local" && String(row.sourceThreadId) !== String(threadId)) {
+    return projectedRowEncodedBytes(row);
   }
-  return rowBytes;
+  const item = row.item.type === "checkpoint" ? { ...row.item, files: [] } : row.item;
+  return projectedRowEncodedBytes({ ...row, item }) + bytesOfJson(item);
 }
 
 function renumberPositions<Row extends HistoryRow>(items: ReadonlyArray<Row>): Row[] {
@@ -493,6 +495,16 @@ function messagesForBoundedProjection(
     (latest, run) => (latest === null || run.ordinal > latest.ordinal ? run : latest),
     null,
   );
+  // A subagent's report is read from its last completed run, which a cancelled
+  // one can follow. Its message says whether an automatic wake started it.
+  const latestCompleted = projection.runs.reduce<(typeof projection.runs)[number] | null>(
+    (latest, run) =>
+      run.status === "completed" && (latest === null || run.ordinal > latest.ordinal)
+        ? run
+        : latest,
+    null,
+  );
+  if (latestCompleted !== null) retainedMessageIds.add(String(latestCompleted.userMessageId));
   const retainedRunIds = new Set<string>();
   for (const run of projection.runs) {
     if (

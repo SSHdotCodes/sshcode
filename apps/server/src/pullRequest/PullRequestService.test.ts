@@ -3738,6 +3738,83 @@ it.effect("rejects an empty comment before reaching the host", () =>
   }),
 );
 
+it.effect("posts a comment, a review and a reply once when the same request is sent again", () =>
+  Effect.gen(function* () {
+    const posted: string[] = [];
+    const arrived = yield* Deferred.make<void>();
+    const answered = yield* Deferred.make<void>();
+    const post = (what: string) =>
+      Effect.gen(function* () {
+        posted.push(what);
+        if (what === "refused" && posted.filter((other) => other === what).length === 1)
+          return yield* new PullRequestProviderError({
+            provider: SourceControlProviderKind.make("github"),
+            operation: "comment",
+            reason: "failed",
+            detail: "Refused.",
+          });
+        if (what !== "slow") return;
+        yield* Deferred.succeed(arrived, undefined);
+        yield* Deferred.await(answered);
+      });
+    const service = yield* makeService({
+      projects: [
+        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+      ],
+      providers: [
+        fakeProvider(SourceControlProviderKind.make("github"), {
+          comment: ({ body }) => post(body),
+          submitReview: ({ body }) => post(body),
+          replyToThread: ({ body }) => post(body),
+        }),
+      ],
+    });
+    const pr = { projectId: "p1" as ProjectId, repository: "pingdotgg/t3code", number: 1 };
+    const comment = (body: string, clientRequestId?: string) =>
+      service.comment({ ...pr, body, ...(clientRequestId ? { clientRequestId } : {}) });
+
+    // The connection breaks while the host still works on it: the second try waits for the first.
+    const slow = comment("slow", "a");
+    const first = yield* Effect.forkChild(slow);
+    yield* Deferred.await(arrived);
+    const cutOff = yield* Effect.forkChild(Fiber.interrupt(first));
+    const again = yield* Effect.forkChild(slow);
+    yield* Deferred.succeed(answered, undefined);
+    yield* Fiber.join(again);
+    yield* Fiber.join(cutOff);
+    yield* slow;
+    assert.deepStrictEqual(posted, ["slow"]);
+
+    // The same words on purpose, and a client that sends no id, are posts of their own.
+    yield* comment("slow", "b");
+    yield* comment("slow");
+    yield* comment("slow");
+    assert.lengthOf(posted, 4);
+
+    // A refused one has to be able to go out again.
+    assert.strictEqual((yield* Effect.exit(comment("refused", "c")))._tag, "Failure");
+    yield* comment("refused", "c");
+    yield* comment("refused", "c");
+    assert.deepStrictEqual(posted.slice(4), ["refused", "refused"]);
+
+    const review = service.submitReview({
+      ...pr,
+      clientRequestId: "a",
+      verdict: "comment",
+      body: "review",
+      comments: [],
+    });
+    const reply = service.replyToThread({
+      ...pr,
+      clientRequestId: "a",
+      threadId: "t",
+      body: "reply",
+    });
+    yield* Effect.all([review, review, reply, reply]);
+    assert.deepStrictEqual(posted.slice(6), ["review", "reply"]);
+  }),
+);
+
 it.effect("refuses a verdict the host never claimed, without asking the provider", () =>
   Effect.gen(function* () {
     let submitted = false;

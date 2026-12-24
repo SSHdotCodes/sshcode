@@ -16,7 +16,7 @@ import { isAccountMoveContinuationSource, type AccountMoveRequest } from "./Effe
 import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { isCompactionCommand, isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   continuesAccountMove,
@@ -38,6 +38,7 @@ import {
   restartStartsOver,
 } from "./RestartBackgroundNote.ts";
 import { unreadMidTurnMessages, withUnreadMessages } from "./MidTurnMessageReplay.ts";
+import { reofferedWake } from "./NotificationMailbox.ts";
 import { WORKSPACE_PREPARATION_INPUT } from "./workspacePreparation.ts";
 
 /** A move the user already requested is deliverable even when automatic recovery is off. */
@@ -59,8 +60,9 @@ const MAX_CONTINUATION_CHAIN = 20;
 
 /**
  * Whether a restart must leave this run for the user: the thread is put away
- * or the provider turn already ended. Checked when intent is recorded and
- * again when the continuation is delivered. A `settled` run is woken for the
+ * or the provider turn already ended. A turn that failed right before the crash
+ * does not block: its run never got to save the failure or schedule a retry.
+ * Checked when intent is recorded and again when the continuation is delivered. A `settled` run is woken for the
  * awaited work it lost, so its ended provider turn does not block it. A
  * question or approval the restart closed does not block either: the
  * continuation tells the agent to ask again (`restartClosedRequest`).
@@ -79,9 +81,7 @@ function restartContinuationBlocked(
     return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   return (
-    !settled &&
-    turn !== undefined &&
-    (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
+    !settled && turn !== undefined && (turn.status === "completed" || turn.status === "interrupted")
   );
 }
 
@@ -177,7 +177,10 @@ export function restartContinuationRun(
   const settled = run.status === "completed" || run.status === "waiting";
   if (run.status !== "running" && !preparedContinuation && !settled) return;
   if (restartContinuationBlocked(projection, run, settled)) return;
-  const liveTurnRequired = !preparedContinuation && !settled;
+  const turnFailed =
+    latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.status ===
+    "failed";
+  const liveTurnRequired = !preparedContinuation && !settled && !turnFailed;
   if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === run.providerThreadId,
@@ -241,13 +244,13 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       { messageIds: [messageId], unorderedMessages: true, turnItemTypes: ["secret_request"] },
     );
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
-    if (
-      input.accountMove === undefined &&
-      !(source && undeliveredAccountMove(source, projection)) &&
-      !resolveProjectSettings(currentSettings, projection.thread.projectId).settings
-        .continueThreadsAfterServerUpdate
-    )
-      return;
+    const continues =
+      input.accountMove !== undefined ||
+      (source && undeliveredAccountMove(source, projection)) ||
+      resolveProjectSettings(currentSettings, projection.thread.projectId).settings
+        .continueThreadsAfterServerUpdate;
+    // Without a restart there is no cut turn to list.
+    if (!continues && onlyProviderExitLoss(source?.restartCancelledBackgroundWork ?? [])) return;
     const delivered = projection.messages.find((message) => message.id === messageId);
     // Already dispatched: its run may still need the preparation a crash cut.
     if (delivered !== undefined) return delivered.runId ?? undefined;
@@ -304,7 +307,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       run = previous;
     }
     const limitReached = chainLength >= chainLimit;
-    if (limitReached) {
+    if (continues && limitReached) {
       yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
         threadId: input.threadId,
         sourceRunId: input.sourceRunId,
@@ -331,18 +334,24 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       (message) => message.id === source.userMessageId,
     );
     if (
+      continues &&
       input.accountMove === undefined &&
       sourceMessage !== undefined &&
       isNativeMaintenanceCommand(sourceMessage)
-    )
+    ) {
+      // What waited behind a compaction does not need it. Behind a sign-out it might.
+      if (isCompactionCommand(sourceMessage))
+        yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId, "compaction");
       return;
+    }
+    if (input.accountMove === undefined && reofferedWake(sourceMessage, projection.runs)) return;
     // Overview lists it until the person continues, opens or archives the chat.
-    if (limitReached) {
+    if (!continues || limitReached) {
       const tracker = yield* NeedsYouTracker;
       tracker.recordStoppedRun({
         threadId: input.threadId,
         runId: source.id,
-        reason: "limit",
+        reason: continues ? "limit" : "setting",
         at: yield* DateTime.now,
       });
       return;

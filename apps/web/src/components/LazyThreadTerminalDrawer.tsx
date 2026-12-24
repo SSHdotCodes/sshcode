@@ -1,13 +1,12 @@
 import { AuthTerminalOperateScope } from "@t3tools/contracts";
-import { lazy, Suspense, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
+import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { cn } from "../lib/utils";
 import { useEnvironmentScope } from "../state/session";
 
+import type { ThreadTerminalDrawerProps as Props } from "./ThreadTerminalDrawer";
 import { Spinner } from "./ui/spinner";
-
-const TerminalDrawer = lazy(() => import("./ThreadTerminalDrawer"));
-type Props = ComponentProps<typeof TerminalDrawer>;
 
 function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRequestId }: Props) {
   const shell = useRef<HTMLElement>(null);
@@ -46,15 +45,16 @@ function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRe
   );
 }
 
+export const TerminalDrawer = lazyWithPreload<Props>(
+  () => import("./ThreadTerminalDrawer").then((module) => module.default),
+  (props) => <TerminalLoadingShell {...props} />,
+);
+
 /** Keep dormant chats out of the terminal renderer; retain live sessions once mounted. */
 export default function LazyThreadTerminalDrawer(props: Props) {
   const needed = props.visible !== false || props.terminalIds.length > 0;
   const [activated, setActivated] = useState(needed);
   if (needed && !activated) setActivated(true);
   if (!needed && !activated) return null;
-  return (
-    <Suspense fallback={<TerminalLoadingShell {...props} />}>
-      <TerminalDrawer {...props} />
-    </Suspense>
-  );
+  return <TerminalDrawer {...props} />;
 }

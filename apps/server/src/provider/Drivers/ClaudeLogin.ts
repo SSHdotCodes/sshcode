@@ -55,6 +55,18 @@ export function usesClaudeLogin(environment: NodeJS.ProcessEnv): boolean {
   );
 }
 
+/** An API key, external auth token, cloud backend or custom endpoint has no Claude plan limits. */
+export function hasExternalClaudeAuth(environment: NodeJS.ProcessEnv): boolean {
+  return Boolean(
+    environment.ANTHROPIC_API_KEY?.trim() ||
+    environment.ANTHROPIC_AUTH_TOKEN?.trim() ||
+    environment.CLAUDE_CODE_USE_BEDROCK === "1" ||
+    environment.CLAUDE_CODE_USE_VERTEX === "1" ||
+    environment.CLAUDE_CODE_USE_FOUNDRY === "1" ||
+    environment.ANTHROPIC_BASE_URL?.trim(),
+  );
+}
+
 /**
  * Only a response from the plan endpoint can supersede a missing login.
  * Claude can return cached windows, but the SDK documents that model_scoped

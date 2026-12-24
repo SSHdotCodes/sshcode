@@ -95,6 +95,7 @@ it("brings a match that sits deep in a snippet into view for a one-line row", ()
     focusThreadSearchSnippet(`${"word ".repeat(10)}the journal is rotated`, "stall journal"),
   ).toBe("…word word the journal is rotated");
   // A meaning match has no words to centre on.
+  expect(focusThreadSearchSnippet("The tool ran for the whole list", "list", 6)).toBe("…list");
   expect(focusThreadSearchSnippet(snippet, "freeze log")).toBe(snippet);
   expect(focusThreadSearchSnippet(snippet, "  ")).toBe(snippet);
   // No word boundary before the match: cut by length, never through a surrogate pair.

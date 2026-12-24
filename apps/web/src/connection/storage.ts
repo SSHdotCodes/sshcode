@@ -13,6 +13,7 @@ import {
   setConnectionEnabledInCatalog,
   setRoutesInCatalog,
   replaceCatalogValue,
+  salvageConnectionCatalog,
   Persistence,
   makeStoredServerConfigEncoder,
   makeStoredShellSnapshotEncoder,
@@ -40,6 +41,9 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
+import { isChatWindow } from "../chatWindow/chatWindowRole";
+import { postToOtherWindows } from "../chatWindow/windowMessages";
+import { whenIdle } from "../lib/idleWork";
 import {
   decodeStoredThreadSnapshot,
   makeStoredThreadSnapshotEncoder,
@@ -74,9 +78,33 @@ const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCat
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
 const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(StoredShellSnapshotJson);
 const decodeStoredServerConfig = Schema.decodeUnknownEffect(StoredServerConfigJson);
-const encodeStoredServerConfig = makeStoredServerConfigEncoder(StoredServerConfig);
 const decodeStoredVcsRefs = Schema.decodeUnknownEffect(StoredVcsRefsJson);
 const encodeStoredVcsRefs = Schema.encodeEffect(StoredVcsRefsJson);
+
+// A posted message resumes in a fresh task, so input and rendering get a turn between
+// encoding chunks. A zero-delay timer would not do: browsers clamp nested timers to
+// 4 ms and throttle them to once a second or less in a background tab.
+const yieldToBrowserTask = Effect.callback<void>((resume) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.addEventListener(
+    "message",
+    () => {
+      port1.close();
+      resume(Effect.void);
+    },
+    { once: true },
+  );
+  port1.start();
+  port2.postMessage(null);
+  // A closed port delivers nothing, so interruption needs no listener bookkeeping.
+  return Effect.sync(() => port1.close());
+});
+
+const untilIdle = Effect.callback<void>((resume) => whenIdle(() => resume(Effect.void)));
+
+const encodeStoredServerConfig = makeStoredServerConfigEncoder(StoredServerConfig, {
+  yieldToHost: yieldToBrowserTask,
+});
 
 function catalogError(operation: string, cause: unknown) {
   return new ConnectionTransientError({
@@ -641,6 +669,20 @@ export interface CatalogBackend {
 }
 
 export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
+  const saved = makeSavedCatalogBackend(database);
+  // The list of computers is the main window's. A chat window reads it and keeps what it learns,
+  // such as a renewed token, to itself: saving the whole list could undo a change made there.
+  if (isChatWindow()) return { read: saved.read, write: () => Effect.void };
+  return {
+    ...saved,
+    write: (raw) =>
+      Effect.tap(saved.write(raw), () =>
+        Effect.sync(() => postToOtherWindows({ type: "connections-changed" })),
+      ),
+  };
+}
+
+function makeSavedCatalogBackend(database: DatabaseHandle): CatalogBackend {
   const bridge = window.desktopBridge;
   if (bridge?.getConnectionCatalog !== undefined && bridge.setConnectionCatalog !== undefined) {
     return {
@@ -690,42 +732,51 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
 
+  /** The catalog as it is saved now, or none when nothing is saved. */
+  const readSaved = Effect.fn("web.connectionStorage.readSavedCatalog")(function* () {
+    const raw = yield* backend.read;
+    if (raw === null || raw.trim() === "") return Option.none<ConnectionCatalogDocumentType>();
+    return yield* decodeCatalog(raw).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const salvaged = salvageConnectionCatalog(raw);
+          const readable = salvaged ?? EMPTY_CONNECTION_CATALOG_DOCUMENT;
+          yield* Effect.logWarning("Dropping the unreadable part of the web connection catalog.", {
+            error: error.message,
+            computers: readable.targets.length,
+          });
+          if (backend.quarantine !== undefined) {
+            yield* backend.quarantine(raw).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not quarantine the corrupt web connection catalog.", {
+                  error: cause.message,
+                }),
+              ),
+            );
+          } else if (salvaged !== null) {
+            // With no copy of the unreadable part, the saved list stays until a real change.
+            return readable;
+          }
+          yield* backend.write(yield* encodeCatalog(readable)).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not persist the recovered web connection catalog.", {
+                error: cause.message,
+              }),
+            ),
+          );
+          return readable;
+        }),
+      ),
+      Effect.asSome,
+    );
+  });
+
   const loadUnlocked = Effect.fn("web.connectionStorage.loadCatalog")(function* () {
     const cached = yield* Ref.get(state);
     if (Option.isSome(cached)) {
       return cached.value;
     }
-    const raw = yield* backend.read;
-    let catalog = EMPTY_CONNECTION_CATALOG_DOCUMENT;
-    if (raw !== null && raw.trim() !== "") {
-      catalog = yield* decodeCatalog(raw).pipe(
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            yield* Effect.logWarning("Discarding a corrupt web connection catalog.", {
-              error: error.message,
-            });
-            if (backend.quarantine !== undefined) {
-              yield* backend.quarantine(raw).pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not quarantine the corrupt web connection catalog.", {
-                    error: cause.message,
-                  }),
-                ),
-              );
-            }
-            const encoded = yield* encodeCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT);
-            yield* backend.write(encoded).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("Could not persist the recovered web connection catalog.", {
-                  error: cause.message,
-                }),
-              ),
-            );
-            return EMPTY_CONNECTION_CATALOG_DOCUMENT;
-          }),
-        ),
-      );
-    }
+    const catalog = Option.getOrElse(yield* readSaved(), () => EMPTY_CONNECTION_CATALOG_DOCUMENT);
     yield* Ref.set(state, Option.some(catalog));
     return catalog;
   });
@@ -735,7 +786,10 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     function* (transform) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const next = transform(yield* loadUnlocked());
+          // The whole list is written back, so start from what another tab may have saved since.
+          const loaded = yield* loadUnlocked();
+          const saved = yield* readSaved().pipe(Effect.orElseSucceed(() => Option.none()));
+          const next = transform(Option.getOrElse(saved, () => loaded));
           yield* backend.write(yield* encodeCatalog(next));
           yield* Ref.set(state, Option.some(next));
         }),
@@ -829,7 +883,7 @@ export function makeBrowserGitHubRoutingPermissions(
         return Effect.fail(
           new ConnectionBlockedError({
             reason: "configuration",
-            detail: "This environment does not have a saved connection endpoint.",
+            detail: "This computer does not have a saved connection endpoint.",
           }),
         );
       return write(
@@ -846,25 +900,6 @@ export function makeBrowserGitHubRoutingPermissions(
     forget: (environmentId) => write(environmentId, null),
   });
 }
-
-// A posted message resumes in a fresh task, so input and rendering get a turn between
-// encoding chunks. A zero-delay timer would not do: browsers clamp nested timers to
-// 4 ms and throttle them to once a second or less in a background tab.
-const yieldToBrowserTask = Effect.callback<void>((resume) => {
-  const { port1, port2 } = new MessageChannel();
-  port1.addEventListener(
-    "message",
-    () => {
-      port1.close();
-      resume(Effect.void);
-    },
-    { once: true },
-  );
-  port1.start();
-  port2.postMessage(null);
-  // A closed port delivers nothing, so interruption needs no listener bookkeeping.
-  return Effect.sync(() => port1.close());
-});
 
 export const layer = Layer.effectContext(
   Effect.gen(function* () {
@@ -1031,11 +1066,16 @@ export const layer = Layer.effectContext(
         ),
       saveShell: (environmentId, snapshot) =>
         Effect.gen(function* () {
+          if (isChatWindow()) return; // The main window saves the same list.
+          const isCurrent = writeOrder.beginSave(environmentId, "shell");
           const encoded = yield* encodeStoredShellSnapshot({
             schemaVersion: orchestrationShellCacheSchemaVersion(snapshot),
             environmentId,
             snapshot,
           }).pipe(Effect.mapError((cause) => persistenceError("save-shell", cause)));
+          // The write copies all of it at once, so it waits for a gap between keys and frames.
+          yield* untilIdle;
+          if (!isCurrent()) return;
           yield* writeDatabaseValue(database, SHELL_STORE_NAME, environmentId, encoded);
         }).pipe(
           Effect.mapError((cause) =>
@@ -1065,11 +1105,15 @@ export const layer = Layer.effectContext(
         ),
       saveServerConfig: (environmentId, config) =>
         Effect.gen(function* () {
+          if (isChatWindow()) return;
+          // Encoding pauses, so the computer can be removed before the write.
+          const isCurrent = writeOrder.beginSave(environmentId, "server-config");
           const encoded = yield* encodeStoredServerConfig({
             schemaVersion: 1,
             environmentId,
             config,
           }).pipe(Effect.mapError((cause) => persistenceError("save-server-config", cause)));
+          if (!isCurrent()) return;
           yield* writeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId, encoded);
         }).pipe(
           Effect.mapError((cause) =>

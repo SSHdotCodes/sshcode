@@ -2,8 +2,23 @@ import {
   connectionWorkStatus,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
-import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import {
+  type EnvironmentThreadShell,
+  resolveThreadWorkingStartedAt,
+} from "@t3tools/client-runtime/state/models";
+import {
+  type ChatOrderInput,
+  type ChatStatus,
+  type ChatStatusInput,
+  chatPlace,
+  compareChatPlaces,
+  hasUnseenCompletion,
+  isChatBusy as isSidebarSessionBusy,
+  resolveChatStatus as resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+} from "@t3tools/client-runtime/state/chat-order";
 import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -14,6 +29,7 @@ import {
   isAtomCommandInterrupted,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import type { DraggableSyntheticListeners } from "@dnd-kit/core";
 import { defaultAnimateLayoutChanges, type AnimateLayoutChanges } from "@dnd-kit/sortable";
 import {
   type EnvironmentThreadSearchMatch,
@@ -27,6 +43,7 @@ import type {
   EnvironmentId,
   ThreadId,
   OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
@@ -42,12 +59,22 @@ import {
   type ThreadSortInput,
 } from "../lib/threadSort";
 import type { SidebarThreadSummary, Thread } from "../types";
+import type { DiscordMachine } from "./discord/DiscordNavigation";
+import { createKeeper, sameFlatEntries } from "../lib/keepValue";
 import { cn, normalizeSearchText } from "../lib/utils";
+import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
+import { useElementState } from "../hooks/useElementState";
 import { isLatestRunSettled } from "../session-logic";
-import { resolveServerBackedAppStageLabel } from "../branding.logic";
 import { threadMessagePreview } from "./threadMessagePreview";
 
 export { threadMessagePreview as sidebarMessagePreview };
+export { chatWaitsOnYou as sidebarSessionNeedsYou } from "@t3tools/client-runtime/state/chat-order";
+export {
+  hasUnseenCompletion,
+  isSidebarSessionBusy,
+  resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+};
 
 export function shouldNavigateAfterThreadPark(input: {
   readonly threadKey: string;
@@ -177,9 +204,11 @@ const SIDEBAR_ROW_SUBSCRIPTION_OVERSCAN_PX = 160;
 
 export function useSidebarRowSubscriptionLease(isActive: boolean): {
   readonly leaseLiveStatus: boolean;
-  readonly rowRef: React.Dispatch<React.SetStateAction<HTMLElement | null>>;
+  readonly rowRef: (row: HTMLElement | null) => void;
 } {
-  const [row, setRow] = React.useState<HTMLElement | null>(null);
+  // Settings hides the list without unmounting it, which detaches every row's ref: plain
+  // state would render all rows again on the way in and on the way back.
+  const [row, rowRef] = useElementState<HTMLElement>();
   const [isNearViewport, setIsNearViewport] = React.useState(isActive);
 
   React.useEffect(() => {
@@ -207,7 +236,7 @@ export function useSidebarRowSubscriptionLease(isActive: boolean): {
 
   return {
     leaseLiveStatus: isActive || isNearViewport,
-    rowRef: setRow,
+    rowRef,
   };
 }
 
@@ -776,8 +805,8 @@ export interface ThreadStatusPill {
     | "Working"
     | "Connecting"
     | "Completed"
-    | "Pending Approval"
-    | "Awaiting Input"
+    | "Needs approval"
+    | "Needs you"
     | "Waiting"
     | "Plan Ready";
   colorClass: string;
@@ -786,8 +815,8 @@ export interface ThreadStatusPill {
 }
 
 const THREAD_STATUS_PRIORITY: Record<ThreadStatusPill["label"], number> = {
-  "Pending Approval": 5,
-  "Awaiting Input": 4,
+  "Needs approval": 5,
+  "Needs you": 4,
   Working: 3,
   Connecting: 3,
   Waiting: 2.5,
@@ -821,13 +850,6 @@ const WAITING_PILL: ThreadStatusPill = {
 export interface ThreadJumpHintVisibilityController {
   sync: (shouldShow: boolean) => void;
   dispose: () => void;
-}
-
-export function resolveSidebarStageBadgeLabel(input: {
-  primaryServerVersion: string | null | undefined;
-  fallbackStageLabel: string;
-}): string {
-  return resolveServerBackedAppStageLabel(input);
 }
 
 export function createThreadJumpHintVisibilityController(input: {
@@ -910,41 +932,6 @@ export function useThreadJumpHintVisibility(): {
   };
 }
 
-/**
- * Effective visited watermark for a thread. Servers with visited tracking
- * project `lastVisitedAt` on the shell and are authoritative — that value is
- * shared across every device connected to the environment. Pre-tracking
- * servers omit the field, and the browser's locally persisted watermark keeps
- * working as before.
- */
-export function resolveThreadLastVisitedAt(
-  serverLastVisitedAt: string | null | undefined,
-  localLastVisitedAt: string | undefined,
-): string | undefined {
-  // When the server tracks visits it is authoritative — including explicit
-  // rewinds from mark-unread, which a newer browser-local watermark must not
-  // mask. The local value only carries servers without visited tracking.
-  if (serverLastVisitedAt === undefined) return localLastVisitedAt;
-  return serverLastVisitedAt ?? undefined;
-}
-
-export function hasUnseenCompletion<
-  T extends Pick<ThreadStatusInput, "latestRun" | "lastVisitedAt">,
->(thread: T): boolean {
-  if (!thread.latestRun?.completedAt) return false;
-  if (thread.latestRun.status === "interrupted" || thread.latestRun.status === "cancelled") {
-    return false;
-  }
-
-  const completedAt = Date.parse(thread.latestRun.completedAt);
-  if (Number.isNaN(completedAt)) return false;
-  if (!thread.lastVisitedAt) return false;
-
-  const lastVisitedAt = Date.parse(thread.lastVisitedAt);
-  if (Number.isNaN(lastVisitedAt)) return true;
-  return completedAt > lastVisitedAt;
-}
-
 export type SidebarQuickFilter = "all" | "unread" | "needs-you";
 
 export function sidebarThreadAttentionLabel(thread: SidebarThreadSummary): string | null {
@@ -963,6 +950,12 @@ export function sidebarThreadNeedsYou(
   localLastVisitedAt: string | undefined,
   now: number,
 ): boolean {
+  if (
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null ||
+    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
+  )
+    return false;
   const status = resolveSidebarThreadStatus(thread);
   if (status === "approval" || status === "input" || thread.hasActionableProposedPlan) return true;
   return (
@@ -981,7 +974,14 @@ export function sidebarThreadIsUnread(
   thread: SidebarThreadSummary,
   localLastVisitedAt: string | undefined,
   includeLatestMessage = false,
+  now = Date.now(),
 ): boolean {
+  if (
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null ||
+    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
+  )
+    return false;
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   if (hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })) return true;
   const message = thread.source.latestVisibleMessage;
@@ -1008,7 +1008,7 @@ export function filterSidebarThreads<T extends SidebarThreadSummary>(
   const matches: T[] = [];
   for (const thread of threads) {
     const visitedAt = visits[`${thread.environmentId}:${thread.id}`];
-    const unread = sidebarThreadIsUnread(thread, visitedAt, includeLatestMessage);
+    const unread = sidebarThreadIsUnread(thread, visitedAt, includeLatestMessage, now);
     const needsYou = sidebarThreadNeedsYou(thread, visitedAt, now);
     if (unread) unreadCount++;
     if (needsYou) needsYouCount++;
@@ -1177,24 +1177,9 @@ export function resolveThreadRowClassName(input: {
 }
 
 // ── Sidebar v2 status model ─────────────────────────────────────────
-// Six visual states, three colors: color is reserved for "act now"
-// (approval), "in motion" (working), and "broken" (failed). Ready is the
-// unlabeled resting state — the agent stopped and is waiting on the user,
-// whether it finished, asked a question, or proposed a plan. Waiting
-// (runtime status "idle") is the agent stopped with background work that will
-// wake it (subagents, monitors): not the user's turn yet, so it renders grey
-// like working, not as a false Done. Commands it left running, such as a dev
-// server, do not hold the thread; it reads as ready.
-// Unread completion is tracked separately: it describes whether a ready
+// Unread completion is tracked separately from a chat's status: it describes whether a ready
 // thread needs attention, not what the thread is currently doing.
-export type SidebarThreadStatus =
-  | "approval"
-  | "input"
-  | "working"
-  | "waiting"
-  | "failed"
-  | "limited"
-  | "ready";
+export type SidebarThreadStatus = ChatStatus;
 
 export function shouldRecedeSidebarThread(input: {
   status: SidebarThreadStatus;
@@ -1211,33 +1196,6 @@ export function shouldRecedeSidebarThread(input: {
   return false;
 }
 
-type SidebarThreadStatusInput = Pick<
-  SidebarThreadSummary,
-  "hasPendingApprovals" | "hasPendingUserInput" | "pendingSubagentRequest" | "runtime"
->;
-
-export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): SidebarThreadStatus {
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
-    return "approval";
-  }
-  if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
-    return "input";
-  }
-  if (
-    thread.runtime !== null &&
-    ["preparing", "queued", "starting", "running", "waiting"].includes(thread.runtime.status)
-  ) {
-    return "working";
-  }
-  if (thread.runtime?.status === "idle") {
-    return "waiting";
-  }
-  if (thread.runtime?.status === "failed") {
-    return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
-  }
-  return "ready";
-}
-
 /** A cached active run cannot report progress while its environment is away. */
 export function resolveSidebarDisplayStatus(
   status: SidebarThreadStatus,
@@ -1248,35 +1206,13 @@ export function resolveSidebarDisplayStatus(
     : status;
 }
 
-type SidebarSessionOrderInput = SidebarThreadStatusInput &
-  Pick<
-    SidebarThreadSummary,
-    "id" | "environmentId" | "createdAt" | "updatedAt" | "latestUserMessageAt" | "latestRun"
-  > & {
-    readonly hasActionableProposedPlan?: boolean | undefined;
-    readonly lineage?: SidebarThreadSummary["lineage"] | undefined;
-    readonly lastVisitedAt?: string | null | undefined;
-    readonly latestUserAuthoredMessageAt?: string | null | undefined;
-    readonly unsettledAt?: string | null | undefined;
-  };
-
-const TOP_LEVEL_LINEAGE = { relationshipToParent: null } as const;
-
-/** A turn in flight, work that will wake it, or a request for the user. */
-export function isSidebarSessionBusy(thread: SidebarThreadStatusInput): boolean {
-  const status = resolveSidebarThreadStatus(thread);
-  return (
-    status === "working" || status === "waiting" || status === "approval" || status === "input"
-  );
-}
-
 /**
  * Whether a thread folds into the Settled shelf. A settled thread with a
  * turn in flight or waiting on you stays in the list until it is quiet, as
  * on iPhone, so its status is never hidden in a collapsed shelf.
  */
 export function belongsInSidebarSettledShelf(
-  thread: SidebarThreadStatusInput & Pick<SidebarThreadSummary, "settledOverride">,
+  thread: ChatStatusInput & Pick<SidebarThreadSummary, "settledOverride">,
   supportsSettlement: boolean,
 ): boolean {
   return (
@@ -1290,88 +1226,15 @@ export function belongsInSidebarSettledShelf(
  */
 export function sidebarSessionActivityAt(
   thread: Pick<
-    SidebarSessionOrderInput,
+    ChatOrderInput,
     "createdAt" | "updatedAt" | "latestUserMessageAt" | "latestRun" | "unsettledAt"
   >,
 ): string | null {
   return resolveThreadSearchActivityAt(thread);
 }
 
-export function sidebarSessionActivityMs(thread: SidebarSessionOrderInput): number {
-  return toSortableTimestamp(sidebarSessionActivityAt(thread) ?? undefined) ?? 0;
-}
-
-/**
- * How long a finished turn must stay finished before the chat moves. A third
- * of turns start again within a minute on their own (a child reporting back,
- * a monitor waking, a queued message), and moving each would bounce the row.
- */
-export const SIDEBAR_FINISHED_SETTLE_MS = 2 * 60_000;
-
-function finishedWithin(
-  thread: SidebarSessionOrderInput,
-  status: SidebarThreadStatus,
-  nowMs: number | undefined,
-): boolean {
-  if (nowMs === undefined || status === "failed" || status === "limited") return false;
-  const completedAt = toSortableTimestamp(thread.latestRun?.completedAt ?? undefined);
-  return completedAt !== null && nowMs - completedAt < SIDEBAR_FINISHED_SETTLE_MS;
-}
-
-/**
- * Waiting on the user: an approval, an answer, an unseen failure/limit, an
- * actionable plan, or a finished turn they have not opened since. Failures and
- * requests rise immediately without the 2-minute settle delay; once opened, a
- * failure drops back to idle.
- */
-export function sidebarSessionNeedsYou(
-  thread: SidebarSessionOrderInput,
-  nowMs?: number,
-  localLastVisitedAt?: string | undefined,
-): boolean {
-  const status = resolveSidebarThreadStatus(thread);
-  if (status === "approval" || status === "input") return true;
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  if (status === "failed" || status === "limited") {
-    const failedAt = toSortableTimestamp(thread.latestRun?.completedAt ?? thread.updatedAt) ?? 0;
-    return failureNeedsYou(
-      {
-        runtime: thread.runtime,
-        latestRun: thread.latestRun,
-        updatedAt: thread.updatedAt,
-        lineage: thread.lineage ?? (TOP_LEVEL_LINEAGE as SidebarThreadSummary["lineage"]),
-        lastVisitedAt,
-      },
-      nowMs ?? failedAt,
-    );
-  }
-  if (status === "working" || status === "waiting") return false;
-  if (thread.hasActionableProposedPlan === true) return true;
-  return (
-    hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt }) &&
-    !finishedWithin(thread, status, nowMs)
-  );
-}
-
-/** What the user last asked, so agent-started turns don't reshuffle the working chats. */
-function sidebarSessionAskedMs(thread: SidebarSessionOrderInput): number {
-  return (
-    toSortableTimestamp(thread.latestUserAuthoredMessageAt ?? undefined) ??
-    toSortableTimestamp(thread.latestUserMessageAt ?? undefined) ??
-    toSortableTimestamp(thread.createdAt) ??
-    0
-  );
-}
-
-/**
- * Chats waiting on the user lead, so a long-running chat can't bury one that
- * needs an answer, approval, or attention on a failure. Then threads with a
- * turn in flight (or one that finished moments ago), ordered by what the user
- * last asked, then everything else by most recent activity. A settled turn
- * held by a subagent or monitor sorts with the working chats. A dev server
- * does not hold the thread, so that chat stays with the ready ones.
- */
-export function sortSidebarSessions<T extends SidebarSessionOrderInput>(
+/** The chat list's order; the phone draws the same one (`chatPlace`). */
+export function sortSidebarSessions<T extends ChatOrderInput>(
   threads: readonly T[],
   options?: {
     /** Keeps a chat with those waiting on you, such as the one being read. */
@@ -1382,30 +1245,18 @@ export function sortSidebarSessions<T extends SidebarSessionOrderInput>(
     readonly localLastVisitedAt?: (thread: T) => string | undefined;
   },
 ): T[] {
-  const tier = (thread: T) => {
-    const status = resolveSidebarThreadStatus(thread);
-    if (
-      sidebarSessionNeedsYou(thread, options?.nowMs, options?.localLastVisitedAt?.(thread)) ||
-      options?.holdsNeedsYou?.(thread) === true
-    ) {
-      return 0;
-    }
-    return isSidebarSessionBusy(thread) || finishedWithin(thread, status, options?.nowMs) ? 1 : 2;
-  };
   return threads
-    .map((thread) => {
-      const threadTier = tier(thread);
-      return {
-        thread,
-        tier: threadTier,
-        orderMs:
-          threadTier === 1 ? sidebarSessionAskedMs(thread) : sidebarSessionActivityMs(thread),
-      };
-    })
+    .map((thread) => ({
+      thread,
+      place: chatPlace(thread, {
+        held: options?.holdsNeedsYou?.(thread) === true,
+        nowMs: options?.nowMs,
+        localLastVisitedAt: options?.localLastVisitedAt?.(thread),
+      }),
+    }))
     .sort(
       (left, right) =>
-        left.tier - right.tier ||
-        right.orderMs - left.orderMs ||
+        compareChatPlaces(left.place, right.place) ||
         left.thread.id.localeCompare(right.thread.id) ||
         left.thread.environmentId.localeCompare(right.thread.environmentId),
     )
@@ -1468,7 +1319,6 @@ export function firstValidTimestampMs(
   return 0;
 }
 
-export { sortActiveThreadsByOrderKey as sortThreadsForSidebar } from "@t3tools/client-runtime/state/thread-sort";
 // The Working section beta folds and orders the inbox the same way on mobile.
 export {
   isThreadWorking as isSidebarThreadWorking,
@@ -1568,7 +1418,7 @@ export function resolveThreadStatusPill(input: {
 
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
     return {
-      label: "Pending Approval",
+      label: "Needs approval",
       colorClass: "text-warning-foreground",
       dotClass: "bg-warning",
       pulse: false,
@@ -1577,7 +1427,7 @@ export function resolveThreadStatusPill(input: {
 
   if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
     return {
-      label: "Awaiting Input",
+      label: "Needs you",
       colorClass: "text-attention-foreground",
       dotClass: "bg-attention-foreground",
       pulse: false,
@@ -1870,9 +1720,11 @@ export function sortScopedProjectsForSidebar<
 }
 
 export function rankSidebarSearchResults<
-  T extends { readonly environmentId: EnvironmentId; readonly id: ThreadId } & Parameters<
-    typeof resolveThreadSearchActivityAt
-  >[0] &
+  T extends {
+    readonly environmentId: EnvironmentId;
+    readonly id: ThreadId;
+    readonly source?: Pick<OrchestrationV2ThreadShell, "movedFrom" | "movedTo">;
+  } & Parameters<typeof resolveThreadSearchActivityAt>[0] &
     Parameters<typeof threadSearchContextTerms>[0],
 >(input: {
   readonly query: string;
@@ -1889,6 +1741,7 @@ export function rankSidebarSearchResults<
     titleOf: (thread) => thread.title,
     activityAt: resolveThreadSearchActivityAt,
     contextTerms: (thread) => threadSearchContextTerms(thread, input.projectOf?.(thread)),
+    movesOf: (thread) => thread.source,
     fromMatch: (match) => match,
   });
 }
@@ -1947,4 +1800,155 @@ export function parseSidebarThreadCapabilities(
 export function statusSlotIdentity(icon: string | null): "timestamp" | "failed" | "status" {
   if (icon === null) return "timestamp";
   return icon === "failed" ? "failed" : "status";
+}
+
+/** Drag listeners that ignore a press while `isPaused`, so pausing never replaces them. */
+export function pausableListeners(
+  listeners: DraggableSyntheticListeners,
+  isPaused: () => boolean,
+): DraggableSyntheticListeners {
+  if (listeners === undefined) return undefined;
+  return Object.fromEntries(
+    Object.entries(listeners).map(([name, handler]) => [
+      name,
+      (event: unknown) => {
+        if (!isPaused()) handler(event);
+      },
+    ]),
+  );
+}
+
+export interface CollapsedGroupStatus {
+  readonly kind: "input" | "approval" | "limited" | "failed" | "done" | "working" | "waiting";
+  readonly label: string;
+  readonly className: string;
+}
+
+const COLLAPSED_GROUP_STATUS_RANK: Readonly<
+  Record<CollapsedGroupStatus["kind"], { readonly rank: number; readonly className: string }>
+> = {
+  input: { rank: 0, className: "text-attention-foreground" },
+  approval: { rank: 1, className: "text-warning-foreground" },
+  limited: { rank: 2, className: "text-warning-foreground" },
+  failed: { rank: 3, className: "text-error-foreground" },
+  done: { rank: 4, className: "text-success-foreground" },
+  working: { rank: 5, className: "text-info-foreground/80" },
+  waiting: { rank: 6, className: "text-muted-foreground" },
+};
+
+/**
+ * The most urgent row status among a collapsed sidebar group's members, matching
+ * SSHCode's row colors and urgency order. Returns null when every member is idle and read.
+ */
+export function resolveCollapsedGroupStatus(
+  members: ReadonlyArray<
+    Pick<
+      SidebarThreadSummary,
+      | "environmentId"
+      | "id"
+      | "hasPendingApprovals"
+      | "hasPendingUserInput"
+      | "pendingSubagentRequest"
+      | "runtime"
+      | "lastVisitedAt"
+      | "latestRun"
+      | "updatedAt"
+      | "lineage"
+      | "goal"
+    >
+  >,
+  localLastVisitedAtById: Readonly<Record<string, string | undefined>>,
+  nowMs?: number,
+): CollapsedGroupStatus | null {
+  let best: (CollapsedGroupStatus & { readonly rank: number }) | null = null;
+  for (const thread of members) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const lastVisitedAt = resolveThreadLastVisitedAt(
+      thread.lastVisitedAt,
+      localLastVisitedAtById[key],
+    );
+    const status = resolveSidebarThreadStatus(thread);
+    let kind: CollapsedGroupStatus["kind"] | null = null;
+    let label = "";
+    if (status === "input") {
+      kind = "input";
+      label = "Needs you";
+    } else if (status === "approval") {
+      kind = "approval";
+      label = "Approval";
+    } else if (status === "limited") {
+      if (nowMs === undefined || failureNeedsYou({ ...thread, lastVisitedAt }, nowMs)) {
+        kind = "limited";
+        label = "Limited";
+      }
+    } else if (status === "failed") {
+      if (nowMs === undefined || failureNeedsYou({ ...thread, lastVisitedAt }, nowMs)) {
+        kind = "failed";
+        label = "Failed";
+      }
+    } else if (status === "working") {
+      kind = "working";
+      label = thread.goal?.status === "active" ? "Goal" : "Working";
+    } else if (status === "waiting") {
+      kind = "waiting";
+      label = "Waiting";
+    } else if (
+      hasUnseenCompletion({
+        latestRun: thread.latestRun ?? null,
+        lastVisitedAt: lastVisitedAt ?? null,
+      })
+    ) {
+      kind = "done";
+      label = "Done";
+    }
+    if (kind === null) continue;
+    const { rank, className } = COLLAPSED_GROUP_STATUS_RANK[kind];
+    if (best === null || rank < best.rank) {
+      best = { kind, label, className, rank };
+    }
+  }
+  return best === null ? null : { kind: best.kind, label: best.label, className: best.className };
+}
+
+/**
+ * The order keys of every listed chat, for planning a drop. Only a drag reads them, and the list
+ * changes several times a second while agents work, so each map is built when it is asked for.
+ */
+export function sidebarOrderKeys(
+  threads: ReadonlyArray<
+    Pick<EnvironmentThreadShell, "environmentId" | "id" | "pinOrderKey" | "activeOrderKey">
+  >,
+) {
+  const keysBy = (field: "pinOrderKey" | "activeOrderKey") => {
+    let keys: ReadonlyMap<string, string | null> | undefined;
+    return () =>
+      (keys ??= new Map(
+        threads.map((thread) => [
+          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+          thread[field] ?? null,
+        ]),
+      ));
+  };
+  return { pinned: keysBy("pinOrderKey"), active: keysBy("activeOrderKey") };
+}
+
+/** Keepers for the lists the sidebar derives from its chats on every update of any chat. */
+export function createSidebarListKeepers<Thread>() {
+  const list = <T>() => createKeeper<readonly T[]>(arrayElementsEqual);
+  return {
+    visible: list<Thread>(),
+    pinned: list<Thread>(),
+    active: list<Thread>(),
+    working: list<Thread>(),
+    snoozed: list<Thread>(),
+    settled: list<Thread>(),
+    archived: list<Thread>(),
+    orderedKeys: list<string>(),
+    machineIds: list<string>(),
+    machines:
+      createKeeper<readonly (DiscordMachine & { id: EnvironmentThreadShell["environmentId"] })[]>(
+        sameFlatEntries,
+      ),
+    items: createKeeper<readonly SidebarListItem[]>(sameFlatEntries),
+  };
 }

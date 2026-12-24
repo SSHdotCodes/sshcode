@@ -713,9 +713,8 @@ describe("isWaylandSession", () => {
         yield* Effect.promise(async () => {
           const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
           const { createServer } = await import("node:net");
-          const { tmpdir } = await import("node:os");
           const { join } = await import("node:path");
-          const runtimeDirectory = await mkdtemp(join(tmpdir(), "t3-wayland-"));
+          const runtimeDirectory = await mkdtemp(join("/tmp", "t3-wl-"));
           const socketPath = join(runtimeDirectory, "wayland-0");
           const server = createServer();
           try {

@@ -121,44 +121,10 @@ const setup = Effect.gen(function* () {
   return { sink, askOf };
 });
 
-it.effect("asks on the chat's first subagent only, until it stops", () =>
+it.effect("never opens the first-subagent ask", () =>
   Effect.gen(function* () {
     const { sink, askOf } = yield* setup;
-    yield* sink.write({
-      events: [taskEvent(task("native", { origin: "provider_native", childThreadId: null }))],
-    });
-    expect(yield* askOf()).toBeNull();
     yield* sink.write({ events: [taskEvent(task("first"))] });
-    expect(yield* askOf()).toBe("first");
-    yield* sink.write({ events: [taskEvent(task("second"))] });
-    expect(yield* askOf()).toBe("first");
-    yield* sink.write({ events: [taskEvent(task("second", { status: "completed" }))] });
-    expect(yield* askOf()).toBe("first");
-    yield* sink.write({ events: [taskEvent(task("first", { status: "completed" }))] });
-    expect(yield* askOf()).toBeNull();
-    yield* sink.write({ events: [taskEvent(task("third"))] });
-    expect(yield* askOf()).toBeNull();
-  }).pipe(Effect.scoped, Effect.provide(testLayer)),
-);
-
-it.effect("does not ask in a chat whose first subagent already finished", () =>
-  Effect.gen(function* () {
-    const { sink, askOf } = yield* setup;
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    // Written straight to the projection, as before this process started.
-    yield* store.apply(taskEvent(task("earlier", { status: "completed" })));
-    yield* sink.write({ events: [taskEvent(task("later"))] });
-    expect(yield* askOf()).toBeNull();
-  }).pipe(Effect.scoped, Effect.provide(testLayer)),
-);
-
-it.effect("does not ask about a first subagent the user started themselves", () =>
-  Effect.gen(function* () {
-    const { sink, askOf } = yield* setup;
-    yield* sink.write({ events: [taskEvent(task("mine", { createdBy: "user" }))] });
-    expect(yield* askOf()).toBeNull();
-    // They have shown they want subagents here: the agent's own first one is not asked about.
-    yield* sink.write({ events: [taskEvent(task("agents"))] });
     expect(yield* askOf()).toBeNull();
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
@@ -186,8 +152,8 @@ it.effect("saves a bounded verdict with both models and turns the switch off for
         verdicts: Array.from({ length: Verdicts.MAX_VERDICTS }, () => old),
       }),
     );
+    // Older phones can still answer a chat's first subagent.
     yield* sink.write({ events: [taskEvent(task("first"))] });
-    expect(yield* askOf()).toBe("first");
 
     const missing = yield* verdicts
       .answer({ threadId: parentId, taskId: NodeId.make("nope"), verdict: "solo" })

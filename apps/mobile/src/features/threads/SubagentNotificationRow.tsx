@@ -15,7 +15,7 @@ import { formatTranscriptTimestamp } from "../../lib/time";
 import { environmentThreadDetails } from "../../state/threads";
 import { subagentNotificationPresentation } from "./subagent-card-presentation";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
-import { SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME, SubagentRow } from "./SubagentRow";
+import { SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME, SubagentCardMenu, SubagentRow } from "./SubagentRow";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 
 /** A past subagent event uses the same card and frozen status wording as the Mac. */
@@ -37,39 +37,41 @@ export function SubagentNotificationRow(props: {
   const presentation = resolveSubagentRowPresentation(snapshot);
   return (
     <View>
-      <Pressable
-        accessibilityRole="link"
-        accessibilityLabel={`${presentation.title}, ${event.statusLabel}`}
-        accessibilityHint="Opens this subagent's chat"
-        className={SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
-        onPress={() =>
-          navigation.dispatch(
-            StackActions.push("Thread", {
-              environmentId: String(subagent.remote?.environmentId ?? environmentId),
-              threadId: String(childThreadId),
-            }),
-          )
-        }
-      >
-        <SubagentRow
-          environmentId={environmentId}
-          subagent={snapshot}
-          statusLabel={event.statusLabel}
-          elapsed={
-            <AppText className="text-xs text-foreground-muted">
-              {formatTranscriptTimestamp(DateTime.formatIso(item.startedAt ?? item.updatedAt))}
-            </AppText>
+      <SubagentCardMenu environmentId={environmentId} taskId={subagent.id} origin={subagent.origin}>
+        <Pressable
+          accessibilityRole="link"
+          accessibilityLabel={`${presentation.title}, ${event.statusLabel}`}
+          accessibilityHint="Opens this subagent's chat"
+          className={SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
+          onPress={() =>
+            navigation.dispatch(
+              StackActions.push("Thread", {
+                environmentId: String(subagent.remote?.environmentId ?? environmentId),
+                threadId: String(childThreadId),
+              }),
+            )
           }
-          grade={
-            <SubagentGradeBadge
-              environmentId={environmentId}
-              taskId={subagent.id}
-              origin={subagent.origin}
-              status={subagent.status}
-            />
-          }
-        />
-      </Pressable>
+        >
+          <SubagentRow
+            environmentId={environmentId}
+            subagent={snapshot}
+            statusLabel={event.statusLabel}
+            elapsed={
+              <AppText className="text-xs text-foreground-muted">
+                {formatTranscriptTimestamp(DateTime.formatIso(item.startedAt ?? item.updatedAt))}
+              </AppText>
+            }
+            grade={
+              <SubagentGradeBadge
+                environmentId={environmentId}
+                taskId={subagent.id}
+                origin={subagent.origin}
+                status={subagent.status}
+              />
+            }
+          />
+        </Pressable>
+      </SubagentCardMenu>
     </View>
   );
 }

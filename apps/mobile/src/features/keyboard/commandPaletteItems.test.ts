@@ -68,6 +68,24 @@ describe("filterCommandPaletteItems", () => {
   });
 });
 
+it("puts a live chat above the archived chat it moved from", () => {
+  const chats = [
+    { ...item("mac:live", "Moss report", "thread"), movedFrom: "tower:middle" },
+    item("mac:other", "Moss notes", "thread"),
+    { ...item("mac:first", "Moss report", "thread"), movedTo: "tower:middle" },
+  ];
+  const matches = new Map([
+    ["mac:first", { literal: true, about: true, matchStrength: 3 }],
+    ["mac:other", { literal: true, about: true, matchStrength: 2 }],
+    ["mac:live", { literal: true, about: true, matchStrength: 1 }],
+  ]);
+  expect(filterCommandPaletteItems(chats, "moss", matches).map(({ key }) => key)).toEqual([
+    "mac:live",
+    "mac:first",
+    "mac:other",
+  ]);
+});
+
 describe("nextPaletteIndex", () => {
   it("wraps arrow navigation in both directions and handles empty results", () => {
     expect(nextPaletteIndex(0, -1, 3)).toBe(2);

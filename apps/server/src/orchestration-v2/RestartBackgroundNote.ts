@@ -147,7 +147,10 @@ export function restartCancelledBackgroundWorkNote(
         : "SSHCode restarted and stopped this work. Resume or restart what you need and wait for results.",
     ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
     ...(omitted > 0 ? [`- and ${omitted} more`] : []),
-    "Durable jobs survive: check monitor_list and logPath before relaunching.",
+    // A lost subagent has no durable job behind it, and the check costs the reader a call.
+    ...(work.some((entry) => entry.kind !== "subagent")
+      ? ["Durable jobs survive: check monitor_list and logPath before relaunching."]
+      : []),
   ].join("\n");
 }
 
@@ -180,14 +183,16 @@ export function isRestartNoteSource(
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
   return (
-    // A failed or interrupted turn is never continued. Recovery cancels a
+    // A failed or interrupted run is never continued. Recovery cancels a
     // waiting run it cannot checkpoint, so a cancelled one still qualifies.
     (source.status === "completed" ||
       source.status === "waiting" ||
       source.status === "cancelled") &&
     (source.restartCancelledBackgroundWork?.length ?? 0) > 0 &&
     !providerTurns.some(
-      (turn) => turn.runAttemptId === source.activeAttemptId && turn.status === "cancelled",
+      (turn) =>
+        turn.runAttemptId === source.activeAttemptId &&
+        (turn.status === "cancelled" || turn.status === "failed"),
     )
   );
 }
@@ -433,26 +438,24 @@ export const RESTART_LOST_REQUEST_NOTE =
   "Your open question or approval was lost in the restart; ask again if needed.";
 
 /**
- * Whether `run` never reached its provider, so a restart starts it over from
- * its message instead of resuming it. Mirrors the provider-retry fence: app-side
- * `startedAt` precedes admission, so only an unset or explicitly unrequested
- * provider start, with no provider turn or earlier attempt, is proof.
+ * Whether nothing shows that `run` reached its provider, so a restart starts it over from
+ * its message instead of resuming it. The app marks a run running before it asks the
+ * provider, with the workspace's baseline capture in between, and every adapter reports a
+ * turn before anything that turn does. So a run with no provider turn did no work anyone
+ * saw, even when a request may have been on its way: sending the message again is right,
+ * and giving up on it would lose the message or the whole delegated task.
  */
 export function neverReachedProvider(
-  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId" | "startedAt">,
-  attempts: ReadonlyArray<
-    Pick<OrchestrationV2RunAttempt, "id" | "runId" | "providerStartRequested">
-  >,
-  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>,
+  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId">,
+  attempts: ReadonlyArray<Attempt>,
+  providerTurns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "promptDropped">>,
 ): boolean {
-  const attempt = attempts.find((candidate) => candidate.id === run.activeAttemptId);
   return (
-    attempt?.providerStartRequested !== true &&
-    (run.startedAt === null || attempt?.providerStartRequested === false) &&
     !attempts.some(
       (candidate) => candidate.runId === run.id && candidate.id !== run.activeAttemptId,
     ) &&
-    !providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+    // A turn that dropped its prompt left nothing to resume either.
+    !providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId && !turn.promptDropped)
   );
 }
 
@@ -467,9 +470,7 @@ export function continuesAccountMove(
     "id" | "providerInstanceId" | "restartContinuationOfRunId" | "accountMoveContinuation"
   >,
   runs: ReadonlyArray<OrchestrationV2Run>,
-  attempts: ReadonlyArray<
-    Pick<OrchestrationV2RunAttempt, "id" | "runId" | "providerStartRequested">
-  >,
+  attempts: ReadonlyArray<Attempt>,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>,
 ): boolean {
   const visited = new Set<string>([run.id]);
@@ -491,14 +492,9 @@ export function continuesAccountMove(
  * its restart chain ever reached the provider, so there is no turn to resume.
  */
 export function restartStartsOver(
-  source: Pick<
-    OrchestrationV2Run,
-    "id" | "activeAttemptId" | "startedAt" | "restartContinuationOfRunId"
-  >,
+  source: Pick<OrchestrationV2Run, "id" | "activeAttemptId" | "restartContinuationOfRunId">,
   runs: ReadonlyArray<OrchestrationV2Run>,
-  attempts: ReadonlyArray<
-    Pick<OrchestrationV2RunAttempt, "id" | "runId" | "providerStartRequested">
-  >,
+  attempts: ReadonlyArray<Attempt>,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>,
 ): boolean {
   const visited = new Set<string>();

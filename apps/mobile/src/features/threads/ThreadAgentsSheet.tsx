@@ -42,7 +42,7 @@ import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadMonitorRows, useThreadMonitors } from "./ThreadMonitors";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
-import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { useShownConnectionPhase } from "../../state/presentation";
 import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
 
 const HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(Platform.OS, Platform.Version);
@@ -75,8 +75,8 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
   const { layout } = useAdaptiveWorkspaceLayout();
   const navigation = useNavigation();
   const theme = useUniwindTheme();
-  const connection = useRemoteEnvironmentRuntime(target.environmentId);
-  const connectionStatus = connectionWorkStatus(connection?.connectionState);
+  const connectionPhase = useShownConnectionPhase(target.environmentId);
+  const connectionStatus = connectionWorkStatus(connectionPhase);
   const turn = useThreadTurnSubagents(target);
   const shell = useAtomValue(
     environmentThreadShells.threadShellAtom(scopeThreadRef(target.environmentId, target.threadId)),
@@ -181,7 +181,7 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
                   key={subagent.id}
                   subagent={subagent}
                   environmentId={target.environmentId}
-                  connectionState={connection?.connectionState}
+                  connectionState={connectionPhase}
                   tickSeconds={hasLiveAgent && connectionStatus === null}
                   onOpen={openChildThread}
                 />
@@ -201,7 +201,7 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
             key={subagent.id}
             subagent={subagent}
             environmentId={target.environmentId}
-            connectionState={connection?.connectionState}
+            connectionState={connectionPhase}
             tickSeconds={hasLiveAgent && connectionStatus === null}
             onOpen={openChildThread}
           />

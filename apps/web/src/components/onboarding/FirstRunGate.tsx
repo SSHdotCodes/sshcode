@@ -1,5 +1,7 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { useEffect, useState } from "react";
@@ -19,11 +21,7 @@ import {
   transitionFirstRunGateState,
   type FirstRunGateState,
 } from "../../onboarding/firstRun.logic";
-import {
-  useAllEnvironmentShellsBootstrapped,
-  useProjects,
-  useThreadShells,
-} from "../../state/entities";
+import { useAllEnvironmentShellsBootstrapped, useProjects } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { environmentProjects } from "../../state/projects";
 import { primaryServerConfigAtom, primaryServerWelcomeAtom } from "../../state/server";
@@ -56,10 +54,14 @@ const primaryShellLiveAtom = Atom.make((get) => {
 }).pipe(Atom.withLabel("web-onboarding-primary-shell-live"));
 
 const workspaceEvidenceLiveAtom = Atom.make((get) => {
-  const environmentIds = new Set([
-    ...get(environmentProjects.projectsAtom).map((project) => project.environmentId),
-    ...get(environmentThreadShells.threadShellsAtom).map((thread) => thread.environmentId),
-  ]);
+  // Runs again on every update of the chat list, so it walks the chats without copying them.
+  const environmentIds = new Set<EnvironmentId>();
+  for (const project of get(environmentProjects.projectsAtom)) {
+    environmentIds.add(project.environmentId);
+  }
+  for (const thread of get(environmentThreadShells.threadShellsAtom)) {
+    environmentIds.add(thread.environmentId);
+  }
 
   for (const environmentId of environmentIds) {
     if (get(environmentShell.stateValueAtom(environmentId)).status !== "live") {
@@ -69,6 +71,14 @@ const workspaceEvidenceLiveAtom = Atom.make((get) => {
 
   return true;
 }).pipe(Atom.withLabel("web-onboarding-workspace-evidence-live"));
+
+// Two or more chats all read as a used workspace. The gate stays mounted around the whole app,
+// so it watches just that, not every change in the list.
+const NO_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
+const countUpToTwo = (threads: ReadonlyArray<EnvironmentThreadShell>) =>
+  Math.min(threads.length, 2);
+const onlyThreadOf = (threads: ReadonlyArray<EnvironmentThreadShell>) =>
+  threads.length === 1 ? threads[0]! : null;
 
 export function FirstRunGate({
   enabled,
@@ -88,7 +98,8 @@ export function FirstRunGate({
   const bootstrapped = useAllEnvironmentShellsBootstrapped();
   const { environments, isReady: environmentCatalogReady } = useEnvironments();
   const projects = useProjects();
-  const threads = useThreadShells();
+  const threadCount = useAtomValue(environmentThreadShells.threadShellsAtom, countUpToTwo);
+  const onlyThread = useAtomValue(environmentThreadShells.threadShellsAtom, onlyThreadOf);
   const serverConfig = useAtomValue(primaryServerConfigAtom);
   const serverWelcome = useAtomValue(primaryServerWelcomeAtom);
   const primaryShellLive = useAtomValue(primaryShellLiveAtom);
@@ -114,16 +125,18 @@ export function FirstRunGate({
   // bootstrap project" just because its root string matches the primary cwd.
   const serverCwd = serverConfig?.cwd ?? null;
   const primaryEnvironmentId = serverConfig?.environment.environmentId ?? null;
-  const workspaceFresh = isFreshFirstRunWorkspace({
-    primaryEnvironmentId,
-    serverCwd,
-    bootstrapProjectId: serverWelcome?.bootstrapProjectId,
-    bootstrapThreadId: serverWelcome?.bootstrapThreadId,
-    bootstrapProjectCreated: serverWelcome?.bootstrapProjectCreated,
-    bootstrapThreadCreated: serverWelcome?.bootstrapThreadCreated,
-    projects,
-    threads,
-  });
+  const workspaceFresh =
+    threadCount < 2 &&
+    isFreshFirstRunWorkspace({
+      primaryEnvironmentId,
+      serverCwd,
+      bootstrapProjectId: serverWelcome?.bootstrapProjectId,
+      bootstrapThreadId: serverWelcome?.bootstrapThreadId,
+      bootstrapProjectCreated: serverWelcome?.bootstrapProjectCreated,
+      bootstrapThreadCreated: serverWelcome?.bootstrapThreadCreated,
+      projects,
+      threads: onlyThread === null ? NO_THREADS : [onlyThread],
+    });
 
   const { decision: nextDecision, persistCompletion } = hostedStatic
     ? resolveHostedFirstRunDecision({
@@ -148,7 +161,7 @@ export function FirstRunGate({
         serverConfigAvailable: serverConfig !== null,
         workspaceFresh,
         projectCount: projects.length,
-        threadCount: threads.length,
+        threadCount,
       });
 
   useEffect(() => {

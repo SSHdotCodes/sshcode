@@ -9,9 +9,11 @@ import {
 } from "@t3tools/contracts/relay";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -44,6 +46,11 @@ export class RelayEnvironmentDiscovery extends Context.Service<
   {
     readonly state: SubscriptionRef.SubscriptionRef<RelayEnvironmentDiscoveryState>;
     readonly refresh: Effect.Effect<void>;
+    /**
+     * The tunnel address the relay lists for an environment, also while the list is fetched
+     * again. Fetches the list when none has come yet.
+     */
+    readonly address: (environmentId: string) => Effect.Effect<string | undefined>;
   }
 >()("@t3tools/client-runtime/relay/discovery/RelayEnvironmentDiscovery") {}
 
@@ -109,6 +116,9 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
   const connectivity = yield* Connectivity.Connectivity;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
   const state = yield* SubscriptionRef.make(EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE);
+  const scope = yield* Scope.Scope;
+  /** The tunnel address of every environment in this account's last list. */
+  let listed: ReadonlyMap<string, string> | undefined;
   const refreshLock = yield* Semaphore.make(1);
   const hasRefreshed = yield* Ref.make(false);
   const accountGeneration = yield* Ref.make(0);
@@ -202,8 +212,9 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
     }));
   });
 
-  const refresh = refreshLock.withPermits(1)(
-    Effect.gen(function* () {
+  const refreshList = Effect.fnUntraced(
+    function* (onlyIfMissing: boolean) {
+      if (onlyIfMissing && listed !== undefined) return;
       yield* Ref.set(hasRefreshed, true);
       if ((yield* connectivity.status) === "offline") {
         yield* SubscriptionRef.update(state, (current) => ({
@@ -254,6 +265,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
         (!Option.isSome(accountId) || previousAccountId.value !== accountId.value)
       ) {
         generation = yield* Ref.updateAndGet(accountGeneration, (current) => current + 1);
+        listed = undefined;
         yield* Ref.set(refreshGeneration, generation);
       }
       yield* Ref.set(activeAccountId, accountId);
@@ -264,6 +276,12 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
       if ((yield* Ref.get(accountGeneration)) !== generation) {
         return;
       }
+      listed = new Map(
+        environments.map((environment) => [
+          environment.environmentId,
+          environment.endpoint.httpBaseUrl,
+        ]),
+      );
       const next = new Map<string, RelayDiscoveredEnvironment>();
       for (const environment of environments) {
         next.set(environment.environmentId, {
@@ -293,22 +311,40 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
         ...current,
         refreshing: false,
       }));
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const generation = yield* Ref.get(refreshGeneration);
-          if ((yield* Ref.get(accountGeneration)) !== generation) {
-            return;
-          }
-          yield* SubscriptionRef.update(state, (current) => ({
-            ...current,
-            refreshing: false,
-            error: Option.some(error),
-          }));
-        }),
-      ),
+    },
+    Effect.catch((error) =>
+      Effect.gen(function* () {
+        const generation = yield* Ref.get(refreshGeneration);
+        if ((yield* Ref.get(accountGeneration)) !== generation) {
+          return;
+        }
+        yield* SubscriptionRef.update(state, (current) => ({
+          ...current,
+          refreshing: false,
+          error: Option.some(error),
+        }));
+      }),
     ),
+    refreshLock.withPermits(1),
   );
+  const refresh = refreshList(false);
+
+  const address = Effect.fn("RelayEnvironmentDiscovery.address")(function* (environmentId: string) {
+    if (listed === undefined) {
+      const fetching = yield* refreshList(true).pipe(
+        Effect.forkIn(scope, { startImmediately: true }),
+      );
+      // The list is enough: the status of every environment on it can take much longer.
+      yield* Effect.raceFirst(
+        Fiber.await(fetching),
+        SubscriptionRef.changes(state).pipe(
+          Stream.filter(() => listed !== undefined),
+          Stream.runHead,
+        ),
+      );
+    }
+    return listed?.get(environmentId);
+  });
 
   yield* connectivity.changes.pipe(
     Stream.changes,
@@ -331,6 +367,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
         ? Effect.gen(function* () {
             yield* Ref.update(accountGeneration, (current) => current + 1);
             yield* Ref.set(activeAccountId, Option.none());
+            listed = undefined;
             yield* Ref.set(offlineReportFingerprints, new Map());
             yield* SubscriptionRef.set(state, EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE);
             // Refresh proactively — this wakeup fires when a session activates
@@ -344,7 +381,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
     Effect.forkScoped,
   );
 
-  return RelayEnvironmentDiscovery.of({ state, refresh });
+  return RelayEnvironmentDiscovery.of({ state, refresh, address });
 });
 
 export const layer = Layer.effect(RelayEnvironmentDiscovery, make());

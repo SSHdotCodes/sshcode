@@ -287,6 +287,8 @@ it("keeps a permanent send failure visible and retries with the same saved id", 
   };
   await act(async () => appAtomRegistry.set(pendingSends.sendsAtom, [failed]));
   expect(host.textContent).toContain("Side chat is unavailable");
+  type("new question");
+  expect(host.querySelector<HTMLButtonElement>("[aria-label=Send]")!.disabled).toBe(false);
   await act(async () =>
     host.querySelector<HTMLButtonElement>("[aria-label='Retry side question']")!.click(),
   );

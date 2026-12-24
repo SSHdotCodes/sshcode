@@ -1114,19 +1114,88 @@ describe("AcpRegistrySupport", () => {
     },
   );
 
-  it.effect("installs and reuses a registry binary in the managed cache", () => {
-    const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
+  it.effect("keeps a slow download's install lock from another process", () => {
     const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "./bin/example-agent",
-          args: ["acp"],
-          // SHA-256 of binaryBytes.
-          sha256: "97b29a636d7ddf7bf3567ae4d48c0f2a9b03943fd808b6efbf74f1dd3db131b7",
-        },
-      },
+      binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./example-agent" } },
     });
+    const stalled: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const downloading = Deferred.makeUnsafe<void>();
+    let downloads = 0;
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-registry-held-" });
+      const lockPath = `${cacheDir}/tools/example-agent/1.2.3/linux-x86_64.lock`;
+      // Two servers sharing one tools folder.
+      const catalog = () =>
+        AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: `${cacheDir}/tools`,
+          registryUrl,
+        });
+      const first = yield* catalog();
+      const second = yield* catalog();
+      const settle = TestClock.withLive(Effect.sleep("20 millis"));
+      // Lock mtimes are wall-clock times.
+      // @effect-diagnostics-next-line globalDateInEffect:off -- the lock file's mtime is real time.
+      yield* TestClock.setTime(Date.now());
+      const holding = yield* first.prepare({ agentId: agent.id }).pipe(Effect.forkChild);
+      yield* Deferred.await(downloading);
+      expect(yield* fs.exists(lockPath)).toBe(true);
+      // The download outlives the lock's stale age.
+      for (let minute = 0; minute < 6; minute++) {
+        yield* TestClock.adjust("1 minute");
+        yield* settle;
+      }
+      const waiting = yield* second.prepare({ agentId: agent.id }).pipe(Effect.forkChild);
+      yield* settle;
+      yield* settle;
+      expect(downloads).toBe(1);
+      for (const controller of stalled) controller.error(new Error("stopped"));
+      yield* Fiber.interrupt(waiting);
+      yield* Fiber.await(holding);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerResolver((request) => {
+          if (request.url === registryUrl)
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent))),
+            );
+          downloads++;
+          return Deferred.succeed(downloading, undefined).pipe(
+            Effect.as(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  new ReadableStream({ start: (controller) => void stalled.push(controller) }),
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  });
+
+  it.effect.each(["example-agent", "claude-acp"] as const)("installs and reuses %s", (agentId) => {
+    const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
+    const agent = {
+      ...makeAgent({
+        binary: {
+          "linux-x86_64": {
+            archive: archiveUrl,
+            cmd: `./bin/${agentId}`,
+            args: ["acp"],
+            // SHA-256 of binaryBytes.
+            sha256: "97b29a636d7ddf7bf3567ae4d48c0f2a9b03943fd808b6efbf74f1dd3db131b7",
+          },
+        },
+      }),
+      id: agentId,
+      ...(agentId === "claude-acp"
+        ? { repository: "https://github.com/agentclientprotocol/claude-agent-acp" }
+        : {}),
+    };
     const requests: Array<string> = [];
     return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1138,12 +1207,16 @@ describe("AcpRegistrySupport", () => {
         toolsDir: `${cacheDir}/tools`,
         registryUrl,
       });
-      const first = yield* resolver.resolve(settings(), "/workspace");
-      const second = yield* resolver.resolve(settings(), "/workspace");
+      const first = yield* resolver.resolve(settings({ agentId }), "/workspace", {});
+      const second = yield* resolver.resolve(settings({ agentId }), "/workspace", {});
 
       expect(first.spawn.command).toBe(second.spawn.command);
-      expect(first.spawn.command).toContain(
-        "/tools/example-agent/1.2.3/linux-x86_64/bin/example-agent",
+      expect(first.spawn.command).toContain(`/tools/${agentId}/1.2.3/linux-x86_64/bin/${agentId}`);
+      expect(first.spawn.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe(
+        agentId === "claude-acp" ? "128000" : undefined,
+      );
+      expect(second.spawn.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe(
+        first.spawn.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
       );
       expect(yield* fileSystem.readFileString(first.spawn.command)).toBe(
         "#!/bin/sh\necho example\n",
@@ -3105,6 +3178,88 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   },
 );
 
+// MiniMax Code 0.9.2 as a build before the database repair left it: the newest release, installed
+// and selected, whose compiled SQLite part was never fetched. No update ever replaces it.
+it.effect.each([
+  ["fetches the missing database part of an installed MiniMax once", false],
+  ["still starts MiniMax when its database part cannot be fetched", true],
+] as const)("%s", ([, offline]) =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const crypto = yield* Crypto.Crypto;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "acp-minimax-database-" }),
+    );
+    const prefix = `${root}/tools/minimax-code/0.9.2/npm`;
+    const modules = `${prefix}/lib/node_modules`;
+    const database = `${modules}/better-sqlite3/build/Release/better_sqlite3.node`;
+    const trusted = Hex.encode(
+      yield* crypto.digest("SHA-256", new TextEncoder().encode("ready-made")),
+    );
+    const files = {
+      [`${root}/bin/npm`]: `#!/bin/sh\n[ "$1" = root ] && echo ${modules} || echo ${prefix}\n`,
+      [`${modules}/@minimax-ai/code-acp/package.json`]: JSON.stringify({
+        name: "@minimax-ai/code-acp",
+        version: "0.9.2",
+        bin: { "code-acp": "acp.js" },
+      }),
+      [`${modules}/@minimax-ai/code/package.json`]: JSON.stringify({
+        name: "@minimax-ai/code",
+        version: "0.9.2",
+        optionalDependencies: { "better-sqlite3": "1.0.0" },
+      }),
+      [`${modules}/@minimax-ai/code/cli.js`]: "#!/usr/bin/env node\n",
+      [`${modules}/@minimax-ai/code/verify-native-install.mjs`]: `export const TRUSTED_BETTER_SQLITE3_PREBUILD_SHA256={"1.0.0":["${trusted}"]};`,
+      [`${modules}/better-sqlite3/package.json`]: JSON.stringify({
+        name: "better-sqlite3",
+        version: "1.0.0",
+        main: "index.js",
+      }),
+      [`${modules}/better-sqlite3/index.js`]:
+        "module.exports=class{prepare(){return{get:()=>({value:1})}}close(){}};",
+      [`${modules}/prebuild-install/package.json`]: `{"name":"prebuild-install","version":"1.0.0"}`,
+      [`${modules}/prebuild-install/bin.js`]: `const fs=require("node:fs");fs.appendFileSync("${root}/fetches","x");if(${offline})process.exit(1);fs.mkdirSync("build/Release",{recursive:true});fs.writeFileSync("build/Release/better_sqlite3.node","ready-made");`,
+    };
+    for (const [file, text] of Object.entries(files)) {
+      yield* fs.makeDirectory(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+      yield* fs.writeFileString(file, text);
+    }
+    yield* fs.chmod(`${root}/bin/npm`, 0o755);
+    yield* fs.chmod(`${modules}/@minimax-ai/code/cli.js`, 0o755);
+    yield* fs.symlink(process.execPath, `${root}/bin/node`);
+    yield* fs.makeDirectory(`${prefix}/bin`);
+    yield* fs.symlink("../lib/node_modules/@minimax-ai/code/cli.js", `${prefix}/bin/code-acp`);
+
+    const env = { HOME: root, PATH: `${root}/bin:${process.env.PATH ?? ""}` };
+    const agent: AcpRegistrySupport.AcpRegistryAgent = {
+      ...makeAgent({ npx: { package: "@minimax-ai/code-acp@0.9.2", args: ["acp"] } }),
+      id: "minimax-code",
+      version: "0.9.2",
+    };
+    const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+      cacheDir: root,
+      toolsDir: `${root}/tools`,
+      registryUrl,
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, env),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
+        ),
+      ),
+    );
+    const config = settings({ enabled: true, agentId: "minimax-code" });
+    for (let start = 0; start < 3; start++) {
+      const resolved = yield* catalog.resolve(config, root, env);
+      expect(resolved.spawn.command).toBe(`${prefix}/bin/code-acp`);
+    }
+    expect(yield* fs.exists(database)).toBe(!offline);
+    if (!offline) expect(yield* fs.readFileString(`${root}/fetches`)).toBe("x");
+  }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("Unexpected network")))),
+);
+
 // Mirrors Qwen Code's npm launcher (`cli-entry.js`, 0.30.6): a pin counts only when it names
 // the launcher's own real path, and otherwise a self-update record for that path wins.
 const qwenNpmLauncher = `#!/usr/bin/env node
@@ -3268,18 +3423,16 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         yield* fs.makeTempDirectoryScoped({ prefix: "acp-qwen-remote-" }),
       );
       // `InstalledHarness.ts` identifies this exact command as Remote's managed Qwen.
-      const managed = `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin/qwen`;
-      const packageRoot = `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/@qwen-code/qwen-code`;
+      const managed = `${home}/.local/share/sshcode/providers/node_modules/.bin/qwen`;
+      const packageRoot = `${home}/.local/share/sshcode/providers/node_modules/@qwen-code/qwen-code`;
       yield* fs.makeDirectory(packageRoot, { recursive: true });
-      yield* fs.makeDirectory(
-        `${home}/.local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin`,
-      );
+      yield* fs.makeDirectory(`${home}/.local/share/sshcode/providers/node_modules/.bin`);
       yield* fs.writeFileString(`${packageRoot}/cli.js`, qwenNpmLauncher);
       yield* fs.chmod(`${packageRoot}/cli.js`, 0o755);
       yield* fs.symlink("../@qwen-code/qwen-code/cli.js", managed);
       yield* fs.makeDirectory(`${home}/bin`);
       yield* fs.symlink(`${packageRoot}/cli.js`, `${home}/bin/qwen`);
-      const remoteState = `${home}/.local/share/rtx-pro-apps/sshcode/data/userdata`;
+      const remoteState = `${home}/.local/share/sshcode/data/userdata`;
       const host = yield* ProviderHost.ProviderHost;
       const resolveWith = (
         commandPath: string,

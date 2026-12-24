@@ -405,6 +405,10 @@
   font-variant-numeric: tabular-nums;
   opacity: 0.8;
 }
+/* A start time is short and is the point of the row; the title gives way first. */
+.now-row[data-tone="scheduled"] .now-status {
+  flex-shrink: 0;
+}
 /* A badge keeps its word; the title gives way first (it is still capped at 55%). */
 .now-row[data-tone="asking"] .now-status {
   flex-shrink: 0;

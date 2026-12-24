@@ -7,7 +7,9 @@ import { environmentServerConfigsAtom } from "../../state/server";
 import { useEnvironmentQuery } from "../../state/query";
 import { claudeRcEnvironment } from "../../state/claudeRc";
 import { Button } from "../ui/button";
-import { SidebarInset, SidebarTrigger } from "../ui/sidebar";
+import { SidebarInset } from "../ui/sidebar";
+import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { isElectron } from "../../env";
 import { TerminalSessionChat } from "./TerminalSessionChat";
 import { terminalHostPhase } from "@t3tools/client-runtime/terminal-sessions";
 
@@ -35,23 +37,25 @@ export function TerminalSessionRouteView(props: {
         <ReadyTerminalSession
           key={`${props.environmentId}:${props.sessionId}`}
           {...props}
-          label={environment?.label ?? "Machine"}
+          label={environment?.label ?? "Computer"}
           hostMessage={host.message}
           hostReady={host.phase === "ready"}
           onBack={back}
         />
       ) : (
-        <div className="flex h-full flex-col gap-3 p-4">
-          <SidebarTrigger />
-          <p role="status" className="text-sm text-muted-foreground">
-            {host.message ?? "Connecting…"}
-          </p>
-          <div>
-            <Button variant="ghost" onClick={back}>
+        <>
+          <WorkspacePageHeader electron={isElectron}>
+            <h1 className="text-sm font-medium">Remote sessions</h1>
+          </WorkspacePageHeader>
+          <div className="m-auto flex flex-col items-center gap-3 p-4">
+            <p role="status" className="text-sm text-muted-foreground">
+              {host.message ?? "Connecting…"}
+            </p>
+            <Button variant="outline" size="sm" onClick={back}>
               Back to Remote sessions
             </Button>
           </div>
-        </div>
+        </>
       )}
     </SidebarInset>
   );

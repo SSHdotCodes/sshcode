@@ -27,6 +27,7 @@ import {
   isTerminalToggleShortcut,
   resolveChatShortcutCommand,
   resolveShortcutCommand,
+  resolveWindowShortcutCommand,
   shouldShowThreadJumpHintsForModifiers,
   shortcutLabelForCommand,
   terminalDeleteShortcutData,
@@ -1864,5 +1865,25 @@ describe("attention jumps", () => {
       ),
     );
     assert.isAbove(reads, 0);
+  });
+});
+
+describe("resolveWindowShortcutCommand", () => {
+  const press = (key: string, selector: string | null) => ({
+    ...event({ key, code: `Key${key.toUpperCase()}`, ctrlKey: true }),
+    target: { closest: (asked: string) => (selector && asked.includes(selector) ? {} : null) },
+  });
+  const resolve = (input: Parameters<typeof resolveWindowShortcutCommand>[0]) =>
+    resolveWindowShortcutCommand(input, DEFAULT_RESOLVED_KEYBINDINGS, {
+      platform: "Linux",
+      readContext: () => ({ editableFocus: true, terminalFocus: false }),
+    });
+
+  it("undoes a chat action from the message box, which already passed on the key", () => {
+    assert.strictEqual(resolve(press("z", "composer-editor")), "thread.undo");
+  });
+
+  it("leaves mod+z to every other text field", () => {
+    assert.strictEqual(resolve(press("z", null)), null);
   });
 });

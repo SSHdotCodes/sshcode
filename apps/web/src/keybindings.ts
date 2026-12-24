@@ -255,6 +255,43 @@ export function resolveShortcutCommand(
   return null;
 }
 
+const unusedComposerUndos = new WeakSet<object>();
+
+/**
+ * For the message box, on a mod+z it has nothing to undo for. Its editor blocks the browser's
+ * default for every mod+z, which would otherwise look like a press it had used.
+ */
+export function markUnusedComposerUndo(event: object): void {
+  unusedComposerUndos.add(event);
+}
+
+/** Whether something before the window listener already acted on the press. */
+export function isShortcutTaken(event: { readonly defaultPrevented: boolean }): boolean {
+  return event.defaultPrevented && !unusedComposerUndos.has(event);
+}
+
+/**
+ * `resolveShortcutCommand` for the window listener, letting the chat actions' undo through from
+ * the message box. The editor takes mod+z first while it has something to undo, so a press that
+ * is not taken (`isShortcutTaken`) had nothing left to undo there. Archiving the open chat moves
+ * to an empty, focused message box, where "Ctrl+Z to undo" has to work.
+ */
+export function resolveWindowShortcutCommand(
+  event: ShortcutEventLike & { readonly target: unknown },
+  keybindings: ResolvedKeybindingsConfig,
+  options: ShortcutResolveOptions,
+): KeybindingCommand | null {
+  const command = resolveShortcutCommand(event, keybindings, options);
+  if (command !== null) return command;
+  const target = event.target as { closest?: (selector: string) => unknown } | null;
+  if (!target?.closest?.('[data-testid="composer-editor"]')) return null;
+  const outsideEditor = resolveShortcutCommand(event, keybindings, {
+    ...options,
+    readContext: () => ({ ...options.readContext?.(), editableFocus: false }),
+  });
+  return outsideEditor === "thread.undo" ? outsideEditor : null;
+}
+
 /** App shortcuts use the primary environment; script shortcuts belong to the active project. */
 export function resolveChatShortcutCommand(
   event: ShortcutEventLike,

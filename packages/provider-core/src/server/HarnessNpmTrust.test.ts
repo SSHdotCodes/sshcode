@@ -661,4 +661,111 @@ describe("npmTrustScript", () => {
       refusal("invalid arguments"),
     );
   });
+
+  it("allows an omitted repository only for @minimax-ai/code paired with @minimax-ai/code-acp at the same version", () => {
+    const launcherName = "@minimax-ai/code-acp";
+    const runtimeName = "@minimax-ai/code";
+    const minimaxManifest = (
+      name: string,
+      version: string,
+      extra: Record<string, unknown> = {},
+    ): Manifest => {
+      const m = release(name, version, { trusted: false });
+      m._npmUser = { name: "zhangyxy" };
+      return Object.assign(m, extra);
+    };
+    const buildFixture = (overrides: {
+      readonly launcherRepo?: unknown;
+      readonly runtimeExtra?: Record<string, unknown>;
+      readonly launcherLockVersion?: string;
+      readonly omitLauncherInLock?: boolean;
+    } = {}) => {
+      const launcher = minimaxManifest(
+        launcherName,
+        "0.9.1",
+        overrides.launcherRepo === undefined
+          ? { repository: { type: "git", url: "git+https://github.com/MiniMax-AI/minimax-code.git" } }
+          : overrides.launcherRepo === null
+            ? {}
+            : { repository: overrides.launcherRepo },
+      );
+      const runtime = minimaxManifest(runtimeName, "0.9.1", overrides.runtimeExtra);
+      const prevRuntime = minimaxManifest(runtimeName, "0.8.9");
+      const launcherVersion = overrides.launcherLockVersion ?? "0.9.1";
+      const launcherOther =
+        launcherVersion === "0.9.1"
+          ? launcher
+          : minimaxManifest(launcherName, launcherVersion, {
+              repository: { type: "git", url: "git+https://github.com/MiniMax-AI/minimax-code.git" },
+            });
+      const dependencies: Record<string, string> = { [runtimeName]: "0.9.1" };
+      const packages: Record<string, Record<string, unknown>> = {
+        "": { dependencies },
+        [`node_modules/${runtimeName}`]: {
+          version: runtime.version,
+          resolved: runtime.dist.tarball,
+          integrity: runtime.dist.integrity,
+        },
+      };
+      if (!overrides.omitLauncherInLock) {
+        dependencies[launcherName] = launcherVersion;
+        packages[`node_modules/${launcherName}`] = {
+          version: launcherOther.version,
+          resolved: launcherOther.dist.tarball,
+          integrity: launcherOther.dist.integrity,
+        };
+      }
+      const fixtures: Record<string, unknown> = {
+        [`${REGISTRY}${encodeName(launcherName)}/${launcher.version}`]: launcher,
+        [`${REGISTRY}${encodeName(launcherName)}/${launcherOther.version}`]: launcherOther,
+        [`${REGISTRY}${encodeName(runtimeName)}/${runtime.version}`]: runtime,
+        [`${REGISTRY}${encodeName(runtimeName)}/${prevRuntime.version}`]: prevRuntime,
+      };
+      return {
+        fixtures,
+        lock: { lockfileVersion: 3, packages },
+        args: [runtimeName, "0.9.1", "0.8.9", "$NPM"],
+      };
+    };
+
+    // Omitted repository on @minimax-ai/code passes when paired with @minimax-ai/code-acp@0.9.1.
+    const ok = run(buildFixture());
+    expect(ok.status).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({
+      publisher: "npm:zhangyxy",
+      repo: "MiniMax-AI/minimax-code",
+      provenance: false,
+    });
+
+    // Wrong repository on @minimax-ai/code is still refused.
+    expect(
+      run(buildFixture({ runtimeExtra: { repository: "git+https://github.com/other/minimax-code.git" } })),
+    ).toEqual(refusal("repository changed"));
+
+    // Wrong publisher on @minimax-ai/code is still refused.
+    expect(
+      run(buildFixture({ runtimeExtra: { _npmUser: { name: "someone" } } })),
+    ).toEqual(refusal("publisher changed"));
+
+    // Unpaired or version-mismatched launcher is refused.
+    expect(run(buildFixture({ omitLauncherInLock: true }))).toEqual(
+      refusal("repository not verified"),
+    );
+    expect(run(buildFixture({ launcherLockVersion: "0.8.9" }))).toEqual(
+      refusal("repository not verified"),
+    );
+
+    // Preflight without a lockfile pairing the launcher is refused.
+    const pre = buildFixture();
+    expect(run({ fixtures: pre.fixtures, args: [...pre.args, "preflight"] })).toEqual(
+      refusal("repository not verified"),
+    );
+
+    // The launcher itself (@minimax-ai/code-acp) may never omit repository.
+    const noLauncherRepo = buildFixture({ launcherRepo: null });
+    expect(run(noLauncherRepo)).toEqual(refusal("repository not verified"));
+    expect(
+      run({ ...noLauncherRepo, args: [launcherName, "0.9.1", "-", "$NPM"] }),
+    ).toEqual(refusal("repository not verified"));
+  });
 });

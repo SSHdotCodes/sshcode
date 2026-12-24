@@ -77,7 +77,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const sheet = () => host.querySelector<HTMLSpanElement>("span > span")!.style.backgroundImage;
+const sprite = () => host.querySelector<HTMLSpanElement>("[data-harness-mascot-sheet]")!;
+const sheet = () => sprite().style.backgroundImage;
 
 it("uses only visible time for idle drift and stops scheduling offscreen", async () => {
   await act(async () => root.render(<HarnessMascot driver="claudeAgent" />));
@@ -146,10 +147,9 @@ it.each([
     root.render(<HarnessMascot driver={driver} agentId={agentId} state="done" />),
   );
   expect(sheet()).toContain(`${id}-done.webp`);
-  const sprite = () => host.querySelector<HTMLSpanElement>("span > span")!;
-  const initial = sprite().style.backgroundPosition;
+  const initial = sprite().style.transform;
   act(() => vi.advanceTimersByTime(151));
-  expect(sprite().style.backgroundPosition).not.toBe(initial);
+  expect(sprite().style.transform).not.toBe(initial);
   act(() => vi.advanceTimersByTime(4000));
   expect(sheet()).toContain(`${id}-idle.webp`);
 });

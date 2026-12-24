@@ -4,9 +4,11 @@ import {
   ProjectId,
   RunId,
   RuntimeRequestId,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
@@ -25,6 +27,7 @@ import { isThreadWorking } from "./threadInbox.ts";
 import {
   childThreadInputsTitle,
   createEnvironmentThreadShellAtoms,
+  subagentSteps,
   threadDetailToShell,
 } from "./threadShell.ts";
 
@@ -382,6 +385,59 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("counts a subagent for attention only while something below or in it waits on the user", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const root = { ...v2ThreadShell, lastVisitedAt: null };
+    const subagent = (id: string, parentThreadId: ThreadId) => ({
+      ...root,
+      id: ThreadId.make(id),
+      status: "running" as const,
+      forkedFrom: null,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      lineage: {
+        rootThreadId: root.id,
+        parentThreadId,
+        relationshipToParent: "subagent" as const,
+      },
+    });
+    const middle = subagent("middle", root.id);
+    const leaf = subagent("leaf", middle.id);
+    const quiet = subagent("quiet", root.id);
+    const opened = { ...subagent("opened", root.id), lastVisitedAt: v2Now };
+    const snapshot = { ...v2ShellSnapshot, threads: [root, middle, leaf, quiet, opened] };
+    registry.set(snapshotAtom(environmentId), snapshot);
+    const release = registry.mount(threads.attentionThreadShellsAtom);
+    const ids = () => registry.get(threads.attentionThreadShellsAtom).map((thread) => thread.id);
+    const before = registry.get(threads.attentionThreadShellsAtom);
+    expect(ids()).toEqual([root.id, opened.id]);
+
+    registry.set(snapshotAtom(environmentId), {
+      ...snapshot,
+      threads: [root, { ...middle, title: "Streaming" }, leaf, quiet, opened],
+    });
+    expect(registry.get(threads.attentionThreadShellsAtom)).toBe(before);
+
+    // The one that asks, and the one it works for: its row carries the request too.
+    const asking = {
+      ...leaf,
+      pendingRuntimeRequest: {
+        kind: "command" as const,
+        id: RuntimeRequestId.make("ask"),
+        createdAt: v2Now,
+      },
+    };
+    registry.set(snapshotAtom(environmentId), {
+      ...snapshot,
+      threads: [root, middle, asking, quiet, opened],
+    });
+    expect(ids()).toEqual([root.id, middle.id, leaf.id, opened.id]);
+    registry.set(snapshotAtom(environmentId), snapshot);
+    expect(ids()).toEqual([root.id, opened.id]);
+    release();
+    registry.dispose();
+  });
+
   it("shows a provider-native subagent working only while its runless turn is live", () => {
     const thread = {
       ...v2ThreadShell,
@@ -472,6 +528,173 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("marks a lead whose subagent on another computer waits on the user", () => {
+    const { registry, threads, snapshotAtom } = makeHarness([environmentId, remoteEnvironmentId]);
+    const lead = v2ThreadShell;
+    const middle = {
+      ...lead,
+      id: ThreadId.make("middle"),
+      lineage: {
+        ...lead.lineage,
+        parentThreadId: lead.id,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    const away = {
+      ...lead,
+      id: ThreadId.make("away"),
+      title: "Runs elsewhere",
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      lineage: {
+        ...lead.lineage,
+        rootThreadId: ThreadId.make("away"),
+        parentThreadId: middle.id,
+        parentEnvironmentId: environmentId,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    // Another chat with the lead's id runs on the other computer; it is not the lead.
+    const namesake = { ...lead, title: "Same id, other computer" };
+    const show = (asker: Pick<typeof lead, "pendingRuntimeRequest">) =>
+      registry.set(snapshotAtom(remoteEnvironmentId), {
+        ...v2ShellSnapshot,
+        threads: [namesake, { ...away, ...asker }],
+      });
+    const row = threads.threadShellAtom({ environmentId, threadId: lead.id });
+    const other = threads.threadShellAtom({
+      environmentId: remoteEnvironmentId,
+      threadId: lead.id,
+    });
+    const inputs = threads.childThreadInputsAtom({ environmentId, threadId: lead.id });
+    const list = threads.navigationThreadShellsAtom;
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [lead, middle] });
+    show({ pendingRuntimeRequest: null });
+    const release = [row, other].map((atom) => registry.mount(atom));
+    release.push(registry.mount(inputs), registry.mount(list));
+    expect(registry.get(row)?.pendingSubagentRequest).toBeNull();
+
+    show({
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("approval"),
+        kind: "permission",
+        createdAt: v2Now,
+      },
+    });
+    expect(registry.get(row)?.pendingSubagentRequest).toBe("approval");
+    expect(registry.get(other)?.pendingSubagentRequest).toBeNull();
+    expect(registry.get(list).map((shell) => shell.pendingSubagentRequest)).toEqual([
+      "approval",
+      null,
+    ]);
+    expect(registry.get(inputs).map((shell) => [shell.environmentId, shell.title])).toEqual([
+      [remoteEnvironmentId, "Runs elsewhere"],
+    ]);
+
+    // Its lead answers a plain question; the user gives a key.
+    show({
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("question"),
+        kind: "user_input",
+        createdAt: v2Now,
+      },
+    });
+    expect(registry.get(row)?.pendingSubagentRequest).toBeNull();
+    expect(registry.get(inputs)).toEqual([]);
+    show({
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}key`),
+        kind: "user_input",
+        createdAt: v2Now,
+      },
+    });
+    expect(registry.get(row)?.pendingSubagentRequest).toBe("user_input");
+    release.forEach((stop) => stop());
+    registry.dispose();
+  });
+
+  it("lists a lead's working subagents on every computer in the order they started", () => {
+    const { registry, threads, snapshotAtom } = makeHarness([environmentId, remoteEnvironmentId]);
+    const lead = v2ThreadShell;
+    const child = (
+      id: string,
+      startedMs: number,
+      patch: Partial<typeof lead> = {},
+      parentEnvironmentId?: EnvironmentId,
+    ) => ({
+      ...lead,
+      id: ThreadId.make(id),
+      title: id,
+      createdAt: DateTime.makeUnsafe(startedMs),
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      lineage: {
+        ...lead.lineage,
+        parentThreadId: lead.id,
+        relationshipToParent: "subagent" as const,
+        ...(parentEnvironmentId ? { parentEnvironmentId } : {}),
+      },
+      ...patch,
+    });
+    const third = child("third", 3);
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [
+        lead,
+        third,
+        child("first", 1),
+        child("done", 1, { status: "idle", activityRunStatus: null }),
+        child("other lead", 1, {
+          lineage: { ...third.lineage, parentThreadId: ThreadId.make("elsewhere") },
+        }),
+        child("fork", 1, { lineage: { ...third.lineage, relationshipToParent: "fork" } }),
+      ],
+    });
+    registry.set(snapshotAtom(remoteEnvironmentId), {
+      ...v2ShellSnapshot,
+      // The second one's lead has the same id, on its own computer.
+      threads: [child("second", 2, {}, environmentId), child("its own", 1)],
+    });
+    const working = threads.workingSubagentsAtom({ environmentId, threadId: lead.id });
+    const release = registry.mount(working);
+    const rows = registry.get(working);
+    expect(rows.map((row) => [row.title, row.environmentId])).toEqual([
+      ["first", environmentId],
+      ["second", remoteEnvironmentId],
+      ["third", environmentId],
+    ]);
+
+    // Its steps change its row many times a minute, not its place.
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [lead, { ...third, status: "waiting" }, child("first", 1)],
+    });
+    expect(registry.get(working)).toBe(rows);
+
+    const [first, second, last] = rows;
+    expect(subagentSteps(rows, second!)).toEqual({
+      position: 2,
+      count: 3,
+      previous: first,
+      next: last,
+    });
+    expect(subagentSteps(rows, last!)).toMatchObject({
+      position: 3,
+      previous: second,
+      next: first,
+    });
+    expect(subagentSteps(rows, first!)).toMatchObject({
+      position: 1,
+      previous: last,
+      next: second,
+    });
+    // One that is done keeps its place among the others.
+    expect(subagentSteps([first!, last!], second!)).toMatchObject({ position: 2, count: 3 });
+    expect(subagentSteps([second!], second!)).toBeNull();
+    release();
+    registry.dispose();
+  });
+
   it("counts a subagent question on its parent only while the subagent runs", () => {
     const { registry, threads, snapshotAtom } = makeHarness();
     const root = v2ThreadShell;
@@ -519,7 +742,7 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
-  it("leaves a delegated task's question to the parent agent but still surfaces its approvals", () => {
+  it("leaves a delegated task's question to the parent agent but still surfaces its approvals and key requests", () => {
     const { registry, threads, snapshotAtom } = makeHarness();
     const root = v2ThreadShell;
     const child = {
@@ -561,6 +784,22 @@ describe("v2 thread shell lists", () => {
     });
     expect(registry.get(inputs).map((thread) => thread.id)).toEqual([child.id]);
     expect(rootShell()?.pendingSubagentRequest).toBe("approval");
+    // Only the user has a key, so the lead cannot answer that card.
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [
+        root,
+        {
+          ...child,
+          pendingRuntimeRequest: {
+            ...child.pendingRuntimeRequest,
+            id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}delegated:token`),
+          },
+        },
+      ],
+    });
+    expect(registry.get(inputs).map((thread) => thread.id)).toEqual([child.id]);
+    expect(rootShell()?.pendingSubagentRequest).toBe("user_input");
     disposeShells();
     dispose();
     registry.dispose();
@@ -780,4 +1019,219 @@ it("lists an agent-created top-level chat in the same project as a user-created 
   expect(
     harness.registry.get(harness.threads.navigationThreadShellsAtom).map((thread) => thread.id),
   ).toContain(created.id);
+});
+
+it("keeps incremental atom outputs identical to fresh evaluation across mixed shell stream events", () => {
+  const rootA = { ...v2ThreadShell, id: ThreadId.make("root-a"), title: "Root A" };
+  const rootB = {
+    ...v2ThreadShell,
+    id: ThreadId.make("root-b"),
+    projectId: otherProjectId,
+    title: "Root B",
+  };
+  const subA = {
+    ...v2ThreadShell,
+    id: ThreadId.make("sub-a"),
+    title: "Sub A",
+    lineage: {
+      rootThreadId: rootA.id,
+      parentThreadId: rootA.id,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+  const helper = { ...v2ThreadShell, id: ThreadId.make("models:helper"), title: "Models" };
+  const hiddenId = ThreadId.make("bot-home");
+  const hiddenThread = { ...v2ThreadShell, id: hiddenId, title: "Bot" };
+
+  const initial: OrchestrationV2ShellSnapshot = {
+    ...v2ShellSnapshot,
+    snapshotSequence: 1,
+    threads: [rootA, rootB, subA, helper, hiddenThread],
+  };
+
+  const hiddenAtom = Atom.family(() => Atom.make<ReadonlySet<string>>(new Set([hiddenId])));
+  const makeTracked = () => {
+    const base = makeHarness();
+    const threads = createEnvironmentThreadShellAtoms({
+      catalogValueAtom: base.catalogValueAtom,
+      snapshotAtom: base.snapshotAtom,
+      hiddenThreadIdsAtom: hiddenAtom,
+    });
+    return { ...base, threads };
+  };
+
+  const live = makeTracked();
+  live.registry.set(live.snapshotAtom(environmentId), initial);
+  const refs = [rootA.id, rootB.id, subA.id, helper.id].map((threadId) => ({
+    environmentId,
+    threadId,
+  }));
+  const disposers: Array<() => void> = [
+    live.registry.mount(live.threads.threadShellsAtom),
+    live.registry.mount(live.threads.topLevelThreadShellsAtom),
+    live.registry.mount(live.threads.navigationThreadShellsAtom),
+    live.registry.mount(live.threads.threadRefsAtom),
+    live.registry.mount(live.threads.environmentThreadRefsByProjectAtom(environmentId)),
+    live.registry.mount(live.threads.environmentThreadIndexAtom(environmentId)),
+    live.registry.mount(live.threads.modelManagerThreadRefAtom(environmentId)),
+    live.registry.mount(live.threads.hiddenOnlyProjectIdsAtom(environmentId)),
+    ...refs.map((ref) => live.registry.mount(live.threads.threadShellAtom(ref))),
+    ...refs.map((ref) => live.registry.mount(live.threads.childThreadInputsAtom(ref))),
+  ];
+  live.registry.get(live.threads.threadShellsAtom);
+  live.registry.get(live.threads.topLevelThreadShellsAtom);
+  live.registry.get(live.threads.navigationThreadShellsAtom);
+  live.registry.get(live.threads.threadRefsAtom);
+  live.registry.get(live.threads.environmentThreadRefsByProjectAtom(environmentId));
+  live.registry.get(live.threads.environmentThreadIndexAtom(environmentId));
+  live.registry.get(live.threads.modelManagerThreadRefAtom(environmentId));
+  live.registry.get(live.threads.hiddenOnlyProjectIdsAtom(environmentId));
+  for (const ref of refs) {
+    live.registry.get(live.threads.threadShellAtom(ref));
+    live.registry.get(live.threads.childThreadInputsAtom(ref));
+  }
+
+  const sequence = [
+    // 1. Subagent status update (should keep topLevel & navigation references identical)
+    {
+      kind: "thread.updated" as const,
+      sequence: 2,
+      location: "active" as const,
+      thread: { ...subA, title: "Sub A working", status: "running" as const },
+    },
+    // 2. Subagent asks user input (must propagate pendingSubagentRequest & childThreadInputs)
+    {
+      kind: "thread.updated" as const,
+      sequence: 3,
+      location: "active" as const,
+      thread: {
+        ...subA,
+        title: "Sub A asking",
+        status: "waiting" as const,
+        activityRunStatus: "waiting" as const,
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("req-1"),
+          kind: "user_input" as const,
+          createdAt: v2Now,
+        },
+      },
+    },
+    // 3. Unrelated top-level update while subagent waits
+    {
+      kind: "thread.updated" as const,
+      sequence: 4,
+      location: "active" as const,
+      thread: { ...rootB, title: "Root B updated" },
+    },
+    // 4. Models helper starts running
+    {
+      kind: "thread.updated" as const,
+      sequence: 5,
+      location: "active" as const,
+      thread: { ...helper, status: "running" as const },
+    },
+    // 5. Root A moves project
+    {
+      kind: "thread.updated" as const,
+      sequence: 6,
+      location: "active" as const,
+      thread: { ...rootA, projectId: otherProjectId },
+    },
+    // 6. Root B archived
+    {
+      kind: "thread.updated" as const,
+      sequence: 7,
+      location: "active" as const,
+      thread: { ...rootB, title: "Root B updated", archivedAt: v2Now },
+    },
+    // 7. Subagent clears request
+    {
+      kind: "thread.updated" as const,
+      sequence: 8,
+      location: "active" as const,
+      thread: {
+        ...subA,
+        title: "Sub A done",
+        status: "completed" as const,
+        activityRunStatus: null,
+        pendingRuntimeRequest: null,
+      },
+    },
+    // 8. Thread removed
+    {
+      kind: "thread.removed" as const,
+      sequence: 9,
+      location: "active" as const,
+      threadId: rootB.id,
+    },
+  ];
+
+  let snapshot = initial;
+  try {
+    const beforeTopLevel = live.registry.get(live.threads.topLevelThreadShellsAtom);
+    const beforeNav = live.registry.get(live.threads.navigationThreadShellsAtom);
+    for (const [stepIndex, event] of sequence.entries()) {
+      snapshot = applyShellStreamEvent(snapshot, event);
+      live.registry.set(live.snapshotAtom(environmentId), snapshot);
+
+      if (stepIndex === 0) {
+        // Subagent non-request update leaves top-level lists untouched by reference.
+        expect(live.registry.get(live.threads.topLevelThreadShellsAtom)).toBe(beforeTopLevel);
+        expect(live.registry.get(live.threads.navigationThreadShellsAtom)).toBe(beforeNav);
+      }
+
+      // Compare every atom output against a brand-new cold registry on the same snapshot.
+      const fresh = makeTracked();
+      fresh.registry.set(fresh.snapshotAtom(environmentId), snapshot);
+      try {
+        expect(live.registry.get(live.threads.threadShellsAtom)).toEqual(
+          fresh.registry.get(fresh.threads.threadShellsAtom),
+        );
+        expect(live.registry.get(live.threads.topLevelThreadShellsAtom)).toEqual(
+          fresh.registry.get(fresh.threads.topLevelThreadShellsAtom),
+        );
+        expect(live.registry.get(live.threads.navigationThreadShellsAtom)).toEqual(
+          fresh.registry.get(fresh.threads.navigationThreadShellsAtom),
+        );
+        expect(live.registry.get(live.threads.threadRefsAtom)).toEqual(
+          fresh.registry.get(fresh.threads.threadRefsAtom),
+        );
+        expect(
+          Array.from(
+            live.registry.get(live.threads.environmentThreadRefsByProjectAtom(environmentId)),
+          ),
+        ).toEqual(
+          Array.from(
+            fresh.registry.get(fresh.threads.environmentThreadRefsByProjectAtom(environmentId)),
+          ),
+        );
+        expect(
+          Array.from(live.registry.get(live.threads.environmentThreadIndexAtom(environmentId))),
+        ).toEqual(
+          Array.from(fresh.registry.get(fresh.threads.environmentThreadIndexAtom(environmentId))),
+        );
+        expect(live.registry.get(live.threads.modelManagerThreadRefAtom(environmentId))).toEqual(
+          fresh.registry.get(fresh.threads.modelManagerThreadRefAtom(environmentId)),
+        );
+        expect(
+          Array.from(live.registry.get(live.threads.hiddenOnlyProjectIdsAtom(environmentId))),
+        ).toEqual(
+          Array.from(fresh.registry.get(fresh.threads.hiddenOnlyProjectIdsAtom(environmentId))),
+        );
+        for (const ref of refs) {
+          expect(live.registry.get(live.threads.threadShellAtom(ref))).toEqual(
+            fresh.registry.get(fresh.threads.threadShellAtom(ref)),
+          );
+          expect(live.registry.get(live.threads.childThreadInputsAtom(ref))).toEqual(
+            fresh.registry.get(fresh.threads.childThreadInputsAtom(ref)),
+          );
+        }
+      } finally {
+        fresh.registry.dispose();
+      }
+    }
+  } finally {
+    for (const dispose of disposers) dispose();
+    live.registry.dispose();
+  }
 });

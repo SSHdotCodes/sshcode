@@ -147,7 +147,6 @@ export interface LinkFileSeam {
 
 export const LINK_RECONNECT_INITIAL_MS = 1_000;
 export const LINK_RECONNECT_MAX_MS = 5 * 60 * 1_000;
-export const LINK_UNREACHABLE_AFTER_MS = 10 * 60 * 1_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
 const ACTIVITY_STORE_MS = MINUTE_MS;
@@ -159,6 +158,11 @@ const FACTS_GAP_MS = LINK_LIMITS.factsIntervalMs + 250;
  */
 const OUTBOX_FLUSH_BATCH_SIZE = 10;
 const OUTBOX_FLUSH_WINDOW_MS = 1_050;
+/**
+ * How long messages wait once the peer takes no more for now: its 30 per 10 minutes or 300 a day
+ * are used up, or 50 already wait for its owner. It does not count the ones it refuses.
+ */
+export const OUTBOX_RETRY_MS = 2 * MINUTE_MS;
 const EARLY_FACTS_CAP = 256;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const textEncoder = new TextEncoder();
@@ -322,6 +326,10 @@ export const makeLinkRuntime = (
       string,
       { readonly handleId: number; fiber?: Fiber.Fiber<void, never> }
     >();
+    /** Links whose peer takes no more messages for now; the fiber asks again with the oldest one. */
+    const outboxWaits = new Map<string, Fiber.Fiber<void, never>>();
+    /** Links that said so already; the next message taken clears it. */
+    const outboxWaitTold = new Set<string>();
     const linksCache = new Map<string, StoredRemoteLink>();
     /** Host facts set before the dialer's first socket made a record; that socket takes them (M3). */
     const earlyFacts = new Map<string, LinkFactsFrame>();
@@ -510,6 +518,7 @@ export const makeLinkRuntime = (
         factsSentAt.delete(linkId);
         factsDue.delete(linkId);
         hostFibers.delete(linkId);
+        outboxWaitTold.delete(linkId);
         for (const [id, cached] of linksCache)
           if (
             cached.state === "ended" &&
@@ -567,12 +576,47 @@ export const makeLinkRuntime = (
       yield* stopAllFibersFork;
     });
 
+    const stopOutboxFlush = (linkId: string) =>
+      Effect.suspend(() => {
+        const flush = outboxFlushes.get(linkId);
+        outboxFlushes.delete(linkId);
+        return flush?.fiber === undefined ? Effect.void : Fiber.interrupt(flush.fiber);
+      });
+
+    /**
+     * The peer takes no more for now, so everything stays in the outbox. Only the oldest message
+     * goes out now and then: once the peer takes it, `onAck` sends the rest, still in order.
+     */
+    const retryOutboxLater = (linkId: string) =>
+      Effect.gen(function* () {
+        yield* stopOutboxFlush(linkId);
+        if (outboxWaits.has(linkId)) return;
+        const fiber = yield* Effect.gen(function* () {
+          while (true) {
+            yield* Effect.sleep(Duration.millis(OUTBOX_RETRY_MS));
+            const handle = registry.get(linkId);
+            const link = linksCache.get(linkId);
+            const oldest = link?.outbox[0];
+            // A new socket sends the whole outbox itself.
+            if (oldest === undefined || link?.state !== "active" || !handle?.isOpen()) {
+              outboxWaits.delete(linkId);
+              return;
+            }
+            yield* handle
+              .sendFrame({ t: "msg", id: oldest.id, text: oldest.text, sentAt: oldest.sentAt })
+              .pipe(Effect.catchCause(() => Effect.void));
+          }
+        }).pipe(Effect.forkIn(scope));
+        outboxWaits.set(linkId, fiber);
+      });
+
     const flushOutboxOnActiveSocket = (linkId: string) =>
       Effect.gen(function* () {
-        const previousFlush = outboxFlushes.get(linkId);
-        if (previousFlush) {
-          outboxFlushes.delete(linkId);
-          if (previousFlush.fiber) yield* Fiber.interrupt(previousFlush.fiber);
+        yield* stopOutboxFlush(linkId);
+        const wait = outboxWaits.get(linkId);
+        if (wait) {
+          outboxWaits.delete(linkId);
+          yield* Fiber.interrupt(wait);
         }
         const handle = registry.get(linkId);
         const current = linksCache.get(linkId);
@@ -948,6 +992,7 @@ export const makeLinkRuntime = (
             onMessage: (frame) => options.messageSeam.onMessage(input.linkId, frame),
             onAck: (messageId, status) =>
               Effect.gen(function* () {
+                outboxWaitTold.delete(input.linkId);
                 yield* mutateLink(input.linkId, (existing) => ({
                   ...existing,
                   outbox: existing.outbox.filter((entry) => entry.id !== messageId),
@@ -957,10 +1002,20 @@ export const makeLinkRuntime = (
                     .onMessageAck(input.linkId, messageId, status)
                     .pipe(Effect.catchCause(() => Effect.void));
                 }
+                if (outboxWaits.has(input.linkId)) yield* flushOutboxOnActiveSocket(input.linkId);
               }),
             onRefused: (messageId, reason) =>
               Effect.gen(function* () {
-                if (messageId !== undefined && reason !== "busy") {
+                if (messageId !== undefined && (reason === "rate" || reason === "busy")) {
+                  // One no longer in the outbox was given up on or taken already.
+                  const waits = linksCache
+                    .get(input.linkId)
+                    ?.outbox.some((entry) => entry.id === messageId);
+                  if (!waits) return;
+                  yield* retryOutboxLater(input.linkId);
+                  if (outboxWaitTold.has(input.linkId)) return;
+                  outboxWaitTold.add(input.linkId);
+                } else if (messageId !== undefined) {
                   yield* mutateLink(input.linkId, (existing) => ({
                     ...existing,
                     outbox: existing.outbox.filter((entry) => entry.id !== messageId),
@@ -1188,6 +1243,10 @@ export const makeLinkRuntime = (
           if (flush.fiber) yield* Fiber.interrupt(flush.fiber);
         }
         outboxFlushes.clear();
+        for (const fiber of outboxWaits.values()) {
+          yield* Fiber.interrupt(fiber);
+        }
+        outboxWaits.clear();
         for (const fiber of hostFibers.values()) {
           yield* Fiber.interrupt(fiber);
         }
@@ -1302,7 +1361,8 @@ export const makeLinkRuntime = (
         if (waiting !== undefined) {
           const open = registry.get(linkId);
           const flushingOnOpen =
-            open !== undefined && outboxFlushes.get(linkId)?.handleId === open.id;
+            outboxWaits.has(linkId) ||
+            (open !== undefined && outboxFlushes.get(linkId)?.handleId === open.id);
           if (open?.isOpen() && current.state === "active" && !flushingOnOpen) {
             const resent = yield* open
               .sendFrame({ t: "msg", id, text: waiting.text, sentAt: waiting.sentAt })
@@ -1339,7 +1399,8 @@ export const makeLinkRuntime = (
         const handle = registry.get(linkId);
         const latest = linksCache.get(linkId);
         const flushingOnHandle =
-          handle !== undefined && outboxFlushes.get(linkId)?.handleId === handle.id;
+          outboxWaits.has(linkId) ||
+          (handle !== undefined && outboxFlushes.get(linkId)?.handleId === handle.id);
         if (handle && handle.isOpen() && latest?.state === "active" && !flushingOnHandle) {
           const sent = yield* handle.sendFrame({ t: "msg", id, text, sentAt }).pipe(
             Effect.as(true),

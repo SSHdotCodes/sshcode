@@ -74,6 +74,10 @@ export function ImageMarkupEditor(props: {
   onCancel: () => void;
   onClose: () => void;
   onReplace: (item: ExpandedImageItem) => void;
+  /** Leaves markup from the finished picture, which may not be saved anywhere yet. */
+  onBack: () => void;
+  /** Reports whether leaving now would lose marks. */
+  onUnsavedChange: (unsaved: boolean) => void;
 }) {
   const composer = useContext(ImageMarkupContext);
   const [replacingDraft] = useState(() => composer?.isDraft(props.item) ?? false);
@@ -93,6 +97,17 @@ export function ImageMarkupEditor(props: {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ file: File; url: string } | null>(null);
   const resultUrl = useRef<string | null>(null);
+  // The marks the user last saved or copied out, so leaving them is not a loss.
+  const [keptMarks, setKeptMarks] = useState<readonly MarkupItem[] | null>(null);
+  const unsaved =
+    !!drawing ||
+    !!editing?.content.trim() ||
+    (history.present.length > 0 && history.present !== keptMarks);
+  const { onUnsavedChange } = props;
+  useEffect(() => {
+    onUnsavedChange(unsaved);
+    return () => onUnsavedChange(false);
+  }, [onUnsavedChange, unsaved]);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -260,7 +275,15 @@ export function ImageMarkupEditor(props: {
             <MediaActionButtons
               source={{ kind: "image", name: result.file.name, src: result.url }}
               renderButton={({ label, disabled, onClick }) => (
-                <Button key={label} variant="overlay" disabled={disabled} onClick={onClick}>
+                <Button
+                  key={label}
+                  variant="overlay"
+                  disabled={disabled}
+                  onClick={() => {
+                    setKeptMarks(history.present);
+                    onClick();
+                  }}
+                >
                   {label}
                 </Button>
               )}
@@ -275,7 +298,7 @@ export function ImageMarkupEditor(props: {
             >
               Keep editing
             </Button>
-            <Button variant="overlay" onClick={props.onCancel}>
+            <Button variant="overlay" onClick={props.onBack}>
               Back to preview
             </Button>
           </>
@@ -617,7 +640,8 @@ export function ImageMarkupEditor(props: {
                   setEditing(null);
                 }}
                 onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  if (event.key !== "Enter" && event.key !== "Escape") return;
+                  if (event.nativeEvent.isComposing) return;
                   event.preventDefault();
                   event.stopPropagation();
                   stage.current?.focus({ preventScroll: true });

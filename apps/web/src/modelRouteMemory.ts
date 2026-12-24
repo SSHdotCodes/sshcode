@@ -1,3 +1,4 @@
+import { balancedStickyModelRerouter } from "@t3tools/client-runtime/account-routes";
 import {
   type MakerModel,
   type ModelRoute,
@@ -5,7 +6,6 @@ import {
   type ModelRouteSource,
   parseModelRouteMemory,
   rememberChosenModelRoute,
-  stickyModelRerouter,
 } from "@t3tools/client-runtime/model-makers";
 
 /**
@@ -39,9 +39,10 @@ export function saveModelRoute<T extends ModelRouteSource>(
 }
 
 /**
- * For the new-chat resolver: a model this device remembers on a gateway starts on its
- * maker's own harness once that offers it, unless the gateway was picked over that harness.
+ * For the new-chat resolver: models with a preferred native harness start on that harness
+ * (balanced across its accounts) and move to another harness only when every startable
+ * native account is tight or out.
  */
 export const rerouteStickyModel = (
-  preferences: Parameters<typeof stickyModelRerouter>[0]["preferences"],
-) => stickyModelRerouter({ memory: readModelRouteMemory, preferences });
+  preferences: Parameters<typeof balancedStickyModelRerouter>[0]["preferences"],
+) => balancedStickyModelRerouter({ memory: readModelRouteMemory, preferences });

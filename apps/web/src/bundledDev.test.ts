@@ -29,12 +29,24 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
   try {
     await NodeFSP.mkdir(NodePath.join(root, "src/lib"), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(root, "package.json"), '{"type":"module"}');
-    for (const file of ["index.html", "src/bootstrap.ts", "src/lib/bootError.ts"]) {
+    await NodeFSP.mkdir(NodePath.join(root, "src/chatWindow"));
+    for (const file of [
+      "index.html",
+      "src/bootstrap.ts",
+      "src/chatWindow/chatWindowRole.ts",
+      "src/lib/bootError.ts",
+      "src/lib/bootMessage.ts",
+      "src/lib/serverTrouble.ts",
+    ]) {
       await NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(root, file));
     }
     await NodeFSP.writeFile(
       NodePath.join(root, "src/shared.tsx"),
       "export function Shared() { return <div>ready</div>; }",
+    );
+    await NodeFSP.writeFile(
+      NodePath.join(root, "src/chatWindow/main.ts"),
+      "export const startup = Promise.resolve();",
     );
     await NodeFSP.writeFile(
       NodePath.join(root, "src/main.tsx"),

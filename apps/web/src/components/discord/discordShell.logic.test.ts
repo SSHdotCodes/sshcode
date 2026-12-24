@@ -105,17 +105,42 @@ describe("machine navigation", () => {
     expect(
       count(failed("child", { lastVisitedAt: null, lineage: child("child", "parent").lineage })),
     ).toBe(0);
+    expect(
+      count(
+        thread("archived", {
+          hasPendingApprovals: true,
+          archivedAt: "2026-10-25T12:00:00Z",
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      count(
+        thread("snoozed", {
+          hasPendingApprovals: true,
+          snoozedUntil: "2026-10-25T15:00:00Z",
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      count(
+        thread("woke", {
+          hasPendingApprovals: true,
+          snoozedUntil: "2026-10-25T12:00:00Z",
+        }),
+      ),
+    ).toBe(1);
 
     const counts = machineAttentionCounts(
       [
         // Shown under another machine: its own key still finds this browser's visit.
-        { ...legacy, id: ThreadId.make("moved"), visitKey: "mac:moved" },
+        { ...legacy, id: ThreadId.make("moved"), environmentId: EnvironmentId.make("tower") },
         failed("fresh", { lastVisitedAt: "2026-10-25T11:00:00Z" }),
       ],
-      { "mac:moved": "2026-10-25T12:30:00Z" },
+      { "tower:moved": "2026-10-25T12:30:00Z" },
       now,
+      () => machine,
     );
-    expect(counts.get(machine)).toBe(1);
+    expect([...counts]).toEqual([[machine, 1]]);
   });
 });
 

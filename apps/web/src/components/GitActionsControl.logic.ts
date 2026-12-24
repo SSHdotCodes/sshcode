@@ -1,9 +1,11 @@
-import type {
-  GitRunStackedActionResult,
-  GitStackedAction,
-  VcsStatusResult,
+import {
+  TextGenerationError,
+  type GitRunStackedActionResult,
+  type GitStackedAction,
+  type VcsStatusResult,
 } from "@t3tools/contracts";
 import { isTemporaryWorktreeBranch } from "@t3tools/shared/git";
+import * as Schema from "effect/Schema";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import type { ChangeRequestTerminology } from "@t3tools/client-runtime/source-control-clients";
 
@@ -125,7 +127,7 @@ export function buildGitActionProgressStages(input: {
   terminology?: ChangeRequestTerminology;
 }): string[] {
   const terminology = input.terminology ?? sourceControlClients.get(undefined).changeRequest;
-  const branchStages = input.featureBranch ? ["Preparing feature ref…"] : [];
+  const branchStages = input.featureBranch ? ["Preparing feature branch…"] : [];
   const pushStage = input.pushTarget ? `Pushing to ${input.pushTarget}…` : "Pushing…";
   const prStages = [
     `Preparing ${terminology.shortLabel}…`,
@@ -259,7 +261,7 @@ export function resolveQuickAction(
       label: "Commit",
       disabled: true,
       kind: "show_hint",
-      hint: `Create and checkout a ref before pushing or opening a ${terminology.singular}.`,
+      hint: `Create a branch before pushing or opening a ${terminology.singular}.`,
     };
   }
 
@@ -320,7 +322,7 @@ export function resolveQuickAction(
 
   if (isDiverged) {
     return {
-      label: "Sync ref",
+      label: "Sync branch",
       disabled: true,
       kind: "show_hint",
       hint: "Branch has diverged from upstream. Rebase/merge first.",
@@ -400,19 +402,19 @@ export function resolveDefaultBranchActionDialogCopy(input: {
   terminology?: ChangeRequestTerminology;
 }): DefaultBranchActionDialogCopy {
   const branchLabel = input.branchName;
-  const suffix = ` on "${branchLabel}". You can continue on this ref or create a feature ref and run the same action there.`;
+  const suffix = ` on "${branchLabel}". Continue on this branch, or create a feature branch and do the same there.`;
   const terminology = input.terminology ?? sourceControlClients.get(undefined).changeRequest;
 
   if (input.action === "push" || input.action === "commit_push") {
     if (input.includesCommit) {
       return {
-        title: "Commit & push to default ref?",
+        title: "Commit & push to default branch?",
         description: `This action will commit and push changes${suffix}`,
         continueLabel: `Commit & push to ${branchLabel}`,
       };
     }
     return {
-      title: "Push to default ref?",
+      title: "Push to default branch?",
       description: `This action will push local commits${suffix}`,
       continueLabel: `Push to ${branchLabel}`,
     };
@@ -420,13 +422,13 @@ export function resolveDefaultBranchActionDialogCopy(input: {
 
   if (input.includesCommit) {
     return {
-      title: `Commit, push & create ${terminology.shortLabel} from default ref?`,
+      title: `Commit, push & create ${terminology.shortLabel} from default branch?`,
       description: `This action will commit, push, and create a ${terminology.singular}${suffix}`,
       continueLabel: `Commit, push & create ${terminology.shortLabel}`,
     };
   }
   return {
-    title: `Push & create ${terminology.shortLabel} from default ref?`,
+    title: `Push & create ${terminology.shortLabel} from default branch?`,
     description: `This action will push local commits and create a ${terminology.singular}${suffix}`,
     continueLabel: `Push & create ${terminology.shortLabel}`,
   };
@@ -486,3 +488,28 @@ export function resolveLiveThreadBranchUpdate(input: {
 
 // Re-export from shared for backwards compatibility in this module's exports
 export { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
+
+const isTextGenerationError = Schema.is(TextGenerationError);
+const GENERATED_TEXT_FAILURES: Partial<Record<string, string>> = {
+  generateCommitMessage: "Could not write the commit message",
+  generatePrContent: "Could not write the pull request text",
+  generateBranchName: "Could not name the branch",
+};
+
+/** What the toast says when a git action fails. */
+export function describeGitActionFailure(error: unknown): { title: string; description: string } {
+  if (isTextGenerationError(error)) {
+    const ownMessage =
+      error.operation === "generateCommitMessage"
+        ? " To type the message yourself, choose Commit in the Git menu."
+        : "";
+    return {
+      title: GENERATED_TEXT_FAILURES[error.operation] ?? "Could not generate text",
+      description: `${error.detail.replace(/[.\s]+$/, "")}.${ownMessage} To use another model, open Settings \u203a Source control.`,
+    };
+  }
+  return {
+    title: "Action failed",
+    description: error instanceof Error ? error.message : "An error occurred.",
+  };
+}

@@ -17,6 +17,7 @@ import {
   clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
+  isComposerEnterShortcut,
   composerStateAtPromptEnd,
   detectComposerTrigger,
   expandCollapsedComposerCursor,
@@ -213,6 +214,16 @@ describe("composerSubmissionIntentForKey", () => {
         event: { ...enter, ...event },
       }),
     ).toBe("background");
+  });
+
+  it("knows an Enter that belongs to a shortcut from one that makes a line", () => {
+    // ⌘⇧Enter steers a waiting message; without one it must not fall through to a new line.
+    expect(
+      isComposerEnterShortcut({ ...input, event: { ...enter, ctrlKey: true, shiftKey: true } }),
+    ).toBe(true);
+    for (const event of [enter, { ...enter, shiftKey: true }, { ...enter, altKey: true }]) {
+      expect(isComposerEnterShortcut({ ...input, event })).toBe(false);
+    }
   });
 
   it("uses remapped keys and removes the old action bindings", () => {

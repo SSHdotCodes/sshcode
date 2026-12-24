@@ -1,20 +1,10 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { AtomRegistry } from "effect/reactivity";
-import {
-  Activity,
-  createContext,
-  use,
-  useEffect,
-  useLayoutEffect,
-  useState,
-  type ReactNode,
-} from "react";
+import { Activity, use, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 
-const KeptChatPaneHiddenContext = createContext(false);
+import { KeptViewHiddenContext, useKeptViewHidden } from "../../lib/keptViewHidden";
 
-export function useKeptChatPaneHidden() {
-  return use(KeptChatPaneHiddenContext);
-}
+export const useKeptChatPaneHidden = useKeptViewHidden;
 
 /**
  * A chat view that stays mounted after it leaves the screen. <Activity> hides it:
@@ -25,6 +15,8 @@ export function useKeptChatPaneHidden() {
  * notifications, so a revealed view re-renders only for data that really changed.
  */
 export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
+  // The chat area around a shown chat can itself be hidden, behind Settings for example.
+  const hiddenWithin = useKeptChatPaneHidden();
   const appRegistry = use(RegistryContext);
   const [pane] = useState(() => createPaneRegistry(appRegistry));
   // Layout effects run before the passive cleanups that release subscriptions.
@@ -37,9 +29,9 @@ export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
   useEffect(() => pane.releaseHeld, [pane]);
   return (
     <RegistryContext value={pane.registry}>
-      <KeptChatPaneHiddenContext value={props.hidden}>
+      <KeptViewHiddenContext value={props.hidden || hiddenWithin}>
         <Activity mode={props.hidden ? "hidden" : "visible"}>{props.children}</Activity>
-      </KeptChatPaneHiddenContext>
+      </KeptViewHiddenContext>
     </RegistryContext>
   );
 }

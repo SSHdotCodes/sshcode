@@ -290,7 +290,10 @@ it.effect(
       commitAll(worktree, "task");
       const before = head(repo);
       const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
-      assert.equal(result.text, "The task changed while checks ran. Nothing changed.");
+      assert.equal(
+        result.text,
+        "The task changed while checks ran. Nothing changed; call merge_task again.",
+      );
       assert.equal(head(repo), before);
       assert.isTrue(NodeFS.existsSync(worktree));
       assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));

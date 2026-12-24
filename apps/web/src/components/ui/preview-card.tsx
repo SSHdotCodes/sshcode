@@ -1,5 +1,6 @@
 import { PreviewCard as PreviewCardPrimitive } from "@base-ui/react/preview-card";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 
 const PreviewCard = PreviewCardPrimitive.Root;
@@ -19,8 +20,9 @@ function PreviewCardPopup({
   side?: PreviewCardPrimitive.Positioner.Props["side"];
   sideOffset?: PreviewCardPrimitive.Positioner.Props["sideOffset"];
 }) {
+  const viewHidden = useKeptViewHidden();
   return (
-    <PreviewCardPrimitive.Portal>
+    <PreviewCardPrimitive.Portal hidden={viewHidden}>
       <PreviewCardPrimitive.Positioner
         align={align}
         className="z-[140] max-w-(--available-width)"

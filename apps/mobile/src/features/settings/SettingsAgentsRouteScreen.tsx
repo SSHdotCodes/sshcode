@@ -25,6 +25,7 @@ import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { AgentLevelSliderRow } from "./agents/AgentLevelSliderRow";
+import { MOBILE_AGENTS_SETTINGS_EXTENSIONS, useExtensionEnvironmentId } from "./agents/extensions";
 import { TokenCostLine } from "./agents/TokenCostLine";
 import { useSyncedAgentBehavior } from "./agents/useSyncedAgentBehavior";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -60,6 +61,9 @@ export function SettingsAgentsRouteScreen() {
   if (pending !== null && !sameLevels(pending.from, synced)) setPending(null);
   const shown = pending?.levels ?? synced;
   const disabled = syncTargets.length === 0;
+  const extensionEnvironmentId = useExtensionEnvironmentId(
+    syncTargets.map((target) => target.environmentId),
+  );
   const [unlocked, setUnlocked] = useState(false);
   const locked = !unlocked && !disabled;
   // A tap on a locked control lights up the hint for a moment.
@@ -176,6 +180,11 @@ export function SettingsAgentsRouteScreen() {
             </SettingsSection>
           );
         })}
+        {extensionEnvironmentId === undefined
+          ? null
+          : MOBILE_AGENTS_SETTINGS_EXTENSIONS.map((ext) => (
+              <ext.SettingsRow key={ext.id} environmentId={extensionEnvironmentId} />
+            ))}
         <Pressable
           accessibilityRole="button"
           className="items-center py-2 active:opacity-60 disabled:opacity-40"

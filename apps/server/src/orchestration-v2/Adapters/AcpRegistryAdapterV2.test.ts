@@ -30,6 +30,8 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as ServerSettings from "../../serverSettings.ts";
 import type {
@@ -714,6 +716,91 @@ describe("AcpRegistryAdapterV2", () => {
       hiddenModelPrefixes: [],
     });
   });
+
+  it.effect("asks for a new turn when Copilot replies after its background agent ends", () =>
+    Effect.gen(function* () {
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      const script = yield* (yield* Path.Path).fromFileUrl(
+        new URL("../testkit/fixtures/copilot_background_reply/agent.mjs", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acpRegistry_copilot");
+      const adapter = yield* AcpRegistryAdapterV2Driver.create({
+        instanceId,
+        displayName: undefined,
+        environment: [],
+        enabled: true,
+        config: yield* decodeAcpRegistryAdapterSettings({ agentId: "github-copilot-cli" }),
+      }).pipe(
+        Effect.provide(
+          Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
+            resolve: () =>
+              Effect.succeed({
+                distribution: "local" as const,
+                spawn: { command: process.execPath, args: [script] },
+              }),
+          }),
+        ),
+      );
+      const threadId = ThreadId.make("copilot-background");
+      const modelSelection = { instanceId, model: "default" };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("copilot-background"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const turn = { threadId, providerThread, instanceId, runtimePolicy };
+      yield* runtime.startTurn(makeTurnInput({ ...turn, now: yield* DateTime.now }));
+      const finishTurn = runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      yield* finishTurn;
+      const request = yield* requests.take;
+      assert.equal(request.threadId, threadId);
+      yield* runtime.startTurn(
+        makeTurnInput({
+          ...turn,
+          now: yield* DateTime.now,
+          ordinal: 2,
+          messageCreatedBy: "agent",
+          messageCreationSource: "provider",
+        }),
+      );
+      const reply = Array.from(yield* finishTurn).findLast(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+      );
+      assert.equal(
+        reply?.type === "turn_item.updated" &&
+          reply.turnItem.type === "assistant_message" &&
+          reply.turnItem.text,
+        "The background agent is done.",
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerTest,
+          ProviderContinuationRequests.layer,
+          Layer.succeed(
+            ProviderEventLoggers.ProviderEventLoggers,
+            ProviderEventLoggers.NoOpProviderEventLoggers,
+          ),
+        ),
+      ),
+      Effect.scoped,
+    ),
+  );
 
   it.effect("treats an unfinished ACP checklist update as a completed snapshot", () =>
     Effect.gen(function* () {

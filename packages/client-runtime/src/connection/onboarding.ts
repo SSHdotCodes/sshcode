@@ -148,7 +148,7 @@ function bearerConnectionId(environmentId: EnvironmentId, httpBaseUrl: string): 
 function differentMachineError(label: string) {
   return new ConnectionBlockedError({
     reason: "configuration",
-    detail: `That address reaches ${label}, a different machine. Add it as its own environment instead.`,
+    detail: `That address reaches ${label}, a different computer. Add it separately instead.`,
   });
 }
 
@@ -348,7 +348,7 @@ export const prepareBearerConnectionUpdate = Effect.fn(
   ) {
     return yield* new ConnectionBlockedError({
       reason: "configuration",
-      detail: "Only saved bearer environments can be edited.",
+      detail: "Only saved computers can be edited.",
     });
   }
 
@@ -364,7 +364,7 @@ export const prepareBearerConnectionUpdate = Effect.fn(
   if (label === "") {
     return yield* new ConnectionBlockedError({
       reason: "configuration",
-      detail: "Environment label cannot be empty.",
+      detail: "Enter a name for the computer.",
     });
   }
   const httpBaseUrl = yield* Effect.try({
@@ -372,7 +372,7 @@ export const prepareBearerConnectionUpdate = Effect.fn(
     catch: (cause) =>
       new ConnectionBlockedError({
         reason: "configuration",
-        detail: cause instanceof Error ? cause.message : "The environment URL is invalid.",
+        detail: cause instanceof Error ? cause.message : "That address is not valid.",
       }),
   });
   const connectionId = entry.target.connectionId;
@@ -547,7 +547,7 @@ const registerE2eConnection = Effect.fn(
     ) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment code belongs to a different machine.",
+        detail: "The end-to-end enrollment code belongs to a different computer.",
       });
     }
 
@@ -555,7 +555,7 @@ const registerE2eConnection = Effect.fn(
     if (rawEnvironmentId.length === 0) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The end-to-end enrollment machine identifier is missing.",
+        detail: "The end-to-end enrollment computer identifier is missing.",
       });
     }
     const environmentId = EnvironmentId.make(rawEnvironmentId);
@@ -567,7 +567,7 @@ const registerE2eConnection = Effect.fn(
       catch: (cause) =>
         new ConnectionBlockedError({
           reason: "configuration",
-          detail: cause instanceof Error ? cause.message : "The environment URL is invalid.",
+          detail: cause instanceof Error ? cause.message : "That address is not valid.",
         }),
     });
     const routeKind = yield* Effect.try({

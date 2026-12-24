@@ -1,6 +1,7 @@
 import {
   ORCHESTRATION_V2_WS_METHODS,
   EnvironmentId,
+  isHelperThreadId,
   isLiveSubagentShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
@@ -8,15 +9,18 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
+import type { DayThread } from "../dayActivity.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
 import { arrayElementsEqual } from "./entities.ts";
+import { presentThreadShell } from "./models.ts";
 import { createEnvironmentQueryAtomFamily } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import {
@@ -24,14 +28,26 @@ import {
   omittedShellDecorations,
   omittedShellDecorationSequence,
   type OmittedShellDecorations,
+  threadArrayIndexMap,
+  withFamilyThreads,
 } from "./shellReducer.ts";
 
-const FamilyKeyJson = Schema.fromJsonString(Schema.Tuple([EnvironmentId, Schema.NullOr(ThreadId)]));
+/**
+ * The whole family of a thread, that thread with only the parents above it, or what a view of it
+ * starts with: the parents, its working subagents, the newest finished ones and the others' ids.
+ * Of every family together: when each subagent ran in the last day, or each project's newest rows.
+ */
+const FamilyPart = Schema.Literals(["all", "parents", "newest", "day", "projects"]);
+export type FamilyPart = typeof FamilyPart.Type;
+const FamilyKeyJson = Schema.fromJsonString(
+  Schema.Tuple([EnvironmentId, Schema.NullOr(ThreadId), FamilyPart]),
+);
 const decodeFamilyKey = Schema.decodeSync(FamilyKeyJson);
 const encodeFamilyKey = Schema.encodeSync(FamilyKeyJson);
 
 const EMPTY_FAMILY: OrchestrationV2ThreadFamily = { snapshotSequence: 0, threads: [] };
-const EMPTY_MOUNTS: ReadonlyMap<ThreadId, number> = new Map();
+const EMPTY_MOUNTS: ReadonlyMap<string, number> = new Map();
+const NO_THREAD_IDS: ReadonlyArray<ThreadId> = [];
 const AUTOMATIC_RETRY_DELAYS = ["1 second", "3 seconds", "10 seconds"] as const;
 // Generation 0 is the cached shell from before this session's first authoritative snapshot. A read
 // for it would be thrown away once that snapshot lands, so it waits instead.
@@ -60,7 +76,7 @@ export function threadFamilyRowsMissingFromShell(input: {
   readonly removedAt: ReadonlyMap<ThreadId, number>;
 }): ReadonlyArray<OrchestrationV2ThreadShell> {
   if (input.families.length === 0) return [];
-  const present = new Set<ThreadId>(input.shellThreads.map((thread) => thread.id));
+  const present = threadArrayIndexMap(input.shellThreads);
   const missing = new Map<ThreadId, { thread: OrchestrationV2ThreadShell; sequence: number }>();
   for (const family of input.families) {
     for (const thread of family.threads) {
@@ -72,6 +88,35 @@ export function threadFamilyRowsMissingFromShell(input: {
   }
   return Array.from(missing.values(), ({ thread }) => thread);
 }
+
+type DayRuns = ReadonlyArray<DayThread & { readonly id: ThreadId }>;
+const NO_DAY_RUNS: DayRuns = [];
+
+const dayRunsOf = (environmentId: EnvironmentId, family: OrchestrationV2ThreadFamily): DayRuns =>
+  family.runs === undefined
+    ? // A server from before `ranSince` sent every row.
+      family.threads.map((thread) => presentThreadShell(environmentId, thread))
+    : family.runs.flatMap((run) =>
+        isHelperThreadId(run.id)
+          ? []
+          : [
+              {
+                id: run.id,
+                environmentId,
+                providerInstanceId: run.providerInstanceId,
+                lineage: { relationshipToParent: "subagent" as const },
+                createdAt: DateTime.formatIso(run.startedAt),
+                latestUserMessageAt: null,
+                latestRun: {
+                  requestedAt: null,
+                  startedAt: DateTime.formatIso(run.startedAt),
+                  completedAt:
+                    run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+                },
+                runtime: null,
+              },
+            ],
+      );
 
 const familyReadDecorationSeq = new WeakMap<OrchestrationV2ThreadFamily, number>();
 
@@ -92,6 +137,31 @@ function applyOmittedDecorationsToFamily(
   return changed ? { ...family, threads } : family;
 }
 
+/** A thread and every parent above it that the shell left out too. */
+const readThreadWithParents = Effect.fn("ThreadFamilies.readWithParents")(function* (
+  threadId: ThreadId,
+  shell: OrchestrationV2ShellSnapshot | null,
+) {
+  const known = new Set(shell?.threads.map((thread) => thread.id));
+  const threads: OrchestrationV2ThreadShell[] = [];
+  let next: ThreadId | null = threadId;
+  while (next !== null && !known.has(next)) {
+    known.add(next);
+    const thread: OrchestrationV2ThreadShell | null = yield* request(
+      ORCHESTRATION_V2_WS_METHODS.getThreadShell,
+      { threadId: next },
+    );
+    if (thread === null) break;
+    threads.push(thread);
+    const lineage: OrchestrationV2ThreadShell["lineage"] = thread.lineage;
+    next =
+      lineage.relationshipToParent === "subagent" && lineage.parentEnvironmentId === undefined
+        ? lineage.parentThreadId
+        : null;
+  }
+  return { snapshotSequence: shell?.snapshotSequence ?? 0, threads };
+});
+
 /**
  * Shells that omit idle subagent children (`omitIdleSubagents`) leave those rows to thread
  * families: the active subagent tree that shares a thread's `lineage.rootThreadId`. A view, or a
@@ -104,6 +174,13 @@ export function createThreadFamilyAtoms<R, ER, E>(
   shellStateAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentShellState, E>>,
+  options?: {
+    /**
+     * Fills a gap above a live child with just the missing parents. A family can hold thousands of
+     * finished subagents, and decoding them all stops a phone for a second.
+     */
+    readonly readMissingParentsOnly?: boolean;
+  },
 ) {
   const shellStateValue = (state: AsyncResult.AsyncResult<EnvironmentShellState, E>) =>
     Option.getOrNull(AsyncResult.value(state));
@@ -136,10 +213,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
         ? "never"
         : "always";
     },
-    idleTtlMs: 60_000,
+    // A lead can own thousands of past subagents; coming back to it within minutes reads nothing.
+    idleTtlMs: 10 * 60_000,
     execute: Effect.fn("ThreadFamilies.read")(function* (input: {
       readonly threadId: ThreadId | null;
       readonly generation: number;
+      readonly part: FamilyPart;
     }) {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const registry = yield* AtomRegistry.AtomRegistry;
@@ -147,7 +226,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
       if (Option.isNone(session)) {
         return yield* new EnvironmentRpcUnavailableError({
           environmentId: supervisor.target.environmentId,
-          message: "The environment has no session.",
+          message: "The computer has no session.",
         });
       }
       const currentShell = shellStateValue(
@@ -163,23 +242,48 @@ export function createThreadFamilyAtoms<R, ER, E>(
       if (input.threadId === null && config.shellAppOwnedSubagentOmission !== true) {
         return EMPTY_FAMILY;
       }
-      const family = yield* request(
+      const readFamily = request(
         ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
-        input.threadId === null ? { all: true } : { threadId: input.threadId },
+        input.threadId === null
+          ? {
+              all: true,
+              ...(input.part === "day"
+                ? // An hour more than the day shown, which starts on a full hour.
+                  {
+                    ranSince: DateTime.formatIso(
+                      DateTime.subtract(yield* DateTime.now, { hours: 25 }),
+                    ),
+                  }
+                : input.part === "projects"
+                  ? { newestOfProjects: true }
+                  : {}),
+            }
+          : { threadId: input.threadId, ...(input.part === "newest" ? { newest: true } : {}) },
       );
+      const snapshot = currentShell ? Option.getOrNull(currentShell.snapshot) : null;
+      const family = yield* input.part === "parents" && input.threadId !== null
+        ? readThreadWithParents(input.threadId, snapshot).pipe(
+            // Servers from before `getThreadShell` only know whole families.
+            Effect.catchDefect(() => readFamily),
+          )
+        : readFamily;
       familyReadDecorationSeq.set(family, startedAtDecorationSeq);
       return family;
     }),
   });
-  const queryFor = (environmentId: EnvironmentId, threadId: ThreadId | null, generation: number) =>
-    familyQueryAtom({ environmentId, input: { threadId, generation } });
+  const queryFor = (
+    environmentId: EnvironmentId,
+    threadId: ThreadId | null,
+    generation: number,
+    part: FamilyPart = "all",
+  ) => familyQueryAtom({ environmentId, input: { threadId, generation, part } });
 
   const familyAtom = Atom.family((key: string) => {
-    const [environmentId, threadId] = decodeFamilyKey(key);
+    const [environmentId, threadId, part] = decodeFamilyKey(key);
     return Atom.make((get) => {
       const generation = get(generationAtom(environmentId));
       if (generation === 0) return AWAITING_AUTHORITATIVE_SHELL;
-      const result = get(queryFor(environmentId, threadId, generation));
+      const result = get(queryFor(environmentId, threadId, generation, part));
       const decorations = get(omittedDecorationsAtom(environmentId));
       if (decorations === undefined || !AsyncResult.isSuccess(result)) return result;
       const startedAtSeq = familyReadDecorationSeq.get(result.value) ?? 0;
@@ -192,17 +296,22 @@ export function createThreadFamilyAtoms<R, ER, E>(
           });
     }).pipe(Atom.withLabel(`environment-thread-family:${key}`));
   });
-  const familyKey = (environmentId: EnvironmentId, threadId: ThreadId | null) =>
-    encodeFamilyKey([environmentId, threadId]);
+  const familyKey = (
+    environmentId: EnvironmentId,
+    threadId: ThreadId | null,
+    part: FamilyPart = "all",
+  ) => encodeFamilyKey([environmentId, threadId, part]);
+  const gapPart: FamilyPart = options?.readMissingParentsOnly === true ? "parents" : "all";
 
   /** Reads the current generation's family again, so a failed read does not last the session. */
   const refresh = (
     registry: AtomRegistry.AtomRegistry,
     environmentId: EnvironmentId,
     threadId: ThreadId,
+    part: FamilyPart = "all",
   ) => {
     const generation = registry.get(generationAtom(environmentId));
-    if (generation !== 0) registry.refresh(queryFor(environmentId, threadId, generation));
+    if (generation !== 0) registry.refresh(queryFor(environmentId, threadId, generation, part));
   };
 
   const mountsAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -212,35 +321,36 @@ export function createThreadFamilyAtoms<R, ER, E>(
     ),
   );
 
-  /** Keeps a thread's family in the merged rows until the returned release runs. */
+  /** Keeps a thread's family, or a part of it, in the merged rows until the release runs. */
   const mount = (
     registry: AtomRegistry.AtomRegistry,
     environmentId: EnvironmentId,
     threadId: ThreadId,
+    part: FamilyPart = "all",
   ): (() => void) => {
     const atom = mountsAtom(environmentId);
     const mounts = registry.get(atom);
-    registry.set(atom, new Map(mounts).set(threadId, (mounts.get(threadId) ?? 0) + 1));
+    const key = familyKey(environmentId, threadId, part);
+    registry.set(atom, new Map(mounts).set(key, (mounts.get(key) ?? 0) + 1));
     // Mounting again after a failure retries instead of keeping the failure until reconnect.
-    if (
-      threadFamilyRead(registry.get(familyAtom(familyKey(environmentId, threadId)))) === "failed"
-    ) {
-      refresh(registry, environmentId, threadId);
+    if (threadFamilyRead(registry.get(familyAtom(key))) === "failed") {
+      refresh(registry, environmentId, threadId, part);
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
       const next = new Map(registry.get(atom));
-      const count = (next.get(threadId) ?? 0) - 1;
-      if (count > 0) next.set(threadId, count);
-      else next.delete(threadId);
+      const count = (next.get(key) ?? 0) - 1;
+      if (count > 0) next.set(key, count);
+      else next.delete(key);
       registry.set(atom, next);
     };
   };
 
   // A child can wake after the snapshot without changing its idle ancestors. Recover the
   // missing links for request propagation and the Discord list from just that child's family.
+  // Keyed by what has to be read: the family's root, or the missing parent itself.
   const omittedThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const state = shellStateValue(get(shellStateAtom(environmentId)));
@@ -259,7 +369,6 @@ export function createThreadFamilyAtoms<R, ER, E>(
       const threads = get(omittedThreadsAtom(environmentId));
       if (threads === null) return roots;
       const removedAt = get(removedAtAtom(environmentId));
-      let byId: Map<ThreadId, OrchestrationV2ThreadShell> | undefined;
       const walked = new Set<ThreadId>();
       for (const thread of threads) {
         if (!isLiveSubagentShell(thread) && thread.status !== "failed") continue;
@@ -270,11 +379,11 @@ export function createThreadFamilyAtoms<R, ER, E>(
           walked.add(current.id);
           const { parentThreadId, parentEnvironmentId } = current.lineage;
           if (parentThreadId === null || parentEnvironmentId !== undefined) break;
-          byId ??= new Map(threads.map((row) => [row.id, row]));
-          const parent = byId.get(parentThreadId);
+          const parentIndex = threadArrayIndexMap(threads).get(parentThreadId);
+          const parent = parentIndex === undefined ? undefined : threads[parentIndex];
           if (parent === undefined) {
             if (!removedAt?.has(parentThreadId)) {
-              const rootId = current.lineage.rootThreadId;
+              const rootId = gapPart === "parents" ? parentThreadId : current.lineage.rootThreadId;
               const missing = roots.get(rootId) ?? new Set<ThreadId>();
               missing.add(parentThreadId);
               roots.set(rootId, missing);
@@ -307,7 +416,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
           const generation = get(generationAtom(environmentId));
           if (generation === 0 || get(gapAtom) === undefined) return Effect.void;
           const registry = get.registry;
-          const query = queryFor(environmentId, threadId, generation);
+          const query = queryFor(environmentId, threadId, generation, gapPart);
           const settled = AtomRegistry.getResult(registry, query, { suspendOnWaiting: true });
           return Effect.gen(function* () {
             for (const delay of AUTOMATIC_RETRY_DELAYS) {
@@ -330,6 +439,7 @@ export function createThreadFamilyAtoms<R, ER, E>(
       readonly snapshot: OrchestrationV2ShellSnapshot;
       readonly removedAt: ReadonlyMap<ThreadId, number>;
       readonly families: ReadonlyArray<OrchestrationV2ThreadFamily>;
+      readonly extras: ReadonlyArray<OrchestrationV2ThreadShell>;
       readonly merged: OrchestrationV2ShellSnapshot;
     } | null = null;
     return Atom.make((get): OrchestrationV2ShellSnapshot | null => {
@@ -339,75 +449,154 @@ export function createThreadFamilyAtoms<R, ER, E>(
       if (snapshot === null || state === null) return snapshot;
       const missing = get(missingParentsAtom(environmentId));
       if (missing.size === 0 && mounts.size === 0) return snapshot;
-      const roots =
-        mounts.size === 0 ? missing.keys() : new Set([...missing.keys(), ...mounts.keys()]);
+      const keys = new Set(
+        Array.from(missing.keys(), (threadId) => familyKey(environmentId, threadId, gapPart)),
+      );
+      for (const key of mounts.keys()) keys.add(key);
       const families: OrchestrationV2ThreadFamily[] = [];
-      for (const threadId of roots) {
-        const family = Option.getOrNull(
-          AsyncResult.value(get(familyAtom(familyKey(environmentId, threadId)))),
-        );
+      for (const key of keys) {
+        const family = Option.getOrNull(AsyncResult.value(get(familyAtom(key))));
         if (family !== null) families.push(family);
-        if (missing.has(threadId)) get(automaticRetryAtom(environmentId)(threadId));
       }
-      // Most shell updates move only the cursor. With the same rows, removals and families, keep
-      // the merged rows so thread lists skip their rebuild.
-      const unchanged =
+      for (const threadId of missing.keys()) get(automaticRetryAtom(environmentId)(threadId));
+      // Most shell updates move only the cursor, or change rows in place. With the same ids,
+      // removals and families, the same family rows are missing.
+      const sameInputs =
         previous !== null &&
-        previous.snapshot.threads === snapshot.threads &&
+        threadArrayIndexMap(previous.snapshot.threads) === threadArrayIndexMap(snapshot.threads) &&
         previous.removedAt === state.removedAt &&
         arrayElementsEqual(previous.families, families);
-      if (unchanged && previous !== null && previous.snapshot === snapshot) return previous.merged;
-      let merged: OrchestrationV2ShellSnapshot;
-      if (unchanged && previous !== null) {
-        merged =
-          previous.merged === previous.snapshot
-            ? snapshot
-            : { ...snapshot, threads: previous.merged.threads };
-      } else {
-        const extras = threadFamilyRowsMissingFromShell({
-          shellThreads: snapshot.threads,
-          removedAt: state.removedAt,
-          families,
-        });
-        merged =
-          extras.length === 0
-            ? snapshot
-            : { ...snapshot, threads: [...snapshot.threads, ...extras] };
-      }
-      previous = { snapshot, removedAt: state.removedAt, families, merged };
+      const extras =
+        sameInputs && previous !== null
+          ? previous.extras
+          : threadFamilyRowsMissingFromShell({
+              shellThreads: snapshot.threads,
+              removedAt: state.removedAt,
+              families,
+            });
+      // Opening a chat mounts its family, which usually adds no rows of its own.
+      const sameRows =
+        previous !== null &&
+        previous.snapshot.threads === snapshot.threads &&
+        arrayElementsEqual(previous.extras, extras);
+      const merged =
+        extras.length === 0
+          ? snapshot
+          : sameRows && previous !== null
+            ? previous.snapshot === snapshot
+              ? previous.merged
+              : { ...snapshot, threads: previous.merged.threads }
+            : {
+                ...snapshot,
+                threads: withFamilyThreads(
+                  snapshot.threads,
+                  extras,
+                  previous === null
+                    ? null
+                    : {
+                        threads: previous.snapshot.threads,
+                        extras: previous.extras,
+                        merged: previous.merged.threads,
+                      },
+                ),
+              };
+      previous = { snapshot, removedAt: state.removedAt, families, extras, merged };
       return merged;
     }).pipe(Atom.withLabel(`environment-snapshot-with-families:${environmentId}`));
   });
 
-  const allSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get): OrchestrationV2ShellSnapshot | null => {
+  const snapshotWithAtom = Atom.family((key: string) => {
+    const [environmentId, , part] = decodeFamilyKey(key);
+    let previous: {
+      readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly removedAt: ReadonlyMap<ThreadId, number>;
+      readonly family: OrchestrationV2ThreadFamily;
+      readonly extras: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly merged: ReadonlyArray<OrchestrationV2ThreadShell>;
+    } | null = null;
+    return Atom.make((get): OrchestrationV2ShellSnapshot | null => {
       const snapshot = get(snapshotAtom(environmentId));
       if (snapshot?.idleAppOwnedSubagentsOmitted !== true) return snapshot;
       const state = shellStateValue(get(shellStateAtom(environmentId)));
-      const family = Option.getOrNull(
-        AsyncResult.value(get(familyAtom(familyKey(environmentId, null)))),
-      );
+      const family = Option.getOrNull(AsyncResult.value(get(familyAtom(key))));
       if (family === null || state === null) return snapshot;
-      const extras = threadFamilyRowsMissingFromShell({
-        shellThreads: snapshot.threads,
-        removedAt: state.removedAt,
-        families: [family],
-      });
-      return extras.length === 0
-        ? snapshot
-        : { ...snapshot, threads: [...snapshot.threads, ...extras] };
-    }).pipe(Atom.withLabel(`environment-snapshot-with-all-subagents:${environmentId}`)),
-  );
+      const { threads } = snapshot;
+      const { removedAt } = state;
+      const extras =
+        previous !== null &&
+        previous.family === family &&
+        previous.removedAt === removedAt &&
+        threadArrayIndexMap(previous.threads) === threadArrayIndexMap(threads)
+          ? previous.extras
+          : threadFamilyRowsMissingFromShell({
+              shellThreads: threads,
+              removedAt,
+              families: [family],
+            });
+      const merged = extras.length === 0 ? threads : withFamilyThreads(threads, extras, previous);
+      previous = { threads, removedAt, family, extras, merged };
+      return extras.length === 0 ? snapshot : { ...snapshot, threads: merged };
+    }).pipe(Atom.withLabel(`environment-snapshot-with-${part}-subagents:${environmentId}`));
+  });
+
+  /** When the subagents that `snapshotAtom` leaves out ran in the last day. */
+  const dayRunsAtom = Atom.family((environmentId: EnvironmentId) => {
+    let listed: { readonly family: OrchestrationV2ThreadFamily; readonly rows: DayRuns } | null =
+      null;
+    let previous: DayRuns = NO_DAY_RUNS;
+    return Atom.make((get): DayRuns => {
+      const snapshot = get(snapshotAtom(environmentId));
+      if (snapshot?.idleAppOwnedSubagentsOmitted !== true) return NO_DAY_RUNS;
+      const family: OrchestrationV2ThreadFamily | null = Option.getOrNull(
+        AsyncResult.value(get(familyAtom(familyKey(environmentId, null, "day")))),
+      );
+      if (family === null) return NO_DAY_RUNS;
+      if (listed?.family !== family) {
+        listed = { family, rows: dayRunsOf(environmentId, family) };
+      }
+      const present = threadArrayIndexMap(snapshot.threads);
+      const removedAt = get(removedAtAtom(environmentId));
+      const rows = listed.rows.filter(
+        ({ id }) => !present.has(id) && (removedAt?.get(id) ?? -1) < family.snapshotSequence,
+      );
+      if (!arrayElementsEqual(previous, rows)) previous = rows;
+      return previous;
+    }).pipe(Atom.withLabel(`environment-subagent-day-runs:${environmentId}`));
+  });
+
+  const olderFinishedIdsAtom = Atom.family((key: string) => {
+    const [environmentId] = decodeFamilyKey(key);
+    return Atom.make((get): ReadonlyArray<ThreadId> => {
+      const family: OrchestrationV2ThreadFamily | null = Option.getOrNull(
+        AsyncResult.value(get(familyAtom(key))),
+      );
+      const ids = family?.olderFinishedIds;
+      if (family === null || ids === undefined || ids.length === 0) return NO_THREAD_IDS;
+      const removedAt = get(removedAtAtom(environmentId));
+      const gone = (id: ThreadId) => (removedAt?.get(id) ?? -1) >= family.snapshotSequence;
+      return ids.some(gone) ? ids.filter((id) => !gone(id)) : ids;
+    }).pipe(Atom.withLabel(`environment-thread-older-finished:${key}`));
+  });
 
   return {
     /** The shell snapshot plus the rows of every mounted family. */
     snapshotAtom,
     /** On-demand rows for a picker spanning every family in an environment. */
-    allSnapshotAtom,
+    allSnapshotAtom: (environmentId: EnvironmentId) =>
+      snapshotWithAtom(familyKey(environmentId, null)),
+    /** The rows that can be a project's last work, for what follows on from it. */
+    projectsSnapshotAtom: (environmentId: EnvironmentId) =>
+      snapshotWithAtom(familyKey(environmentId, null, "projects")),
+    projectsFamilyAtom: (environmentId: EnvironmentId) =>
+      familyAtom(familyKey(environmentId, null, "projects")),
+    dayRunsAtom,
     allFamilyAtom: (environmentId: EnvironmentId) => familyAtom(familyKey(environmentId, null)),
     /** The current generation's family read, for decisions that need a settled answer. */
-    familyAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
-      familyAtom(familyKey(environmentId, threadId)),
+    familyAtom: (environmentId: EnvironmentId, threadId: ThreadId, part?: FamilyPart) =>
+      familyAtom(familyKey(environmentId, threadId, part)),
+    /** Finished subagents of a chat that its `newest` part only names. */
+    olderFinishedIdsAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
+      olderFinishedIdsAtom(familyKey(environmentId, threadId, "newest")),
     mount,
     refresh,
   };

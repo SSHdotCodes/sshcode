@@ -766,6 +766,34 @@ describe("DesktopUpdates", () => {
     }),
   );
 
+  it.effect("has the window save what it still holds before the updater quits the app", () => {
+    let quitAtSave: number | null = null;
+    const harness = makeHarness({
+      mainWindow: {
+        isDestroyed: () => false,
+        webContents: {
+          isDestroyed: () => false,
+          executeJavaScript: async (script: string) => {
+            assert.include(script, "t3code:flush-pending-storage");
+            quitAtSave = harness.quitAndInstalls();
+          },
+          session: { flushStorageData: () => undefined },
+        },
+      } as unknown as Electron.BrowserWindow,
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        yield* updates.install;
+        assert.equal(quitAtSave, 0);
+        assert.equal(harness.quitAndInstalls(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("keeps windows and restarts backends when quitAndInstall fails", () => {
     const harness = makeHarness({
       quitAndInstall: Effect.fail(

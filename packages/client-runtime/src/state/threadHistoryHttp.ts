@@ -19,6 +19,8 @@ import {
   executeAuthenticatedEnvironmentHttpRequest,
   withOrchestrationProtocolHeader,
 } from "./environmentHttpAuth.ts";
+import { readOrchestrationResponse } from "./orchestrationHttpResponse.ts";
+import { decodeThreadHistoryPageFastEffect } from "../rpc/fastCodec.ts";
 
 // The deadline covers the body download, and a page of a long thread over a slow
 // Tailscale or relay link can take far longer than the server needs to build it.
@@ -54,7 +56,13 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
     url: (urls) => urls.threadHistoryPage(endpoint),
     timeoutMs: input.timeoutMs ?? DEFAULT_THREAD_HISTORY_TIMEOUT_MS,
     request: ({ client, headers }) =>
-      client.threadHistoryPage({ ...endpoint, headers: withOrchestrationProtocolHeader(headers) }),
+      client
+        .threadHistoryPage({
+          ...endpoint,
+          headers: withOrchestrationProtocolHeader(headers),
+          responseMode: "response-only",
+        })
+        .pipe(Effect.flatMap(readOrchestrationResponse(decodeThreadHistoryPageFastEffect))),
   });
 });
 
@@ -124,7 +132,7 @@ export function createThreadMediaCommand<R, ER>(
         const prepared = yield* SubscriptionRef.get(supervisor.prepared);
         if (Option.isNone(prepared))
           return yield* new ThreadMediaConnectionNotReadyError({
-            message: "Environment is not connected.",
+            message: "Computer is not connected.",
           });
         return yield* loader.load(prepared.value, input);
       }),

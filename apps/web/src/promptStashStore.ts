@@ -276,8 +276,13 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
   },
 }));
 
-// Hydrate once at startup. Like the app's other persisted stores, tabs are
-// last-write-wins: no cross-tab merging or storage-event syncing.
+/** Another window changed the stash: show what it saved, so neither overwrites the other. */
+export function reloadPromptStash(): void {
+  usePromptStashStore.setState({ entries: readPersistedEntries() ?? [] });
+}
+
+// Hydrate once at startup. Tabs are last-write-wins, except beside a chat in a window of its
+// own (see chatWindow/sharedDrafts.ts).
 {
   try {
     baseStashStorage.removeItem(LEGACY_PROMPT_STASH_STORAGE_KEY);

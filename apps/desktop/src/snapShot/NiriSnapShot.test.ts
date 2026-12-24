@@ -41,7 +41,10 @@ let version: string;
 const send = (socket: NodeNet.Socket, value: unknown) => socket.write(`${JSON.stringify(value)}\n`);
 
 beforeEach(async () => {
-  directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-niri-test-"));
+  directory = await NodeFSP.mkdtemp(
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Vitest hook binds a real host Unix socket dir.
+    NodePath.join(process.platform === "win32" ? NodeOS.tmpdir() : "/tmp", "t3-niri-"),
+  );
   socketPath = NodePath.join(directory, "ipc");
   sockets = new Set();
   events = [];

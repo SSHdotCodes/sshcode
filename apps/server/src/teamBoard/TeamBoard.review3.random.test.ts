@@ -33,6 +33,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Git from "../vcs/GitVcsDriver.ts";
 import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
+import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import type { TeamBoardNotice } from "./TeamBoardJournal.ts";
 import * as Mailbox from "./TeamBoardMailbox.ts";
@@ -674,7 +675,7 @@ it.effect.each([771122, 882233, 993344])(
             }
           }).pipe(
             Effect.scoped,
-            Effect.provide(Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer)),
+            Effect.provide(Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer)),
           );
         }
       }).pipe(

@@ -15,6 +15,7 @@ import { SidebarInset } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { useResizeDrag } from "../../hooks/useResizeDrag";
 import { useThreadShell, useThreadStatus } from "../../state/entities";
@@ -24,6 +25,7 @@ import {
   clampSplitRatio,
   resolveSplitLayout,
   sameSplitThread,
+  splitHeaderOverlap,
   splitPaneIndex,
   SPLIT_AUTO_STACK_MIN_HEIGHT,
   SPLIT_DIVIDER_SIZE,
@@ -35,8 +37,16 @@ import {
 } from "../../splitChatStore";
 import { SplitChatPaneContext } from "./SplitChatPaneContext";
 import { KeptChatPane } from "./KeptChatPane";
-import { keepChatViews, keptChatViewCapacity, type KeptChatView } from "./keptChatViews";
-import { WORKSPACE_CONTROLS_ROOM } from "./useWorkspaceControlsWidth";
+import {
+  isMemoryShort,
+  keepChatViews,
+  keptChatViewCapacity,
+  type KeptChatView,
+} from "./keptChatViews";
+import { usePreloadedPanels } from "./lazyPanels";
+import { ReadyDraftPreparer, ReadyDraftWarmUp, useReadyDraft } from "./readyDraft";
+import { useWorkspaceControlsRoom } from "./useWorkspaceControlsWidth";
+import { questPanelRole } from "../../questBridge";
 import { cn } from "../../lib/utils";
 import { observeResize } from "../../lib/observeResize";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -158,15 +168,28 @@ function SplitViewMenuButton({
   );
 }
 
+type SplitHeaderOverlap = ReturnType<typeof splitHeaderOverlap>;
+
+/** The end margin that keeps a pane's own buttons clear of the ones floating over its header. */
+function useSplitHeaderRoom(overlap: SplitHeaderOverlap): string | undefined {
+  const windowControlsRoom = useWorkspaceControlsRoom();
+  if (overlap === "window") return windowControlsRoom;
+  // The details button reaches 1.25rem into the header's content; the rest is the usual gap.
+  return overlap === "details" ? "1.5rem" : undefined;
+}
+
 function CollapsedSplitHeaderControl({
   otherRef,
+  overlap,
   onShowOther,
 }: {
   otherRef: ScopedThreadRef;
+  overlap: SplitHeaderOverlap;
   onShowOther: () => void;
 }) {
   const otherThread = useThreadShell(otherRef);
   const privateLabel = usePrivacyLabel();
+  const marginRight = useSplitHeaderRoom(overlap);
   const title = privateLabel("Chat", otherRef.threadId, otherThread?.title || "Other chat");
   const label = `Show “${title}”`;
   return (
@@ -174,7 +197,7 @@ function CollapsedSplitHeaderControl({
       data-split-controls
       data-split-collapsed-control
       className="flex min-w-0 shrink items-center [-webkit-app-region:no-drag]"
-      style={{ marginRight: WORKSPACE_CONTROLS_ROOM }}
+      style={{ marginRight }}
     >
       <Tooltip>
         <TooltipTrigger
@@ -190,6 +213,36 @@ function CollapsedSplitHeaderControl({
     </div>
   );
 }
+
+function SplitPaneControls(props: { overlap: SplitHeaderOverlap; onClose: () => void }) {
+  const marginRight = useSplitHeaderRoom(props.overlap);
+  return (
+    <div
+      data-split-controls
+      className="flex shrink-0 items-center gap-0.5 [-webkit-app-region:no-drag]"
+      style={{ marginRight }}
+    >
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Close pane"
+              onClick={props.onClose}
+            />
+          }
+        >
+          <XIcon />
+        </TooltipTrigger>
+        <TooltipPopup side="bottom">Close pane</TooltipPopup>
+      </Tooltip>
+    </div>
+  );
+}
+
+/** A new chat being prepared runs like the other pane of a split: it takes no keys or focus. */
+const WARMING_UP_PANE = { focused: false, splitShown: false, dock: null, controls: null };
 
 export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
   const [keptViews, setKeptViews] = useState<ReadonlyArray<KeptChatView>>([]);
@@ -227,10 +280,15 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
   const [layout, setLayout] = useState<SplitLayoutResolution>({ kind: "collapsed" });
   const [dock, setDock] = useState<HTMLDivElement | null>(null);
   const desktopSize = useMediaQuery("md");
-  const dockMaximized = useRightPanelStore((state) => {
-    const panel = selectThreadRightPanelState(state.byThreadKey, active);
-    return remembered !== null && panel.isOpen && panel.maximized === true;
-  });
+  const dockOpen = useRightPanelStore(
+    (state) => remembered !== null && selectThreadRightPanelState(state.byThreadKey, active).isOpen,
+  );
+  const dockMaximized = useRightPanelStore(
+    (state) =>
+      dockOpen && selectThreadRightPanelState(state.byThreadKey, active).maximized === true,
+  );
+  const rightPanelIsSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  const rightPanelDocked = dockOpen && !rightPanelIsSheet;
   const shown = remembered !== null && layout.kind === "split" && desktopSize;
   const orientation = layout.kind === "split" ? layout.orientation : savedOrientation;
   const autoStacked = layout.kind === "split" && layout.autoStacked;
@@ -310,6 +368,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
       : [target];
   // Recently shown chats stay mounted, hidden (see KeptChatPane), and switching back
   // reveals them. A kept view keeps the key and target it first mounted with.
+  const memoryShort = isMemoryShort();
   const nextKeptViews = keepChatViews(
     keptViews,
     panes.flatMap((pane) => {
@@ -318,9 +377,16 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
       const key = threadKey === nextDraftMount?.threadKey ? nextDraftMount.key : threadKey;
       return [{ key, threadKey, target: pane }];
     }),
-    keptChatViewCapacity(),
+    keptChatViewCapacity(memoryShort),
   );
   if (nextKeptViews !== keptViews) setKeptViews(nextKeptViews);
+  const { readyDraftId, prepareFor, setReadyDraft, cold, setWarm } = useReadyDraft(
+    target.kind === "draft" ? target.draftId : null,
+  );
+  // Behind a server chat only, and not while memory is short: `target` names the draft while it
+  // is on screen, and once it was sent a kept view carries its key.
+  const keepReadyDraft = target.kind === "server" && !memoryShort;
+  usePreloadedPanels();
   // One keyed list in mount order, so showing or hiding a view never moves another.
   const paneViews: ReadonlyArray<{ key: string; target: ThreadRouteTarget; index: number }> = [
     ...nextKeptViews
@@ -335,6 +401,17 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
     ...panes.flatMap((pane, index) =>
       pane.kind === "draft" ? [{ key: pane.draftId, target: pane, index }] : [],
     ),
+    ...(keepReadyDraft &&
+    readyDraftId !== null &&
+    !nextKeptViews.some((view) => view.key === readyDraftId)
+      ? [
+          {
+            key: readyDraftId,
+            target: { kind: "draft" as const, draftId: readyDraftId },
+            index: -1,
+          },
+        ]
+      : []),
   ];
 
   // A chat dragged from the sidebar onto a pane opens beside the current one, or
@@ -367,6 +444,16 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
       {split?.panes.map((ref) => (
         <SplitPaneAvailability key={scopedThreadKey(ref)} threadRef={ref} active={active} />
       ))}
+      {keepReadyDraft && active && prepareFor && questPanelRole() === null ? (
+        <ReadyDraftPreparer
+          projectRef={prepareFor}
+          shownChatKey={scopedThreadKey(active)}
+          onReady={setReadyDraft}
+        />
+      ) : null}
+      {keepReadyDraft && cold && readyDraftId ? (
+        <ReadyDraftWarmUp key={readyDraftId} onWarm={setWarm} />
+      ) : null}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div
           ref={container}
@@ -389,11 +476,17 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
           {paneViews.map(({ key, target: viewTarget, index }) => {
             const pane = index === -1 ? null : panes[index];
             if (!pane) {
+              const warmingUp = cold && key === readyDraftId;
               return (
-                <KeptChatPane key={key} hidden>
+                <KeptChatPane key={key} hidden={!warmingUp}>
                   {/* The same tree as a shown pane's, so hiding never remounts the chat. */}
-                  <section className="relative flex min-h-0 min-w-0 overflow-hidden">
-                    <SplitChatPaneContext value={null}>
+                  <section
+                    className={cn(
+                      "relative flex min-h-0 min-w-0 overflow-hidden",
+                      warmingUp && "hidden",
+                    )}
+                  >
+                    <SplitChatPaneContext value={warmingUp ? WARMING_UP_PANE : null}>
                       <ChatPaneView target={viewTarget} redirectMissing={remembered === null} />
                     </SplitChatPaneContext>
                   </section>
@@ -414,40 +507,26 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
               remembered && activeIndex !== -1 ? remembered.panes[activeIndex === 0 ? 1 : 0] : null;
             const controls =
               shown && pane.kind === "server" ? (
-                <div
-                  data-split-controls
-                  className="flex shrink-0 items-center gap-0.5 [-webkit-app-region:no-drag]"
-                  // This pane's header ends under the window's own buttons: leave exactly their
-                  // width. A fixed three-button gap put Close pane under a fourth button.
-                  style={
-                    (horizontal ? index === 1 : index === 0)
-                      ? { marginRight: WORKSPACE_CONTROLS_ROOM }
-                      : undefined
-                  }
-                >
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label="Close pane"
-                          onClick={() => {
-                            const survivor = remembered?.panes[index === 0 ? 1 : 0];
-                            useSplitChatStore.getState().close();
-                            if (survivor) focus(survivor);
-                          }}
-                        />
-                      }
-                    >
-                      <XIcon />
-                    </TooltipTrigger>
-                    <TooltipPopup side="bottom">Close pane</TooltipPopup>
-                  </Tooltip>
-                </div>
+                <SplitPaneControls
+                  overlap={splitHeaderOverlap({
+                    rightPanelDocked,
+                    focused,
+                    atWindowCorner: horizontal ? index === 1 : index === 0,
+                  })}
+                  onClose={() => {
+                    const survivor = remembered?.panes[index === 0 ? 1 : 0];
+                    useSplitChatStore.getState().close();
+                    if (survivor) focus(survivor);
+                  }}
+                />
               ) : remembered && !shown && otherSplitRef ? (
                 <CollapsedSplitHeaderControl
                   otherRef={otherSplitRef}
+                  overlap={splitHeaderOverlap({
+                    rightPanelDocked,
+                    focused: true,
+                    atWindowCorner: true,
+                  })}
                   onShowOther={() => focus(otherSplitRef)}
                 />
               ) : null;
@@ -471,9 +550,11 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                   className={cn(
                     "relative flex min-h-0 min-w-0 overflow-hidden",
                     "before:pointer-events-none before:absolute before:inset-0 before:z-40 before:hidden before:bg-primary/6 before:ring-2 before:ring-inset before:ring-primary/60 data-[thread-context-over=split]:before:block",
+                    // The focused pane renders the window's own buttons, which sit over the
+                    // other pane's header when that one is at the window's edge.
                     shown &&
                       focused &&
-                      "after:pointer-events-none after:absolute after:inset-0 after:z-30 after:ring-2 after:ring-inset after:ring-primary/60",
+                      "z-10 after:pointer-events-none after:absolute after:inset-0 after:z-30 after:ring-2 after:ring-inset after:ring-primary/60",
                   )}
                   style={{
                     gridColumn: shown && horizontal ? index * 2 + 1 : 1,

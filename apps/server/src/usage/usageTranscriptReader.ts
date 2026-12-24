@@ -251,6 +251,19 @@ export async function readDirectoryVolumeId(path: string): Promise<string> {
   }
 }
 
+/**
+ * Cheap `(dev, ino, size, mtimeMs)` stamp for a single file, used to skip
+ * re-reading our own persisted scan cache when no other server touched it.
+ */
+export async function readFileFingerprint(path: string): Promise<string | null> {
+  try {
+    const stats = await NodeFSP.stat(path);
+    return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
 /** The content size a zstd stream's first frame header declares, or `null`. */
 async function zstdContentSize(handle: NodeFSP.FileHandle): Promise<number | null> {
   // Magic (4), descriptor (1), window (0-1), dictionary id (0-4), size (0-8).

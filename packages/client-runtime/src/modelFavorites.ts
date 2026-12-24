@@ -5,6 +5,7 @@ import type {
   ServerConfig,
   ServerSettingsPatch,
 } from "@t3tools/contracts";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
 type ModelFavorite = typeof ModelFavoriteSchema.Type;
 
@@ -14,6 +15,16 @@ export function favoriteIdentity(driver: string, model: string, instanceId?: str
   // ACP registry agents are separate harnesses (e.g. Devin vs Goose), not plans of one provider.
   const scope = driver === "acpRegistry" && instanceId ? instanceId : driver;
   return JSON.stringify([scope, model]);
+}
+
+/** The identity of each star one computer keeps. */
+function savedFavoriteIdentity({ providers, settings }: FavoriteConfig) {
+  const drivers = new Map(providers.map((provider) => [provider.instanceId, provider.driver]));
+  return ({ provider, model }: ModelFavorite) => {
+    const driver = drivers.get(provider) ?? settings.providerInstances[provider]?.driver;
+    // Older favorites used the driver's default instance id, which equals the driver slug.
+    return favoriteIdentity(driver ?? provider, model, provider);
+  };
 }
 
 export function favoritesByIdentity(
@@ -31,15 +42,12 @@ export function favoritesByIdentity(
     ([left], [right]) =>
       Number(right === pickerEnvironmentId) - Number(left === pickerEnvironmentId),
   );
-  for (const [environmentId, { providers, settings }] of pickerFirst) {
-    const drivers = new Map(providers.map((provider) => [provider.instanceId, provider.driver]));
+  for (const [environmentId, config] of pickerFirst) {
     const favorites =
-      settings.favorites ?? (environmentId === pickerEnvironmentId ? legacyFavorites : []);
+      config.settings.favorites ?? (environmentId === pickerEnvironmentId ? legacyFavorites : []);
+    const identityOf = savedFavoriteIdentity(config);
     for (const favorite of favorites) {
-      const driver =
-        drivers.get(favorite.provider) ?? settings.providerInstances[favorite.provider]?.driver;
-      // Older favorites used the driver's default instance id, which equals the driver slug.
-      const key = favoriteIdentity(driver ?? favorite.provider, favorite.model, favorite.provider);
+      const key = identityOf(favorite);
       const source = { environmentId, favorite };
       const matches = byIdentity.get(key);
       if (matches) matches.push(source);
@@ -47,6 +55,26 @@ export function favoritesByIdentity(
     }
   }
   return byIdentity;
+}
+
+/**
+ * The computers whose stars a picker counts: its own and the connected ones, or all while none is
+ * connected. One that is away cannot save an unstar, and its last known list would undo it.
+ */
+export function createFavoriteConfigsAtomFamily<C extends FavoriteConfig>(input: {
+  readonly configsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, C>>;
+  readonly connectedEnvironmentIdsAtom: Atom.Atom<ReadonlyArray<EnvironmentId>>;
+}) {
+  return Atom.family((pickerEnvironmentId: EnvironmentId | null) =>
+    Atom.make((get): ReadonlyMap<EnvironmentId, C> => {
+      const configs = get(input.configsAtom);
+      const connected = get(input.connectedEnvironmentIdsAtom);
+      const counted = [...configs].filter(
+        ([id]) => id === pickerEnvironmentId || connected.includes(id),
+      );
+      return connected.length === 0 || counted.length === configs.size ? configs : new Map(counted);
+    }),
+  );
 }
 
 type FavoriteOption = {
@@ -148,4 +176,118 @@ export function planModelFavoriteToggle(input: {
     });
   }
   return patches;
+}
+
+/** Star clicks still being saved, by `favoriteIdentity`. */
+export type PendingFavorites = ReadonlyMap<
+  string,
+  { readonly favorite: boolean; readonly ref: ModelFavorite }
+>;
+
+/** Shared by every picker, so one opened again during a save shows the click too. */
+export const pendingFavoritesAtom = Atom.make<PendingFavorites>(new Map()).pipe(Atom.keepAlive);
+
+/** The saved stars as they will be once the pending clicks are saved. */
+export function withPendingFavorites<C extends FavoriteConfig>(
+  configs: ReadonlyMap<EnvironmentId, C>,
+  pickerEnvironmentId: EnvironmentId | null,
+  /** The picker's own stars, in the order it shows them. */
+  favorites: ReadonlyArray<ModelFavorite>,
+  pending: PendingFavorites,
+): {
+  readonly configs: ReadonlyMap<EnvironmentId, FavoriteConfig>;
+  readonly favorites: ReadonlyArray<ModelFavorite>;
+} {
+  if (pending.size === 0) return { configs, favorites };
+  const saved = favoritesByIdentity(configs, pickerEnvironmentId, favorites);
+  const added = [...pending].flatMap(([key, { favorite, ref }]) =>
+    favorite && !saved.has(key) ? [ref] : [],
+  );
+  const keep = (config: FavoriteConfig, stars: ReadonlyArray<ModelFavorite>) => {
+    const identityOf = savedFavoriteIdentity(config);
+    return stars.filter((star) => pending.get(identityOf(star))?.favorite !== false);
+  };
+  const own = pickerEnvironmentId === null ? undefined : configs.get(pickerEnvironmentId);
+  const shown = [...(own ? keep(own, favorites) : favorites), ...added];
+  return {
+    favorites: shown,
+    configs: new Map(
+      [...configs].map(([environmentId, config]) => [
+        environmentId,
+        {
+          providers: config.providers,
+          settings: {
+            ...config.settings,
+            favorites:
+              environmentId === pickerEnvironmentId
+                ? shown
+                : config.settings.favorites && keep(config, config.settings.favorites),
+          },
+        },
+      ]),
+    ),
+  };
+}
+
+/** How long a saved star may take to come back in a computer's settings. */
+const FAVORITE_ARRIVAL_MS = 5_000;
+
+function favoriteArrived(
+  registry: AtomRegistry.AtomRegistry,
+  configsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, FavoriteConfig>>,
+  key: string,
+  favorite: boolean,
+) {
+  const arrived = () =>
+    favoritesByIdentity(registry.get(configsAtom), null, []).has(key) === favorite;
+  if (arrived()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    // @effect-diagnostics-next-line globalTimers:off - a UI wait outside an Effect runtime.
+    const timer = setTimeout(done, FAVORITE_ARRIVAL_MS);
+    const unsubscribe = registry.subscribe(configsAtom, () => {
+      if (arrived()) done();
+    });
+  });
+}
+
+/**
+ * Show a star click at once and save it. The click states what the star becomes, so two accounts
+ * of one row (the same identity) ask for one thing instead of undoing each other. A click during
+ * a save is saved after it. False when the save failed, and the star shows what is saved again.
+ */
+export async function setModelFavorite(
+  registry: AtomRegistry.AtomRegistry,
+  input: {
+    readonly key: string;
+    readonly ref: ModelFavorite;
+    readonly favorite: boolean;
+    readonly configsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, FavoriteConfig>>;
+    readonly save: (favorite: boolean) => Promise<boolean>;
+  },
+): Promise<boolean> {
+  const { key, ref } = input;
+  const saving = registry.get(pendingFavoritesAtom).has(key);
+  registry.update(pendingFavoritesAtom, (pending) =>
+    new Map(pending).set(key, { favorite: input.favorite, ref }),
+  );
+  if (saving) return true;
+  try {
+    for (;;) {
+      const wanted = registry.get(pendingFavoritesAtom).get(key)?.favorite ?? input.favorite;
+      if (!(await input.save(wanted))) return false;
+      await favoriteArrived(registry, input.configsAtom, key, wanted);
+      if ((registry.get(pendingFavoritesAtom).get(key)?.favorite ?? wanted) === wanted) return true;
+    }
+  } finally {
+    registry.update(pendingFavoritesAtom, (pending) => {
+      const next = new Map(pending);
+      next.delete(key);
+      return next;
+    });
+  }
 }

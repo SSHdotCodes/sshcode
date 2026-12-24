@@ -508,6 +508,65 @@ describe("ServerBrowserContexts", () => {
     expect(sealedProfiles.saveCookies).toHaveBeenCalledWith("owner-b", [cookieB], 2);
   });
 
+  it("keeps the last saved IndexedDB when a snapshot can only capture cookies and localStorage", async () => {
+    const ownerBrowser = makeBrowser();
+    launches.launch.mockResolvedValue(ownerBrowser as unknown as Browser);
+    const sealedProfiles = makeFakeSealedStore();
+    const indexedDB = [
+      {
+        name: "auth",
+        version: 1,
+        stores: [
+          {
+            name: "tokens",
+            autoIncrement: false,
+            records: [{ key: "user", value: "synthetic-token" }],
+            indexes: [],
+          },
+        ],
+      },
+    ];
+    sealedProfiles.saved.set("owner", {
+      seq: 1,
+      state: {
+        cookies: [],
+        origins: [
+          { origin: "https://app.example.test", localStorage: [], indexedDB },
+          { origin: "https://docs.example.test", localStorage: [{ name: "k", value: "old" }] },
+        ],
+      },
+    });
+    const warnings: string[] = [];
+    const pool = new ServerBrowserContexts({
+      ...options(),
+      sealedProfiles,
+      idleTimeoutMs: 0,
+      onStorageWarning: (_message, details) => {
+        warnings.push(details.code);
+      },
+    });
+
+    await pool.contextFor("owner");
+    const mockOwner = ownerBrowser.contexts[0]!;
+    const localOnly: SealedProfileState = {
+      cookies: [],
+      origins: [
+        { origin: "https://docs.example.test", localStorage: [{ name: "k", value: "new" }] },
+      ],
+    };
+    mockOwner.storageState.mockImplementation(async (opts?: { indexedDB?: boolean }) => {
+      if (opts?.indexedDB) throw new Error("storageState: failed to read IndexedDB");
+      return localOnly;
+    });
+    await pool.close();
+
+    expect(warnings).toContain("indexeddb_collection_failed");
+    expect(sealedProfiles.saved.get("owner")?.state.origins).toEqual([
+      { origin: "https://docs.example.test", localStorage: [{ name: "k", value: "new" }] },
+      { origin: "https://app.example.test", localStorage: [], indexedDB },
+    ]);
+  });
+
   it("clears a profile by closing its open context before deleting its storage", async () => {
     const human = makeContext();
     const browser = makeBrowser();

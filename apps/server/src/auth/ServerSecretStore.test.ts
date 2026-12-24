@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -204,6 +205,26 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
     }).pipe(Effect.provide(layerServerSecretStore())),
   );
 
+  it.effect("signs pictures with a replaced key at once, whoever replaced it", () =>
+    Effect.gen(function* () {
+      const name = "asset-access-signing-key";
+      const secretStore = yield* ServerSecretStore.ServerSecretStore;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const first = yield* secretStore.getOrCreateRandom(name, 32);
+      const kept = yield* secretStore.getOrCreateRandom(name, 32);
+      assert.deepEqual(kept, first);
+      // A caller that wipes its copy leaves the kept key alone.
+      kept.fill(0);
+      assert.deepEqual(yield* secretStore.getOrCreateRandom(name, 32), first);
+      const file = `${secretStore.directory}/${name}.bin`;
+      yield* fileSystem.writeFile(`${file}.next`, new Uint8Array(32).fill(7));
+      yield* fileSystem.rename(`${file}.next`, file);
+      assert.deepEqual(yield* secretStore.getOrCreateRandom(name, 32), new Uint8Array(32).fill(7));
+      yield* fileSystem.remove(file);
+      assert.isTrue(Option.isNone(yield* secretStore.get(name)));
+    }).pipe(Effect.provide(layerServerSecretStore())),
+  );
+
   it.effect("rejects names with path separators for every secret operation", () =>
     Effect.gen(function* () {
       const store = yield* ServerSecretStore.ServerSecretStore;
@@ -284,6 +305,106 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
       assert.deepEqual(Array.from(first), Array.from(persistedBytes));
       assert.deepEqual(Array.from(second), Array.from(persistedBytes));
     }).pipe(Effect.provide(layerConcurrentCreateSecretStore())),
+  );
+
+  it.effect("does not expose an empty secret file while create is still writing bytes", () =>
+    Effect.gen(function* () {
+      const writeStarted = yield* Deferred.make<void>();
+      const releaseWrite = yield* Deferred.make<void>();
+      const layerPausedCreateFileSystem = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+
+          return {
+            ...fileSystem,
+            open: (path, options) =>
+              fileSystem.open(path, options).pipe(
+                Effect.map((file) =>
+                  options?.flag === "wx"
+                    ? new Proxy(file, {
+                        get: (target, prop) =>
+                          prop === "writeAll"
+                            ? (bytes: Uint8Array) =>
+                                Deferred.succeed(writeStarted, void 0).pipe(
+                                  Effect.andThen(Deferred.await(releaseWrite)),
+                                  Effect.andThen(target.writeAll(bytes)),
+                                )
+                            : Reflect.get(target, prop, target),
+                      })
+                    : file,
+                ),
+              ),
+          } satisfies FileSystem.FileSystem;
+        }),
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      yield* Effect.gen(function* () {
+        const secretStore = yield* ServerSecretStore.ServerSecretStore;
+        const expected = Uint8Array.from([10, 20, 30, 40]);
+        const creating = yield* Effect.forkChild(
+          secretStore.create("session-signing-key", expected),
+        );
+        yield* Deferred.await(writeStarted);
+
+        assert.isTrue(Option.isNone(yield* secretStore.get("session-signing-key")));
+
+        yield* Deferred.succeed(releaseWrite, void 0);
+        yield* Fiber.join(creating);
+
+        const persisted = Option.getOrThrow(yield* secretStore.get("session-signing-key"));
+        assert.deepEqual(Array.from(persisted), Array.from(expected));
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(layerServerConfig()),
+            Layer.provideMerge(layerPausedCreateFileSystem),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("creates a secret on a drive without hard links, and still never replaces one", () =>
+    Effect.gen(function* () {
+      const layerNoLinksFileSystem = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+          ...fileSystem,
+          link: (_from: string, to: string) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "FileSystem",
+                method: "link",
+                pathOrDescriptor: to,
+              }),
+            ),
+        })),
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      yield* Effect.gen(function* () {
+        const secretStore = yield* ServerSecretStore.ServerSecretStore;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const first = Uint8Array.from([1, 2, 3, 4]);
+        yield* secretStore.create("session-signing-key", first);
+        const again = yield* Effect.flip(
+          secretStore.create("session-signing-key", Uint8Array.from([9, 9])),
+        );
+        assert.isTrue(ServerSecretStore.isSecretAlreadyExistsError(again));
+        const persisted = Option.getOrThrow(yield* secretStore.get("session-signing-key"));
+        assert.deepEqual(Array.from(persisted), Array.from(first));
+        const names = yield* fileSystem.readDirectory(secretStore.directory ?? "");
+        assert.deepEqual(names, ["session-signing-key.bin"]);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(layerServerConfig()),
+            Layer.provideMerge(layerNoLinksFileSystem),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect("uses restrictive permissions for the secret directory and files", () =>

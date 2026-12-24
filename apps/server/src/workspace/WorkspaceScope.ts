@@ -201,6 +201,14 @@ export class WorkspaceScope extends Context.Service<
       targetPath: string,
       options?: { readonly expandHome?: boolean },
     ) => Effect.Effect<boolean>;
+    /**
+     * The real path `isReadPathAllowed` checked, or null when it is not allowed. Read this path,
+     * not `targetPath`: a symlink swapped in after the check cannot redirect it.
+     */
+    readonly resolveReadPath: (
+      targetPath: string,
+      options?: { readonly expandHome?: boolean },
+    ) => Effect.Effect<string | null>;
   }
 >()("t3/workspace/WorkspaceScope") {}
 
@@ -309,19 +317,29 @@ export const make = Effect.gen(function* () {
     return resolvedCwd;
   });
 
-  const isReadPathAllowed: WorkspaceScope["Service"]["isReadPathAllowed"] = Effect.fn(
-    "WorkspaceScope.isReadPathAllowed",
+  const resolveReadPath: WorkspaceScope["Service"]["resolveReadPath"] = Effect.fn(
+    "WorkspaceScope.resolveReadPath",
   )(function* (targetPath, options) {
     const [roots, resolvedTarget] = yield* Effect.all([
       allowedRoots,
       resolveCandidate(targetPath, options),
     ]);
-    if (resolvedTarget === null || !isPathWithinReadRoots(resolvedTarget, roots, path))
-      return false;
-    return !(yield* inPrivateSpare(resolvedTarget, roots));
+    if (resolvedTarget === null || !isPathWithinReadRoots(resolvedTarget, roots, path)) return null;
+    return (yield* inPrivateSpare(resolvedTarget, roots)) ? null : resolvedTarget;
   });
 
-  return WorkspaceScope.of({ allowedRoots, assertWorkspaceCwd, isReadPathAllowed });
+  const isReadPathAllowed: WorkspaceScope["Service"]["isReadPathAllowed"] = Effect.fn(
+    "WorkspaceScope.isReadPathAllowed",
+  )(function* (targetPath, options) {
+    return (yield* resolveReadPath(targetPath, options)) !== null;
+  });
+
+  return WorkspaceScope.of({
+    allowedRoots,
+    assertWorkspaceCwd,
+    isReadPathAllowed,
+    resolveReadPath,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceScope, make);

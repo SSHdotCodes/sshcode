@@ -23,6 +23,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -1329,6 +1330,115 @@ describe("orchestration v2 provider switching", () => {
   );
 
   it.live.each([
+    ["keeps the native session when no prompt had gone out", false],
+    ["replaces the native session when the prompt may have arrived", true],
+  ] as const)("Stop while the program is starting %s", ([, promptOffered]) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("stopped-start");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const reached = yield* Queue.unbounded<number>();
+        const generation = yield* Ref.make(0);
+        const registry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: {},
+            capturedTurns,
+            hangingStarts: { runOrdinals: new Set([2, 3]), promptOffered, reached },
+            nativeThreadGeneration: generation,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const send = (ordinal: number) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`stopped-start:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`stopped-start:${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text: `Request ${ordinal}`,
+              attachments: [],
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              dispatchMode: { type: "start_immediately" },
+            });
+          const settled = Effect.fn("settled")(function* (ordinal: number, status: string) {
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === ordinal &&
+                  event.payload.status === status,
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+          });
+          const stopDuringStart = Effect.fn("stopDuringStart")(function* (ordinal: number) {
+            yield* send(ordinal);
+            assert.equal(yield* Queue.take(reached), ordinal);
+            const { runs } = yield* orchestrator.getThreadProjection(threadId);
+            yield* orchestrator.dispatch({
+              type: "run.interrupt",
+              commandId: CommandId.make(`stopped-start:stop:${ordinal}`),
+              threadId,
+              runId: runs.at(-1)!.id,
+            });
+            yield* settled(ordinal, "interrupted");
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("stopped-start:create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Stopped start",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* send(1);
+          yield* settled(1, "completed");
+          // Run 3 carries run 2's missed request as a handoff and is stopped too.
+          yield* stopDuringStart(2);
+          yield* stopDuringStart(3);
+          yield* send(4);
+          yield* settled(4, "completed");
+
+          const turns = yield* Ref.get(capturedTurns);
+          assert.equal(turns.length, 2);
+          assert.equal(yield* Ref.get(generation), promptOffered ? 2 : 1);
+          assert.equal(turns[1]?.nativeThreadId === turns[0]?.nativeThreadId, !promptOffered);
+          assert.include(turns[1]?.text, "Request 2");
+          assert.include(turns[1]?.text, "Request 3");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "stopped-start",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              registry,
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.live.each([
     "live",
     "released",
     "queued",
@@ -2572,6 +2682,9 @@ describe("orchestration v2 provider switching", () => {
                     },
                   ],
                 });
+                // This write skips the chat's lock. A queue check that read the chat before it
+                // must end while the work still runs, or it releases the hold it never saw.
+                yield* orchestrator.resumeQueuedRuns;
               }
             }
             if (release === "stop") {

@@ -86,6 +86,8 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
   const parentThread: OrchestrationV2AppThread = {
     ...makeParentThread(),
     accountTipDismissed: true,
+    notificationsMuted: true,
+    autoModel: { picked: true, modelSelection: parentModelSelection, work: "coding" },
     titleRegeneration: { requestId: CommandId.make("command:parent-title"), startedAt: snoozedAt },
     toolOverrides: { mcpServers: { github: true } },
   };
@@ -118,6 +120,8 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
   assert.equal(childThread.activeProviderThreadId, childProviderThreadId);
   assert.isUndefined(childThread.historyOrigin);
   assert.isUndefined(childThread.accountTipDismissed);
+  assert.isUndefined(childThread.notificationsMuted);
+  assert.isUndefined(childThread.autoModel);
   assert.deepEqual(childThread.lineage, {
     parentThreadId,
     relationshipToParent: "subagent",
@@ -129,7 +133,7 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
   });
 });
 
-it("creates subagents without their parent's move metadata", () => {
+it("creates subagents without their parent's move metadata or picture", () => {
   const environmentId = EnvironmentId.make("mac");
   const movedAt = DateTime.formatIso(snoozedAt);
   const parentThread: OrchestrationV2AppThread = {
@@ -143,6 +147,8 @@ it("creates subagents without their parent's move metadata", () => {
     },
     movedTo: { environmentId, threadId: ThreadId.make("returned-chat"), movedAt },
     moveImport: { commandId: CommandId.make("import"), total: 1, received: 1 },
+    appearance: { picture: { kind: "topic" } },
+    detectedPicture: { assetId: "picture~lead", mimeType: "image/png", color: null },
   };
   const child = makeSubagentChildThread({
     parentThread,
@@ -161,6 +167,9 @@ it("creates subagents without their parent's move metadata", () => {
   assert.isUndefined(child.movedTo);
   assert.isUndefined(child.moveImport);
   assert.isUndefined(child.historyOrigin);
+  // The lead's picture file is deleted with the chat it names.
+  assert.isUndefined(child.appearance);
+  assert.isUndefined(child.detectedPicture);
 });
 
 it("attributes native subagent prompts to their parent thread", () => {

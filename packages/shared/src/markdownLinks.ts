@@ -557,31 +557,40 @@ function markdownLinkDestinationScanner(markdown: string) {
 }
 
 /** Scans balanced labels once, including escaped brackets and paragraph boundaries. */
-export function extractMarkdownLinkHrefs(markdown: string): string[] {
-  const hrefs: string[] = [];
+export function extractMarkdownLinks(
+  markdown: string,
+): ReadonlyArray<{ readonly href: string; readonly label: string }> {
+  const links: Array<{ href: string; label: string }> = [];
   const scanDestination = markdownLinkDestinationScanner(markdown);
   const bracket = /!\[|[[\]\\]|\n[ \t\r]*\n/g;
-  const openers: boolean[] = [];
+  const openers: Array<{ image: boolean; labelStart: number }> = [];
   for (let match = bracket.exec(markdown); match; match = bracket.exec(markdown)) {
     if (match[0] === "\\") {
       bracket.lastIndex = match.index + 2;
     } else if (match[0].startsWith("\n")) {
       openers.length = 0;
     } else if (match[0].endsWith("[")) {
-      openers.push(match[0] === "![");
-    } else if (openers.length > 0) {
-      const image = openers.pop();
+      openers.push({
+        image: match[0] === "![",
+        labelStart: match.index + match[0].length,
+      });
+    } else {
+      const opener = openers.pop();
+      if (!opener) continue;
       const destination = scanDestination(match.index + 1);
       if (!destination) continue;
       // A link cannot contain a link, but it can contain an image.
-      if (!image) openers.length = 0;
+      if (!opener.image) openers.length = 0;
       bracket.lastIndex = destination.end;
       const href = markdown.slice(destination.hrefStart, destination.hrefEnd).trim();
-      if (href) hrefs.push(href);
+      if (href) links.push({ href, label: markdown.slice(opener.labelStart, match.index) });
     }
   }
-  return hrefs;
+  return links;
 }
+
+export const extractMarkdownLinkHrefs = (markdown: string): string[] =>
+  extractMarkdownLinks(markdown).map(({ href }) => href);
 
 /**
  * `baseDir` anchors relative links; it defaults to the workspace root and is the

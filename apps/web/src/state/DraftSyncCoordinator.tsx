@@ -15,9 +15,8 @@ const sync = createComposerSyncAtoms(connectionAtomRuntime);
 
 function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) {
   const enabled = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.composerDraftSync;
-  const allowed = useAtomValue(sync.permissionAtom(environmentId));
   useEffect(() => {
-    if (!enabled || !allowed) return;
+    if (!enabled) return;
     const session = sync.connect(appAtomRegistry, environmentId, {
       read: () =>
         syncableDrafts(
@@ -70,7 +69,7 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
       document.removeEventListener("visibilitychange", hide);
       session.stop();
     };
-  }, [environmentId, enabled, allowed]);
+  }, [environmentId, enabled]);
   return null;
 }
 

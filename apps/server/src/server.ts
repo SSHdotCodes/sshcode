@@ -1,4 +1,7 @@
 import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
+import * as AutoModel from "./modelRouting/AutoModel.ts";
+import * as AutoModelReport from "./modelRouting/AutoModelReport.ts";
+import * as ModelRoutingHook from "./modelRouting/ModelRoutingHook.ts";
 import * as TeamBoard from "./teamBoard/TeamBoard.ts";
 import * as DebugLog from "./debug/DebugLog.ts";
 import * as DebugLogHttp from "./debug/DebugLogHttp.ts";
@@ -62,6 +65,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as NonBlockingSpawner from "./process/NonBlockingSpawner.ts";
+import * as SpawnLauncher from "./process/SpawnLauncher.ts";
 import * as ServerConfig from "./config.ts";
 import * as ControlListener from "./control/ControlListener.ts";
 import * as LinkServices from "./link/LinkServices.ts";
@@ -73,9 +77,13 @@ import * as E2eSocketRoute from "./e2e/E2eSocketRoute.ts";
 import { withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import { layerTransportSecurity } from "./httpSecurity.ts";
-import { guardHttpResponseWriteErrors } from "./httpResponseErrorGuard.ts";
+import {
+  exemptLongUploadsFromRequestTimeout,
+  guardHttpResponseWriteErrors,
+} from "./httpResponseErrorGuard.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
+import { ImmediateCompressionWebSocket } from "./wsImmediateCompression.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
@@ -130,6 +138,7 @@ import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import * as DiskReserve from "./diskReserve.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import { installScriptCliLauncher } from "./cli/invocation.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -159,6 +168,7 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
+import * as RefreshAfterTerminalCommand from "./vcs/refreshAfterTerminalCommand.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
@@ -171,6 +181,7 @@ import * as SourceControlRepositoryService from "./sourceControl/SourceControlRe
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as Observability from "./observability/Observability.ts";
 import * as HeapSnapshot from "./observability/HeapSnapshot.ts";
+import * as IdleMemory from "./observability/IdleMemory.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
@@ -186,6 +197,7 @@ import * as OutsideAgents from "./auth/OutsideAgents.ts";
 import * as McpOAuthHttp from "./auth/mcpOAuthHttp.ts";
 import {
   relayHookBaseUrl,
+  ScheduledTaskService,
   ScheduledTaskWebhookOrigin,
 } from "./scheduledTasks/ScheduledTaskService.ts";
 import {
@@ -232,7 +244,7 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ResourceCleanupService from "./orchestration-v2/ResourceCleanupService.ts";
 import * as ThreadLinkFiles from "./orchestration-v2/ThreadLinkFiles.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
-import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import { OrchestratorV2, streamDomainEventsFiltered } from "./orchestration-v2/Orchestrator.ts";
 import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
@@ -245,7 +257,7 @@ import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
-import { loadTrustedOwnerKeys } from "./auth/TrustedOwnerKeys.ts";
+import { loadTrustedOwnerKeys, trustedOwnerKeysFile } from "./auth/TrustedOwnerKeys.ts";
 import * as ServerActivation from "./serverActivation.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
@@ -356,12 +368,14 @@ const layerHttpServer = Layer.unwrap(
     // A socket-activated server keeps its configured port for everything it advertises,
     // but accepts on the socket systemd already bound.
     const fd = systemdListenFd(env, process.pid);
-    loadTrustedOwnerKeys(`${config.stateDir}/trusted-owner-keys.json`);
+    loadTrustedOwnerKeys(trustedOwnerKeysFile(config.stateDir));
     return NodeHttpServer.layer(
       // Clients reconnect the moment the port opens, before the routes attach.
       () =>
         holdEarlyRequests(
-          guardHttpResponseWriteErrors(gateRouteRequests(NodeHttp.createServer(), routeGate)),
+          exemptLongUploadsFromRequestTimeout(
+            guardHttpResponseWriteErrors(gateRouteRequests(NodeHttp.createServer(), routeGate)),
+          ),
         ),
       {
         ...(fd === null ? { host: config.host ?? "127.0.0.1", port: config.port } : { fd }),
@@ -372,7 +386,7 @@ const layerHttpServer = Layer.unwrap(
         // window is shared across frames — that also makes small frames cheap
         // to compress, so no size threshold is set (ws only honors
         // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
+        websocket: { perMessageDeflate: true, WebSocket: ImmediateCompressionWebSocket },
       },
     );
   }),
@@ -613,7 +627,24 @@ const layerBackgroundCompactionWorker = Layer.effectDiscard(
   Effect.gen(function* () {
     const orchestrator = yield* OrchestratorV2;
     const service = yield* BackgroundCompactionService.make;
-    yield* service.start(orchestrator.streamDomainEvents);
+    const events = streamDomainEventsFiltered(orchestrator, {
+      eventTypes: [
+        "provider-session.attached",
+        "provider-session.updated",
+        "provider-session.detached",
+        "provider-thread.updated",
+        "provider-turn.updated",
+        "turn-item.updated",
+        "run.created",
+        "run.updated",
+        "thread.model-selection-updated",
+        "thread.archived",
+        "thread.deleted",
+        "thread.provider-switched",
+      ],
+      filter: (event) => event.type !== "turn-item.updated" || event.payload.type === "compaction",
+    });
+    yield* service.start(events);
   }),
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
 
@@ -719,6 +750,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,
   ReplayMarkers.layer,
+  DiskReserve.layer,
   // Catches overrides left behind by a project deleted before this cleanup
   // existed, or by a cleanup write that failed. See ProjectService.delete
   // for the normal (on-delete) path.
@@ -745,7 +777,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   // built-in drivers' layer provides alongside the registry.
   Layer.provideMerge(layerSourceControlProviderRegistry),
   Layer.provideMerge(layerGit),
-  Layer.provideMerge(layerVcs),
+  Layer.provideMerge(RefreshAfterTerminalCommand.layer.pipe(Layer.provideMerge(layerVcs))),
   // Git, the setup runner and other layers above build the shared event sink first, and the sink
   // reads this service when built: under the no-op default it never learns of chats created
   // after startup, so deleting a moved chat's original removes files its copy still shows.
@@ -794,10 +826,29 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
 const layerRuntimeCoreDependenciesWithBoxNamer = Layer.mergeAll(
   // Names session boxes with the local model when it is installed; off otherwise.
   BoxNamer.layer,
+  // Optional local model routing hook; no-op when inactive.
+  ModelRoutingHook.layer,
 ).pipe(Layer.provideMerge(layerRuntimeCoreDependenciesBase));
+// Picks the model of a new chat on Auto; offered only while the hook above has a router. A
+// scheduled message that starts a chat asks it too.
+const layerAutoModel = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const auto = yield* AutoModel.AutoModel;
+    const scheduledTasks = yield* ScheduledTaskService;
+    yield* scheduledTasks.useAutoModel(auto.pickForNewChat);
+  }),
+).pipe(
+  Layer.provideMerge(
+    AutoModel.layer.pipe(Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry)),
+  ),
+);
+const layerRuntimeCoreDependenciesWithAutoModel = Layer.mergeAll(
+  layerAutoModel,
+  AutoModelReport.layer.pipe(Layer.provide(layerPersistence)),
+).pipe(Layer.provideMerge(layerRuntimeCoreDependenciesWithBoxNamer));
 // Bots stay idle (no subscriptions, no timers) unless Settings > Bots is on with a bot.
 const layerRuntimeCoreDependencies = Layer.merge(WorkflowsService.layer, BotService.layer).pipe(
-  Layer.provideMerge(layerRuntimeCoreDependenciesWithBoxNamer),
+  Layer.provideMerge(layerRuntimeCoreDependenciesWithAutoModel),
   Layer.provideMerge(layerPtyAdapter),
   // Search, prepare, status inspection, and turn launch share one registry
   // cache so every client and provider instance sees the same prepared agents.
@@ -903,6 +954,7 @@ export const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerOtlpTracesProxyRoute,
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
+    ServerHttp.layerAttachmentUploadStatusRoute,
     DeviceHubProxy.layer,
     ApiKeyHttp.layer,
     WorkingThreadsHttp.layer,
@@ -913,7 +965,6 @@ export const layerMakeRoutes = Layer.mergeAll(
     // queue, including when Settings connects over an encrypted socket.
     Layer.merge(Ws.layer, E2eSocketRoute.layer).pipe(
       Layer.provide(ProviderMaintenanceRunner.layer),
-      Layer.provide(E2eRequireSwitch.layerSocketHook),
       Layer.provide(ThreadUsageService.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provide(AgentTokenCost.layer),
     ),
@@ -961,6 +1012,7 @@ export const layerMakeRoutes = Layer.mergeAll(
 const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    yield* DiskReserve.releaseDiskReserve(config.stateDir);
     // Before anything opens the database: one server per SSHCode home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
     yield* installScriptCliLauncher(config).pipe(
@@ -1007,6 +1059,7 @@ const layerMakeServer = Layer.unwrap(
             requireSwitch: yield* E2eRequireSwitch.E2eRequireSwitch,
             e2eAvailable: yield* E2eRequire.e2eSocketEnabled,
           },
+          localAuth: yield* EnvironmentAuth.EnvironmentAuth,
           // Polled every few seconds by restart.sh and the desktop app; kept out of traces.
           localActivity: countWorkingThreads.pipe(
             Effect.provideService(SqlClient.SqlClient, yield* SqlClient.SqlClient),
@@ -1329,6 +1382,7 @@ const layerMakeServer = Layer.unwrap(
       layerTailscaleServe,
       layerCloudDesiredLinkReconcile,
       HeapSnapshot.layer,
+      IdleMemory.layer,
     );
 
     return layerServerApplication.pipe(
@@ -1385,5 +1439,6 @@ export const runServer: Effect.Effect<
   ServerConfig.ServerConfig | NodeServices.NodeServices
 > = Layer.launch(
   // For the layers above whose spawner requirement is met by the caller's runtime.
-  layerMakeServer.pipe(Layer.provide(NonBlockingSpawner.layer)),
+  // The launcher comes first, while this process is small, and goes last.
+  layerMakeServer.pipe(Layer.provide(NonBlockingSpawner.layer), Layer.provide(SpawnLauncher.layer)),
 );

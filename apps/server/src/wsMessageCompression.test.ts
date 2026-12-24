@@ -11,13 +11,16 @@ import { inflatingJson } from "../../../packages/client-runtime/src/rpc/messageC
 import {
   chunkSocketMessages,
   deflatedJson,
+  deflatedSharedUpdatesJson,
+  ownerRpcSerializationLayerFor,
   rpcSerializationLayerFor,
 } from "./wsMessageCompression.ts";
+import { sharedUpdatesJson } from "./wsSharedEncoding.ts";
 
-const serializationFor = (url: string) =>
+const serializationFor = (url: string, layerFor = rpcSerializationLayerFor) =>
   Effect.gen(function* () {
     return yield* RpcSerialization.RpcSerialization;
-  }).pipe(Effect.provide(rpcSerializationLayerFor(new URL(url))));
+  }).pipe(Effect.provide(layerFor(new URL(url))));
 
 describe("WebSocket message compression", () => {
   it.effect("delivers bounded independent messages that reassemble into the original RPC", () =>
@@ -90,6 +93,19 @@ describe("WebSocket message compression", () => {
         yield* serializationFor(`http://localhost/ws?${WS_MESSAGE_COMPRESSION_QUERY_PARAM}=brotli`),
         RpcSerialization.json,
       );
+    }),
+  );
+
+  it.effect("shares the text of live updates only on the owner's own socket", () =>
+    Effect.gen(function* () {
+      const deflate = `http://localhost/ws?${WS_MESSAGE_COMPRESSION_QUERY_PARAM}=deflate-raw`;
+      const plain = "http://localhost/ws";
+      const owner = ownerRpcSerializationLayerFor;
+      assert.strictEqual(yield* serializationFor(plain, owner), sharedUpdatesJson);
+      assert.strictEqual(yield* serializationFor(deflate, owner), deflatedSharedUpdatesJson);
+      // A guest's socket cleans each message's values before they leave, so it gets them as they are.
+      assert.strictEqual(yield* serializationFor(plain), RpcSerialization.json);
+      assert.strictEqual(yield* serializationFor(deflate), deflatedJson);
     }),
   );
 

@@ -10,6 +10,7 @@ import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
   createEnvironmentThreadStateAtoms,
+  type FamilyPart,
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadState,
   createThreadEnvironmentAtoms,
@@ -37,6 +38,7 @@ import { environmentShell } from "./shell";
 export const threadFamilies = createThreadFamilyAtoms(
   connectionAtomRuntime,
   environmentShell.stateAtom,
+  { readMissingParentsOnly: true },
 );
 export const threadMediaPageCommand =
   ThreadMediaHistory.createThreadMediaCommand(connectionAtomRuntime);
@@ -64,21 +66,50 @@ export const threadPickerShells = createEnvironmentThreadShellAtoms({
   hiddenThreadIdsAtom: botThreadIdsAtom,
 });
 
+/** Every chat list row, plus the subagents that can be their project's last work. */
+export const projectWorkShells = createEnvironmentThreadShellAtoms({
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  snapshotAtom: threadFamilies.projectsSnapshotAtom,
+  hiddenThreadIdsAtom: botThreadIdsAtom,
+});
+/** When subagents outside the chat list ran in the last day, on every connected computer. */
+export const subagentDayRunsAtom = Atom.make((get) =>
+  [...enabledEnvironmentIds(get(environmentCatalog.catalogValueAtom))].flatMap((environmentId) =>
+    get(threadFamilies.dayRunsAtom(environmentId)),
+  ),
+).pipe(Atom.withLabel("web-subagent-day-runs"));
+
 export const createdChatShellAtom = createCreatedChatShellAtoms(
   connectionAtomRuntime,
   environmentShell.stateValueAtom,
   environmentThreadShells.threadShellAtom,
 );
 
-/** Keeps the subagent tree under `rootThreadId` in the thread list while the caller shows it. */
+/** Taking a tree out rebuilds every thread list, which a quick visit elsewhere must not cost. */
+const FAMILY_LINGER_MS = 60_000;
+
+/**
+ * Keeps the subagent tree under `threadId`, or only its `newest` part, in the thread list while the
+ * caller shows it, and for a minute after.
+ */
 export function useThreadFamily(
   environmentId: EnvironmentId | null,
-  rootThreadId: ThreadId | null,
+  threadId: ThreadId | null,
+  part: FamilyPart = "all",
 ): void {
   useEffect(() => {
-    if (environmentId === null || rootThreadId === null) return;
-    return threadFamilies.mount(appAtomRegistry, environmentId, rootThreadId);
-  }, [environmentId, rootThreadId]);
+    if (environmentId === null || threadId === null) return;
+    const release = threadFamilies.mount(appAtomRegistry, environmentId, threadId, part);
+    return () => void setTimeout(release, FAMILY_LINGER_MS);
+  }, [environmentId, part, threadId]);
+}
+
+/** Finished subagents of a chat that its `newest` part names without sending their rows. */
+export function useOlderFinishedIds(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): ReadonlyArray<ThreadId> {
+  return useAtomValue(threadFamilies.olderFinishedIdsAtom(environmentId, threadId));
 }
 
 const EMPTY_THREAD_FAMILY_ATOM = Atom.make(AsyncResult.initial<OrchestrationV2ThreadFamily>());
@@ -87,7 +118,7 @@ export function useThreadFamilyResult(ref: ScopedThreadRef | null) {
   return useAtomValue(
     ref === null
       ? EMPTY_THREAD_FAMILY_ATOM
-      : threadFamilies.familyAtom(ref.environmentId, ref.threadId),
+      : threadFamilies.familyAtom(ref.environmentId, ref.threadId, "newest"),
   );
 }
 

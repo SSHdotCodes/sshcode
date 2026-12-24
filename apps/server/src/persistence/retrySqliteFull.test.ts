@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -8,7 +9,7 @@ import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "./Sqlite.ts";
-import { retrySqliteFull } from "./retrySqliteFull.ts";
+import { ProviderStorageRetry, retrySqliteFull, retrySqliteInLine } from "./retrySqliteFull.ts";
 
 it.effect(
   "retries a real SQLITE_FULL transaction after space returns, without holding the reader",
@@ -79,5 +80,74 @@ it.effect("retains a SQLITE_FULL commit defect until its transaction can be retr
     yield* TestClock.adjust("1 second");
     assert.equal(yield* Fiber.join(fiber), "committed");
     assert.equal(attempts, 2);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([true, false])(
+  "a write in a line waits as long in sum as any other (patient: %s)",
+  (patient) =>
+    Effect.gen(function* () {
+      const full = new SqlError.SqlError({
+        reason: new SqlError.UnknownError({ cause: { errcode: 13 } }),
+      });
+      const attempts: Array<string> = [];
+      let gaveUp = 0;
+      const attempt = (place: string) =>
+        Effect.suspend(() => {
+          attempts.push(place);
+          return Effect.fail(Cause.fail(full));
+        });
+      const write = yield* retrySqliteInLine(attempt("held"), {
+        hold: (held) => held,
+        patient: () => patient,
+        gaveUpPlace: () => {
+          gaveUp += 1;
+        },
+        again: attempt("back"),
+        stopping: yield* Deferred.make<void>(),
+      }).pipe(
+        Effect.provideService(ProviderStorageRetry, "bounded"),
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      // 1 + 2 + 4 + 8 + 16 + 30 + 30 seconds, whichever place each attempt had.
+      yield* TestClock.adjust("90 seconds");
+      assert.equal(attempts.length, 7);
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(write)));
+      assert.equal(attempts.length, 8);
+      assert.equal(attempts.filter((place) => place === "held").length, patient ? 3 : 1);
+      assert.equal(gaveUp, patient ? 1 : 0);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a write that waits for storage gives up when the server stops", () =>
+  Effect.gen(function* () {
+    const full = new SqlError.SqlError({
+      reason: new SqlError.UnknownError({ cause: { errcode: 13 } }),
+    });
+    const stopping = yield* Deferred.make<void>();
+    let attempts = 0;
+    const attempt = Effect.suspend(() => {
+      attempts += 1;
+      return Effect.fail(Cause.fail(full));
+    });
+    const write = retrySqliteInLine(attempt, {
+      hold: (held) => held,
+      patient: () => true,
+      gaveUpPlace: () => undefined,
+      again: attempt,
+      stopping,
+    });
+    // A commit cannot be interrupted, so nothing else would end this wait.
+    const waiting = yield* write.pipe(Effect.uninterruptible, Effect.exit, Effect.forkScoped);
+    yield* TestClock.adjust("1 minute");
+    assert.isUndefined(waiting.pollUnsafe());
+    yield* Deferred.succeed(stopping, undefined);
+    assert.isTrue(Exit.isFailure(yield* Fiber.join(waiting)));
+    // Later writes try once: storage may be back by then.
+    attempts = 0;
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(write)));
+    assert.equal(attempts, 1);
   }).pipe(Effect.scoped),
 );

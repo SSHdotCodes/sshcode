@@ -374,7 +374,7 @@ it.effect("request-bound replacements retain the previous key until accepted and
       assert.equal((yield* store.save(input)).id, staged.id);
       assert.deepEqual(
         (yield* store.list()).map((key) => key.id),
-        [previous.id, staged.id],
+        [previous.id],
       );
       yield* store.redeem(ticket);
       yield* store.remove(staged.id);
@@ -387,6 +387,30 @@ it.effect("request-bound replacements retain the previous key until accepted and
         [accepted.id],
       );
       yield* store.redeem(yield* store.prepare("FAKE_API_KEY", other));
+    }),
+  ),
+);
+
+it.effect("a chat key from a card is usable only once its card is recorded as saved", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      const previous = yield* save(store, "chat");
+      const input = {
+        requestId: "fake-chat-request",
+        name: "FAKE_API_KEY",
+        label: "Fake replacement",
+        scope: "chat" as const,
+        threadId: thread,
+        expiresAt: null,
+        value: Redacted.make("fake-replacement-placeholder"),
+      };
+      const staged = yield* store.save(input);
+      const ids = store.list(thread).pipe(Effect.map((keys) => keys.map((key) => key.id)));
+      assert.deepEqual(yield* ids, [previous.id]);
+      assert.isTrue(yield* store.finalize(staged.id));
+      assert.deepEqual(yield* ids, [staged.id]);
+      assert.isFalse(yield* store.finalize(staged.id));
+      assert.deepEqual(yield* ids, [staged.id]);
     }),
   ),
 );
@@ -549,6 +573,9 @@ it.effect(
           (yield* store.list(thread, { includeShared: false })).map((item) => item.name),
           ["FAKE_API_KEY"],
         );
+        // No card lists a copy, so no answer can have its value.
+        const read = yield* store.readSaved(copiedItem.id, () => true).pipe(Effect.flip);
+        assert.equal(read.reason, "unavailable");
         const chatTicket = yield* store.prepare("FAKE_API_KEY", thread, { includeShared: false });
         assert.equal(Redacted.value((yield* store.redeem(chatTicket)).value), fake);
         assert.equal(
@@ -650,6 +677,7 @@ it.effect(
             .pipe(Effect.flip)).reason,
           "unavailable",
         );
+        yield* store.finalize(saved.id);
         assert.equal(
           (yield* store
             .manage({
@@ -815,6 +843,55 @@ it.effect(
       assert.lengthOf(yield* mac.store.list(thread), 0);
       assert.isUndefined(yield* mac.store.shared("OPENROUTER_API_KEY"));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+it.effect("a repeated answer leaves a replaced Remote-only key on Remote, with its approvals", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-local-remote-" });
+    const store = yield* Effect.provide(
+      ApiKeyStore.ApiKeyStore,
+      ApiKeyStore.layerForDevice("Remote").pipe(
+        Layer.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+        Layer.provide(ServerConfig.layerTest(dir, dir)),
+      ),
+    );
+    const input = {
+      name: "OPENAI_API_KEY",
+      label: "Remote only",
+      scope: "all" as const,
+      threadId: thread,
+      expiresAt: null,
+      value: Redacted.make(fake),
+    };
+    const file = `${dir}/userdata/sshcode-api-keys.json`;
+    const old = yield* store.save(input);
+    const approval = {
+      id: "00000000-0000-4000-8000-000000000001",
+      chat: { device: "Remote", id: thread, title: "Chat" },
+      at: 1,
+      provider: "OPENAI_API_KEY",
+      endpoint: "https://api.openai.com",
+    };
+    // A key from before the two computers shared keys has no revision and stays on Remote.
+    const rows = JSON.parse(yield* fs.readFileString(file)).map(
+      ({ revision: _, ...row }: { revision?: unknown }) => ({
+        ...row,
+        projectKey: { provider: "OPENAI_API_KEY" },
+        projectPermissions: [approval],
+      }),
+    );
+    yield* fs.writeFileString(file, JSON.stringify(rows), { mode: 0o600 });
+    const next = yield* store.save({ ...input, requestId: "fake-remote-request" });
+    assert.isTrue(yield* store.finalize(next.id));
+    const saved = JSON.parse(yield* fs.readFileString(file));
+    assert.notEqual(next.id, old.id);
+    assert.lengthOf(saved, 1);
+    assert.isUndefined(saved[0].revision);
+    assert.deepEqual(saved[0].projectPermissions, [approval]);
+    assert.isFalse(yield* store.finalize(next.id));
+    assert.deepEqual(JSON.parse(yield* fs.readFileString(file)), saved);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
 it.effect("shared() refuses a key that expires while unlocking the vault", () =>

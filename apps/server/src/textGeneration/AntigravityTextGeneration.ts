@@ -60,7 +60,7 @@ type AntigravityTextRuntime = Pick<
 
 export interface AntigravityTextGenerationOptions {
   readonly profileDirectory: string;
-  /** The agy CLI stores sessions in `~/.gemini/antigravity-cli`, outside `profileDirectory`. */
+  /** The agy CLI's session directory for this instance. */
   readonly cliDataDirectory?: string;
   /** Model the provider default alias selects, when the account offers it. */
   readonly defaultModel?: Effect.Effect<string | undefined>;

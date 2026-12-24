@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -36,8 +37,16 @@ export interface StoredClaudeLogin {
   readonly expiresAt: number | undefined;
 }
 
-/** Unset when no login is stored. */
-export function storedLoginFromCredentials(stored: string): StoredClaudeLogin | undefined {
+const isToken = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+
+/**
+ * Unset when no login is stored. Claude Code keeps the entry after a login ends, with its
+ * tokens blanked or its expiry passed: with `nowMs`, such an entry is no login either.
+ */
+export function storedLoginFromCredentials(
+  stored: string,
+  nowMs?: number,
+): StoredClaudeLogin | undefined {
   try {
     const parsed = JSON.parse(stored) as {
       readonly claudeAiOauth?: {
@@ -47,10 +56,11 @@ export function storedLoginFromCredentials(stored: string): StoredClaudeLogin | 
       };
     };
     const oauth = parsed.claudeAiOauth;
-    if (typeof oauth?.refreshToken !== "string" && typeof oauth?.accessToken !== "string") {
+    if (!isToken(oauth?.refreshToken) && !isToken(oauth?.accessToken)) return undefined;
+    const expiresAt = oauth?.refreshTokenExpiresAt;
+    if (nowMs !== undefined && typeof expiresAt === "number" && expiresAt <= nowMs) {
       return undefined;
     }
-    const expiresAt = oauth.refreshTokenExpiresAt;
     return {
       expiresAt:
         typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined,
@@ -65,7 +75,7 @@ export function loginExpiryFromCredentials(stored: string): number | undefined {
   return storedLoginFromCredentials(stored)?.expiresAt;
 }
 
-/** Unset when no login is stored, or when it cannot be read. */
+/** Unset when no working login is stored, or when it cannot be read. */
 export const readClaudeLogin = Effect.fn("readClaudeLogin")(function* (
   configDir: string | undefined,
 ) {
@@ -91,7 +101,7 @@ export const readClaudeLogin = Effect.fn("readClaudeLogin")(function* (
         Effect.timeout("10 seconds"),
         Effect.orElseSucceed(() => ""),
       );
-    return storedLoginFromCredentials(stored);
+    return storedLoginFromCredentials(stored, yield* Clock.currentTimeMillis);
   }
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -99,7 +109,7 @@ export const readClaudeLogin = Effect.fn("readClaudeLogin")(function* (
   const stored = yield* fileSystem
     .readFileString(path.join(configDir ?? path.join(home, ".claude"), ".credentials.json"))
     .pipe(Effect.orElseSucceed(() => ""));
-  return storedLoginFromCredentials(stored);
+  return storedLoginFromCredentials(stored, yield* Clock.currentTimeMillis);
 });
 
 /** Unset when the login is missing or does not record its expiry. */

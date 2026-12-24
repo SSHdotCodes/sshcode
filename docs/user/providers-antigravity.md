@@ -18,9 +18,15 @@ Antigravity setup.
 
 ### Sign in from a remote device
 
-Google returns to a `127.0.0.1` address. It can finish directly when your browser is
-on the environment's machine. From another device, the final page will usually
-fail to load because the sign-in listener is on the environment.
+If setup offers **Open Antigravity**, open the link on the computer running
+Antigravity. Choose **Continue with Google**, then return to provider settings
+and open the new Google link on that same computer. From another device, use
+**Copy sign-in link** for each step. Both pages need access to that computer's
+local sign-in service.
+
+If setup offers a return URL field, you can use a browser on another device.
+Google returns to a `127.0.0.1` address on that device, so the final page will
+usually fail to load.
 
 Copy the full return address, including everything after `?`, into the return URL
 field in the client where you started sign-in, then choose
@@ -130,8 +136,10 @@ The live board and individual worker messages are available in Google's
 ## Accounts and removal
 
 Add an Antigravity provider instance for each Google account in
-**Settings > Providers** on web or desktop. Each has its own sign-in; downloaded
-runtimes are shared on the environment.
+**Settings > Providers** on web or desktop. When the runtime is the `agy` CLI,
+the default instance uses the CLI sign-in on that computer. Sign in separately
+for each additional account. If you switched from the older ACP runtime, you may
+need to sign in again before usage limits appear.
 
 | Action                    | Effect                                                            |
 | ------------------------- | ----------------------------------------------------------------- |

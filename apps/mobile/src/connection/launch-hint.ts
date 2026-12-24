@@ -1,4 +1,5 @@
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { usableDigest } from "@t3tools/client-runtime/platform";
 import { type EnvironmentId, ORCHESTRATION_V2_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
 
 import * as NativeWebSocket from "../native/nativeWebSocket";
@@ -20,7 +21,8 @@ export function buildBootstrapFramesForEnvironment(
 
   // Only pipeline `boot:config` when `knownConfigDigest` is persisted so `session.ts` skips
   // disk `heldCatalogs` and sends the exact same payload shape on cold launch.
-  if (typeof cursor?.serverConfigDigest === "string" && cursor.serverConfigDigest.length > 0) {
+  const knownConfigDigest = usableDigest(cursor?.serverConfigDigest);
+  if (knownConfigDigest !== undefined) {
     frames.push(
       JSON.stringify({
         _tag: "Request",
@@ -30,7 +32,7 @@ export function buildBootstrapFramesForEnvironment(
           ...MOBILE_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
           reuseProviderCatalogs: true,
           reuseWorkspaceCatalogs: true,
-          knownConfigDigest: cursor.serverConfigDigest,
+          knownConfigDigest,
         },
         headers: [],
       }),

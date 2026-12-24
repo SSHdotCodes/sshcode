@@ -1,6 +1,13 @@
 export * from "./projectKeys.ts";
 export * from "./keyAccess.ts";
-import { defaultApiKeyOrigin, requestedKeyProvider } from "@t3tools/contracts";
+import {
+  assignedProjectKey,
+  defaultApiKeyOrigin,
+  fitsSecretRequest,
+  requestedKeyProvider,
+  savedKeyProvider,
+  secretNames,
+} from "@t3tools/contracts";
 import type {
   OrchestrationV2TurnItem,
   SecretRequestAnswerInput,
@@ -11,6 +18,7 @@ import type {
 } from "@t3tools/contracts";
 
 import * as Redacted from "effect/Redacted";
+import { accessDetails, type AccessScope } from "./keyAccess.ts";
 import { notificationMessageId } from "./work-log/restartNotice.ts";
 
 /** Create a one-shot command, never a query, draft or setting. */
@@ -32,19 +40,77 @@ export function apiKeySaveInput(
   return { action: "save", name: key, replaceId, secret: Redacted.make(value) };
 }
 
+/** The placeholder inserted into a message in place of a saved API key value. */
+export const formatComposerSecretPlaceholder = (name: string) => `{{${name.trim()}}}`;
+
+/**
+ * Validates and builds the one-shot `saveApiKey` input for a secret added from
+ * the composer. Error copy is static and never echoes the secret value.
+ */
+export function composerSecretInput(
+  name: string,
+  secret: string,
+):
+  | { readonly name: string; readonly input: Extract<ApiKeyManageInput, { action: "save" }> }
+  | { readonly error: string } {
+  const key = name.trim();
+  const value = secret.trim();
+  if (!/^[A-Z_][A-Z0-9_]{0,127}$/.test(key)) {
+    return { error: "Use capital letters, numbers and underscores, like API_KEY." };
+  }
+  if (!value || value.length > 16384 || value.includes("\0")) {
+    return { error: "Enter a nonempty key without null characters (up to 16 KB)." };
+  }
+  if (key === value) {
+    return { error: "Enter a value different from the key name." };
+  }
+  const input = apiKeySaveInput(key, value, null);
+  if (!input) {
+    return { error: "Enter a name like SERVICE_API_KEY and a different, nonempty key." };
+  }
+  return { name: key, input };
+}
+
+/** Reasons a save can fail for whose message is written for the owner, not for an agent. */
+const API_KEY_SAVE_REASONS = new Set(["owner_required", "storage", "invalid_key"]);
+
+/**
+ * What to tell the owner when saving a key failed: the real reason where the server names one it
+ * can act on, otherwise `fallback`. Never the raw failure, which may hold the value.
+ */
+export function apiKeySaveError(
+  failure: unknown,
+  fallback = "Couldn’t save this key. If that name already exists, replace it in Settings › API keys.",
+): string {
+  return typeof failure === "object" &&
+    failure !== null &&
+    "_tag" in failure &&
+    failure._tag === "ApiKeyError" &&
+    "reason" in failure &&
+    typeof failure.reason === "string" &&
+    API_KEY_SAVE_REASONS.has(failure.reason) &&
+    "message" in failure &&
+    typeof failure.message === "string"
+    ? failure.message
+    : fallback;
+}
+
 export type SecretRequestItem = Extract<
   OrchestrationV2TurnItem,
   { readonly type: "secret_request" }
 >;
 
 /**
- * Shown under the field: the one promise the card makes about the value. A
- * `file` request lets the agent's commands read it, so its card must not promise more.
+ * Shown under the field: the one promise the card makes about the value, pasted or picked. Only a
+ * key's value never leaves the vault. An agent may collect any other secret as a private file, so
+ * its card must not promise more.
  */
-export const secretRequestPrivacyNote = (item: Pick<SecretRequestItem, "delivery">) =>
+export const secretRequestPrivacyNote = (item: Pick<SecretRequestItem, "delivery" | "apiKey">) =>
   item.delivery === "file"
     ? "Kept out of chat, in a private file this agent's commands can read for 24 hours"
-    : "Stored securely, never shown to the agent";
+    : item.apiKey !== undefined
+      ? "Stored securely, never shown to the agent"
+      : "Kept out of chat, for this agent's tools and commands to use for 24 hours";
 export const SECRET_REQUEST_DEFAULT_PLACEHOLDER = "Paste the secret";
 
 /**
@@ -58,6 +124,80 @@ export function secretRequestInputs(
     label: field.label,
     placeholder: field.placeholder ?? SECRET_REQUEST_DEFAULT_PLACEHOLDER,
   }));
+}
+
+/** Whether a card has a paste box a saved key could stand in for. */
+export const takesSavedKey = (item: Pick<SecretRequestItem, "fields" | "apiKey">) =>
+  item.fields === undefined &&
+  item.apiKey?.access === undefined &&
+  item.apiKey?.savedId === undefined;
+
+/** The owner's saved keys that fit a card, best match first. Never the value. */
+export function savedKeyOffers(
+  item: Pick<SecretRequestItem, "label" | "fields" | "apiKey">,
+  keys: readonly ApiKeyMetadata[],
+  now: number,
+) {
+  if (!takesSavedKey(item)) return [];
+  const names = item.apiKey ? [item.apiKey.name] : secretNames(item.label);
+  const rank = (key: ApiKeyMetadata) => {
+    const assigned = assignedProjectKey(key);
+    return names.includes(key.name) ? 0 : assigned && !assigned.account ? 1 : 2;
+  };
+  return keys
+    .filter(
+      (key) => (key.expiresAt === null || key.expiresAt > now) && fitsSecretRequest(item, key),
+    )
+    .sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label))
+    .map((key) => ({
+      id: key.id,
+      label: key.label,
+      detail: [
+        ...(key.label === key.name ? [] : [key.name]),
+        savedKeyProvider(key)?.title ?? "No provider",
+        apiKeyExpiryLabel(key.expiresAt),
+      ].join(" · "),
+    }));
+}
+
+/** What tapping a saved key does: a key card approves it, any other card copies its value. */
+export const savedKeyAction = (item: Pick<SecretRequestItem, "delivery" | "apiKey">) =>
+  item.apiKey !== undefined
+    ? { label: "Use", note: undefined }
+    : {
+        label: "Copy",
+        note:
+          item.delivery === "file"
+            ? "Copies it to a private file for 24 hours"
+            : "Copies it for this agent to use for 24 hours",
+      };
+
+/**
+ * What a card says that the owner answers with one tap instead of a value: keys to allow, or the
+ * provider of the saved key `savedId` to confirm. Undefined for a card with a paste box.
+ */
+export function secretRequestApproval(
+  item: Pick<SecretRequestItem, "reason" | "apiKey">,
+  scope: AccessScope,
+) {
+  const { apiKey } = item;
+  if (apiKey?.access) return accessDetails(apiKey.access, scope);
+  const provider =
+    apiKey?.savedId !== undefined && apiKey.provider !== undefined
+      ? requestedKeyProvider(apiKey.name, apiKey.provider)
+      : undefined;
+  if (!apiKey?.savedId || !provider) return undefined;
+  return {
+    heading: `Use ${apiKey.name} with ${provider.title}?`,
+    rows: [
+      { id: apiKey.savedId, label: provider.title, detail: `${apiKey.name} · ${provider.origin}` },
+    ],
+    repo: undefined,
+    paths: [],
+    summary: item.reason,
+    notice: `You already saved this key. SSHCode will send it only to ${provider.title}.`,
+    confirm: "Use this key",
+  };
 }
 
 /** What a secret request card shows: the form while pending, otherwise a one-line outcome. */
@@ -136,22 +276,24 @@ export function secretRequestAnswerInput(
         readonly scope?: ApiKeyScope;
         readonly expiresAt?: number | null;
       }
-    | { readonly type: "approve-project"; readonly scope: "chat" | "repo" }
+    | { readonly type: "approve-project"; readonly scope: AccessScope }
+    | { readonly type: "use-saved"; readonly keyId: string }
     | { readonly type: "decline" },
 ): SecretRequestAnswerInput | null {
   if (answer.type === "approve-project") {
     const access = item.apiKey?.access;
-    if (
-      !access ||
-      access.chat.id !== item.threadId ||
-      (answer.scope === "repo" && (!access.repo || access.keys.every((k) => k.once)))
-    )
+    if (!access || access.chat.id !== item.threadId || (answer.scope === "repo" && !access.repo))
       return null;
     return { threadId: item.threadId, turnItemId: item.id, answer };
   }
   if (item.apiKey?.access && answer.type !== "decline") return null;
   if (answer.type === "decline") {
     return { threadId: item.threadId, turnItemId: item.id, answer: { type: "decline" } };
+  }
+  if (answer.type === "use-saved") {
+    return item.fields === undefined
+      ? { threadId: item.threadId, turnItemId: item.id, answer }
+      : null;
   }
   const { values, ...rest } = answer;
   const secrets = values.map((value) => value.trim());

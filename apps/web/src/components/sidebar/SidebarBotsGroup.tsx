@@ -175,7 +175,7 @@ const SidebarBotRow = memo(function SidebarBotRow(props: {
             className={cn(
               "truncate text-xs font-normal leading-4",
               presence.status.kind === "needsYou"
-                ? "text-warning"
+                ? "text-warning-foreground"
                 : "text-sidebar-muted-foreground",
             )}
           >

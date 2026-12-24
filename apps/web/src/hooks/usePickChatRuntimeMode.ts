@@ -7,6 +7,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useCallback } from "react";
+import { toastCommandFailure } from "../state/commandFailureToast";
 import { serverEnvironment } from "../state/server";
 import { readEnvironmentScope } from "../state/session";
 import { threadEnvironment } from "../state/threads";
@@ -33,7 +34,10 @@ export function usePickChatRuntimeMode() {
           environmentId,
           input: { threadId, runtimeMode: mode },
         });
-        if (result._tag !== "Success") return;
+        if (result._tag !== "Success") {
+          toastCommandFailure(result, "Could not change what the agent may do");
+          return;
+        }
       }
       if (
         REMEMBER_CHAT_RUNTIME_MODE &&

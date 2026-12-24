@@ -308,14 +308,16 @@ const buildEntry = <R>(input: {
     const iconUrl = entry.iconUrl;
     const trainsOnContent = entry.trainsOnContent === true;
     const hideLimitRing = entry.hideLimitRing === true;
+    const backupFor = entry.backupFor;
     const withIcon = (provider: ServerProvider): ServerProvider => ({
       ...provider,
       ...(iconUrl === undefined ? {} : { iconUrl }),
       ...(trainsOnContent ? { trainsOnContent: true } : {}),
       ...(hideLimitRing ? { hideLimitRing: true } : {}),
+      ...(backupFor === undefined ? {} : { backupFor }),
     });
     const snapshot =
-      iconUrl === undefined && !trainsOnContent && !hideLimitRing
+      iconUrl === undefined && !trainsOnContent && !hideLimitRing && backupFor === undefined
         ? instance.snapshot
         : {
             ...instance.snapshot,

@@ -75,7 +75,8 @@ export function SessionBoxPainting({
       style={{ "--box-hue": box.hue, width: size, height: size } as CSSProperties}
       className="session-box-colors relative shrink-0"
     >
-      <PaintedIcon key={box.face} id={box.face} size={size} className="session-box-paint-in" />
+      {/* No entrance: a list draws these again on every return and scroll, which is not news. */}
+      <PaintedIcon key={box.face} id={box.face} size={size} />
       {showBadge && box.badge !== null ? (
         <span
           key={box.badge}
@@ -176,12 +177,7 @@ export function SessionBox({
               </span>
             ) : null}
           </span>
-          <span
-            className={cn(
-              "flex min-w-0",
-              board ? "items-center gap-1" : "flex-col items-end gap-0.5",
-            )}
-          >
+          <span className="flex min-w-0 flex-col items-end gap-0.5">
             <span className="flex items-center gap-1">
               {accessory}
               {isPinned ? (
@@ -197,7 +193,7 @@ export function SessionBox({
                 />
               ) : null}
             </span>
-            {!board && machineLabel ? (
+            {machineLabel ? (
               <span className="max-w-full truncate rounded-sm bg-(--box-edge) px-1 text-4xs leading-3.25 font-semibold tracking-wide uppercase opacity-80">
                 {privateLabel("Computer", machineLabel, machineLabel)}
               </span>
@@ -230,7 +226,7 @@ export function SessionBox({
             )}
           >
             <span className="truncate">{board ? box.status : box.statusShort}</span>
-            {elapsed ? <span className="shrink-0 tabular-nums opacity-80">{elapsed}</span> : null}
+            {elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
             {box.tone === "unread" ? (
               <span
                 role="img"
@@ -239,11 +235,6 @@ export function SessionBox({
               />
             ) : null}
           </div>
-          {board && machineLabel ? (
-            <div className="truncate text-2xs opacity-55">
-              {privateLabel("Computer", machineLabel, machineLabel)}
-            </div>
-          ) : null}
         </div>
         {box.tone === "working" ? (
           <span aria-hidden className="session-box-paintline absolute inset-x-2 bottom-0 h-1.5" />

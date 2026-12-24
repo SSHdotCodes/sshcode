@@ -10,6 +10,7 @@ import { automaticProviderRetryLimit } from "@t3tools/shared/orchestrationV2Thre
 import * as DateTime from "effect/DateTime";
 
 const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
+const LONGEST_RETRY_DELAY_MS = 600_000;
 const ACCOUNT_CODE =
   /auth|unauthoriz|forbidden|quota|credit|usage.?limit|billing|payment|api_error_(?:401|402|403)/iu;
 const RATE_LIMIT_CODE = /rate.?limit|api_error_429|^429$/iu;
@@ -49,7 +50,7 @@ export function nextAutomaticProviderRetry(
     const deadline = Date.parse(networkDeadline);
     const delay =
       RETRY_DELAYS_MS[completedRetries] ??
-      Math.min(600_000, 240_000 * 2 ** (completedRetries - RETRY_DELAYS_MS.length));
+      Math.min(LONGEST_RETRY_DELAY_MS, 240_000 * 2 ** (completedRetries - RETRY_DELAYS_MS.length));
     if (DateTime.toEpochMillis(now) >= deadline)
       return { attempt: completedRetries, status: "exhausted", scheduledAt: null, networkDeadline };
     return {
@@ -72,4 +73,15 @@ export function nextAutomaticProviderRetry(
       DateTime.makeUnsafe(DateTime.toEpochMillis(now) + RETRY_DELAYS_MS[completedRetries]!),
     ),
   };
+}
+
+/** A retry scheduled for later than this was scheduled before the computer's clock went back. */
+export const latestProviderRetryAt = (now: DateTime.Utc) =>
+  DateTime.add(now, { milliseconds: LONGEST_RETRY_DELAY_MS });
+
+export function isProviderRetryDue(scheduledAt: string, now: DateTime.Utc) {
+  const at = Date.parse(scheduledAt);
+  return (
+    at <= DateTime.toEpochMillis(now) || at > DateTime.toEpochMillis(latestProviderRetryAt(now))
+  );
 }

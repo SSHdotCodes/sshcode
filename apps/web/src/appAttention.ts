@@ -1,11 +1,54 @@
+/** A window nobody has touched this long is likely left open, as overnight beside working agents. */
+const LEFT_ALONE_MS = 5 * 60_000;
+const INPUTS = ["pointermove", "pointerdown", "wheel", "keydown"] as const;
+
+let lastInputAt = 0;
+let leftAlone = false;
+const aloneListeners = new Set<() => void>();
+
+function setLeftAlone(next: boolean) {
+  if (leftAlone === next) return;
+  leftAlone = next;
+  for (const listener of aloneListeners) listener();
+}
+
+/** One timer that only re-arms, so input costs a clock read and an idle window nothing. */
+function watchInput(): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const wait = (ms: number) => {
+    timer = setTimeout(() => {
+      const quiet = performance.now() - lastInputAt;
+      timer = undefined;
+      if (quiet < LEFT_ALONE_MS) wait(LEFT_ALONE_MS - quiet);
+      else setLeftAlone(true);
+    }, ms);
+  };
+  const onInput = () => {
+    lastInputAt = performance.now();
+    setLeftAlone(false);
+    if (timer === undefined) wait(LEFT_ALONE_MS);
+  };
+  onInput();
+  // Coming back to the window counts too, before anything in it is touched.
+  const events = [...INPUTS, "focus"] as const;
+  for (const event of events)
+    window.addEventListener(event, onInput, { capture: true, passive: true });
+  return () => {
+    clearTimeout(timer);
+    leftAlone = false;
+    for (const event of events) window.removeEventListener(event, onInput, { capture: true });
+  };
+}
+
 /**
  * Whether anyone can be watching the window. Decorative motion (working shimmers, badge
- * dabs, mascot sprites) runs only while it is visible and focused: an endless animation
- * keeps Chromium drawing frames at the display's rate even with another app in front.
+ * dabs, mascot sprites) runs only while it is visible, focused and used now and then: an
+ * endless animation keeps Chromium drawing frames at the display's rate even with another app
+ * in front or nobody there.
  */
 export function appHasAttention(): boolean {
   if (document.hidden) return false;
-  if (document.hasFocus()) return true;
+  if (document.hasFocus()) return !leftAlone;
   // The in-app browser's <webview> takes focus from this document; it is still our window.
   return document.activeElement?.tagName === "WEBVIEW";
 }
@@ -14,15 +57,61 @@ export function subscribeAppAttention(listener: () => void): () => void {
   window.addEventListener("focus", listener);
   window.addEventListener("blur", listener);
   document.addEventListener("visibilitychange", listener);
+  aloneListeners.add(listener);
   return () => {
     window.removeEventListener("focus", listener);
     window.removeEventListener("blur", listener);
     document.removeEventListener("visibilitychange", listener);
+    aloneListeners.delete(listener);
   };
 }
 
 function isEndless(animation: Animation): boolean {
   return animation.effect?.getTiming().iterations === Infinity;
+}
+
+/**
+ * The loops that play while agents work: chat auras, the list's glow and spinner, live marks.
+ * A sheen, a meteor and lightning move fast, but rest for most of their loop.
+ */
+const WORKING_MOTION =
+  /^(aura-(?!sheen|meteor|flash|strike)|row-glow-|working-dash-|live-(status|activity)-)/;
+/** At this rate a step moves these loops two pixels at most, usually less than one. */
+const MOTION_STEP_MS = 1000 / 30;
+
+/**
+ * Moves a working loop 30 times a second, on steps it shares with every other one. Left alone
+ * each draws at the display's rate, up to 120 times a second for as long as an agent works, and
+ * two that move in far corners redraw the whole window. The curve stays the loop's own.
+ */
+function pace(animation: Animation) {
+  if (!("animationName" in animation) || !WORKING_MOTION.test(String(animation.animationName))) {
+    return;
+  }
+  const { effect, startTime } = animation;
+  // Let go within the last frame: it gets its start time with the next one.
+  if (animation.pending) animation.ready.then(motionResumed, () => {});
+  if (effect === null || typeof startTime !== "number" || !isEndless(animation)) return;
+  const { duration, easing } = effect.getTiming();
+  const steps = `steps(${Math.max(1, Math.round(Number(duration) / MOTION_STEP_MS))})`;
+  if (easing !== steps) effect.updateTiming({ easing: steps });
+  const shared = Math.round(startTime / MOTION_STEP_MS) * MOTION_STEP_MS;
+  if (Math.abs(shared - startTime) > 0.1) animation.startTime = shared;
+}
+
+/** Holds or paces every loop as `installAppAttentionMotionPause` now wants it. */
+let settleMotion: (() => void) | undefined;
+let settleTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Call when a loop may have gone on because its CSS play state changed, which no event reports:
+ * one that comes into view is held if nobody is watching, else moves in step with the others.
+ */
+export function motionResumed() {
+  if (settleMotion === undefined || settleTimer !== undefined) return;
+  settleTimer = setTimeout(() => {
+    settleTimer = undefined;
+    settleMotion?.();
+  }, 200);
 }
 
 /**
@@ -47,6 +136,10 @@ export function installAppAttentionMotionPause(): () => void {
       }
     }
   };
+  const paceStarted = (event: AnimationEvent) => {
+    if (WORKING_MOTION.test(event.animationName)) motionResumed();
+  };
+  document.addEventListener("animationstart", paceStarted, true);
   let attended = true;
   const sync = () => {
     const next = appHasAttention();
@@ -61,11 +154,21 @@ export function installAppAttentionMotionPause(): () => void {
     // An animation whose element left the page or lost its style is idle; leave it ended.
     for (const animation of held) if (animation.playState === "paused") animation.play();
     held.clear();
+    motionResumed();
+  };
+  settleMotion = () => {
+    for (const animation of document.getAnimations()) (attended ? pace : hold)(animation);
   };
   sync();
   const unsubscribe = subscribeAppAttention(sync);
+  const stopWatchingInput = watchInput();
   return () => {
     unsubscribe();
+    stopWatchingInput();
+    document.removeEventListener("animationstart", paceStarted, true);
+    settleMotion = undefined;
+    clearTimeout(settleTimer);
+    settleTimer = undefined;
     document.removeEventListener("animationstart", holdStarted, true);
     for (const animation of held) if (animation.playState === "paused") animation.play();
     held.clear();

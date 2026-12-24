@@ -176,6 +176,13 @@ describe("isLettersOnlyFix", () => {
     expect(isLettersOnlyFix("dont", "don't")).toBe(false);
     expect(isLettersOnlyFix("ofthe", "of the")).toBe(false);
     expect(isLettersOnlyFix("NACL", "BACK")).toBe(false);
+    expect(isLettersOnlyFix("don't", "do'nt")).toBe(false);
+  });
+
+  it("lets letters change on either side of an apostrophe that stays put", () => {
+    expect(isLettersOnlyFix("goverment's", "government's")).toBe(true);
+    expect(isLettersOnlyFix("they'r", "they're")).toBe(true);
+    expect(isLettersOnlyFix("would'nt", "wouldn't")).toBe(false);
   });
 });
 

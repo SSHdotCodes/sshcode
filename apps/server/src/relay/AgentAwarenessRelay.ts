@@ -12,7 +12,10 @@ import {
   type RelayAgentActivityState,
 } from "@t3tools/contracts/relay";
 import { isKnownBotThread } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
+import {
+  COMPLETION_ALERT_SETTLE_MS,
+  projectThreadAwarenessV2,
+} from "@t3tools/shared/agentAwareness";
 import { turnItemUpdateCanEndBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -86,6 +89,25 @@ function isTurnItemPayload(
   );
 }
 
+export const AGENT_AWARENESS_EVENT_TYPES: ReadonlyArray<OrchestrationV2DomainEvent["type"]> = [
+  "thread.created",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.snoozed",
+  "thread.metadata-updated",
+  "thread.pull-request-link-updated",
+  "thread.pull-request-synced",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+  "run.created",
+  "run.updated",
+  "runtime-request.updated",
+  "subagent.updated",
+  "provider-thread.updated",
+  "turn-item.updated",
+];
+
 export function shouldPublishAgentAwarenessEvent(
   event: Pick<OrchestrationV2DomainEvent, "type" | "cleanup"> & { readonly payload?: unknown },
 ): boolean {
@@ -128,6 +150,7 @@ export function shouldPublishAgentAwarenessEvent(
     case "thread.archived":
     case "thread.unarchived":
     case "thread.deleted":
+    case "thread.snoozed":
     case "thread.metadata-updated":
     case "thread.pull-request-link-updated":
     case "thread.pull-request-synced":
@@ -149,7 +172,6 @@ export function shouldPublishAgentAwarenessEvent(
       );
     case "thread.settled":
     case "thread.unsettled":
-    case "thread.snoozed":
     case "thread.unsnoozed":
     case "thread.auto-settle-set":
     case "thread.pinned":
@@ -170,7 +192,11 @@ export function shouldPublishAgentAwarenessEvent(
     case "provider-session.detached":
     case "provider-turn.updated":
     case "turn-item.updated":
-      return isTurnItemPayload(event.payload) && turnItemUpdateCanEndBackgroundWork(event.payload);
+      return (
+        isTurnItemPayload(event.payload) &&
+        (event.payload.type === "secret_request" ||
+          turnItemUpdateCanEndBackgroundWork(event.payload))
+      );
     case "message.updated":
     case "plan.updated":
     case "checkpoint-scope.created":
@@ -221,7 +247,11 @@ function resolveAgentActivityPublishingStartupState(input: {
 
 const RELAY_AGENT_ACTIVITY_DETAIL_MAX_LENGTH = 160;
 const REDACTED_RELAY_AGENT_FAILURE_DETAIL = "The agent run failed.";
-const RELAY_AGENT_ACTIVITY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const;
+// The slow ones outlast an internet outage: nothing else would tell the phone that a chat which
+// finished during it is done.
+const RELAY_AGENT_ACTIVITY_RETRY_DELAYS_MS = [
+  1_000, 2_000, 4_000, 8_000, 16_000, 120_000, 240_000, 480_000,
+] as const;
 
 function sanitizeRelayAgentActivityState(
   state: RelayAgentActivityState | null,
@@ -371,6 +401,23 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   };
 }
 
+/** What a phone would be alerted about in this chat, or null while there is nothing to say. */
+function alertingState(
+  environmentId: EnvironmentId,
+  thread: OrchestrationV2ThreadShell,
+): string | null {
+  switch (projectThreadAwarenessV2({ environmentId, project: { title: "" }, thread })?.phase) {
+    case "waiting_for_input":
+    case "waiting_for_approval":
+      return `request:${thread.pendingRuntimeRequest?.id}`;
+    case "completed":
+    case "failed":
+      return `run:${thread.latestRunId}`;
+    default:
+      return null;
+  }
+}
+
 function terminalWorkSinceStart(thread: OrchestrationV2ThreadShell, startedAt: number): boolean {
   return (
     thread.latestRunCompletedAt != null &&
@@ -507,6 +554,9 @@ export const make = Effect.gen(function* () {
   let cachedRelayClient: Effect.Success<ReturnType<typeof makeRelayClient>> | undefined;
   let publishedRelayConfig: NonNullable<Effect.Success<typeof readRelayConfig>> | undefined;
 
+  // What each muted chat last had to say, so unmuting it does not send that late.
+  const keptQuiet = new Map<ThreadId, string>();
+
   // Deadlines for publishes that need confirmation (tombstones and
   // completions). The confirming publish is re-enqueued through
   // the same drainable worker as every other publish, so a confirmed
@@ -636,13 +686,32 @@ export const make = Effect.gen(function* () {
       // filter so archiving one stays quiet too.
       return;
     }
+    // A muted chat has no row, as the relay turns every state it is given into alerts.
+    const muted = threadShell?.notificationsMuted === true;
+    if (threadShell === null) {
+      keptQuiet.delete(threadId);
+    } else if (muted || keptQuiet.has(threadId)) {
+      const state = alertingState(environmentId, threadShell);
+      if (muted) {
+        if (state === null) keptQuiet.delete(threadId);
+        else keptQuiet.set(threadId, state);
+        // Its row was cleared when it was muted.
+        if (!(yield* Ref.get(publishedStateByThreadRef)).has(threadId)) return;
+      } else {
+        if (keptQuiet.get(threadId) === state) {
+          publishConfirmDeadlines.delete(threadId);
+          return;
+        }
+        keptQuiet.delete(threadId);
+      }
+    }
     // A snoozed chat keeps working but stays quiet on the phone until it wakes:
     // its row clears now, and its next event after the wake time publishes again.
     const snoozed =
       threadShell?.snoozedUntil != null &&
       DateTime.isGreaterThan(threadShell.snoozedUntil, yield* DateTime.now);
     const thread =
-      threadShell === null || threadShell.archivedAt !== null || botChat || snoozed
+      threadShell === null || threadShell.archivedAt !== null || botChat || snoozed || muted
         ? Option.none<OrchestrationV2ThreadShell>()
         : Option.some(threadShell);
     const project = Option.isSome(thread)
@@ -698,7 +767,7 @@ export const make = Effect.gen(function* () {
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);
       if (deadline === undefined) {
-        publishConfirmDeadlines.set(threadId, nowMs + 5_000);
+        publishConfirmDeadlines.set(threadId, nowMs + COMPLETION_ALERT_SETTLE_MS);
         yield* Effect.logInfo("agent activity publish deferred pending confirmation", {
           environmentId,
           threadId,
@@ -891,7 +960,7 @@ export const make = Effect.gen(function* () {
 
   schedulePublishConfirm = (threadId) =>
     Effect.forkIn(
-      Effect.sleep("5 seconds").pipe(
+      Effect.sleep(COMPLETION_ALERT_SETTLE_MS).pipe(
         Effect.andThen(worker.enqueue(threadId)),
         Effect.catchCause((cause) =>
           Effect.logWarning("deferred agent activity confirmation failed", {
@@ -933,8 +1002,12 @@ export const make = Effect.gen(function* () {
           Effect.andThen(publishActiveThreadsOnceWhenConfigured(startupState !== "enabled")),
         ),
       );
+      const awarenessEvents = ThreadManagement.streamDomainEventsFiltered(threads, {
+        eventTypes: AGENT_AWARENESS_EVENT_TYPES,
+        filter: shouldPublishAgentAwarenessEvent,
+      });
       yield* forkParked(
-        Stream.runForEach(threads.streamDomainEvents, (event) => {
+        Stream.runForEach(awarenessEvents, (event) => {
           const threadId = eventThreadId(event);
           if (!shouldPublishAgentAwarenessEvent(event)) {
             return Effect.void;

@@ -8,6 +8,7 @@ import {
   clearActiveHistoryLoading,
   createHistoryPrefetch,
   isActiveHistoryRequestCursor,
+  keepOlderHistory,
   mergeOlderHistoryIntoProjection,
   shouldShowLoadEarlierControl,
 } from "./threadHistoryMerge.ts";
@@ -73,6 +74,16 @@ describe("threadHistoryMerge", () => {
     expect(prefetch("x", page, 0, 500, true, true)).toBe(false);
   });
 
+  it("asks for a page again after it failed", () => {
+    const prefetch = createHistoryPrefetch();
+    const page = { historyCursor: "a", hasMoreHistory: true, loading: false, error: null };
+    expect(prefetch("x", page, 600, 500, true)).toBe(false);
+    expect(prefetch("x", page, 550, 500, true)).toBe(true);
+    expect(prefetch("x", { ...page, error: "Offline" }, 500, 500, true)).toBe(false);
+    expect(prefetch("x", page, 450, 500, true)).toBe(true);
+    expect(prefetch("x", page, 400, 500, true)).toBe(false);
+  });
+
   it("leaves loading, failed, empty, and exhausted histories alone", () => {
     const prefetch = createHistoryPrefetch();
     const page = { historyCursor: "same", hasMoreHistory: true, loading: false, error: null };
@@ -127,6 +138,21 @@ describe("threadHistoryMerge", () => {
       "item-3",
       "item-4",
     ]);
+  });
+
+  it("keeps order when a live update already brought back a row older than the page", () => {
+    // A command that started early in the turn finished after the client loaded it.
+    const current = [row(1), row(8), row(9)];
+    const projection = {
+      ...v2Projection,
+      turnItems: current.map((entry) => entry.item),
+      visibleTurnItems: current.map((entry, position) => ({ ...entry, position })),
+    };
+    const newer = mergeOlderHistoryIntoProjection(projection, [row(5), row(6), row(7)]);
+    const merged = mergeOlderHistoryIntoProjection(newer, [row(0), row(2), row(3), row(4)]);
+    expect(merged.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual(
+      Array.from({ length: 10 }, (_, index) => `item-${index}`),
+    );
   });
 
   it.each([false, true])(
@@ -255,6 +281,68 @@ describe("threadHistoryMerge", () => {
     expect(merged).toBe(projection);
     expect(merged.turnItems).toEqual([currentItem]);
     expect(merged.visibleTurnItems).toEqual([]);
+  });
+
+  describe("keepOlderHistory", () => {
+    const window = (...indexes: number[]) => {
+      const rows = indexes.map(row);
+      return {
+        ...v2Projection,
+        turnItems: rows.map((entry) => entry.item),
+        visibleTurnItems: rows.map((entry, position) => ({ ...entry, position })),
+      };
+    };
+    const history = {
+      historyCursor: "older-cursor",
+      hasMoreHistory: true,
+      loading: false,
+      error: "offline",
+      expanded: true,
+      latestLocalTurnOrdinal: 7,
+    };
+    const ids = (projection: { visibleTurnItems: ReadonlyArray<{ sourceItemId: unknown }> }) =>
+      projection.visibleTurnItems.map((entry) => entry.sourceItemId);
+
+    it("keeps loaded pages in front of a fresh snapshot, with the cursor that continues them", () => {
+      const kept = keepOlderHistory(window(4, 5, 6, 7), 8, {
+        projection: window(1, 2, 3, 4, 5),
+        history,
+      });
+      expect(ids(kept!.projection)).toEqual([1, 2, 3, 4, 5, 6, 7].map((n) => `item-${n}`));
+      expect(kept!.projection.visibleTurnItems.map((entry) => entry.position)).toEqual([
+        0, 1, 2, 3, 4, 5, 6,
+      ]);
+      expect(kept!.history).toEqual({ ...history, error: null, latestLocalTurnOrdinal: 8 });
+    });
+
+    it("lets the snapshot replace the chat when nothing is older or the two do not meet", () => {
+      expect(keepOlderHistory(window(4, 5), 8, { projection: window(4, 5), history })).toBeNull();
+      expect(
+        keepOlderHistory(window(8, 9), 9, { projection: window(1, 2, 3), history }),
+      ).toBeNull();
+      expect(keepOlderHistory(window(), 9, { projection: window(1), history })).toBeNull();
+    });
+
+    it("settles an older step that ended while disconnected", () => {
+      const nodeId = "node-1" as never;
+      const previous = window(1, 2, 3);
+      const running = { ...row(1).item, nodeId, status: "running" as const, completedAt: null };
+      const snapshot = {
+        ...window(3, 4),
+        nodes: [{ id: nodeId, status: "completed", completedAt: NOW } as never],
+      };
+      const kept = keepOlderHistory(snapshot, 5, {
+        projection: {
+          ...previous,
+          visibleTurnItems: [{ ...row(1), item: running }, ...previous.visibleTurnItems.slice(1)],
+        },
+        history,
+      });
+      expect(kept!.projection.visibleTurnItems[0]!.item).toMatchObject({
+        status: "completed",
+        completedAt: NOW,
+      });
+    });
   });
 
   it("marks history expanded after a successful page", () => {

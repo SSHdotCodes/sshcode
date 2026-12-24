@@ -2,8 +2,17 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { measureComposerMultilinePrompt } from "./useComposerMultilinePrompt";
 
-function measure(input: { width: number; height: number; resting?: boolean; hidden?: boolean }) {
-  const editor = { clientWidth: input.hidden ? 0 : input.resting ? 400 : 500 };
+function measure(input: {
+  width: number;
+  height: number;
+  resting?: boolean;
+  hidden?: boolean;
+  blocks?: number;
+}) {
+  const editor = {
+    clientWidth: input.hidden ? 0 : input.resting ? 400 : 500,
+    childElementCount: input.blocks ?? 1,
+  };
   const body = { clientWidth: 532, querySelector: () => editor };
   vi.stubGlobal("getComputedStyle", (element: unknown) =>
     element === body
@@ -42,6 +51,10 @@ describe("composer prompt line measurement", () => {
   it("allows collapse again after deleting the second line", () => {
     expect(measure({ width: 500, height: 45.5 })).toBe(true);
     expect(measure({ width: 500, height: 22.75 })).toBe(false);
+  });
+
+  it("knows several paragraphs take several lines without measuring them", () => {
+    expect(measure({ width: 0, height: 0, blocks: 2 })).toBe(true);
   });
 
   it("retains the previous measurement when the editor is hidden", () => {

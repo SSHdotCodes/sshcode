@@ -115,7 +115,16 @@ export const reclaimDatabaseSpace = Effect.gen(function* () {
                 : reject(new Error(`Database maintenance exited with code ${code}.`)),
             );
           }),
-      ).pipe(Effect.uninterruptible);
+      ).pipe(
+        // Keep the worker's refusal reason when the disk fills after the preview.
+        Effect.mapError(
+          (error) =>
+            new StorageMaintenanceError({
+              message: `Could not reclaim database space: ${String(error.cause)}`,
+            }),
+        ),
+        Effect.uninterruptible,
+      );
     }),
   );
   const after = yield* databaseStoragePreview;

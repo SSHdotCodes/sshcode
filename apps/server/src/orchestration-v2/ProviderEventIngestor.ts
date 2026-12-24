@@ -4,6 +4,7 @@ import {
   type OrchestrationV2AppThread,
   NodeId,
   CommandId,
+  type EventId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
   type OrchestrationV2PlanArtifact,
@@ -11,7 +12,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
+  OrchestrationV2TurnItem,
   type ModelSelection,
   type RuntimeMode,
   type ProviderInteractionMode,
@@ -30,6 +31,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -61,7 +63,11 @@ import {
   boundStreamingReasoningForStorage,
   makeStreamingThoughtFilter,
 } from "./WireProjection.ts";
-import { ProviderStorageRetry, retryProviderStorageRead } from "../persistence/retrySqliteFull.ts";
+import {
+  isStorageUnavailable,
+  ProviderStorageRetry,
+  retryProviderStorageRead,
+} from "../persistence/retrySqliteFull.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -96,7 +102,37 @@ export class ProviderEventPublishError extends Schema.TaggedError<ProviderEventP
 const isLockTimeout = (error: EventSink.EventSinkV2Error) =>
   SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
 const retryLockTimeout = <A, R>(write: Effect.Effect<A, EventSink.EventSinkV2Error, R>) =>
-  Effect.retry(write, { while: isLockTimeout, times: 2 });
+  retryLockTimeoutAs(write, (error) => error);
+/** Also words the error, which saves a streamed update one step. */
+const retryLockTimeoutAs = <A, E, R>(
+  write: Effect.Effect<A, EventSink.EventSinkV2Error, R>,
+  wordError: (error: EventSink.EventSinkV2Error) => E,
+) =>
+  Effect.catch(write, (error) =>
+    isLockTimeout(error)
+      ? Effect.mapError(
+          Effect.retry(failFirst(Effect.fail(error), write), { while: isLockTimeout, times: 2 }),
+          wordError,
+        )
+      : Effect.fail(wordError(error)),
+  );
+
+/**
+ * Every streamed update comes through here, so a retry is set up only once something failed. The
+ * failure already seen then counts as the first try.
+ */
+const failFirst = <A, E, R>(failure: Effect.Effect<never, E>, effect: Effect.Effect<A, E, R>) => {
+  let failed = false;
+  return Effect.suspend((): Effect.Effect<A, E, R> => {
+    if (failed) return effect;
+    failed = true;
+    return failure;
+  });
+};
+const retryFailedStorageRead = <A, E, R>(read: Effect.Effect<A, E, R>) =>
+  Effect.catchCause(read, (cause) =>
+    retryProviderStorageRead(failFirst(Effect.failCause(cause), read)),
+  );
 
 export const ProviderEventIngestorV2Error = Schema.Union([
   ProviderEventNormalizeError,
@@ -302,6 +338,14 @@ export interface ProviderEventIngestorV2Shape {
   readonly normalize: (
     input: ProviderEventIngestInput,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent>, ProviderEventIngestorV2Error>;
+  /**
+   * Stores updates of one run that arrived together, in order, in as few writes as they allow.
+   * Each write waits its turn among all chats, so on a busy server a chat that stored them one
+   * by one would show its text later and later.
+   */
+  readonly ingestTogether: (
+    inputs: ReadonlyArray<ProviderEventIngestInput>,
+  ) => Effect.Effect<void, ProviderEventIngestorV2Error>;
   readonly ingestNormalized: (
     input: ProviderEventIngestInput & {
       readonly unlessMovedRunId?: RunId;
@@ -333,11 +377,47 @@ export class ProviderEventIngestorV2 extends Context.Service<
   ProviderEventIngestorV2Shape
 >()("t3/orchestration-v2/ProviderEventIngestor/ProviderEventIngestorV2") {}
 
-function compactUndefined<T extends Record<string, unknown>>(record: T): T {
-  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)) as T;
-}
-
-const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
+const decodeAnyDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
+type TurnItemEventMember = Extract<
+  (typeof OrchestrationV2DomainEvent.members)[number],
+  { readonly Type: { readonly type: "turn-item.updated" } }
+>;
+const domainEventDecoders = new Map<string, typeof decodeAnyDomainEvent>(
+  OrchestrationV2DomainEvent.members.flatMap((member) => {
+    const decode = Schema.decodeUnknownEffect(member);
+    const { type } = member.fields;
+    return ("literals" in type ? type.literals : [type.literal]).map(
+      (literal) => [literal, decode] as const,
+    );
+  }),
+);
+const turnItemEvent = OrchestrationV2DomainEvent.members.find(
+  (member): member is TurnItemEventMember =>
+    "literal" in member.fields.type && member.fields.type.literal === "turn-item.updated",
+)!;
+const turnItemEventDecoders = new Map<string, typeof decodeAnyDomainEvent>(
+  OrchestrationV2TurnItem.members.map((payload) => [
+    payload.fields.type.literal,
+    Schema.decodeUnknownEffect(Schema.Struct({ ...turnItemEvent.fields, payload })),
+  ]),
+);
+/**
+ * The union checks every key that could tell its members apart before it decodes the one that
+ * fits, which costs more than the decoding. The type alone names that member, and so it does for
+ * the item inside a turn item's event.
+ */
+const decodeDomainEvent: typeof decodeAnyDomainEvent = (event) => {
+  const { type, payload } = event as { readonly type: string; readonly payload?: unknown };
+  const decode =
+    type === "turn-item.updated"
+      ? turnItemEventDecoders.get((payload as OrchestrationV2TurnItem | undefined)?.type ?? "")
+      : domainEventDecoders.get(type);
+  const decoded = decode?.(event);
+  // The union words the error, so it decodes whatever its member rejects.
+  return decoded !== undefined && Exit.isExit(decoded) && Exit.isSuccess(decoded)
+    ? decoded
+    : decodeAnyDomainEvent(event);
+};
 
 export const layer: Layer.Layer<
   ProviderEventIngestorV2,
@@ -372,29 +452,37 @@ export const layer: Layer.Layer<
         readonly nodeId?: NodeId | null;
         readonly occurredAt?: DateTime.Utc;
       },
-    ) =>
-      Effect.gen(function* () {
-        const threadId = payloadInput.threadId ?? input.threadId;
-        const eventId = yield* idAllocator.allocate.event({
+    ) => {
+      const threadId = payloadInput.threadId ?? input.threadId;
+      const eventAt = (eventId: EventId, occurredAt: DateTime.Utc) => {
+        const runId = payloadInput.runId ?? input.runId;
+        const nodeId = payloadInput.nodeId ?? input.nodeId;
+        // Optional keys must be absent, not undefined.
+        return decodeDomainEvent({
+          id: eventId,
+          type: payloadInput.type,
           threadId,
-          providerSessionId: input.providerSessionId,
+          ...(runId === undefined ? undefined : { runId }),
+          ...(nodeId === undefined ? undefined : { nodeId }),
+          ...(input.event.driver === undefined ? undefined : { driver: input.event.driver }),
+          ...(input.providerInstanceId === undefined
+            ? undefined
+            : { providerInstanceId: input.providerInstanceId }),
+          ...(input.rawEventId === undefined ? undefined : { rawEventId: input.rawEventId }),
+          occurredAt,
+          ...(payloadInput.payload === undefined ? undefined : { payload: payloadInput.payload }),
         });
-        const occurredAt = payloadInput.occurredAt ?? (yield* DateTime.now);
-        return yield* decodeDomainEvent(
-          compactUndefined({
-            id: eventId,
-            type: payloadInput.type,
-            threadId,
-            runId: payloadInput.runId ?? input.runId,
-            nodeId: payloadInput.nodeId ?? input.nodeId,
-            driver: input.event.driver,
-            providerInstanceId: input.providerInstanceId,
-            rawEventId: input.rawEventId,
-            occurredAt,
-            payload: payloadInput.payload,
-          }),
-        );
-      });
+      };
+      return Effect.flatMap(
+        idAllocator.allocate.event({ threadId, providerSessionId: input.providerSessionId }),
+        (eventId) =>
+          payloadInput.occurredAt === undefined
+            ? Effect.clockWith((clock) =>
+                eventAt(eventId, DateTime.makeUnsafe(clock.currentTimeMillisUnsafe())),
+              )
+            : eventAt(eventId, payloadInput.occurredAt),
+      );
+    };
 
     const dismissNativeUserInputs = Effect.fn("ProviderEventIngestor.dismissNativeUserInputs")(
       function* (
@@ -610,17 +698,17 @@ export const layer: Layer.Layer<
      * them after an agent deletes its temporary files. Each item and path is
      * copied once, off the ingest path.
      */
-    const keepShownImages = (item: OrchestrationV2TurnItem) =>
-      Effect.gen(function* () {
-        const filePaths =
-          item.type === "assistant_message"
-            ? item.streaming
-              ? []
-              : linkedImagePaths(item.text, homeDirectory)
-            : "viewedImagePath" in item && typeof item.viewedImagePath === "string"
-              ? [expandHomePath(item.viewedImagePath, homeDirectory)]
-              : [];
-        if (filePaths.length === 0) return;
+    const keepShownImages = (item: OrchestrationV2TurnItem) => {
+      const filePaths =
+        item.type === "assistant_message"
+          ? item.streaming
+            ? []
+            : linkedImagePaths(item.text, homeDirectory)
+          : "viewedImagePath" in item && typeof item.viewedImagePath === "string"
+            ? [expandHomePath(item.viewedImagePath, homeDirectory)]
+            : [];
+      if (filePaths.length === 0) return Effect.void;
+      return Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         for (const filePath of filePaths) {
           const kept = `${item.id}\n${filePath}`;
@@ -632,472 +720,593 @@ export const layer: Layer.Layer<
           ).pipe(Effect.forkIn(scope, { startImmediately: true }));
         }
       });
+    };
+    const normalizeTurnItem = (
+      input: ProviderEventIngestInput,
+      turnItem: OrchestrationV2TurnItem,
+    ) =>
+      Effect.clockWith((clock) => {
+        const payload = boundStreamingReasoningForStorage(
+          boundCommandOutputForStorage(
+            boundFileChangeForStorage(
+              withViewedImagePath(stripUnservedToolOutputImageBytes(turnItem)),
+            ),
+          ),
+        );
+        if (!isNewTurnItemState(payload, clock.currentTimeMillisUnsafe())) {
+          return Effect.succeed([]);
+        }
+        const events = Effect.map(
+          makeDomainEvent(input, {
+            type: "turn-item.updated",
+            threadId: payload.threadId,
+            payload,
+            runId: payload.runId,
+            nodeId: payload.nodeId,
+          }),
+          (event) => [event],
+        );
+        const kept = keepShownImages(payload);
+        return kept === Effect.void ? events : Effect.andThen(kept, events);
+      });
     const normalizeInput = (input: ProviderEventIngestInput) =>
-      Effect.gen(function* () {
-        switch (input.event.type) {
-          case "app_thread.created": {
-            const offered = input.event.appThread;
-            const existing = yield* projections.getThread(offered.id).pipe(
+      Effect.mapError(
+        // Most events are items, streamed word by word; the others may read what is stored.
+        input.event.type === "turn_item.updated"
+          ? normalizeTurnItem(input, input.event.turnItem)
+          : normalizeEvent(input),
+        (cause) =>
+          new ProviderEventNormalizeError({
+            providerSessionId: input.providerSessionId,
+            threadId: input.threadId,
+            providerEvent: input.event,
+            cause,
+          }),
+      );
+    const normalizeEvent = Effect.fnUntraced(function* (input: ProviderEventIngestInput) {
+      switch (input.event.type) {
+        case "app_thread.created": {
+          const offered = input.event.appThread;
+          const existing = yield* projections.getThread(offered.id).pipe(
+            Effect.catchTags({
+              ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+            }),
+          );
+          if (
+            existing !== null &&
+            (input.event.createOnly === true ||
+              (existing.title === offered.title &&
+                modelSelectionsEqual(existing.modelSelection, offered.modelSelection)))
+          )
+            return [];
+          const now = yield* DateTime.now;
+          return [
+            yield* makeDomainEvent(input, {
+              type: existing === null ? "thread.created" : "thread.metadata-updated",
+              threadId: offered.id,
+              payload:
+                existing === null
+                  ? offered
+                  : {
+                      ...existing,
+                      title: offered.title,
+                      modelSelection: offered.modelSelection,
+                      updatedAt: now,
+                    },
+              occurredAt: now,
+            }),
+          ];
+        }
+        case "provider_session.updated":
+          return [
+            yield* makeDomainEvent(input, {
+              type: "provider-session.updated",
+              payload: input.event.providerSession,
+            }),
+          ];
+        case "provider_thread.updated": {
+          const threadId = input.event.providerThread.appThreadId ?? input.threadId;
+          const mode = input.event.reportedRuntimeMode;
+          if (mode !== undefined) {
+            const thread = yield* projections.getThread(threadId).pipe(
               Effect.catchTags({
                 ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
               }),
             );
             if (
-              existing !== null &&
-              (input.event.createOnly === true ||
-                (existing.title === offered.title &&
-                  modelSelectionsEqual(existing.modelSelection, offered.modelSelection)))
+              thread === null ||
+              thread.activeProviderThreadId !== input.event.providerThread.id ||
+              thread.providerInstanceId !== input.providerInstanceId ||
+              thread.runtimeMode !== mode.previous
             )
               return [];
             const now = yield* DateTime.now;
             return [
               yield* makeDomainEvent(input, {
-                type: existing === null ? "thread.created" : "thread.metadata-updated",
-                threadId: offered.id,
-                payload:
-                  existing === null
-                    ? offered
-                    : {
-                        ...existing,
-                        title: offered.title,
-                        modelSelection: offered.modelSelection,
-                        updatedAt: now,
-                      },
+                type: "thread.runtime-mode-updated",
+                threadId,
+                payload: { ...thread, runtimeMode: mode.current },
                 occurredAt: now,
               }),
             ];
           }
-          case "provider_session.updated":
-            return [
-              yield* makeDomainEvent(input, {
-                type: "provider-session.updated",
-                payload: input.event.providerSession,
-              }),
-            ];
-          case "provider_thread.updated": {
-            const threadId = input.event.providerThread.appThreadId ?? input.threadId;
-            const mode = input.event.reportedRuntimeMode;
-            if (mode !== undefined) {
-              const thread = yield* projections.getThread(threadId).pipe(
-                Effect.catchTags({
-                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
-                }),
-              );
-              if (
-                thread === null ||
-                thread.activeProviderThreadId !== input.event.providerThread.id ||
-                thread.providerInstanceId !== input.providerInstanceId ||
-                thread.runtimeMode !== mode.previous
-              )
-                return [];
-              const now = yield* DateTime.now;
-              return [
-                yield* makeDomainEvent(input, {
-                  type: "thread.runtime-mode-updated",
+          const updated = yield* makeDomainEvent(input, {
+            type: "provider-thread.updated",
+            threadId,
+            payload: input.event.providerThread,
+          });
+          return input.event.retainedNativeTurnIds === undefined
+            ? [updated]
+            : [
+                updated,
+                ...(yield* rollBackRewoundRuns(input, {
                   threadId,
-                  payload: { ...thread, runtimeMode: mode.current },
-                  occurredAt: now,
-                }),
+                  providerThreadId: input.event.providerThread.id,
+                  retainedNativeTurnIds: new Set(input.event.retainedNativeTurnIds),
+                })),
               ];
-            }
-            const updated = yield* makeDomainEvent(input, {
-              type: "provider-thread.updated",
-              threadId,
-              payload: input.event.providerThread,
-            });
-            return input.event.retainedNativeTurnIds === undefined
-              ? [updated]
-              : [
-                  updated,
-                  ...(yield* rollBackRewoundRuns(input, {
-                    threadId,
-                    providerThreadId: input.event.providerThread.id,
-                    retainedNativeTurnIds: new Set(input.event.retainedNativeTurnIds),
-                  })),
-                ];
-          }
-          case "provider_turn.updated":
-            return [
-              ...(["completed", "interrupted", "failed", "cancelled"].includes(
-                input.event.providerTurn.status,
-              )
-                ? yield* dismissNativeUserInputs(
-                    input,
-                    input.event.providerTurn.id,
-                    input.event.threadId,
-                    input.event.retainedRuntimeRequestIds,
-                  )
-                : []),
-              yield* makeDomainEvent(input, {
-                type: "provider-turn.updated",
-                ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                payload: input.event.providerTurn,
-                nodeId: input.event.providerTurn.nodeId,
-              }),
-            ];
-          case "node.updated":
-            // Adapters send an unchanged node again with each text delta. Compare with the
-            // stored node, not the last one sent, because the server also writes nodes.
-            if (yield* projections.isNodeStored(input.event.node)) return [];
-            return [
-              yield* makeDomainEvent(input, {
-                type: "node.updated",
-                threadId: input.event.node.threadId,
-                payload: input.event.node,
-                runId: input.event.node.runId,
-                nodeId: input.event.node.id,
-              }),
-            ];
-          case "subagent.updated":
-            return [
-              yield* makeDomainEvent(input, {
-                type: "subagent.updated",
-                threadId: input.event.subagent.threadId,
-                payload: input.event.subagent,
-                runId: input.event.subagent.runId,
-                nodeId: input.event.subagent.id,
-              }),
-            ];
-          case "message.updated":
-            return [
-              yield* makeDomainEvent(input, {
-                type: "message.updated",
-                threadId: input.event.message.threadId,
-                payload: input.event.message,
-                runId: input.event.message.runId,
-                nodeId: input.event.message.nodeId,
-              }),
-            ];
-          case "turn_item.updated": {
-            const payload = boundStreamingReasoningForStorage(
-              boundCommandOutputForStorage(
-                boundFileChangeForStorage(
-                  withViewedImagePath(stripUnservedToolOutputImageBytes(input.event.turnItem)),
-                ),
-              ),
-            );
-            if (!isNewTurnItemState(payload, yield* Clock.currentTimeMillis)) return [];
-            yield* keepShownImages(payload);
-            return [
-              yield* makeDomainEvent(input, {
-                type: "turn-item.updated",
-                threadId: payload.threadId,
-                payload,
-                runId: payload.runId,
-                nodeId: payload.nodeId,
-              }),
-            ];
-          }
-          case "steer.updated": {
-            const item = yield* projections.getTurnItem({
-              threadId: input.event.threadId,
-              itemId: idAllocator.derive.userTurnItem({ messageId: input.event.messageId }),
-            });
-            // Even after a carrier was admitted, a later native read prevents another
-            // restart from carrying the original prompt through a silent continuation.
-            // Only a matched Claude prompt UUID or Codex client id can exclude a
-            // message from replay. Pi and older Codex infer the row in FIFO order.
-            const confirmsRead =
-              (input.event.driver === "claudeAgent" || input.event.driver === "codex") &&
-              item?.type === "user_message" &&
-              input.event.status === "completed" &&
-              !input.event.unconfirmed &&
-              item.steerDeliveryRunId !== input.event.runId;
-            if (
-              (item?.type !== "user_message" && item?.type !== "notification") ||
-              item.runId !== input.event.runId ||
-              (item.type === "user_message" &&
-                item.inputIntent !== "steer" &&
-                item.inputIntent !== "promoted_queued_to_steer") ||
-              (!confirmsRead &&
-                ((item.type === "user_message" && item.steerDeliveryRunId !== undefined) ||
-                  item.status === input.event.status)) ||
-              (item.status !== "pending" && item.status !== "completed")
-            ) {
-              return [];
-            }
-            const occurredAt = yield* DateTime.now;
-            return [
-              yield* makeDomainEvent(input, {
-                type: "turn-item.updated",
-                threadId: item.threadId,
-                payload: {
-                  ...item,
-                  ...(confirmsRead ? { steerDeliveryRunId: input.event.runId } : {}),
-                  status: input.event.status,
-                  completedAt: input.event.status === "pending" ? null : occurredAt,
-                  updatedAt: occurredAt,
-                },
-                runId: item.runId,
-                nodeId: item.nodeId,
-                occurredAt,
-              }),
-            ];
-          }
-          case "runtime_request.updated":
-            return [
-              yield* makeDomainEvent(input, {
-                type: "runtime-request.updated",
-                ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                payload: input.event.runtimeRequest,
-                nodeId: input.event.runtimeRequest.nodeId,
-              }),
-            ];
-          case "plan.updated": {
-            const occurredAt = yield* DateTime.now;
-            const plan = input.event.plan;
-            const previous =
-              plan.kind === "todo_list"
-                ? yield* projections.getPlan(plan.threadId, plan.id)
-                : undefined;
-            const payload =
-              plan.kind === "todo_list"
-                ? withPlanStepDurations(
-                    plan,
-                    previous?.kind === "todo_list" ? previous : undefined,
-                    occurredAt,
-                  )
-                : plan;
-            return [
-              yield* makeDomainEvent(input, {
-                type: "plan.updated",
-                threadId: plan.threadId,
-                payload,
-                runId: plan.runId,
-                nodeId: plan.nodeId,
-                occurredAt,
-              }),
-            ];
-          }
-          case "background_work.lost":
-          case "command_output.delta":
-            // The session manager handles these before ingestion.
-            return [];
-          case "turn.terminal":
-            const dismissed = yield* dismissNativeUserInputs(
-              input,
-              input.event.providerTurnId,
-              undefined,
-              input.event.retainedRuntimeRequestIds,
-            );
-            if (input.event.status !== "failed") {
-              return dismissed;
-            }
-            const occurredAt = yield* DateTime.now;
-            // A turn that failed because the kernel killed the agent for
-            // memory would otherwise read as a plain provider crash.
-            const failure = (yield* agentScope.oomKilled(input.threadId))
-              ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
-              : input.event.failure;
-            return [
-              ...dismissed,
-              yield* makeDomainEvent(input, {
-                type: "turn-item.updated",
-                payload: makeProviderFailureTurnItem({
-                  driver: input.event.driver,
-                  threadId: input.threadId,
-                  runId: input.runId ?? null,
-                  nodeId: input.nodeId ?? null,
-                  providerThreadId: input.event.providerThreadId,
-                  providerTurnId: input.event.providerTurnId,
-                  itemOrdinal: input.event.failureItemOrdinal,
-                  failure,
-                  ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
-                  ...(input.event.retryStartedAt === undefined
-                    ? {}
-                    : { retryStartedAt: input.event.retryStartedAt }),
-                  occurredAt,
-                }),
-              }),
-            ];
         }
+        case "provider_turn.updated":
+          return [
+            ...(["completed", "interrupted", "failed", "cancelled"].includes(
+              input.event.providerTurn.status,
+            )
+              ? yield* dismissNativeUserInputs(
+                  input,
+                  input.event.providerTurn.id,
+                  input.event.threadId,
+                  input.event.retainedRuntimeRequestIds,
+                )
+              : []),
+            yield* makeDomainEvent(input, {
+              type: "provider-turn.updated",
+              ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
+              payload: input.event.providerTurn,
+              nodeId: input.event.providerTurn.nodeId,
+            }),
+          ];
+        case "node.updated":
+          // Adapters send an unchanged node again with each text delta. Compare with the
+          // stored node, not the last one sent, because the server also writes nodes.
+          if (yield* projections.isNodeStored(input.event.node)) return [];
+          return [
+            yield* makeDomainEvent(input, {
+              type: "node.updated",
+              threadId: input.event.node.threadId,
+              payload: input.event.node,
+              runId: input.event.node.runId,
+              nodeId: input.event.node.id,
+            }),
+          ];
+        case "subagent.updated":
+          return [
+            yield* makeDomainEvent(input, {
+              type: "subagent.updated",
+              threadId: input.event.subagent.threadId,
+              payload: input.event.subagent,
+              runId: input.event.subagent.runId,
+              nodeId: input.event.subagent.id,
+            }),
+          ];
+        case "message.updated":
+          return [
+            yield* makeDomainEvent(input, {
+              type: "message.updated",
+              threadId: input.event.message.threadId,
+              payload: input.event.message,
+              runId: input.event.message.runId,
+              nodeId: input.event.message.nodeId,
+            }),
+          ];
+        case "turn_item.updated":
+          return yield* normalizeTurnItem(input, input.event.turnItem);
+        case "steer.updated": {
+          const item = yield* projections.getTurnItem({
+            threadId: input.event.threadId,
+            itemId: idAllocator.derive.userTurnItem({ messageId: input.event.messageId }),
+          });
+          // Even after a carrier was admitted, a later native read prevents another
+          // restart from carrying the original prompt through a silent continuation.
+          // Only a matched Claude prompt UUID or Codex client id can exclude a
+          // message from replay. Pi and older Codex infer the row in FIFO order.
+          const confirmsRead =
+            (input.event.driver === "claudeAgent" || input.event.driver === "codex") &&
+            item?.type === "user_message" &&
+            input.event.status === "completed" &&
+            !input.event.unconfirmed &&
+            item.steerDeliveryRunId !== input.event.runId;
+          if (
+            (item?.type !== "user_message" && item?.type !== "notification") ||
+            item.runId !== input.event.runId ||
+            (item.type === "user_message" &&
+              item.inputIntent !== "steer" &&
+              item.inputIntent !== "promoted_queued_to_steer") ||
+            (!confirmsRead &&
+              ((item.type === "user_message" && item.steerDeliveryRunId !== undefined) ||
+                item.status === input.event.status)) ||
+            (item.status !== "pending" && item.status !== "completed")
+          ) {
+            return [];
+          }
+          const occurredAt = yield* DateTime.now;
+          return [
+            yield* makeDomainEvent(input, {
+              type: "turn-item.updated",
+              threadId: item.threadId,
+              payload: {
+                ...item,
+                ...(confirmsRead ? { steerDeliveryRunId: input.event.runId } : {}),
+                status: input.event.status,
+                completedAt: input.event.status === "pending" ? null : occurredAt,
+                updatedAt: occurredAt,
+              },
+              runId: item.runId,
+              nodeId: item.nodeId,
+              occurredAt,
+            }),
+          ];
+        }
+        case "runtime_request.updated":
+          return [
+            yield* makeDomainEvent(input, {
+              type: "runtime-request.updated",
+              ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
+              payload: input.event.runtimeRequest,
+              nodeId: input.event.runtimeRequest.nodeId,
+            }),
+          ];
+        case "plan.updated": {
+          const occurredAt = yield* DateTime.now;
+          const plan = input.event.plan;
+          const previous =
+            plan.kind === "todo_list"
+              ? yield* projections.getPlan(plan.threadId, plan.id)
+              : undefined;
+          const payload =
+            plan.kind === "todo_list"
+              ? withPlanStepDurations(
+                  plan,
+                  previous?.kind === "todo_list" ? previous : undefined,
+                  occurredAt,
+                )
+              : plan;
+          return [
+            yield* makeDomainEvent(input, {
+              type: "plan.updated",
+              threadId: plan.threadId,
+              payload,
+              runId: plan.runId,
+              nodeId: plan.nodeId,
+              occurredAt,
+            }),
+          ];
+        }
+        case "background_work.lost":
+        case "command_output.delta":
+          // The session manager handles these before ingestion.
+          return [];
+        case "turn.terminal":
+          const dismissed = yield* dismissNativeUserInputs(
+            input,
+            input.event.providerTurnId,
+            undefined,
+            input.event.retainedRuntimeRequestIds,
+          );
+          if (input.event.status !== "failed") {
+            return dismissed;
+          }
+          const occurredAt = yield* DateTime.now;
+          // A turn that failed because the kernel killed the agent for
+          // memory would otherwise read as a plain provider crash.
+          const failure = (yield* agentScope.oomKilled(input.threadId))
+            ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
+            : input.event.failure;
+          return [
+            ...dismissed,
+            yield* makeDomainEvent(input, {
+              type: "turn-item.updated",
+              payload: makeProviderFailureTurnItem({
+                driver: input.event.driver,
+                threadId: input.threadId,
+                runId: input.runId ?? null,
+                nodeId: input.nodeId ?? null,
+                providerThreadId: input.event.providerThreadId,
+                providerTurnId: input.event.providerTurnId,
+                itemOrdinal: input.event.failureItemOrdinal,
+                failure,
+                ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
+                ...(input.event.retryStartedAt === undefined
+                  ? {}
+                  : { retryStartedAt: input.event.retryStartedAt }),
+                occurredAt,
+              }),
+            }),
+          ];
+      }
+    });
+
+    type IngestInput = Parameters<ProviderEventIngestorV2Shape["ingestNormalized"]>[0];
+    const scope = yield* Scope.Scope;
+    const storeEvents = Effect.fnUntraced(function* (input: IngestInput) {
+      const events = yield* retryFailedStorageRead(normalizeInput(input));
+      if (events.length === 0) {
+        return [];
+      }
+      const mapWriteError = (cause: unknown) =>
+        new ProviderEventPublishError({
+          providerSessionId: input.providerSessionId,
+          eventCount: events.length,
+          cause,
+        });
+      const update = events[0];
+      const placement =
+        input.event.type === "steer.updated" &&
+        input.event.status === "completed" &&
+        input.event.atPromptStart &&
+        update?.type === "turn-item.updated" &&
+        update.payload.type === "user_message"
+          ? { moveTurnItemToEnd: update.payload.id }
+          : {};
+      if (input.writeIfProviderThreadOwner !== undefined) {
+        const ownerResult = yield* eventSink
+          .writeIfProviderThreadOwner({
+            guardPendingUserInputCancellations: true,
+            ...placement,
+            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+            ...input.writeIfProviderThreadOwner,
+            events,
+          })
+          .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
+        return ownerResult.storedEvents;
+      }
+      if (input.writeIfRunCurrent === undefined) {
+        return yield* eventSink
+          .write({
+            ...(input.unlessMovedRunId === undefined
+              ? {}
+              : { unlessMovedRunId: input.unlessMovedRunId }),
+            guardPendingUserInputCancellations: true,
+            ...placement,
+            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+            events,
+          })
+          .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
+      }
+      const result = yield* eventSink
+        .writeIfRunCurrent({
+          guardPendingUserInputCancellations: true,
+          ...placement,
+          ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+          threadId: input.threadId,
+          ...input.writeIfRunCurrent,
+          events,
+        })
+        .pipe((write) => retryLockTimeoutAs(write, mapWriteError));
+      return result.storedEvents;
+    });
+
+    const recheckWorktreeBranch = (
+      input: IngestInput,
+      threadId: ThreadId,
+      storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+    ) =>
+      Effect.gen(function* () {
+        const created = storedEvents.find((stored) => stored.event.type === "thread.created");
+        if (created?.event.type !== "thread.created") return storedEvents;
+        const child = created.event.payload;
+        if (
+          child.worktreePath === null ||
+          child.branch === null ||
+          // Configured prefixes can also be empty, nested or flattened by a collision.
+          (!isTemporaryWorktreeBranch(child.branch) && !/(?:^|[-/])[a-f0-9]{8}$/.test(child.branch))
+        )
+          return storedEvents;
+        // Git renames before scanning committed threads. If that scan missed this
+        // creation, HEAD already has the new name, even if the parent moved away.
+        const branch = yield* git.resolveBranchName(child.worktreePath, "HEAD");
+        if (branch === null || branch === child.branch) return storedEvents;
+        const now = yield* DateTime.now;
+        const event = yield* makeDomainEvent(input, {
+          type: "thread.metadata-updated",
+          threadId: child.id,
+          payload: { ...child, branch, updatedAt: now },
+          occurredAt: now,
+        });
+        const synced = yield* eventSink.write({ events: [event] });
+        return [...storedEvents, ...synced];
       }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Native thread worktree branch recheck failed", {
+            threadId,
+            cause,
+          }).pipe(Effect.as(storedEvents)),
+        ),
+      );
+
+    const recordTurnAnalytics = (
+      input: IngestInput,
+      driver: ProviderAdapter.ProviderAdapterV2Event["driver"],
+      providerTurn: OrchestrationV2ProviderTurn,
+    ) => {
+      if (
+        providerTurn.status !== "completed" &&
+        providerTurn.status !== "failed" &&
+        providerTurn.status !== "interrupted" &&
+        providerTurn.status !== "cancelled"
+      )
+        return Effect.void;
+      const key = `${input.providerInstanceId}:${providerTurn.id}`;
+      if (completedTurnAnalytics.has(key)) return Effect.void;
+      completedTurnAnalytics.add(key);
+      if (completedTurnAnalytics.size > 4096) {
+        const oldest = completedTurnAnalytics.values().next().value;
+        if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
+      }
+      return analytics.record(
+        providerTurnAnalyticsProperties({
+          driver,
+          providerTurn,
+          ...(input.analyticsContext === undefined ? {} : { context: input.analyticsContext }),
+        }),
+      );
+    };
+
+    /** Stores the event, with the follow-up its type needs. Most types need none. */
+    const ingest = (
+      input: IngestInput,
+    ): Effect.Effect<
+      ReadonlyArray<OrchestrationV2StoredEvent>,
+      ProviderEventNormalizeError | ProviderEventPublishError
+    > => {
+      const event = input.event;
+      const stored = storeEvents(input);
+      switch (event.type) {
+        case "app_thread.created":
+          return threadCommands.withLock(
+            event.appThread.id,
+            Effect.flatMap(stored, (storedEvents) =>
+              recheckWorktreeBranch(input, event.appThread.id, storedEvents),
+            ),
+          );
+        case "subagent.updated":
+          return Effect.flatMap(stored, (storedEvents) =>
+            storedEvents.length === 0
+              ? Effect.succeed(storedEvents)
+              : syncNativeSubagentThread(input, event.subagent).pipe(
+                  Effect.map((synced) => [...storedEvents, ...synced]),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderEventPublishError({
+                        providerSessionId: input.providerSessionId,
+                        eventCount: 1,
+                        cause,
+                      }),
+                  ),
+                ),
+          );
+        case "turn_item.updated":
+          return teamBoard === undefined || !shouldRefreshAfterTool(event.turnItem)
+            ? stored
+            : Effect.tap(stored, (storedEvents) =>
+                storedEvents.length === 0
+                  ? Effect.void
+                  : teamBoard.refreshAfterTool(event.turnItem.threadId),
+              );
+        case "provider_turn.updated":
+          return Effect.tap(stored, (storedEvents) =>
+            storedEvents.length === 0
+              ? Effect.void
+              : recordTurnAnalytics(input, event.driver, event.providerTurn),
+          );
+        case "steer.updated":
+          return threadCommands.withLock(event.threadId, stored);
+        case "provider_thread.updated":
+          return event.reportedRuntimeMode === undefined
+            ? stored
+            : threadCommands.withLock(event.providerThread.appThreadId ?? input.threadId, stored);
+        case "runtime_request.updated":
+          return isLiveTurnQuestion(event.runtimeRequest)
+            ? // A steer checks for the new question under the same lock.
+              threadCommands.withLock(event.threadId ?? input.threadId, stored)
+            : stored;
+        default:
+          return stored;
+      }
+    };
+
+    /** Whether the event is only a row to store, so it can share a write with its neighbours. */
+    const isPlainRow = ({ event }: ProviderEventIngestInput) => {
+      switch (event.type) {
+        case "message.updated":
+        case "node.updated":
+        case "turn_item.updated":
+          return true;
+        default:
+          return false;
+      }
+    };
+    // Everything that stands in the line goes before a Stop that comes next. So a chat with many
+    // rows waiting takes a few at a time. Four saves most of what sharing a write saves.
+    const MAX_ROWS_TOGETHER = 4;
+    const storeRowsTogether = Effect.fnUntraced(function* (
+      inputs: ReadonlyArray<ProviderEventIngestInput>,
+    ) {
+      const [first] = inputs;
+      if (first === undefined) return;
+      if (inputs.length === 1) return yield* Effect.asVoid(ingest(first));
+      const events: Array<OrchestrationV2DomainEvent> = [];
+      const usedTools = new Set<ThreadId>();
+      // The rows before one that cannot be read are stored before it fails the run.
+      const read = yield* Effect.forEach(
+        inputs,
+        (input) =>
+          Effect.map(retryFailedStorageRead(normalizeInput(input)), (normalized) => {
+            events.push(...normalized);
+            if (
+              normalized.length > 0 &&
+              input.event.type === "turn_item.updated" &&
+              shouldRefreshAfterTool(input.event.turnItem)
+            )
+              usedTools.add(input.event.turnItem.threadId);
+          }),
+        { discard: true },
+      ).pipe(Effect.exit);
+      if (events.length === 0) return yield* read;
+      const save = (rows: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+        eventSink
+          .write({ guardPendingUserInputCancellations: true, events: rows })
+          .pipe(retryLockTimeout);
+      yield* save(events).pipe(
+        // Nothing of a failed write is stored. The rows before a bad one still belong in the chat.
+        // Storage that is away has been waited for already, and is away for each of them.
+        Effect.catchIf(
+          (error) => !isStorageUnavailable(error),
+          () => Effect.forEach(events, (event) => save([event]), { discard: true }),
+        ),
         Effect.mapError(
           (cause) =>
-            new ProviderEventNormalizeError({
-              providerSessionId: input.providerSessionId,
-              threadId: input.threadId,
-              providerEvent: input.event,
+            new ProviderEventPublishError({
+              providerSessionId: first.providerSessionId,
+              eventCount: events.length,
               cause,
             }),
         ),
       );
-
-    type IngestInput = Parameters<ProviderEventIngestorV2Shape["ingestNormalized"]>[0];
-    const scope = yield* Scope.Scope;
-    const ingest = (input: IngestInput) =>
-      Effect.gen(function* () {
-        const events = yield* normalizeInput(input).pipe(retryProviderStorageRead);
-        if (events.length === 0) {
-          return [];
+      if (teamBoard !== undefined) {
+        for (const threadId of usedTools) yield* teamBoard.refreshAfterTool(threadId);
+      }
+      return yield* read;
+    });
+    const ingestTogether: ProviderEventIngestorV2Shape["ingestTogether"] = Effect.fnUntraced(
+      function* (inputs) {
+        let rows: Array<ProviderEventIngestInput> = [];
+        // A node is compared with its stored row, so its next state needs the last one stored.
+        const nodes = new Set<NodeId>();
+        const storeRows = Effect.suspend(() => {
+          const ready = rows;
+          rows = [];
+          nodes.clear();
+          return storeRowsTogether(ready);
+        });
+        for (const input of inputs) {
+          if (!isPlainRow(input)) {
+            yield* storeRows;
+            yield* ingest(input);
+            continue;
+          }
+          const node = input.event.type === "node.updated" ? input.event.node.id : undefined;
+          if (rows.length === MAX_ROWS_TOGETHER || (node !== undefined && nodes.has(node)))
+            yield* storeRows;
+          if (node !== undefined) nodes.add(node);
+          rows.push(input);
         }
-        const mapWriteError = (cause: unknown) =>
-          new ProviderEventPublishError({
-            providerSessionId: input.providerSessionId,
-            eventCount: events.length,
-            cause,
-          });
-        const update = events[0];
-        const placement =
-          input.event.type === "steer.updated" &&
-          input.event.status === "completed" &&
-          input.event.atPromptStart &&
-          update?.type === "turn-item.updated" &&
-          update.payload.type === "user_message"
-            ? { moveTurnItemToEnd: update.payload.id }
-            : {};
-        if (input.writeIfProviderThreadOwner !== undefined) {
-          const ownerResult = yield* eventSink
-            .writeIfProviderThreadOwner({
-              guardPendingUserInputCancellations: true,
-              ...placement,
-              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-              ...input.writeIfProviderThreadOwner,
-              events,
-            })
-            .pipe(retryLockTimeout, Effect.mapError(mapWriteError));
-          return ownerResult.storedEvents;
-        }
-        if (input.writeIfRunCurrent === undefined) {
-          return yield* eventSink
-            .write({
-              ...(input.unlessMovedRunId === undefined
-                ? {}
-                : { unlessMovedRunId: input.unlessMovedRunId }),
-              guardPendingUserInputCancellations: true,
-              ...placement,
-              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-              events,
-            })
-            .pipe(retryLockTimeout, Effect.mapError(mapWriteError));
-        }
-        const result = yield* eventSink
-          .writeIfRunCurrent({
-            guardPendingUserInputCancellations: true,
-            ...placement,
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            threadId: input.threadId,
-            ...input.writeIfRunCurrent,
-            events,
-          })
-          .pipe(retryLockTimeout, Effect.mapError(mapWriteError));
-        return result.storedEvents;
-      }).pipe(
-        Effect.flatMap((storedEvents) =>
-          Effect.gen(function* () {
-            if (input.event.type !== "app_thread.created") return storedEvents;
-            const created = storedEvents.find((stored) => stored.event.type === "thread.created");
-            if (created?.event.type !== "thread.created") return storedEvents;
-            const child = created.event.payload;
-            if (
-              child.worktreePath === null ||
-              child.branch === null ||
-              // Configured prefixes can also be empty, nested or flattened by a collision.
-              (!isTemporaryWorktreeBranch(child.branch) &&
-                !/(?:^|[-/])[a-f0-9]{8}$/.test(child.branch))
-            )
-              return storedEvents;
-            // Git renames before scanning committed threads. If that scan missed this
-            // creation, HEAD already has the new name, even if the parent moved away.
-            const branch = yield* git.resolveBranchName(child.worktreePath, "HEAD");
-            if (branch === null || branch === child.branch) return storedEvents;
-            const now = yield* DateTime.now;
-            const event = yield* makeDomainEvent(input, {
-              type: "thread.metadata-updated",
-              threadId: child.id,
-              payload: { ...child, branch, updatedAt: now },
-              occurredAt: now,
-            });
-            const synced = yield* eventSink.write({ events: [event] });
-            return [...storedEvents, ...synced];
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Native thread worktree branch recheck failed", {
-                threadId:
-                  input.event.type === "app_thread.created"
-                    ? input.event.appThread.id
-                    : input.threadId,
-                cause,
-              }).pipe(Effect.as(storedEvents)),
-            ),
-          ),
-        ),
-        Effect.flatMap((storedEvents) =>
-          storedEvents.length === 0 || input.event.type !== "subagent.updated"
-            ? Effect.succeed(storedEvents)
-            : syncNativeSubagentThread(input, input.event.subagent).pipe(
-                Effect.map((synced) => [...storedEvents, ...synced]),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderEventPublishError({
-                      providerSessionId: input.providerSessionId,
-                      eventCount: 1,
-                      cause,
-                    }),
-                ),
-              ),
-        ),
-        Effect.tap((storedEvents) => {
-          if (
-            teamBoard === undefined ||
-            storedEvents.length === 0 ||
-            input.event.type !== "turn_item.updated"
-          )
-            return Effect.void;
-          const item = input.event.turnItem;
-          return shouldRefreshAfterTool(item)
-            ? teamBoard.refreshAfterTool(item.threadId)
-            : Effect.void;
-        }),
-        Effect.tap((storedEvents) =>
-          Effect.gen(function* () {
-            if (storedEvents.length === 0 || input.event.type !== "provider_turn.updated") return;
-            const providerTurn = input.event.providerTurn;
-            if (
-              providerTurn.status !== "completed" &&
-              providerTurn.status !== "failed" &&
-              providerTurn.status !== "interrupted" &&
-              providerTurn.status !== "cancelled"
-            )
-              return;
-            const key = `${input.providerInstanceId}:${providerTurn.id}`;
-            if (completedTurnAnalytics.has(key)) return;
-            completedTurnAnalytics.add(key);
-            if (completedTurnAnalytics.size > 4096) {
-              const oldest = completedTurnAnalytics.values().next().value;
-              if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
-            }
-            yield* analytics.record(
-              providerTurnAnalyticsProperties({
-                driver: input.event.driver,
-                providerTurn,
-                ...(input.analyticsContext === undefined
-                  ? {}
-                  : { context: input.analyticsContext }),
-              }),
-            );
-          }),
-        ),
-        (effect) =>
-          input.event.type === "steer.updated"
-            ? threadCommands.withLock(input.event.threadId, effect)
-            : input.event.type === "app_thread.created"
-              ? threadCommands.withLock(input.event.appThread.id, effect)
-              : input.event.type === "provider_thread.updated" &&
-                  input.event.reportedRuntimeMode !== undefined
-                ? threadCommands.withLock(
-                    input.event.providerThread.appThreadId ?? input.threadId,
-                    effect,
-                  )
-                : input.event.type === "runtime_request.updated" &&
-                    isLiveTurnQuestion(input.event.runtimeRequest)
-                  ? // A steer checks for the new question under the same lock.
-                    threadCommands.withLock(input.event.threadId ?? input.threadId, effect)
-                  : effect,
-      );
-
+        yield* storeRows;
+      },
+    );
     return ProviderEventIngestorV2.of({
       normalize: (input) => normalizeInput(input),
+      ingestTogether: (inputs) =>
+        ingestTogether(inputs).pipe(Effect.provideService(ProviderStorageRetry, "bounded")),
       ingestNormalized: (input) =>
         ingest(input).pipe(Effect.provideService(ProviderStorageRetry, "bounded")),
     });

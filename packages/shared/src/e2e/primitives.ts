@@ -79,13 +79,29 @@ export function disposeAeadKey(key: AeadKey | undefined): void {
   }
 }
 
+/**
+ * Copies bytes into a fresh `Uint8Array<ArrayBuffer>` via `TypedArray.set` (native memcpy).
+ * Avoids both `Uint8Array.from` (slow per-byte JS iterator on Hermes) and `.slice()`
+ * (which returns a shared memory view on Node `Buffer` subclasses instead of copying).
+ */
+export function copyBytes(
+  bytes: Uint8Array,
+  start = 0,
+  end = bytes.length,
+): Uint8Array<ArrayBuffer> {
+  const view = start === 0 && end === bytes.length ? bytes : bytes.subarray(start, end);
+  const out = new Uint8Array(view.length);
+  out.set(view);
+  return out;
+}
+
 /** Share the AES-256-GCM parameter contract across runtime providers. */
 export function checkedAeadKeyImporter(
   importKey: (key: Uint8Array<ArrayBuffer>) => AeadKey | Promise<AeadKey>,
 ): ImportAeadKey {
   return async (raw) => {
     checkAeadKeyLength(raw);
-    const key = Uint8Array.from(raw);
+    const key = copyBytes(raw);
     try {
       let active: AeadKey | undefined = await importKey(key);
       function checked(decrypt: boolean): Aead {

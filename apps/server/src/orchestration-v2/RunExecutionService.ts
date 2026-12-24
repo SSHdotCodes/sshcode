@@ -28,7 +28,10 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
+import * as Channel from "effect/Channel";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -424,6 +427,34 @@ export function makeProviderSnapshotFilter(
   };
 }
 
+/**
+ * How many events from `start` on are rows a turn streams: text, tool calls and their nodes.
+ * An error is not one: it is only stored while its run has not moved to another account.
+ */
+const countStreamedRows = (
+  events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+  start: number,
+): number => {
+  let end = start;
+  while (end < events.length) {
+    const event = events[end]!;
+    if (
+      event.type !== "message.updated" &&
+      event.type !== "node.updated" &&
+      (event.type !== "turn_item.updated" || event.turnItem.type === "error")
+    )
+      break;
+    end += 1;
+  }
+  return end - start;
+};
+
+/** Whether a streamed row says that its work still goes on. */
+const isOpenRow = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+  event.type === "turn_item.updated"
+    ? !isSettledTurnItemStatus(event.turnItem.status)
+    : event.type === "node.updated" && isOpenExecutionNodeStatus(event.node.status);
+
 export function routeProviderEvent(
   event: ProviderAdapter.ProviderAdapterV2Event,
   input: ProviderEventRouteIdentity,
@@ -437,18 +468,26 @@ export function routeProviderEvent(
   // thread reported. Only an active root turn adopts those rows, never a lingering run.
   const adoptsEarlierPlan = (threadId: ThreadId): boolean =>
     threadId === input.threadId && !state.rootTurnEnded;
-  const addProviderThread = (providerThreadId: ProviderThreadId): ProviderEventRoutingState => ({
-    ...state,
-    ownedProviderThreadIds: new Set([...state.ownedProviderThreadIds, providerThreadId]),
-  });
+  // Nearly every event names a thread and turn already owned: only a new one copies the sets.
+  const addProviderThread = (providerThreadId: ProviderThreadId): ProviderEventRoutingState =>
+    state.ownedProviderThreadIds.has(providerThreadId)
+      ? state
+      : {
+          ...state,
+          ownedProviderThreadIds: new Set([...state.ownedProviderThreadIds, providerThreadId]),
+        };
   const addProviderTurn = (
     providerTurnId: ProviderTurnId,
     root: boolean,
-  ): ProviderEventRoutingState => ({
-    ...state,
-    ownedProviderTurnIds: new Set([...state.ownedProviderTurnIds, providerTurnId]),
-    rootProviderTurnId: root ? providerTurnId : state.rootProviderTurnId,
-  });
+  ): ProviderEventRoutingState =>
+    state.ownedProviderTurnIds.has(providerTurnId) &&
+    (!root || state.rootProviderTurnId === providerTurnId)
+      ? state
+      : {
+          ...state,
+          ownedProviderTurnIds: new Set([...state.ownedProviderTurnIds, providerTurnId]),
+          rootProviderTurnId: root ? providerTurnId : state.rootProviderTurnId,
+        };
 
   switch (event.type) {
     case "provider_session.updated":
@@ -686,6 +725,11 @@ export class RunExecutionServiceV2 extends Context.Service<
   RunExecutionServiceV2,
   RunExecutionServiceV2Shape
 >()("t3/orchestration-v2/RunExecutionService/RunExecutionServiceV2") {}
+
+/** How long an ended start leaves for the provider's report of a turn it had accepted. */
+const CUT_START_REPORT_MS = 250;
+/** How long the next turn waits for a cut one to be reported and stopped. */
+const UNREPORTED_TURN_WAIT_MS = 10_000;
 
 /**
  * IMPLEMENTATIONS
@@ -1019,9 +1063,38 @@ export const layer: Layer.Layer<
         yield* input.refreshAfterTurn;
       });
 
+    /**
+     * Turns a provider was asked to start and has not reported yet. Stop ends such a run at
+     * once, and the chat's next message can follow in the same moment. Its turn must not
+     * overlap the one still on its way, nor take that one's number.
+     */
+    const unreportedTurns = new Map<ProviderThreadId, Deferred.Deferred<void>>();
+    const afterUnreportedTurn = Effect.fnUntraced(function* (
+      input: RunExecutionServiceV2StartRootRunInput,
+    ) {
+      const unreported = unreportedTurns.get(input.providerThread.id);
+      if (unreported === undefined) return input;
+      yield* Deferred.await(unreported).pipe(
+        Effect.timeoutOption(UNREPORTED_TURN_WAIT_MS),
+        // Real time: the report comes from the provider, whatever a test's clock says.
+        Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+      );
+      const latestOrdinal = yield* (
+        input.readLatestProviderTurnOrdinal?.({
+          threadId: input.run.threadId,
+          providerThreadId: input.providerThread.id,
+        }) ?? Effect.succeed(0)
+      );
+      return {
+        ...input,
+        providerTurnOrdinal: Math.max(input.providerTurnOrdinal, latestOrdinal + 1),
+      };
+    });
+
     return RunExecutionServiceV2.of({
-      startRootRun: (input) =>
+      startRootRun: (requested) =>
         Effect.gen(function* () {
+          const input = yield* afterUnreportedTurn(requested);
           let executionAttempt = input.attempt;
           // Startup failure and stream shutdown can report the same attempt.
           const refreshAfterTurn = yield* Effect.cached(
@@ -1181,19 +1254,17 @@ export const layer: Layer.Layer<
           const inheritedBackgroundTurnItemsById = new Map(
             inheritedBackgroundTurnItems.map((item) => [item.id, item.runId]),
           );
-          const eventRouting = yield* Ref.make<ProviderEventRoutingState>(
-            makeProviderEventRoutingState({
-              identity: routeIdentity,
-              inheritedBackgroundTurnItems,
-              providerTurnId: input.attempt.providerTurnId,
-              ...(input.relatedThreadIds === undefined
-                ? {}
-                : { relatedThreadIds: input.relatedThreadIds }),
-              ...(input.relatedProviderThreadIds === undefined
-                ? {}
-                : { relatedProviderThreadIds: input.relatedProviderThreadIds }),
-            }),
-          );
+          let eventRouting = makeProviderEventRoutingState({
+            identity: routeIdentity,
+            inheritedBackgroundTurnItems,
+            providerTurnId: input.attempt.providerTurnId,
+            ...(input.relatedThreadIds === undefined
+              ? {}
+              : { relatedThreadIds: input.relatedThreadIds }),
+            ...(input.relatedProviderThreadIds === undefined
+              ? {}
+              : { relatedProviderThreadIds: input.relatedProviderThreadIds }),
+          });
           const rootTerminalSeen = yield* Ref.make(false);
           const rootRunFinalized = yield* Ref.make(false);
           const providerThreadOwnerLost = yield* Ref.make(false);
@@ -1377,159 +1448,172 @@ export const layer: Layer.Layer<
                 ),
               ),
           );
+          const trackChildEvent = Effect.fnUntraced(function* (
+            event: ProviderAdapter.ProviderAdapterV2Event,
+            deliverable: boolean,
+            routing: ProviderEventRoutingState,
+          ) {
+            if (event.type === "provider_turn.updated") {
+              const isRoot =
+                event.providerTurn.runAttemptId === input.attempt.id ||
+                event.providerTurn.id === routing.rootProviderTurnId;
+              if (!isRoot) {
+                yield* Ref.update(activeChildProviderTurns, (current) => {
+                  const next = new Set(current);
+                  if (isTerminalProviderTurnStatus(event.providerTurn.status)) {
+                    next.delete(event.providerTurn.id);
+                  } else {
+                    next.add(event.providerTurn.id);
+                  }
+                  return next;
+                });
+              }
+            }
+            if (event.type === "subagent.updated") {
+              const belongsToRootRun = event.subagent.runId === input.run.id;
+              const belongsToOwnedChildThread =
+                event.subagent.threadId !== input.run.threadId &&
+                routing.ownedThreadIds.has(event.subagent.threadId);
+              if (belongsToRootRun || belongsToOwnedChildThread) {
+                yield* Ref.update(activeChildSubagents, (current) => {
+                  const next = new Set(current);
+                  if (isSettledSubagentStatus(event.subagent.status)) {
+                    next.delete(event.subagent.id);
+                  } else {
+                    next.add(event.subagent.id);
+                  }
+                  return next;
+                });
+              }
+              // Snapshot run-owned subagents for interrupt cascade.
+              // Preserve childThreadId linkage for the root-run lifetime even
+              // after the subagent row terminalizes, so open child-thread
+              // nodes can still be proven linked on a later root interrupt.
+              // A provider records nested native subagents on the child
+              // thread, runless; they die with this run too.
+              if (
+                belongsToRootRun ||
+                (belongsToOwnedChildThread &&
+                  event.subagent.runId === null &&
+                  event.subagent.origin === "provider_native")
+              ) {
+                yield* Ref.update(openRunOwnedSubagents, (current) => {
+                  const withLink = withLinkedChildThreadId(current, event.subagent.childThreadId);
+                  const subagents = new Map(withLink.subagents);
+                  if (isSettledSubagentStatus(event.subagent.status)) {
+                    subagents.delete(event.subagent.id);
+                  } else {
+                    subagents.set(event.subagent.id, event.subagent);
+                  }
+                  return { ...withLink, subagents };
+                });
+              }
+            }
+            if (event.type === "node.updated") {
+              const belongsToRootSubagent =
+                event.node.kind === "subagent" && event.node.runId === input.run.id;
+              const belongsToOwnedChildThread =
+                event.node.threadId !== input.run.threadId &&
+                routing.ownedThreadIds.has(event.node.threadId);
+              if (
+                !belongsToRootSubagent &&
+                !(
+                  belongsToOwnedChildThread &&
+                  (event.node.runId === null || event.node.runId === input.run.id)
+                )
+              ) {
+                return;
+              }
+              yield* Ref.update(openRunOwnedSubagents, (current) => {
+                const nodes = new Map(current.nodes);
+                if (isOpenExecutionNodeStatus(event.node.status)) {
+                  nodes.set(event.node.id, event.node);
+                } else {
+                  nodes.delete(event.node.id);
+                }
+                return { ...current, nodes };
+              });
+            }
+            if (event.type === "turn_item.updated") {
+              const belongsToRootRun = event.turnItem.runId === input.run.id;
+              if (
+                belongsToRootRun &&
+                event.turnItem.threadId === input.run.threadId &&
+                processBoundToolCallTypes.has(event.turnItem.type)
+              ) {
+                if (isSettledTurnItemStatus(event.turnItem.status)) {
+                  openRootToolCalls.delete(event.turnItem.id);
+                } else {
+                  openRootToolCalls.add(event.turnItem.id);
+                }
+              }
+              const belongsToOwnedChildThread =
+                event.turnItem.threadId !== input.run.threadId &&
+                routing.ownedThreadIds.has(event.turnItem.threadId);
+              const belongsToInheritedBackgroundItem =
+                event.turnItem.threadId === input.run.threadId &&
+                event.turnItem.runId !== null &&
+                inheritedBackgroundTurnItemsById.get(event.turnItem.id) === event.turnItem.runId;
+              if (
+                backgroundCapableTurnItemTypes.has(event.turnItem.type) &&
+                (belongsToRootRun || belongsToOwnedChildThread || belongsToInheritedBackgroundItem)
+              ) {
+                yield* Ref.update(activeBackgroundTurnItems, (current) => {
+                  const next = new Set(current);
+                  if (isSettledTurnItemStatus(event.turnItem.status)) {
+                    next.delete(event.turnItem.id);
+                  } else {
+                    next.add(event.turnItem.id);
+                  }
+                  return next;
+                });
+              }
+              if (
+                belongsToOwnedChildThread &&
+                (event.turnItem.runId === null || belongsToRootRun) &&
+                deliverable
+              ) {
+                yield* Ref.update(openRunOwnedSubagents, (current) => {
+                  const childTurnItems = new Map(current.childTurnItems);
+                  if (isSettledTurnItemStatus(event.turnItem.status)) {
+                    childTurnItems.delete(event.turnItem.id);
+                  } else {
+                    childTurnItems.set(event.turnItem.id, event.turnItem);
+                  }
+                  return { ...current, childTurnItems };
+                });
+              }
+              if (belongsToRootRun && event.turnItem.type === "subagent") {
+                const subagentItem = event.turnItem;
+                yield* Ref.update(openRunOwnedSubagents, (current) => {
+                  const withLink = withLinkedChildThreadId(current, subagentItem.childThreadId);
+                  const turnItems = new Map(withLink.turnItems);
+                  if (isSettledTurnItemStatus(subagentItem.status)) {
+                    turnItems.delete(subagentItem.subagentId);
+                  } else {
+                    turnItems.set(subagentItem.subagentId, subagentItem);
+                  }
+                  return { ...withLink, turnItems };
+                });
+              }
+            }
+          });
           const trackChildLifecycle = (
             event: ProviderAdapter.ProviderAdapterV2Event,
             deliverable: boolean,
-          ) =>
-            Effect.gen(function* () {
-              const routing = yield* Ref.get(eventRouting);
-              if (event.type === "provider_turn.updated") {
-                const isRoot =
-                  event.providerTurn.runAttemptId === input.attempt.id ||
-                  event.providerTurn.id === routing.rootProviderTurnId;
-                if (!isRoot) {
-                  yield* Ref.update(activeChildProviderTurns, (current) => {
-                    const next = new Set(current);
-                    if (isTerminalProviderTurnStatus(event.providerTurn.status)) {
-                      next.delete(event.providerTurn.id);
-                    } else {
-                      next.add(event.providerTurn.id);
-                    }
-                    return next;
-                  });
-                }
-              }
-              if (event.type === "subagent.updated") {
-                const belongsToRootRun = event.subagent.runId === input.run.id;
-                const belongsToOwnedChildThread =
-                  event.subagent.threadId !== input.run.threadId &&
-                  routing.ownedThreadIds.has(event.subagent.threadId);
-                if (belongsToRootRun || belongsToOwnedChildThread) {
-                  yield* Ref.update(activeChildSubagents, (current) => {
-                    const next = new Set(current);
-                    if (isSettledSubagentStatus(event.subagent.status)) {
-                      next.delete(event.subagent.id);
-                    } else {
-                      next.add(event.subagent.id);
-                    }
-                    return next;
-                  });
-                }
-                // Snapshot run-owned subagents for interrupt cascade.
-                // Preserve childThreadId linkage for the root-run lifetime even
-                // after the subagent row terminalizes, so open child-thread
-                // nodes can still be proven linked on a later root interrupt.
-                // A provider records nested native subagents on the child
-                // thread, runless; they die with this run too.
-                if (
-                  belongsToRootRun ||
-                  (belongsToOwnedChildThread &&
-                    event.subagent.runId === null &&
-                    event.subagent.origin === "provider_native")
-                ) {
-                  yield* Ref.update(openRunOwnedSubagents, (current) => {
-                    const withLink = withLinkedChildThreadId(current, event.subagent.childThreadId);
-                    const subagents = new Map(withLink.subagents);
-                    if (isSettledSubagentStatus(event.subagent.status)) {
-                      subagents.delete(event.subagent.id);
-                    } else {
-                      subagents.set(event.subagent.id, event.subagent);
-                    }
-                    return { ...withLink, subagents };
-                  });
-                }
-              }
-              if (event.type === "node.updated") {
-                const belongsToRootSubagent =
-                  event.node.kind === "subagent" && event.node.runId === input.run.id;
-                const belongsToOwnedChildThread =
-                  event.node.threadId !== input.run.threadId &&
-                  routing.ownedThreadIds.has(event.node.threadId);
-                if (
-                  !belongsToRootSubagent &&
-                  !(
-                    belongsToOwnedChildThread &&
-                    (event.node.runId === null || event.node.runId === input.run.id)
-                  )
-                ) {
-                  return;
-                }
-                yield* Ref.update(openRunOwnedSubagents, (current) => {
-                  const nodes = new Map(current.nodes);
-                  if (isOpenExecutionNodeStatus(event.node.status)) {
-                    nodes.set(event.node.id, event.node);
-                  } else {
-                    nodes.delete(event.node.id);
-                  }
-                  return { ...current, nodes };
-                });
-              }
-              if (event.type === "turn_item.updated") {
-                const belongsToRootRun = event.turnItem.runId === input.run.id;
-                if (
-                  belongsToRootRun &&
-                  event.turnItem.threadId === input.run.threadId &&
-                  processBoundToolCallTypes.has(event.turnItem.type)
-                ) {
-                  if (isSettledTurnItemStatus(event.turnItem.status)) {
-                    openRootToolCalls.delete(event.turnItem.id);
-                  } else {
-                    openRootToolCalls.add(event.turnItem.id);
-                  }
-                }
-                const belongsToOwnedChildThread =
-                  event.turnItem.threadId !== input.run.threadId &&
-                  routing.ownedThreadIds.has(event.turnItem.threadId);
-                const belongsToInheritedBackgroundItem =
-                  event.turnItem.threadId === input.run.threadId &&
-                  event.turnItem.runId !== null &&
-                  inheritedBackgroundTurnItemsById.get(event.turnItem.id) === event.turnItem.runId;
-                if (
-                  backgroundCapableTurnItemTypes.has(event.turnItem.type) &&
-                  (belongsToRootRun ||
-                    belongsToOwnedChildThread ||
-                    belongsToInheritedBackgroundItem)
-                ) {
-                  yield* Ref.update(activeBackgroundTurnItems, (current) => {
-                    const next = new Set(current);
-                    if (isSettledTurnItemStatus(event.turnItem.status)) {
-                      next.delete(event.turnItem.id);
-                    } else {
-                      next.add(event.turnItem.id);
-                    }
-                    return next;
-                  });
-                }
-                if (
-                  belongsToOwnedChildThread &&
-                  (event.turnItem.runId === null || belongsToRootRun) &&
-                  deliverable
-                ) {
-                  yield* Ref.update(openRunOwnedSubagents, (current) => {
-                    const childTurnItems = new Map(current.childTurnItems);
-                    if (isSettledTurnItemStatus(event.turnItem.status)) {
-                      childTurnItems.delete(event.turnItem.id);
-                    } else {
-                      childTurnItems.set(event.turnItem.id, event.turnItem);
-                    }
-                    return { ...current, childTurnItems };
-                  });
-                }
-                if (belongsToRootRun && event.turnItem.type === "subagent") {
-                  const subagentItem = event.turnItem;
-                  yield* Ref.update(openRunOwnedSubagents, (current) => {
-                    const withLink = withLinkedChildThreadId(current, subagentItem.childThreadId);
-                    const turnItems = new Map(withLink.turnItems);
-                    if (isSettledTurnItemStatus(subagentItem.status)) {
-                      turnItems.delete(subagentItem.subagentId);
-                    } else {
-                      turnItems.set(subagentItem.subagentId, subagentItem);
-                    }
-                    return { ...withLink, turnItems };
-                  });
-                }
-              }
-            });
+          ) => {
+            // Streamed text of this run's own thread is nearly every event, and tracks nothing.
+            const text =
+              event.type === "turn_item.updated"
+                ? event.turnItem.type === "assistant_message" || event.turnItem.type === "reasoning"
+                  ? event.turnItem
+                  : undefined
+                : event.type === "message.updated"
+                  ? event.message
+                  : undefined;
+            if (text !== undefined && text.threadId === input.run.threadId) return Effect.void;
+            return trackChildEvent(event, deliverable, eventRouting);
+          };
           const shouldStopProviderEventIngestion = Effect.gen(function* () {
             if (!(yield* Ref.get(rootTerminalSeen))) {
               return false;
@@ -1606,124 +1690,238 @@ export const layer: Layer.Layer<
             ),
           );
           const filterAssistantEvent = makeAssistantStreamingFilter(responseStreamingMode);
-          const consumeEvents = eventSubscription.events.pipe(
-            Stream.filterEffect((event) =>
-              Ref.modify(eventRouting, (state) => routeProviderEvent(event, routeIdentity, state)),
-            ),
-            Stream.tap((event) =>
-              Effect.gen(function* () {
-                if (
-                  event.type === "provider_turn.updated" &&
-                  event.providerTurn.runAttemptId === input.attemptId
-                ) {
-                  yield* Ref.set(latestRootProviderTurn, event.providerTurn);
-                }
-                let storedEventCount = 0;
-                const eventAt = DateTime.toEpochMillis(yield* DateTime.now);
-                // Text still held back is stored ahead of the tool call that follows it,
-                // so it keeps its place in the chat.
-                for (const releasedEvent of filterAssistantEvent.releaseBefore(event, eventAt)) {
-                  yield* providerEventIngestor.ingestNormalized({
-                    analyticsContext: {
-                      modelSelection: input.modelSelection,
-                      runtimeMode: input.runtimePolicy.runtimeMode,
-                      interactionMode: input.runtimePolicy.interactionMode,
-                    },
-                    providerSessionId: input.providerSessionId,
-                    providerInstanceId: input.run.providerInstanceId,
-                    threadId: input.run.threadId,
+          const reportedTurn = yield* Deferred.make<void>();
+          const releaseNextTurn = Effect.suspend(() => {
+            if (unreportedTurns.get(input.providerThread.id) === reportedTurn)
+              unreportedTurns.delete(input.providerThread.id);
+            return Deferred.succeed(reportedTurn, undefined);
+          });
+          /**
+           * A Stop that commits before the provider reports its turn finds none to interrupt:
+           * it only cancels the start request, which the provider may already have accepted.
+           * That turn would work on unseen, beside the next one. Its first report is stored
+           * before this looks, so either Stop saw the turn or this sees the Stop.
+           */
+          const checkReportedTurn = Effect.fnUntraced(function* (
+            turn: OrchestrationV2ProviderTurn,
+          ) {
+            if (
+              input.shouldFinalizeRun === undefined ||
+              isTerminalProviderTurnStatus(turn.status) ||
+              (yield* input.shouldFinalizeRun())
+            )
+              return yield* releaseNextTurn;
+            // Its terminal event releases the next turn.
+            yield* input.session
+              .interruptTurn({
+                providerThread: yield* Ref.get(latestProviderThread),
+                providerTurnId: turn.id,
+              })
+              .pipe(
+                Effect.timeout("25 seconds"),
+                Effect.catch((cause) =>
+                  Effect.logWarning("Could not stop a provider turn that started after Stop", {
                     runId: input.run.id,
-                    nodeId: input.rootNode.id,
-                    event: releasedEvent,
-                  });
-                }
-                const deliveredEvent = filterAssistantEvent(event, eventAt);
-                if (deliveredEvent) {
-                  // Root provider_thread.updated always uses an ownership gate:
-                  // pre-terminal writeIfRunCurrent (attempt still running), or
-                  // post-terminal writeIfProviderThreadOwner so late roster
-                  // clears still land while this attempt owns the run and this
-                  // run owns lastRunOrdinal.
-                  const rootTerminalAlreadySeen = yield* Ref.get(rootTerminalSeen);
-                  const isRootProviderThreadUpdate =
-                    event.type === "provider_thread.updated" &&
-                    event.providerThread.id === input.providerThread.id;
-                  const reportsRunFailure =
-                    (event.type === "turn.terminal" && event.status === "failed") ||
-                    (event.type === "provider_turn.updated" &&
-                      event.providerTurn.runAttemptId === input.attempt.id &&
-                      event.providerTurn.status === "failed") ||
-                    (event.type === "turn_item.updated" &&
-                      event.turnItem.type === "error" &&
-                      event.turnItem.runId === input.run.id);
-                  const storedEvents = yield* providerEventIngestor.ingestNormalized({
-                    analyticsContext: {
-                      modelSelection: input.modelSelection,
-                      runtimeMode: input.runtimePolicy.runtimeMode,
-                      interactionMode: input.runtimePolicy.interactionMode,
-                    },
-                    providerSessionId: input.providerSessionId,
-                    providerInstanceId: input.run.providerInstanceId,
-                    threadId: input.run.threadId,
-                    runId: input.run.id,
-                    nodeId: input.rootNode.id,
-                    event: deliveredEvent,
-                    ...(isRootProviderThreadUpdate && rootTerminalAlreadySeen
+                    cause,
+                  }).pipe(Effect.andThen(releaseNextTurn)),
+                ),
+              );
+          });
+          let stopCheckedForStartedTurn = false;
+          const ingestInput = {
+            analyticsContext: {
+              modelSelection: input.modelSelection,
+              runtimeMode: input.runtimePolicy.runtimeMode,
+              interactionMode: input.runtimePolicy.interactionMode,
+            },
+            providerSessionId: input.providerSessionId,
+            providerInstanceId: input.run.providerInstanceId,
+            threadId: input.run.threadId,
+            runId: input.run.id,
+            nodeId: input.rootNode.id,
+          };
+          const ifThreadOwner = {
+            writeIfProviderThreadOwner: {
+              providerThreadId: input.providerThread.id,
+              runId: input.run.id,
+              activeAttemptId: input.attempt.id,
+              expectedLastRunOrdinal: input.run.ordinal,
+            },
+          };
+          const clock = yield* Clock.Clock;
+          const noteItemOrdinal = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.providerTurnId === eventRouting.rootProviderTurnId &&
+            event.turnItem.ordinal > Ref.getUnsafe(latestTurnItemOrdinal)
+              ? Ref.set(latestTurnItemOrdinal, event.turnItem.ordinal)
+              : Effect.void;
+          /** Stores one routed event. True once this run needs no further events. */
+          const consumeEvent = Effect.fnUntraced(function* (
+            event: ProviderAdapter.ProviderAdapterV2Event,
+          ) {
+            if (
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.runAttemptId === input.attemptId
+            ) {
+              yield* Ref.set(latestRootProviderTurn, event.providerTurn);
+            }
+            let storedEventCount = 0;
+            const eventAt = clock.currentTimeMillisUnsafe();
+            // Text still held back is stored ahead of the tool call that follows it,
+            // so it keeps its place in the chat.
+            for (const releasedEvent of filterAssistantEvent.releaseBefore(event, eventAt)) {
+              yield* providerEventIngestor.ingestNormalized({
+                ...ingestInput,
+                event: releasedEvent,
+              });
+            }
+            const deliveredEvent = filterAssistantEvent(event, eventAt);
+            if (deliveredEvent) {
+              // Root provider_thread.updated always uses an ownership gate:
+              // pre-terminal writeIfRunCurrent (attempt still running), or
+              // post-terminal writeIfProviderThreadOwner so late roster
+              // clears still land while this attempt owns the run and this
+              // run owns lastRunOrdinal.
+              const rootTerminalAlreadySeen = Ref.getUnsafe(rootTerminalSeen);
+              const isRootProviderThreadUpdate =
+                event.type === "provider_thread.updated" &&
+                event.providerThread.id === input.providerThread.id;
+              const reportsRunFailure =
+                (event.type === "turn.terminal" && event.status === "failed") ||
+                (event.type === "provider_turn.updated" &&
+                  event.providerTurn.runAttemptId === input.attempt.id &&
+                  event.providerTurn.status === "failed") ||
+                (event.type === "turn_item.updated" &&
+                  event.turnItem.type === "error" &&
+                  event.turnItem.runId === input.run.id);
+              let storedEvents = yield* providerEventIngestor.ingestNormalized({
+                ...ingestInput,
+                event: deliveredEvent,
+                ...(isRootProviderThreadUpdate && rootTerminalAlreadySeen
+                  ? ifThreadOwner
+                  : isRootProviderThreadUpdate
+                    ? {
+                        writeIfRunCurrent: {
+                          runId: input.run.id,
+                          activeAttemptId: input.attempt.id,
+                          expectedStatus: "running" as const,
+                        },
+                      }
+                    : reportsRunFailure
+                      ? { unlessMovedRunId: input.run.id }
+                      : {}),
+              });
+              // Stop can end the run before the turn's last reports are read here. One of
+              // them clears the background work that died with the turn.
+              if (
+                event.type === "provider_thread.updated" &&
+                isRootProviderThreadUpdate &&
+                !rootTerminalAlreadySeen &&
+                storedEvents.length === 0 &&
+                (event.providerThread.pendingBackgroundTasks?.length ?? 0) === 0
+              ) {
+                storedEvents = yield* providerEventIngestor.ingestNormalized({
+                  ...ingestInput,
+                  event:
+                    event.providerThread.status === "active"
                       ? {
-                          writeIfProviderThreadOwner: {
-                            providerThreadId: input.providerThread.id,
-                            runId: input.run.id,
-                            activeAttemptId: input.attempt.id,
-                            expectedLastRunOrdinal: input.run.ordinal,
-                          },
+                          ...event,
+                          providerThread: { ...event.providerThread, status: "idle" },
                         }
-                      : isRootProviderThreadUpdate
-                        ? {
-                            writeIfRunCurrent: {
-                              runId: input.run.id,
-                              activeAttemptId: input.attempt.id,
-                              expectedStatus: "running" as const,
-                            },
-                          }
-                        : reportsRunFailure
-                          ? { unlessMovedRunId: input.run.id }
-                          : {}),
-                  });
-                  storedEventCount = storedEvents.length;
-                  if (
-                    isRootProviderThreadUpdate &&
-                    rootTerminalAlreadySeen &&
-                    storedEventCount === 0
-                  ) {
-                    // Ownership lost (or thread row missing). Stop pinning the
-                    // stream on this run's background probe.
-                    yield* Ref.set(providerThreadOwnerLost, true);
-                  }
-                }
-                if (event.type === "provider_thread.updated") {
-                  if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
-                    yield* Ref.set(latestProviderThread, event.providerThread);
-                  }
-                }
-                if (
-                  event.type === "turn_item.updated" &&
-                  event.turnItem.providerTurnId ===
-                    (yield* Ref.get(eventRouting)).rootProviderTurnId
-                ) {
-                  yield* Ref.update(latestTurnItemOrdinal, (current) =>
-                    Math.max(current, event.turnItem.ordinal),
-                  );
-                }
-                if (event.type === "turn.terminal") {
-                  yield* Ref.set(terminalEvent, event);
-                  yield* Ref.set(rootTerminalSeen, true);
-                  yield* finalizeRootRun(event);
-                }
-                yield* trackChildLifecycle(event, deliveredEvent !== null);
-              }),
-            ),
-            Stream.takeUntilEffect(() => shouldStopProviderEventIngestion),
-            Stream.runDrain,
+                      : event,
+                  ...ifThreadOwner,
+                });
+              }
+              storedEventCount = storedEvents.length;
+              if (isRootProviderThreadUpdate && rootTerminalAlreadySeen && storedEventCount === 0) {
+                // Ownership lost (or thread row missing). Stop pinning the
+                // stream on this run's background probe.
+                yield* Ref.set(providerThreadOwnerLost, true);
+              }
+            }
+            if (
+              !stopCheckedForStartedTurn &&
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.runAttemptId === input.attemptId
+            ) {
+              stopCheckedForStartedTurn = true;
+              yield* checkReportedTurn(event.providerTurn);
+            }
+            if (event.type === "provider_thread.updated") {
+              if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
+                yield* Ref.set(latestProviderThread, event.providerThread);
+              }
+            }
+            yield* noteItemOrdinal(event);
+            if (event.type === "turn.terminal") {
+              yield* Ref.set(terminalEvent, event);
+              yield* Ref.set(rootTerminalSeen, true);
+              yield* finalizeRootRun(event);
+              yield* releaseNextTurn;
+            }
+            const tracked = trackChildLifecycle(event, deliveredEvent !== null);
+            if (tracked !== Effect.void) yield* tracked;
+            return Ref.getUnsafe(rootTerminalSeen)
+              ? yield* shouldStopProviderEventIngestion
+              : false;
+          });
+          /** `consumeEvent` for streamed rows of a running turn that arrived together. */
+          const consumeRows = Effect.fnUntraced(function* (
+            events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+          ) {
+            const eventAt = clock.currentTimeMillisUnsafe();
+            const delivered: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+            const kept = events.map((event) => {
+              delivered.push(...filterAssistantEvent.releaseBefore(event, eventAt));
+              const deliveredEvent = filterAssistantEvent(event, eventAt);
+              if (deliveredEvent) delivered.push(deliveredEvent);
+              return deliveredEvent !== null;
+            });
+            const track = (open: boolean) =>
+              Effect.forEach(
+                events,
+                (event, index) =>
+                  open && !isOpenRow(event)
+                    ? Effect.void
+                    : trackChildLifecycle(event, kept[index]!),
+                { discard: true },
+              );
+            if (delivered.length > 0) {
+              yield* providerEventIngestor
+                .ingestTogether(delivered.map((event) => ({ ...ingestInput, event })))
+                .pipe(
+                  // Some rows can be stored all the same. What they left open ends with the run,
+                  // which reads the stored rows first.
+                  Effect.tapError(() => track(true)),
+                );
+            }
+            for (const event of events) yield* noteItemOrdinal(event);
+            yield* track(false);
+          });
+          /**
+           * Routes the events that arrived together, then stores the ones this run owns in order.
+           * One loop, because this runs for every streamed update of every agent.
+           */
+          const consumeBatch = Effect.fnUntraced(function* (
+            batch: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+          ) {
+            const routed = batch.filter((event) => {
+              const [belongs, routing] = routeProviderEvent(event, routeIdentity, eventRouting);
+              eventRouting = routing;
+              return belongs;
+            });
+            let next = 0;
+            while (next < routed.length) {
+              const rows = Ref.getUnsafe(rootTerminalSeen) ? 0 : countStreamedRows(routed, next);
+              if (rows > 1) {
+                yield* consumeRows(routed.slice(next, next + rows));
+                next += rows;
+              } else if (yield* consumeEvent(routed[next++]!)) return false;
+            }
+            return true;
+          });
+          const consumeEvents = Stream.toChannel(eventSubscription.events).pipe(
+            Channel.runForEachWhile(consumeBatch),
             Effect.mapError((cause) => new RunExecutionIngestError({ runId: input.run.id, cause })),
             Effect.flatMap(() =>
               Effect.gen(function* () {
@@ -1855,6 +2053,7 @@ export const layer: Layer.Layer<
             // The subscription closes once the run has settled: whatever
             // waits for the close may read the run straight after it.
             Effect.ensuring(releaseConsumer),
+            Effect.ensuring(releaseNextTurn),
           );
 
           // Install the consumer's finalizers before Stop can interrupt startup. Bind the active
@@ -1877,15 +2076,13 @@ export const layer: Layer.Layer<
                 const appContext = (
                   overviewQuestion
                     ? []
-                    : yield* mcpAppModelContext
-                        .forThread(input.run.threadId)
-                        .pipe(
-                          Effect.catch((cause) =>
-                            Effect.logWarning("Failed to read MCP app model context.", {
-                              cause,
-                            }).pipe(Effect.as([])),
-                          ),
-                        )
+                    : yield* mcpAppModelContext.forThread(input.run.threadId).pipe(
+                        Effect.catch((cause) =>
+                          Effect.logWarning("Failed to read MCP app model context.", {
+                            cause,
+                          }).pipe(Effect.as([])),
+                        ),
+                      )
                 ).map((entry) => ({
                   // The item id alone is unique and needs no escaping; server and
                   // tool names are free text that would break the tag Codex wraps
@@ -1980,31 +2177,45 @@ export const layer: Layer.Layer<
             if (input.run.providerRetryContinuationOfRunId !== undefined) {
               // This records request intent, not acceptance. Once it commits,
               // recovery must treat an absent native turn as uncertain too.
-              const requested = yield* eventSink.writeIfRunCurrent({
-                threadId: input.run.threadId,
-                runId: input.run.id,
-                activeAttemptId: input.attempt.id,
-                expectedStatus: "running",
-                events: [
-                  {
-                    id: yield* idAllocator.allocate.event({ threadId: input.run.threadId }),
-                    type: "run-attempt.updated",
-                    threadId: input.run.threadId,
-                    runId: input.run.id,
-                    nodeId: input.rootNode.id,
-                    providerInstanceId: input.run.providerInstanceId,
-                    occurredAt: yield* DateTime.now,
-                    payload: { ...input.attempt, providerStartRequested: true },
-                  },
-                ],
-              });
+              const requested = yield* eventSink
+                .writeIfRunCurrent({
+                  threadId: input.run.threadId,
+                  runId: input.run.id,
+                  activeAttemptId: input.attempt.id,
+                  expectedStatus: "running",
+                  events: [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: input.run.threadId }),
+                      type: "run-attempt.updated",
+                      threadId: input.run.threadId,
+                      runId: input.run.id,
+                      nodeId: input.rootNode.id,
+                      providerInstanceId: input.run.providerInstanceId,
+                      occurredAt: yield* DateTime.now,
+                      payload: { ...input.attempt, providerStartRequested: true },
+                    },
+                  ],
+                })
+                .pipe(Effect.provideService(ProviderStorageRetry, "bounded"));
               if (!requested.committed) {
                 yield* Fiber.interrupt(providerEventFiber);
                 return;
               }
               executionAttempt = { ...executionAttempt, providerStartRequested: true };
             }
-            yield* startTurn;
+            unreportedTurns.set(input.providerThread.id, reportedTurn);
+            yield* startTurn.pipe(
+              // Adapters report the turn before they return. One that has not by now had not taken
+              // the prompt, so the next message need not wait. A late one is still stopped.
+              Effect.onExit(() =>
+                Effect.sleep(CUT_START_REPORT_MS).pipe(
+                  Effect.andThen(Ref.get(latestRootProviderTurn)),
+                  Effect.flatMap((turn) => (turn === undefined ? releaseNextTurn : Effect.void)),
+                  Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+                  Effect.forkDetach,
+                ),
+              ),
+            );
           });
           yield* Effect.andThen(shouldStart, requestProviderStart).pipe(
             Effect.catchCause((cause) =>
@@ -2042,7 +2253,10 @@ export const layer: Layer.Layer<
                             ),
                             failureItemPersisted: false,
                             refreshAfterTurn,
-                          }),
+                          }).pipe(
+                            // The run is already running, so no retry of the start would end it.
+                            Effect.provideService(ProviderStorageRetry, "until_available"),
+                          ),
                         ),
                       ),
                     ),

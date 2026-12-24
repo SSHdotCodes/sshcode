@@ -1307,6 +1307,15 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     }
   });
 
+  // A new tab's webview starts on about:blank; going back there shows a blank page under the old URL.
+  const canGoBack = (wc: Electron.WebContents) => {
+    const history = wc.navigationHistory;
+    return (
+      history.canGoBack() &&
+      !(history.getActiveIndex() === 1 && history.getEntryAtIndex(0)?.url === "about:blank")
+    );
+  };
+
   const computeNavStatus = (wc: Electron.WebContents): PreviewNavStatus => {
     const url = wc.getURL();
     const title = wc.getTitle();
@@ -1344,7 +1353,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     ) {
       if (wc.isDestroyed()) return;
       const computedNavStatus = computeNavStatus(wc);
-      const canGoBack = wc.navigationHistory.canGoBack();
+      const canGoBackNow = canGoBack(wc);
       const canGoForward = wc.navigationHistory.canGoForward();
       const updatedAt = yield* currentIso;
       const next = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
@@ -1370,7 +1379,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         const state: PreviewTabState = {
           ...(clearFavicon ? currentWithoutFavicon : current),
           navStatus,
-          canGoBack,
+          canGoBack: canGoBackNow,
           canGoForward,
           // zoomFactor is deliberately not read back from the guest: Chromium
           // reports the level it inherited from the app window, so mirroring it
@@ -1571,7 +1580,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       runFork(
         attempt({ operation: "mouseNavigate", tabId, webContentsId: wc.id }, () => {
           if (direction === "back") {
-            if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+            if (canGoBack(wc)) wc.navigationHistory.goBack();
           } else if (wc.navigationHistory.canGoForward()) {
             wc.navigationHistory.goForward();
           }
@@ -1794,6 +1803,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
     if (result.created) {
       tabLifecycleGenerations.set(tabId, (tabLifecycleGenerations.get(tabId) ?? 0) + 1);
+      if (result.state.serverTab) browserHost.announce(result.state.serverTab);
     }
     yield* emit(tabId, result.state);
     return result.state;
@@ -1981,7 +1991,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           ...currentWithoutFavicon,
           webContentsId,
           navStatus: pendingUrl === null ? computeNavStatus(wc) : current.navStatus,
-          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoBack: canGoBack(wc),
           canGoForward: wc.navigationHistory.canGoForward(),
           audible: attachedAudible,
           updatedAt: registeredAt,
@@ -2058,8 +2068,16 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const prepareWebview = Effect.fn("PreviewManager.prepareWebview")(function* (
     wc: Electron.WebContents,
   ) {
-    yield* rendererHistory.register(wc, { surface: "preview" });
     const webContentsId = wc.id;
+    // The guest is already loading its src, and Electron's default handler
+    // would give its page unguarded native popups. Deny them until
+    // registerWebview installs the tab's own handler.
+    yield* attempt({ operation: "prepareWebview.guard", webContentsId }, () => {
+      wc.setWindowOpenHandler(() => ({ action: "deny" }));
+      wc.on("will-navigate", keepNavigationOnWeb);
+      wc.on("will-redirect", keepNavigationOnWeb);
+    }).pipe(Effect.ignore);
+    yield* rendererHistory.register(wc, { surface: "preview" });
     // A guest destroyed before any tab claims it has no other cleanup path.
     wc.once("destroyed", () => {
       runFork(detachControlSession(webContentsId));
@@ -2186,7 +2204,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
 
   const goBack = (tabId: string) =>
     withWebContents("goBack", tabId, (wc) => {
-      if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+      if (canGoBack(wc)) wc.navigationHistory.goBack();
     });
   const goForward = (tabId: string) =>
     withWebContents("goForward", tabId, (wc) => {

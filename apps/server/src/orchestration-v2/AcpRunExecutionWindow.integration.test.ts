@@ -506,6 +506,7 @@ describe("ACP instruction records across the run's final writes", () => {
           });
 
           let injectedDrop = false;
+          let asked = 0;
           yield* runExecution.startRootRun({
             commandId: CommandId.make("cmd-case-post-turn-1"),
             appThread: seeded.appThread,
@@ -528,11 +529,12 @@ describe("ACP instruction records across the run's final writes", () => {
             },
             modelSelection,
             runtimePolicy,
-            // Fires inside finalizeRootRun right after the adapter's turn ended and
-            // right before writeFinalRunEvents commits latestProviderThread.
+            // Asked first when the turn is reported (a Stop may have come before it). The second
+            // time is inside finalizeRootRun, right after the adapter's turn ended and right
+            // before writeFinalRunEvents commits latestProviderThread.
             shouldFinalizeRun: () =>
               Effect.gen(function* () {
-                if (!injectedDrop) {
+                if (asked++ > 0 && !injectedDrop) {
                   injectedDrop = true;
                   assert.isDefined(sessionUpdateHandler);
                   // Kimi-style post-prompt usage_update carrying a silent compaction drop.

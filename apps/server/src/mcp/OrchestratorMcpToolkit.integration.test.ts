@@ -611,6 +611,7 @@ const layerMemorySecretStore = Layer.effect(
 const layerUnusedScheduledTaskStub = Layer.succeed(
   ScheduledTaskService.ScheduledTaskService,
   ScheduledTaskService.ScheduledTaskService.of({
+    useAutoModel: () => Effect.void,
     list: () => Effect.succeed({ tasks: [] }),
     subscribeList: () => Stream.succeed({ tasks: [] }),
     upsert: () => Effect.die("ScheduledTaskService.upsert is unused in this test"),
@@ -757,6 +758,7 @@ describe("orchestrator MCP toolkit", () => {
           const layerScheduledTaskStub = Layer.succeed(
             ScheduledTaskService.ScheduledTaskService,
             ScheduledTaskService.ScheduledTaskService.of({
+              useAutoModel: () => Effect.void,
               list: () => Ref.get(scheduledStore).pipe(Effect.map((tasks) => ({ tasks }))),
               subscribeList: () => Stream.empty,
               upsert: (input) =>
@@ -901,6 +903,13 @@ describe("orchestrator MCP toolkit", () => {
             expect(afterDeferredSettle.runs.find((run) => run.id === parentRun?.id)?.status).toBe(
               "running",
             );
+
+            // So would archiving.
+            const deferredArchive = yield* invoke("t3_thread_organize", { action: "archive" });
+            expect(deferredArchive.structuredContent).toEqual({ archivesWhenTurnEnds: true });
+            expect(
+              (yield* orchestrator.getThreadShell(parentThreadId))?.archivedAt ?? null,
+            ).toBeNull();
 
             const deferredUpdateSettle = yield* invoke("t3_thread_update", { action: "settle" });
             expect(deferredUpdateSettle.isError).toBe(false);
@@ -1329,6 +1338,7 @@ describe("orchestrator MCP toolkit", () => {
               .runs.length;
             const defaultPageCall = yield* invoke("t3_thread_read", {
               threadId: directChildThreadId,
+              includeDetails: true,
             });
             const defaultPage = yield* decodeThreadReadResult(
               defaultPageCall.structuredContent,
@@ -1344,10 +1354,11 @@ describe("orchestrator MCP toolkit", () => {
             expect(defaultPage.recentRuns).toHaveLength(Math.min(1, childRunCount));
             expect(defaultPage.thread).toMatchObject({
               runCount: childRunCount,
-              latestRunId: defaultPage.recentRuns[0]?.runId ?? null,
+              latestRunId: defaultPage.recentRuns?.[0]?.runId ?? null,
             });
             const oldPageCall = yield* invoke("t3_thread_read", {
               threadId: directChildThreadId,
+              includeDetails: true,
               limit: 50,
               runLimit: 10,
               maxCharsPerItem: 20_000,
@@ -1366,6 +1377,16 @@ describe("orchestrator MCP toolkit", () => {
               latestRunId: defaultPage.thread.latestRunId,
             });
             expect(oldPage.thread.activeRunId).toBe(defaultPage.thread.activeRunId);
+            // What an agent reads by default: the same text without ids and run details.
+            const agentPage = yield* decodeThreadReadResult(
+              (yield* invoke("t3_thread_read", { threadId: directChildThreadId }))
+                .structuredContent,
+            ).pipe(Effect.orDie);
+            expect(agentPage).not.toHaveProperty("recentRuns");
+            expect(agentPage.thread).not.toHaveProperty("runCount");
+            expect(agentPage.items.map((item) => item.text)).toEqual(
+              defaultPage.items.map((item) => item.text),
+            );
             const contractMaxCall = yield* invoke("t3_thread_read", {
               threadId: directChildThreadId,
               limit: 100,
@@ -1879,7 +1900,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(dispatched.structuredContent).toEqual(scheduledListCall.structuredContent);
             const invalid = yield* invokeAs(museScope, "t3_tool", {
               name: "list_scheduled_tasks",
-              input: { scheduledTaskId: 123 },
+              input: { scheduledTaskId: { id: 123 } },
             }).pipe(
               Effect.match({
                 onFailure: () => true,
@@ -1948,6 +1969,7 @@ describe("orchestrator MCP toolkit", () => {
               label: "GitHub webhook secret",
               reason: "Signs release webhooks. Enter the same value in GitHub's webhook settings.",
               placeholder: "Paste the webhook secret",
+              delivery: "secretRef",
               clientRequestId: "release-webhook-secret",
             });
             expect(secretAsked.structuredContent).toMatchObject({
@@ -2000,6 +2022,7 @@ describe("orchestrator MCP toolkit", () => {
             const secretCall = yield* invoke("request_secret", {
               label: "GitHub webhook secret",
               reason: "Retry",
+              delivery: "secretRef",
               clientRequestId: "release-webhook-secret",
             });
             expect(secretCall.isError).toBe(false);
@@ -2024,6 +2047,7 @@ describe("orchestrator MCP toolkit", () => {
             const retried = yield* invoke("request_secret", {
               label: "GitHub webhook secret",
               reason: "Signs release webhooks. Enter the same value in GitHub's webhook settings.",
+              delivery: "secretRef",
               clientRequestId: "release-webhook-secret",
             });
             expect(retried.structuredContent).toEqual(secretResult);
@@ -2050,7 +2074,6 @@ describe("orchestrator MCP toolkit", () => {
             const sudoAsked = yield* invoke("request_secret", {
               label: "Mac administrator password",
               reason: "Runs one sudo command to install a launch daemon.",
-              delivery: "file",
               clientRequestId: "mac-sudo-password",
             });
             expect(sudoAsked.structuredContent).toMatchObject({ status: "asked" });
@@ -2096,6 +2119,7 @@ describe("orchestrator MCP toolkit", () => {
                 { label: "Token ID", placeholder: "ak-…" },
                 { label: "Token secret", placeholder: "as-…" },
               ],
+              delivery: "secretRef",
               clientRequestId: "modal-token",
             };
             expect((yield* invoke("request_secret", modalInput)).structuredContent).toMatchObject({
@@ -2354,12 +2378,15 @@ describe("orchestrator MCP toolkit", () => {
             expect(delegatedStatus).toMatchObject({
               status: "completed",
               summary: delegatedResult,
-              latestTerminalStatus: "completed",
             });
-            expect(delegatedStatus.resultContextTransferId).not.toBeNull();
-            // Both latest-terminal ids equal the original ones, so they are left out.
-            expect(delegatedStatus.latestTerminalRunId).toBeUndefined();
-            expect(delegatedStatus.latestTerminalResultContextTransferId).toBeUndefined();
+            // No tool takes these long ids, and the status would only repeat.
+            for (const field of [
+              "resultContextTransferId",
+              "latestTerminalRunId",
+              "latestTerminalResultContextTransferId",
+              "latestTerminalStatus",
+            ])
+              expect(delegatedStatus).not.toHaveProperty(field);
 
             const suffix = yield* invoke("task_status", {
               taskId: delegatedStatus.taskId,
@@ -2457,20 +2484,9 @@ describe("orchestrator MCP toolkit", () => {
             expect(delegatedStatusAfterFollowup).toMatchObject({
               status: "completed",
               summary: delegatedResult,
-              latestTerminalRunId: childFollowupRunId,
-              latestTerminalStatus: "completed",
               latestTerminalSummary:
                 "Claude completed: Confirm the delegated API boundary remains inspected.",
             });
-            expect(delegatedStatusAfterFollowup.resultContextTransferId).toBe(
-              delegatedStatus.resultContextTransferId,
-            );
-            expect(
-              delegatedStatusAfterFollowup.latestTerminalResultContextTransferId,
-            ).not.toBeNull();
-            expect(delegatedStatusAfterFollowup.latestTerminalResultContextTransferId).not.toBe(
-              delegatedStatus.resultContextTransferId,
-            );
 
             const activeChildFollowupCall = yield* invoke("t3_thread_send", {
               threadId: delegated.taskId,
@@ -2508,12 +2524,8 @@ describe("orchestrator MCP toolkit", () => {
               status: "completed",
               summary: delegatedResult,
               hasPendingChildRuns: true,
-              latestTerminalRunId: childFollowupRunId,
-              latestTerminalStatus: "completed",
               latestTerminalSummary:
                 "Claude completed: Confirm the delegated API boundary remains inspected.",
-              latestTerminalResultContextTransferId:
-                delegatedStatusAfterFollowup.latestTerminalResultContextTransferId,
             });
             const activeChildProjection =
               yield* orchestrator.getThreadProjection(delegatedChildThreadId);
@@ -2588,7 +2600,6 @@ describe("orchestrator MCP toolkit", () => {
             expect(delegatedStatusAfterCancel).toMatchObject({
               status: "completed",
               summary: delegatedResult,
-              latestTerminalRunId: activeChildFollowupRunId,
               latestTerminalStatus: "interrupted",
             });
 
@@ -2877,6 +2888,7 @@ describe("orchestrator MCP toolkit", () => {
             });
             const metadataReadCall = yield* invoke("t3_thread_read", {
               threadId: emptyThread.threadId,
+              includeDetails: true,
             });
             const metadataRead = yield* decodeThreadReadResult(
               metadataReadCall.structuredContent,
@@ -3094,6 +3106,7 @@ describe("orchestrator MCP toolkit", () => {
 
             const promptedReadCall = yield* invoke("t3_thread_read", {
               threadId: promptedThread.threadId,
+              includeDetails: true,
               fromEnd: false,
               limit: 1,
             });
@@ -3141,6 +3154,9 @@ describe("orchestrator MCP toolkit", () => {
               backwardsReadCall.structuredContent,
             );
             expect(backwardsRead.items[0]?.text).toBe(createdThreadPrompt);
+            // The usual values are left out; they would repeat on every item.
+            for (const usual of ["visibility", "status"])
+              expect(backwardsRead.items[0]).not.toHaveProperty(usual);
             expect(backwardsRead.hasMore).toBe(false);
             const searchedReadCall = yield* invoke("t3_thread_read", {
               threadId: promptedThread.threadId,
@@ -3212,13 +3228,13 @@ describe("orchestrator MCP toolkit", () => {
             );
             const sentSource = yield* orchestrator.getThreadProjection(emptyThread.threadId);
             expect(
-              sentSource.messages.find((message) => message.id === sent.messageId),
+              sentSource.messages.find((message) => message.text === ordinaryLoopPrompt),
             ).toMatchObject({
               senderThreadId: parentThreadId,
             });
             expect(
               sentSource.turnItems.find(
-                (item) => item.type === "user_message" && item.messageId === sent.messageId,
+                (item) => item.type === "user_message" && item.text === ordinaryLoopPrompt,
               ),
             ).toMatchObject({
               senderThreadId: parentThreadId,
@@ -3253,7 +3269,9 @@ describe("orchestrator MCP toolkit", () => {
             yield* worker.drain();
             const peerNotices = (yield* orchestrator.getThreadProjection(
               parentThreadId,
-            )).messages.filter((m) => m.notification?.summary.includes(emptyThread.threadId));
+            )).messages.filter(
+              (m) => m.notification && m.text.startsWith(`Thread ${emptyThread.threadId} run `),
+            );
             expect(peerNotices).toHaveLength(1);
             expect(
               (yield* Ref.get(capturedTurns))
@@ -3296,7 +3314,7 @@ describe("orchestrator MCP toolkit", () => {
             yield* worker.drain();
             expect(
               (yield* orchestrator.getThreadProjection(emptyThread.threadId)).messages.find(
-                (message) => message.id === linkedSend.messageId,
+                (message) => message.text === "Review the test results.",
               ),
             ).toMatchObject({ senderThreadId: parentThreadId, linkedPeer: { linkId } });
             expect(
@@ -3305,8 +3323,10 @@ describe("orchestrator MCP toolkit", () => {
               )?.text,
             ).toContain("(agent, no user authority):\n> Review the test results.");
             expect(
-              (yield* orchestrator.getThreadProjection(parentThreadId)).messages.filter((message) =>
-                message.notification?.summary.includes(emptyThread.threadId),
+              (yield* orchestrator.getThreadProjection(parentThreadId)).messages.filter(
+                (message) =>
+                  message.notification &&
+                  message.text.startsWith(`Thread ${emptyThread.threadId} run `),
               ),
             ).toHaveLength(1);
             const peer = emptyThread.threadId;
@@ -3490,8 +3510,9 @@ describe("orchestrator MCP toolkit", () => {
                 .getThreadProjection(activeThread.threadId)
                 .pipe(
                   Effect.map((p) =>
-                    p.messages.filter((m) =>
-                      m.notification?.summary.includes(promptedThread.threadId),
+                    p.messages.filter(
+                      (m) =>
+                        m.notification && m.text.includes(`Thread ${promptedThread.threadId} run `),
                     ),
                   ),
                 );
@@ -3564,7 +3585,10 @@ describe("orchestrator MCP toolkit", () => {
             const steeredSource = yield* orchestrator.getThreadProjection(activeThread.threadId);
             expect(steeredSource.runs.find((run) => run.id === steered.runId)).toMatchObject({
               status: "queued",
-              userMessageId: steered.messageId,
+              userMessageId: steeredSource.messages.find(
+                (message) =>
+                  message.text === "Include the latest parent guidance before finishing.",
+              )?.id,
             });
             expect(steeredSource.runs.find((run) => run.id === activeRun.id)?.status).toBe(
               "running",
@@ -3585,7 +3609,7 @@ describe("orchestrator MCP toolkit", () => {
             });
             expect(ownedRead.structuredContent).toMatchObject({
               queuedRunId: steered.runId,
-              messageId: steered.messageId,
+              text: "Include the latest parent guidance before finishing.",
               truncated: false,
             });
             const cancelMine = (threadId: string) =>
@@ -5511,11 +5535,7 @@ describe("orchestrator MCP toolkit", () => {
             status: "completed",
             summary: delegatedResult,
             providerInstanceId: codexInstanceId,
-            latestTerminalStatus: "completed",
           });
-          expect(delegated.resultContextTransferId).not.toBeNull();
-          expect(delegated.latestTerminalRunId).toBeUndefined();
-          expect(delegated.latestTerminalResultContextTransferId).toBeUndefined();
 
           // Delegated children are subagent threads too, but T3 owns them, so
           // they keep taking follow-ups (provider-native children do not).
@@ -5616,12 +5636,9 @@ describe("orchestrator MCP toolkit", () => {
           expect(pendingStatus).toMatchObject({
             status: "completed",
             summary: delegatedResult,
-            resultContextTransferId: delegated.resultContextTransferId,
             hasPendingChildRuns: true,
-            latestTerminalStatus: "completed",
           });
-          expect(pendingStatus.latestTerminalRunId).toBeUndefined();
-          expect(pendingStatus.latestTerminalResultContextTransferId).toBeUndefined();
+          expect(pendingStatus.latestTerminalSummary).toBeUndefined();
 
           const finalSequence = yield* orchestrator.getThreadEventSequence(delegatedChildThreadId);
           const interruptCall = yield* invoke("t3_thread_interrupt", {
@@ -5716,15 +5733,8 @@ describe("orchestrator MCP toolkit", () => {
           expect(finalStatus).toMatchObject({
             status: "completed",
             summary: delegatedResult,
-            resultContextTransferId: delegated.resultContextTransferId,
-            latestTerminalRunId: queuedFollowupRunId,
-            latestTerminalStatus: "completed",
             latestTerminalSummary: queuedFollowupResult,
           });
-          expect(finalStatus.latestTerminalResultContextTransferId).not.toBeNull();
-          expect(finalStatus.latestTerminalResultContextTransferId).not.toBe(
-            finalStatus.resultContextTransferId,
-          );
           const transferReads: Array<string> = [];
           const messageReads: Array<string> = [];
           const tracer = Tracer.make({
@@ -5782,6 +5792,7 @@ describe("orchestrator MCP toolkit", () => {
           const read = yield* invoke("t3_thread_read", {
             threadId: delegated.taskId,
             limit: 100,
+            includeDetails: true,
           }).pipe(Effect.withTracer(tracer));
           expect(read.isError).not.toBe(true);
           expect(transferReads.length).toBeGreaterThan(0);

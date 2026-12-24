@@ -2,15 +2,24 @@ import {
   CommandId,
   isHelperThreadId,
   MessageId,
+  OrchestrationV2DispatchCommandError,
   type EnvironmentId,
   type OrchestrationV2ThreadShell,
   type OverviewActionOffer,
   type TurnItemId,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "./needsYou.ts";
 import type { InterruptThreadTurnInput, StartThreadTurnInput } from "./operations/commands.ts";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "./state/runtime.ts";
 import { threadLinksOf } from "./threadLinks.ts";
+
+const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
 
 export interface OverviewOfferedAction extends OverviewActionOffer {
   readonly id: TurnItemId;
@@ -43,11 +52,15 @@ export type OverviewActionCommand =
   | { readonly type: "stop"; readonly input: InterruptThreadTurnInput }
   | { readonly type: "start"; readonly input: StartThreadTurnInput };
 
-/** Resolve the same operation the normal chat controls use, against the latest local shell. */
+/**
+ * Resolve the same operation the normal chat controls use, against the latest local shell.
+ * `attempt` comes from an earlier press that did not go through.
+ */
 export function overviewActionCommand(
   offer: OverviewOfferedAction,
   shell: OrchestrationV2ThreadShell | undefined,
   local: boolean,
+  attempt?: string,
 ): OverviewActionCommand | null {
   if (
     !shell ||
@@ -67,7 +80,9 @@ export function overviewActionCommand(
   ) {
     return null;
   }
-  const commandId = CommandId.make(`overview-action:${offer.id}`);
+  const commandId = CommandId.make(
+    `overview-action:${offer.id}${attempt === undefined ? "" : `:${attempt}`}`,
+  );
   if (offer.action === "stop") {
     return offer.runId !== undefined && shell.activeRunId === offer.runId
       ? { type: "stop", input: { commandId, threadId: shell.id, runId: offer.runId } }
@@ -98,7 +113,19 @@ export function overviewActionCommand(
   };
 }
 
-/** Call from a confirm button. Loading a conversation only builds offers. */
+export interface OverviewActionFailure {
+  /** Why it was refused, in the server's words. Null when there is nothing to say. */
+  readonly reason: string | null;
+  /** Hand this to the next press. */
+  readonly attempt: string | undefined;
+}
+
+/**
+ * Call from a confirm button. Loading a conversation only builds offers. Null means it went
+ * through. The offer's own command id keeps two presses on two computers from sending twice, but
+ * the server answers an id it refused with that same refusal forever, so a refused offer goes out
+ * again under a new one. When a send may have arrived, the next press keeps its id.
+ */
 export async function confirmOverviewAction(
   offer: OverviewOfferedAction,
   target:
@@ -113,24 +140,51 @@ export async function confirmOverviewAction(
     readonly stop: (command: {
       environmentId: EnvironmentId;
       input: InterruptThreadTurnInput;
-    }) => Promise<{ readonly _tag: "Success" | "Failure" }>;
+    }) => Promise<AtomCommandResult<unknown, unknown>>;
     readonly start: (command: {
       environmentId: EnvironmentId;
       input: StartThreadTurnInput;
-    }) => Promise<{ readonly _tag: "Success" | "Failure" }>;
+    }) => Promise<AtomCommandResult<unknown, unknown>>;
+    readonly newId: () => string;
   },
-): Promise<boolean> {
-  if (target === undefined) return false;
+  attempt?: string,
+): Promise<OverviewActionFailure | null> {
+  const command =
+    target &&
+    overviewActionCommand(
+      offer,
+      target.shell,
+      target.environmentId === overviewEnvironmentId,
+      attempt,
+    );
+  if (!command) return { reason: null, attempt };
   const { environmentId, shell } = target;
-  const command = overviewActionCommand(offer, shell, environmentId === overviewEnvironmentId);
-  if (command === null) return false;
   if (command.type === "open") {
     operations.open(environmentId, shell.id);
-    return true;
+    return null;
   }
   const result =
     command.type === "stop"
       ? await operations.stop({ environmentId, input: command.input })
       : await operations.start({ environmentId, input: command.input });
-  return result._tag === "Success";
+  if (result._tag === "Success") return null;
+  if (isAtomCommandInterrupted(result)) return { reason: null, attempt };
+  const error = squashAtomCommandFailure(result);
+  // Stopping the same run again changes nothing, so only a send needs the server's word.
+  if (isDispatchError(error) && (command.type === "stop" || error.notAccepted === true)) {
+    // This may be the refusal of an earlier press, whose reason can be long gone.
+    if (attempt === undefined)
+      return confirmOverviewAction(
+        offer,
+        target,
+        overviewEnvironmentId,
+        operations,
+        operations.newId(),
+      );
+    attempt = operations.newId();
+  }
+  return {
+    reason: error instanceof Error && error.message.trim() ? error.message : null,
+    attempt,
+  };
 }

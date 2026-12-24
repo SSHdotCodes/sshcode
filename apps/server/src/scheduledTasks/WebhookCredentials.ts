@@ -7,6 +7,7 @@ import * as Redacted from "effect/Redacted";
 import type * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 
 const prefix = "hook:v1:";
+const refId = (value: string) => /^hook:v1:([a-f0-9]{64})$/.exec(value)?.[1];
 type Field = "token" | "signature";
 type Row = {
   readonly task_id: string;
@@ -46,14 +47,18 @@ export function makeWebhookCredentials(store: ServerSecretStore.ServerSecretStor
       yield* store.set("webhook-" + id, blob, { durable: true }).pipe(Effect.mapError(unavailable));
       return prefix + id;
     });
+  const migrate = (task: string, field: Field, value: string | null) =>
+    value === null || refId(value) !== undefined
+      ? Effect.succeed(value)
+      : protect(task, field, value);
   // A list refresh or scheduler tick should not reopen every secret file.
   // One redacted entry per current task/field, bounded even across deletions.
   const opened = new Map<string, { id: string; value: Redacted.Redacted<string> }>();
   const resolve = (task: string, field: Field, ref: string | null) =>
     Effect.gen(function* () {
       if (ref === null) return null;
-      const id = ref.slice(prefix.length);
-      if (!ref.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(id)) return yield* unavailable();
+      const id = refId(ref);
+      if (id === undefined) return yield* unavailable();
       const identity = access(task, field).toString("base64url");
       const prior = opened.get(identity);
       if (prior?.id === id) return Redacted.value(prior.value);
@@ -88,5 +93,5 @@ export function makeWebhookCredentials(store: ServerSecretStore.ServerSecretStor
             return { ...row, webhook_token, webhook_secret };
           }),
     );
-  return { protect, read };
+  return { protect, migrate, read };
 }

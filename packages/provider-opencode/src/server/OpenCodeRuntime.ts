@@ -863,8 +863,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         Effect.forkIn(runtimeScope),
       );
 
-      const exitFiber = yield* child.exitCode.pipe(
-        Effect.flatMap((code) =>
+      const exitFiber = yield* Effect.result(child.exitCode).pipe(
+        Effect.flatMap((ended) =>
           Effect.gen(function* () {
             if (yield* Deferred.isDone(readyDeferred)) return;
             // The process can exit before its last diagnostic arrives. A descendant
@@ -875,13 +875,18 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             if (Option.isNone(drained)) yield* Fiber.interruptAll([stdoutFiber, stderrFiber]);
             const stdout = (yield* Ref.get(stdoutRef)) ?? "";
             const stderr = (yield* Ref.get(stderrRef)) ?? "";
-            const exitCode = Number(code);
+            // A crash or a kill leaves a signal instead of an exit code.
+            const exitCode = ended._tag === "Success" ? Number(ended.success) : null;
+            const how =
+              ended._tag === "Success"
+                ? `code: ${String(exitCode)}`
+                : `killed by ${/'(SIG[A-Z0-9]+)'/.exec(String(ended.failure.reason.cause))?.[1] ?? "a signal"}`;
             yield* Deferred.fail(
               readyDeferred,
               new OpenCodeRuntimeError({
                 operation: "startOpenCodeServerProcess",
                 detail: [
-                  `OpenCode server exited before startup completed (code: ${String(exitCode)}).`,
+                  `OpenCode server exited before startup completed (${how}).`,
                   stdout.trim() ? `stdout:\n${stdout.trim()}` : null,
                   stderr.trim() ? `stderr:\n${stderr.trim()}` : null,
                 ]

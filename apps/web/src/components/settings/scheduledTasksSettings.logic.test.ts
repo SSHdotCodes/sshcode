@@ -16,7 +16,11 @@ import type {
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 
 import { deriveProviderInstanceEntries } from "../../providerInstances";
-import { scheduledMessageLocalDateTime } from "@t3tools/client-runtime/scheduled-message";
+import {
+  isFinishedOnceTask,
+  scheduledMessageLocalDateTime,
+  splitScheduledTasks,
+} from "@t3tools/client-runtime/scheduled-message";
 import {
   createEmptyDraft,
   scheduledTaskModelSelection,
@@ -25,23 +29,36 @@ import {
   taskToDraft,
   scheduleLabel,
   relativeLabel,
-  isFinishedOnceTask,
+  onceLabel,
+  missingScheduledTaskFieldsMessage,
 } from "./scheduledTasksSettings.logic";
 
 describe("scheduled task labels", () => {
   it("keeps webhook, interval and weekday labels identical outside the settings UI", () => {
-    expect(scheduleLabel({ type: "webhook", signature: null, maxDeliveryAgeMinutes: null })).toBe(
-      "On webhook",
-    );
-    expect(scheduleLabel({ type: "interval", everyMs: 90_000 })).toBe("Every 90 sec");
-    expect(scheduleLabel({ type: "interval", everyMs: 900_000 })).toBe("Every 15 min");
     expect(
-      scheduleLabel({ type: "fixed_time", timeOfDay: "09:00", weekdays: [1, 2, 3, 4, 5] }),
+      scheduleLabel({ type: "webhook", signature: null, maxDeliveryAgeMinutes: null }, "12-hour"),
+    ).toBe("On webhook");
+    expect(scheduleLabel({ type: "interval", everyMs: 90_000 }, "12-hour")).toBe("Every 90 sec");
+    expect(scheduleLabel({ type: "interval", everyMs: 900_000 }, "12-hour")).toBe("Every 15 min");
+    expect(
+      scheduleLabel(
+        { type: "fixed_time", timeOfDay: "09:00", weekdays: [1, 2, 3, 4, 5] },
+        "24-hour",
+      ),
     ).toBe("Weekdays at 09:00");
-    expect(scheduleLabel({ type: "fixed_time", timeOfDay: "12:00", weekdays: [0, 6] })).toBe(
-      "Sun, Sat at 12:00",
+    expect(
+      scheduleLabel({ type: "fixed_time", timeOfDay: "17:30", weekdays: [0, 6] }, "12-hour"),
+    ).toBe("Sun, Sat at 5:30 PM");
+    expect(scheduleLabel({ type: "fixed_time", timeOfDay: "05:00" }, "12-hour")).toBe(
+      "Daily at 5:00 AM",
     );
-    expect(scheduleLabel({ type: "fixed_time", timeOfDay: "12:00" })).toBe("Daily at 12:00");
+  });
+
+  it("dates a one-time task, with the year only when it isn't this one", () => {
+    const runAt = new Date(2026, 11, 17, 12, 0).toISOString();
+    const at = (year: number) => new Date(year, 11, 21).getTime();
+    expect(onceLabel(runAt, "12-hour", at(2026))).toBe("Dec 17, 12:00 PM");
+    expect(onceLabel(runAt, "12-hour", at(2027))).toBe("Dec 17, 2026, 12:00 PM");
   });
 
   it("formats future and missing run times without importing settings components", () => {
@@ -206,6 +223,11 @@ describe("editing scheduled task branch settings", () => {
       schedule: { type: "fixed_time", timeOfDay: "5:00" },
     });
     expect(draft.timeOfDay).toBe("05:00");
+  });
+
+  it("keeps a task on Auto while it is edited", () => {
+    expect(taskToDraft({ ...legacyTask, autoModel: true }).autoModel).toBe(true);
+    expect(taskToDraft(legacyTask).autoModel).toBe(false);
   });
 
   it("keeps an omitted origin flag on the local base branch", () => {
@@ -397,7 +419,7 @@ it("round trips a scheduled message without changing its target workspace intent
     schedule: { type: "once" as const, runAt: "2027-01-15T14:30:00.000Z", prepareWorkspace: true },
   };
   expect(scheduleFromDraft(taskToDraft(task))).toEqual(task.schedule);
-  expect(scheduleLabel(task.schedule)).toContain("Once");
+  expect(scheduleLabel(task.schedule, "12-hour")).toContain("Once");
 });
 
 it("computes empty draft one-shot default from the current time rather than module load time", () => {
@@ -443,5 +465,30 @@ describe("finished one-time tasks", () => {
       false,
     );
     expect(isFinishedOnceTask(legacyTask, now)).toBe(false);
+  });
+
+  it("lists finished ones apart, the latest first, and leaves the rest in order", () => {
+    const sent = { lastRunStatus: "succeeded" as const, runCount: 1 };
+    const older = once("2026-10-29T15:00:00.000Z", sent);
+    const newer = once("2026-10-30T15:00:00.000Z", sent);
+    const failed = once("2026-10-28T15:00:00.000Z", { lastRunStatus: "failed", runCount: 1 });
+    expect(splitScheduledTasks([older, failed, newer, legacyTask], now)).toEqual({
+      scheduled: [failed, legacyTask],
+      finished: [newer, older],
+    });
+  });
+});
+
+describe("missingScheduledTaskFieldsMessage", () => {
+  it("names only the missing fields, by their labels on the form", () => {
+    const filled = { name: "Nightly", prompt: "Run it", project: true, model: true };
+    expect(missingScheduledTaskFieldsMessage(filled)).toBeNull();
+    expect(missingScheduledTaskFieldsMessage({ ...filled, name: "  " })).toBe("Fill in Name.");
+    expect(missingScheduledTaskFieldsMessage({ ...filled, name: "", prompt: "" })).toBe(
+      "Fill in Name and Prompt.",
+    );
+    expect(
+      missingScheduledTaskFieldsMessage({ name: "", prompt: "", project: false, model: false }),
+    ).toBe("Fill in Name, Project, Prompt, and Model.");
   });
 });

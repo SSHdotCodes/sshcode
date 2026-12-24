@@ -80,7 +80,7 @@ describe("chat composer connection notice", () => {
       description: "Pairing expired",
     });
     const unsupported = banner(
-      connection("unsupported", "Update T3 Code on Mac mini to connect."),
+      connection("unsupported", "Update SSHCode on Mac mini to connect."),
       <span>Disconnect server</span>,
     );
     expect(unsupported).toMatchObject({
@@ -97,8 +97,8 @@ describe("unloaded chat recovery screen", () => {
     <EnvironmentRecoveryScreen label="Mac mini" connection={value} onRetry={onRetry} />
   );
 
-  it("leaves the frame empty during an ordinary first connect", async () => {
-    expect(await show(screen(connection("connecting")))).toBe("");
+  it("says nothing about the computer during an ordinary first connect", async () => {
+    expect(await show(screen(connection("connecting")))).toBe("Looking for this chat…");
   });
 
   it("names the cause and offers the one action that helps", async () => {
@@ -117,9 +117,9 @@ describe("unloaded chat recovery screen", () => {
 
   it("shows update guidance without a retry that cannot help", async () => {
     const text = await show(
-      screen(connection("unsupported", "Update T3 Code on Mac mini to connect.")),
+      screen(connection("unsupported", "Update SSHCode on Mac mini to connect.")),
     );
-    expect(text).toContain("Update T3 Code on Mac mini to connect.");
+    expect(text).toContain("Update SSHCode on Mac mini to connect.");
     expect(container.querySelector("button")).toBeNull();
     expect(
       container.querySelector("[data-slot=environment-recovery]")?.getAttribute("data-recovery"),

@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export interface ProjectionVerificationV2 {
   readonly valid: boolean;
@@ -143,6 +144,8 @@ export const layer: Layer.Layer<
           yield* sql`DELETE FROM orchestration_v2_projection_runs`;
           yield* sql`DELETE FROM orchestration_v2_projection_threads`;
           yield* sql`DELETE FROM orchestration_v2_turn_item_positions`;
+          yield* sql`DELETE FROM orchestration_v2_pending_secret_requests`;
+          yield* sql`DELETE FROM orchestration_v2_pending_user_messages`;
 
           const pageSize = 500;
           let lastSequence = 0;
@@ -199,6 +202,8 @@ export const layer: Layer.Layer<
               last_sequence = excluded.last_sequence,
               updated_at = excluded.updated_at
           `;
+          // Before the writer is free: the next write must not use a position from before.
+          yield* TurnItemPositionStore.positionsChanged(sql);
         }),
       );
       yield* Effect.all(afterCommit, { discard: true });

@@ -290,7 +290,8 @@ function NoticeDescription({ children }: { children: ReactNode }) {
     <span className="contents">
       <span
         ref={descriptionRef}
-        className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
+        // A name that is a button ends in its own `…`; the line's never applies inside one.
+        className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only [&_[data-slot=inline-button]]:inline-block [&_[data-slot=inline-button]]:max-w-full [&_[data-slot=inline-button]]:truncate [&_[data-slot=inline-button]]:align-bottom"
       >
         {children}
       </span>

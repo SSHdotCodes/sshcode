@@ -402,11 +402,10 @@ export function compareHarnesses(computers: readonly HarnessComputer[]) {
 
 export function comparisonSummary(comparison: ReturnType<typeof compareHarnesses>) {
   const { hosts, differences, refreshing } = comparison;
-  if (refreshing) return "Checking harnesses…";
+  // One computer has nothing to compare, so a check in progress changes nothing it says.
   if (hosts.length < 2) return "Versions, effort and compaction";
-  return differences === 0
-    ? "No differences found"
-    : `${differences} ${differences === 1 ? "difference" : "differences"} across ${hosts.length} computers`;
+  if (differences === 0) return refreshing ? "Checking harnesses…" : "No differences found";
+  return `${differences} ${differences === 1 ? "difference" : "differences"} across ${hosts.length} computers${refreshing ? " · checking…" : ""}`;
 }
 
 export interface SessionConfiguration {

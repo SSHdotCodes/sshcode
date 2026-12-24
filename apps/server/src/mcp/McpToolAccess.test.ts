@@ -291,6 +291,7 @@ it.effect.each([
       probeServer(
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+          getOwnSubagentIds: () => Effect.succeed([]),
           getThreadRecords: (threadId) => {
             const shell = shells.get(threadId);
             return shell === undefined

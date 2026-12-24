@@ -37,7 +37,6 @@ const SECOND_AFTER_RESTART = "Thanks. Anything else?";
 const NOTE = [
   "SSHCode restarted and stopped this work. Resume or restart what you need and wait for results.",
   "- subagent: Background subagent test (id a2995bfced8019363)",
-  "Durable jobs survive: check monitor_list and logPath before relaunching.",
 ].join("\n");
 
 /**

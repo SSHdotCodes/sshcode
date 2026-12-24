@@ -4,6 +4,7 @@ import {
   type OrchestrationV2Subagent,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { isModelUnusable } from "@t3tools/provider-core/server/failure";
 import { modelRankingFamily } from "@t3tools/shared/modelRankings";
 import * as DateTime from "effect/DateTime";
 import { inferTaskKind, type RunRecord } from "./records.ts";
@@ -20,7 +21,8 @@ export function isAccountFailure(failure: OrchestrationV2ProviderFailure): boole
     failure.class === "billing_error" ||
     failure.class === "subscription_error" ||
     failure.class === "authentication_error" ||
-    failure.class === "transport_error"
+    failure.class === "transport_error" ||
+    isModelUnusable(failure.message)
   )
     return true;
   // Status codes count only where they read as one: a short code field, or

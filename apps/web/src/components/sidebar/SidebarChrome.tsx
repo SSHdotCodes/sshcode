@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useUiMode } from "../../hooks/useTheme";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+import { isElectron } from "../../env";
 import { cn } from "../../lib/utils";
 import { usePullRequestsSupported } from "../../state/environments";
 import {
@@ -235,7 +236,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
             {pullRequestsSupported ? (
               <SidebarUtilityItem
                 icon={<PullRequestGlyph.pullRequest />}
-                label="Pull Requests"
+                label="Pull requests"
                 onClick={handlePullRequestsClick}
               />
             ) : null}
@@ -278,7 +279,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
           {pullRequestsSupported ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}
-              label="Pull Requests"
+              label="Pull requests"
               onClick={handlePullRequestsClick}
             />
           ) : null}
@@ -318,7 +319,9 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter({ bar }: { 
       <SidebarThreadUndoNotice />
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
-      <SidebarUtilityMenu />
+      <div className={cn(isElectron && "drag-region")}>
+        <SidebarUtilityMenu />
+      </div>
     </SidebarFooter>
   );
 });

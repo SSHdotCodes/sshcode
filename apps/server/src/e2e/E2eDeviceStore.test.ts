@@ -476,16 +476,17 @@ it.effect("publishes S2 device and policy notices for committed state", () =>
         { t: "devices-changed", change: "removed", deviceId: device.id },
         { t: "devices-changed", change: "reset" },
       ]);
+      // No device is left that could connect encrypted, so the reset ends require mode too.
       expect(yield* store.state).toMatchObject({
-        require: true,
-        document: { requireOnAt: switched, devices: [] },
+        require: false,
+        document: { requireOnAt: null, devices: [] },
       });
     }),
   ).pipe(Effect.provide(layer)),
 );
 
 it.effect.each([true, false])(
-  "explicit reset of a locked store creates a new key and keeps require mode as it was (%s)",
+  "explicit reset of a locked store creates a new key and leaves require mode off (it was on: %s)",
   (requireOn) =>
     Effect.gen(function* () {
       yield* seed();
@@ -506,13 +507,11 @@ it.effect.each([true, false])(
           expect(yield* store.requireState).toBe("locked");
           expect(yield* fs.exists(p.static)).toBe(false);
           yield* store.reset;
-          // Bug covered (F3): the reset the locked notice asks for turned require mode on for
-          // an owner who never had it, refusing every login and T3 Connect from then on.
-          expect(yield* store.requireState).toBe(requireOn ? "on" : "off");
+          // The reset removes every device that could connect encrypted. Require mode left on (or,
+          // F3, turned on for an owner who never had it) would refuse every login from then on.
+          expect(yield* store.requireState).toBe("off");
           expect(yield* store.state).toMatchObject({
-            document: requireOn
-              ? { requireOnAt: switched, notValidBefore: switched, devices: [] }
-              : { requireOnAt: null, notValidBefore: null, devices: [] },
+            document: { requireOnAt: null, notValidBefore: null, devices: [] },
           });
           expect(yield* fs.exists(p.static)).toBe(true);
         }),

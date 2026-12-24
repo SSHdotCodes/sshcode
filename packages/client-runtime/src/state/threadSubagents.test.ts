@@ -260,4 +260,33 @@ describe("resolveSubagentPillSegment", () => {
 
     expect(resolveSubagentPillSegment(turn)?.label).toBe("1/1");
   });
+
+  it("drops archived or deleted child subagents once the family read has settled", () => {
+    const keptId = ThreadId.make("child-kept");
+    const archivedId = ThreadId.make("child-archived");
+    const runningId = ThreadId.make("child-running");
+    const projection = {
+      runs: [activeRun],
+      subagents: [
+        subagent({ id: "kept", childThreadId: keptId, status: "completed" }),
+        subagent({ id: "archived", childThreadId: archivedId, status: "completed" }),
+        subagent({ id: "running", childThreadId: runningId, status: "running" }),
+      ],
+    };
+
+    // Before the family read settles, all children stay visible.
+    const unsettled = deriveThreadTurnSubagents(projection, {
+      shells: [{ id: keptId }],
+      childShellsComplete: false,
+    });
+    expect(unsettled?.subagents.map((entry) => entry.id)).toEqual(["running", "archived", "kept"]);
+
+    // Once settled, a finished child missing from shells is dropped while active children remain.
+    const settled = deriveThreadTurnSubagents(projection, {
+      shells: [{ id: keptId }],
+      childShellsComplete: true,
+    });
+    expect(settled?.subagents.map((entry) => entry.id)).toEqual(["running", "kept"]);
+    expect(resolveSubagentPillSegment(settled)?.label).toBe("1/2");
+  });
 });

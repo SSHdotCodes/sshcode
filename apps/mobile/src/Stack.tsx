@@ -1,4 +1,5 @@
 import { DraftSyncCoordinator } from "./state/DraftSyncCoordinator";
+import { MOBILE_AGENTS_SETTINGS_EXTENSIONS } from "./features/settings/agents/extensions";
 import {
   createV5StackNavigator as createNativeStackNavigator,
   createV5SheetStackNavigator,
@@ -673,6 +674,30 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
 // the container too and its native header ends short of a side strip (iPhone Duo).
 const NESTED_NAVIGATOR_OPTIONS = { ...SELF_INSET_SCREEN_OPTIONS, headerShown: false };
 
+// Sheets an installed Settings › Agents extension adds; none in public builds. Untyped
+// on purpose: extensions open them by name.
+const settingsExtensionScreens = Object.fromEntries(
+  MOBILE_AGENTS_SETTINGS_EXTENSIONS.flatMap((ext) => ext.screens).map((route) => [
+    route.routeName,
+    createNativeStackScreen({
+      screen: route.Screen,
+      linking: route.linkingPath,
+      options: {
+        // The sheet draws its own header and Done button.
+        ...NESTED_NAVIGATOR_OPTIONS,
+        title: route.title,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [1],
+              sheetGrabberVisible: true,
+            }),
+      },
+    }),
+  ]),
+) as Record<never, never>;
+
 const SettingsContentStack = createV5SheetStackNavigator({
   initialRouteName: "Settings",
   screenOptions: {
@@ -926,6 +951,7 @@ const SettingsContentStack = createV5SheetStackNavigator({
         title: "Usage",
       },
     }),
+    ...settingsExtensionScreens,
   },
 });
 

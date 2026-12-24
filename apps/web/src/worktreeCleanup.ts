@@ -43,3 +43,20 @@ export function formatWorktreePathForDisplay(worktreePath: string): string {
   const lastPart = parts[parts.length - 1]?.trim() ?? "";
   return lastPart.length > 0 ? lastPart : trimmed;
 }
+
+/** What the question about deleting a chat's worktree says; `uncommitted` is null when unknown. */
+export function worktreeDeletionQuestion(worktreePath: string, uncommitted: number | null): string {
+  const loss =
+    uncommitted === null
+      ? "SSHCode could not check it for uncommitted changes."
+      : uncommitted === 0
+        ? null
+        : `${uncommitted} ${uncommitted === 1 ? "file with uncommitted changes is" : "files with uncommitted changes are"} deleted with it.`;
+  return [
+    "This chat is the only one linked to this worktree:",
+    formatWorktreePathForDisplay(worktreePath),
+    "",
+    ...(loss === null ? [] : [loss]),
+    "Delete the worktree too?",
+  ].join("\n");
+}

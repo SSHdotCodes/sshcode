@@ -5,10 +5,12 @@ import {
   type AutocorrectWorkerRequest,
   type AutocorrectWorkerResponse,
 } from "./modelConfig.ts";
+import { releasingLargeReads } from "./modelBuffers.ts";
 import { browserCacheWorks, createIndexedDbModelCache } from "./modelCache.ts";
 import {
   adoptUnpinnedModelFiles,
   createVerifyingFetch,
+  type ModelFetch,
   type ModelFileStore,
   type PinnedModel,
 } from "./modelIntegrity.ts";
@@ -87,14 +89,17 @@ async function handleInit(
   try {
     configureSelfHostedOnnxRuntime(origin, hasWebGpu);
     // Only files that match the pinned commit's digests reach the loader or its cache.
-    env.fetch = createVerifyingFetch(model, env.fetch);
+    // `@huggingface/transformers` declares `env.fetch` as `(string | URL)` even though it defaults to `globalThis.fetch`.
+    env.fetch = createVerifyingFetch(model, env.fetch as ModelFetch);
     const store = await configureModelCache();
-    if (store) await adoptUnpinnedModelFiles(model, store);
-    loadedScorer = await loadTransformersAutocorrectScorer({
-      modelId: model.modelId,
-      revision: model.revision,
-      dtype,
-      device: "auto",
+    loadedScorer = await releasingLargeReads(async () => {
+      if (store) await adoptUnpinnedModelFiles(model, store);
+      return loadTransformersAutocorrectScorer({
+        modelId: model.modelId,
+        revision: model.revision,
+        dtype,
+        device: "auto",
+      });
     });
     post({
       type: "ready",

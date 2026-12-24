@@ -7,6 +7,7 @@ import {
   isInsideCollapsedComposerControls,
   isInsideComposerFloatingLayer,
   isInsideRestingComposerControlScope,
+  isSurfaceLauncherShortcut,
   useComposerMenuProps,
 } from "./composerEventScope";
 
@@ -62,6 +63,19 @@ describe("composer menu focus", () => {
 });
 
 describe("composer event scopes", () => {
+  it("leaves the letters the right panel's launcher shows to the launcher", () => {
+    vi.stubGlobal("Element", FakeElement);
+    const launcher = Object.assign(new FakeElement("[data-surface-launcher-keys]"), {
+      getAttribute: () => "BTF",
+    }) as unknown as EventTarget;
+    const elsewhere = new FakeElement(null) as unknown as EventTarget;
+
+    expect(isSurfaceLauncherShortcut(launcher, "t")).toBe(true);
+    // Everything else typed there is the start of a message.
+    expect(isSurfaceLauncherShortcut(launcher, "x")).toBe(false);
+    expect(isSurfaceLauncherShortcut(elsewhere, "t")).toBe(false);
+  });
+
   it("recognizes events from the portaled resting controls", () => {
     vi.stubGlobal("Element", FakeElement);
 

@@ -37,6 +37,10 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type {
+  ProjectionRecordField,
+  ProjectionRecordFilter,
+} from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -94,10 +98,18 @@ interface DelegatedChild {
   readonly watch: (
     predicate: (event: OrchestrationV2DomainEvent) => boolean,
   ) => Effect.Effect<Fiber.Fiber<void, Orchestrator.OrchestratorV2Error>, never, Scope.Scope>;
+  /** What the tools read of any chat, in order. */
+  readonly reads: ReadonlyArray<RecordRead>;
   /** What the provider does when a Stop reaches one of its turns. */
   readonly onInterrupt: (
     react: (input: ProviderAdapter.ProviderAdapterV2InterruptInput) => Effect.Effect<void>,
   ) => void;
+}
+
+interface RecordRead {
+  readonly threadId: ThreadId;
+  readonly fields: ReadonlyArray<ProjectionRecordField>;
+  readonly filter: ProjectionRecordFilter | undefined;
 }
 
 interface Turn {
@@ -203,9 +215,24 @@ const withDelegatedChild = <E>(
         runEffectWorker: false,
         runContinuationWorker: options.wakes === true,
       });
+      const reads: Array<RecordRead> = [];
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
-        ThreadManagementService.layer.pipe(
+        Layer.effect(
+          ThreadManagementService.ThreadManagementService,
+          Effect.map(ThreadManagementService.ThreadManagementService, (threads) => ({
+            ...threads,
+            getThreadRecords: <K extends ProjectionRecordField>(
+              threadId: ThreadId,
+              fields: ReadonlyArray<K>,
+              filter?: ProjectionRecordFilter,
+            ) => {
+              reads.push({ threadId, fields, filter });
+              return threads.getThreadRecords(threadId, fields, filter);
+            },
+          })),
+        ).pipe(
+          Layer.provide(ThreadManagementService.layer),
           Layer.provide(layerOrchestrator),
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
@@ -325,6 +352,7 @@ const withDelegatedChild = <E>(
           childTurn: childProjection.providerTurns[0]!,
           childProviderThread: childProjection.providerThreads[0]!,
           watch,
+          reads,
           onInterrupt: (react) => {
             interrupt = react;
           },
@@ -649,6 +677,7 @@ it.effect("a cancel after a finished child woke its parent leaves the task compl
         assert.notEqual(wake.turn.runId, harness.parentTurn.turn.runId);
 
         // The woken parent reads the result, then cancels the finished task.
+        const readBefore = harness.reads.length;
         const read = yield* service.taskStatus(scope, task.id);
         assert.equal(read.status, "completed");
         const cancelled = yield* service.cancelTask(scope, {
@@ -656,6 +685,19 @@ it.effect("a cancel after a finished child woke its parent leaves the task compl
           clientRequestId: "cancel-finished-task",
         });
         assert.equal(cancelled.status, "completed");
+        // Neither call reads the parent's whole history, which can be thousands of turns and tasks.
+        const parentReads = harness.reads
+          .slice(readBefore)
+          .filter((read) => read.threadId === parentThreadId);
+        assert.isNotEmpty(parentReads);
+        assert.deepEqual(
+          parentReads.filter(
+            ({ fields, filter }) =>
+              (fields.includes("runs") && !filter?.activeRunsOnly && !filter?.runIds) ||
+              (fields.includes("subagents") && !filter?.subagentIds),
+          ),
+          [],
+        );
         yield* worker.drain();
         // A second Stop of the finished child, as the chat's Stop sends it, changes nothing.
         yield* orchestrator.dispatch({
@@ -743,6 +785,79 @@ it.effect("task_status settles a finished task an earlier build left reading run
       assert.equal(row.status, "completed");
       assert.equal(row.result, "Looks good.");
       assert.isFalse(yield* parentWaitsOn(harness));
+    }),
+  ),
+);
+
+it.effect("task_status reports a known limit as paused and task_cancel removes the wait", () =>
+  withDelegatedChild("cancel-limit-pause", (harness) =>
+    Effect.gen(function* () {
+      const { orchestrator, eventSink, service, scope, task, child, childProviderThread, worker } =
+        harness;
+      const threadId = task.childThreadId!;
+      yield* endParentTurn(harness);
+      const now = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 5 }));
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* eventSink.write({
+        commandId: CommandId.make("fake-provider-limit"),
+        events: [
+          {
+            id: EventId.make("fake-provider-limit-item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("fake-provider-limit"),
+              threadId,
+              runId: run.id,
+              nodeId: child.turn.rootNodeId,
+              providerThreadId: childProviderThread.id,
+              type: "error",
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 10,
+              status: "failed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                resetAt,
+                message: "Plan limit",
+                code: null,
+                retryable: false,
+              },
+            },
+          },
+          {
+            id: EventId.make("fake-provider-limit-run"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "failed", completedAt: now },
+          },
+        ],
+      });
+      const before = yield* service.taskStatus(scope, task.id);
+      assert.equal(before.status, "paused");
+      assert.equal(before.workState, "paused");
+      assert.equal(before.usageLimitPause?.resetAt, resetAt);
+      assert.isUndefined(before.summary);
+      assert.lengthOf((yield* orchestrator.getThreadProjection(harness.parentThreadId)).runs, 1);
+
+      const cancelled = yield* service.cancelTask(scope, {
+        taskId: task.id,
+        clientRequestId: "cancel-wait",
+      });
+      assert.equal(cancelled.status, "cancelled");
+      yield* worker.drain();
+      assert.isNull((yield* orchestrator.getThreadShell(threadId))?.limitRecovery);
+      assert.lengthOf((yield* orchestrator.getThreadProjection(harness.parentThreadId)).runs, 1);
     }),
   ),
 );

@@ -202,7 +202,7 @@ export const layer = Layer.effect(
       const modelSelection = managerModelSelection(yield* providers.getProviders);
       if (modelSelection === null)
         return yield* fail(
-          "The Models chat needs a ready agent. Set one up in Settings → Providers.",
+          "The Models chat needs a ready agent. Set one up in Settings › Providers.",
         );
 
       // Pi starts off; asking for a model in it is asking to use it.
@@ -277,8 +277,11 @@ export const layer = Layer.effect(
       });
       yield* providers.refresh().pipe(Effect.ignore);
     });
+    const runEvents = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+      eventTypes: ["run.updated"],
+    });
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+      Stream.runForEach(runEvents, (event) =>
         Effect.gen(function* () {
           if (event.type !== "run.updated" || !TERMINAL_RUN_STATUSES.has(event.payload.status))
             return;

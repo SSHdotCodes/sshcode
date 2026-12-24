@@ -637,7 +637,7 @@ describe("pull request guide tools", () => {
             ? Effect.fail(
                 new PullRequestOperationError({
                   operation: "generateReviewGuide",
-                  detail: "Review guides are off. Turn them on in Settings → Source Control.",
+                  detail: "Review guides are off. Turn them on in Settings › Source Control.",
                 }),
               )
             : Effect.succeed({
@@ -657,7 +657,7 @@ describe("pull request guide tools", () => {
         ],
       });
       expect(result.guides.map((guide) => [guide.number, guide.outcome, guide.detail])).toEqual([
-        [1, "failed", "Review guides are off. Turn them on in Settings → Source Control."],
+        [1, "failed", "Review guides are off. Turn them on in Settings › Source Control."],
         [2, "started", null],
       ]);
     }),

@@ -18,9 +18,10 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { RpcClientError } from "effect/rpc";
+import { RpcClient, RpcClientError, type Rpc, type RpcGroup } from "effect/rpc";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { ConnectionTimings } from "../connection/timings.ts";
@@ -337,93 +338,99 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
  * loop, so stalling an opening subscription before `subscribeServerConfig`
  * arrives deadlocks the entire socket (including config snapshot and pongs).
  */
+function startHeldStream<A, E>(
+  published: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>>,
+  session: RpcSession,
+  stream: Stream.Stream<A, E>,
+): Effect.Effect<Stream.Stream<A, E>, never, Scope.Scope> {
+  return Effect.gen(function* () {
+    const current = yield* SubscriptionRef.get(published);
+    if (Option.isSome(current) && current.value === session) {
+      return stream;
+    }
+
+    const pull = yield* Stream.toPull(stream);
+    const buffered: Array<Arr.NonEmptyReadonlyArray<A>> = [];
+    let bufferedIndex = 0;
+    let terminal: Cause.Cause<E | Cause.Done> | undefined;
+    let drainerDone = false;
+    const released = yield* Deferred.make<void>();
+
+    yield* SubscriptionRef.changes(published).pipe(
+      Stream.filter((next) => Option.isSome(next) && next.value === session),
+      Stream.runHead,
+      Effect.andThen(Deferred.succeed(released, undefined)),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+
+    const drainer = yield* Effect.gen(function* () {
+      while (!Deferred.isDoneUnsafe(released)) {
+        const exit = yield* Effect.exit(pull);
+        if (Exit.isSuccess(exit)) {
+          buffered.push(exit.value);
+        } else {
+          terminal = exit.cause;
+          return;
+        }
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          drainerDone = true;
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+
+    const takeBuffered = (): Arr.NonEmptyReadonlyArray<A> | undefined => {
+      if (bufferedIndex >= buffered.length) return undefined;
+      const next = buffered[bufferedIndex]!;
+      bufferedIndex += 1;
+      if (bufferedIndex === buffered.length) {
+        buffered.length = 0;
+        bufferedIndex = 0;
+      }
+      return next;
+    };
+
+    return Stream.fromPull(
+      Effect.succeed(
+        Effect.gen(function* () {
+          if (!Deferred.isDoneUnsafe(released)) {
+            yield* Deferred.await(released);
+          }
+          const next = takeBuffered();
+          if (next !== undefined) {
+            return next;
+          }
+          if (!drainerDone) {
+            yield* Fiber.join(drainer);
+            const drained = takeBuffered();
+            if (drained !== undefined) {
+              return drained;
+            }
+          }
+          if (terminal !== undefined) {
+            return yield* Effect.failCause(terminal);
+          }
+          return yield* pull;
+        }),
+      ),
+    );
+  });
+}
+
 function holdUntilPublished<A, E>(
   published: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>>,
   session: RpcSession,
   stream: Stream.Stream<A, E>,
 ): Stream.Stream<A, E> {
-  return Stream.unwrap(
-    Effect.gen(function* () {
-      const current = yield* SubscriptionRef.get(published);
-      if (Option.isSome(current) && current.value === session) {
-        return stream;
-      }
-
-      const pull = yield* Stream.toPull(stream);
-      const buffered: Array<Arr.NonEmptyReadonlyArray<A>> = [];
-      let bufferedIndex = 0;
-      let terminal: Cause.Cause<E | Cause.Done> | undefined;
-      let drainerDone = false;
-      const released = yield* Deferred.make<void>();
-
-      yield* SubscriptionRef.changes(published).pipe(
-        Stream.filter((next) => Option.isSome(next) && next.value === session),
-        Stream.runHead,
-        Effect.andThen(Deferred.succeed(released, undefined)),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-
-      const drainer = yield* Effect.gen(function* () {
-        while (!Deferred.isDoneUnsafe(released)) {
-          const exit = yield* Effect.exit(pull);
-          if (Exit.isSuccess(exit)) {
-            buffered.push(exit.value);
-          } else {
-            terminal = exit.cause;
-            return;
-          }
-        }
-      }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            drainerDone = true;
-          }),
-        ),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-
-      const takeBuffered = (): Arr.NonEmptyReadonlyArray<A> | undefined => {
-        if (bufferedIndex >= buffered.length) return undefined;
-        const next = buffered[bufferedIndex]!;
-        bufferedIndex += 1;
-        if (bufferedIndex === buffered.length) {
-          buffered.length = 0;
-          bufferedIndex = 0;
-        }
-        return next;
-      };
-
-      return Stream.fromPull(
-        Effect.succeed(
-          Effect.gen(function* () {
-            if (!Deferred.isDoneUnsafe(released)) {
-              yield* Deferred.await(released);
-            }
-            const next = takeBuffered();
-            if (next !== undefined) {
-              return next;
-            }
-            if (!drainerDone) {
-              yield* Fiber.join(drainer);
-              const drained = takeBuffered();
-              if (drained !== undefined) {
-                return drained;
-              }
-            }
-            if (terminal !== undefined) {
-              return yield* Effect.failCause(terminal);
-            }
-            return yield* pull;
-          }),
-        ),
-      );
-    }),
-  );
+  return Stream.unwrap(startHeldStream(published, session, stream));
 }
 
 export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
   tag: TTag,
-  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>>,
+  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>, never, Scope.Scope>,
   mapStream: (
     session: RpcSession,
     stream: Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>,
@@ -438,8 +445,88 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
     Effect.gen(function* () {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const observer = yield* EnvironmentRpcSubscriptionObserver;
+      const parentScope = yield* Scope.Scope;
       const openingSession =
         options?.includeOpeningSession === true ? supervisor.openingSession : undefined;
+      const methodFor = (session: RpcSession) =>
+        (tag === WS_METHODS.subscribeServerConfig
+          ? session.subscribeServerConfig
+          : session.client[tag]) as (
+          input: EnvironmentRpcInput<TTag>,
+        ) => Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>;
+
+      // When a speculative replacement opens while a live session is still active,
+      // prewarm the subscription on `openingSession` behind `startHeldStream` so
+      // adoption gets the already-buffered snapshot/delta with zero extra RTT while
+      // leaving the active session undisturbed if its probe wins. Each candidate
+      // starts in its own forked fiber so a stuck `makeInput` (e.g. a closed session
+      // whose `initialConfig` never settles) never wedges the prewarm loop.
+      let prewarmed:
+        | {
+            readonly session: RpcSession;
+            readonly starter: Fiber.Fiber<
+              Option.Option<Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>>>
+            >;
+            readonly scope: Scope.Closeable;
+          }
+        | undefined;
+      const discardPrewarmed = Effect.suspend(() => {
+        const current = prewarmed;
+        prewarmed = undefined;
+        return current === undefined
+          ? Effect.void
+          : Fiber.interrupt(current.starter).pipe(
+              Effect.andThen(Scope.close(current.scope, Exit.void)),
+            );
+      });
+      if (openingSession !== undefined && options?.holdUntilPublished === true) {
+        yield* Effect.addFinalizer(() => discardPrewarmed);
+        yield* SubscriptionRef.changes(openingSession).pipe(
+          Stream.changesWith(
+            (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
+          ),
+          Stream.runForEach((opening) =>
+            Effect.gen(function* () {
+              const candidate = Option.getOrUndefined(opening);
+              const active = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session));
+              if (candidate === undefined || active === undefined || candidate === active) {
+                if (prewarmed !== undefined && prewarmed.session !== active) {
+                  yield* discardPrewarmed;
+                }
+                return;
+              }
+              if (prewarmed?.session === candidate) return;
+              yield* discardPrewarmed;
+              const scope = yield* Scope.fork(parentScope);
+              const starter = yield* Effect.gen(function* () {
+                const input = yield* makeInput(candidate);
+                const completeObservation = yield* observer.observe({
+                  environmentId: supervisor.target.environmentId,
+                  method: tag,
+                  input,
+                });
+                yield* Effect.addFinalizer(() => completeObservation);
+                if (options?.onSubscribe) yield* Effect.sync(options.onSubscribe);
+                const sent = Stream.suspend(() => methodFor(candidate)(input));
+                const held = yield* startHeldStream(supervisor.session, candidate, sent);
+                return mapStream(candidate, held);
+              }).pipe(
+                Scope.provide(scope),
+                Effect.exit,
+                Effect.flatMap((exit) =>
+                  Exit.isSuccess(exit)
+                    ? Effect.succeed(Option.some(exit.value))
+                    : Scope.close(scope, exit).pipe(Effect.as(Option.none())),
+                ),
+                Effect.forkIn(parentScope, { startImmediately: true }),
+              );
+              prewarmed = { session: candidate, starter, scope };
+            }),
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      }
+
       const readSession = () =>
         openingSession === undefined
           ? SubscriptionRef.get(supervisor.session)
@@ -478,16 +565,7 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
           Option.match({
             onNone: () => Stream.empty,
             onSome: (session) => {
-              const method = (
-                tag === WS_METHODS.subscribeServerConfig
-                  ? session.subscribeServerConfig
-                  : session.client[tag]
-              ) as (
-                input: EnvironmentRpcInput<TTag>,
-              ) => Stream.Stream<
-                EnvironmentRpcStreamValue<TTag>,
-                EnvironmentRpcStreamFailure<TTag>
-              >;
+              const method = methodFor(session);
               // Consecutive expected-failure retries on this session. Reset by
               // the first value a resubscribed stream delivers.
               let expectedFailureRetries = 0;
@@ -496,6 +574,28 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
                   Stream.unwrap(
                     Effect.gen(function* () {
                       lastSubscribedAtMs = yield* Clock.currentTimeMillis;
+                      if (prewarmed?.session === session) {
+                        const claimed = prewarmed;
+                        prewarmed = undefined;
+                        // A switch away mid-start must not leave the candidate's session open.
+                        const started = yield* Fiber.join(claimed.starter).pipe(
+                          Effect.onInterrupt(() =>
+                            Fiber.interrupt(claimed.starter).pipe(
+                              Effect.andThen(Scope.close(claimed.scope, Exit.void)),
+                            ),
+                          ),
+                        );
+                        if (Option.isSome(started)) {
+                          return started.value.pipe(
+                            Stream.onFirst(() =>
+                              Effect.sync(() => {
+                                expectedFailureRetries = 0;
+                              }),
+                            ),
+                            Stream.ensuring(Scope.close(claimed.scope, Exit.void)),
+                          );
+                        }
+                      }
                       const input = yield* makeInput(session);
                       const completeObservation = yield* observer.observe({
                         environmentId: supervisor.target.environmentId,
@@ -597,7 +697,7 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
 
 export function subscribeDynamic<TTag extends EnvironmentSubscriptionRpcTag>(
   tag: TTag,
-  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>>,
+  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>, never, Scope.Scope>,
   options?: SubscriptionOptions<TTag>,
 ): Stream.Stream<
   EnvironmentRpcStreamValue<TTag>,
@@ -610,7 +710,7 @@ export function subscribeDynamic<TTag extends EnvironmentSubscriptionRpcTag>(
 /** Tags each value before `switchMap` can buffer it across a session change. */
 export function subscribeDynamicWithSession<TTag extends EnvironmentSubscriptionRpcTag>(
   tag: TTag,
-  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>>,
+  makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>, never, Scope.Scope>,
   options?: SubscriptionOptions<TTag>,
 ): Stream.Stream<
   readonly [session: RpcSession, value: EnvironmentRpcStreamValue<TTag>],
@@ -636,6 +736,49 @@ export function subscribe<TTag extends EnvironmentSubscriptionRpcTag>(
 > {
   return subscribeDynamic(tag, () => Effect.succeed(input), options);
 }
+
+const extensionClients = new WeakMap<RpcSession, WeakMap<object, unknown>>();
+
+/**
+ * A call on an optional RPC group that an installed server extension merged into the
+ * socket. One client per group rides each session's own protocol and ends with it.
+ * The server authorizes every call; a server without the extension fails the call.
+ */
+export const requestExtension = Effect.fn("EnvironmentRpc.requestExtension")(function* <
+  Rpcs extends Rpc.Any,
+  A,
+  E,
+>(
+  group: RpcGroup.RpcGroup<Rpcs>,
+  call: (client: RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>) => Effect.Effect<A, E>,
+) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const session = yield* currentSession();
+  const protocol = session.protocol;
+  if (protocol === undefined) {
+    return yield* new EnvironmentRpcUnavailableError({
+      environmentId: supervisor.target.environmentId,
+      message: `${supervisor.target.label} cannot run this here.`,
+    });
+  }
+  const clients = extensionClients.get(session) ?? new WeakMap<object, unknown>();
+  extensionClients.set(session, clients);
+  let client = clients.get(group) as
+    | RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>
+    | undefined;
+  if (client === undefined) {
+    const scope = yield* Scope.make();
+    client = (yield* RpcClient.make(group).pipe(
+      Scope.provide(scope),
+      Effect.provide(protocol),
+    )) as RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>;
+    clients.set(group, client);
+    yield* Effect.forkDetach(
+      session.closed.pipe(Effect.exit, Effect.andThen(Scope.close(scope, Exit.void))),
+    );
+  }
+  return yield* call(client);
+});
 
 /** Protected calls must supply the session guard at dispatch. */
 export const request = <TTag extends Exclude<EnvironmentUnaryRpcTag, ClientGuardedRpcTag>>(

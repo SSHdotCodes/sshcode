@@ -470,7 +470,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
               ),
               Layer.provide(
                 Layer.mock(DeviceService.DeviceService)({
-                  list: Effect.sync(() => {
+                  listSoon: Effect.sync(() => {
                     deviceCalls.push("list");
                     return {
                       hostStatus: "ready",

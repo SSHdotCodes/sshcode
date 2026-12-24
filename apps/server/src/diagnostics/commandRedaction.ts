@@ -23,8 +23,10 @@ const BOOLEAN_PREFIX_RE =
 const BENIGN_KEY_ENV_RE =
   /^(?:public|pub|ssh_public|gpg|pgp|sort|primary|foreign|cache|order|group|index|partition|idempotency|process|project|thread|object|storage|s3|bucket|metric|span|lookup|map|row|column|hotkey|hot|shortcut|routing|shard|dedup|dedupe|build|version|release|env|locale|lang|theme|icon|tab|panel|view|item|node|entry|record|field|attr|prop|option|flag|config)_key$/i;
 
+// A sensitive word ends the name, or is followed only by a qualifier such as
+// `SECRET_KEY_BASE`, `MY_TOKEN_VALUE` or `--api-key-v2`.
 const SENSITIVE_NAME_RE =
-  /(?:^|[-_])(?:token|secret|password|passwd|passphrase|api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|auth[-_]?key|client[-_]?key|session[-_]?key|webhook[-_]?key|license[-_]?key|provision(?:ing)?[-_]?key|service[-_]?key|ssh[-_]?key|tls[-_]?key|ssl[-_]?key|jwt[-_]?key|hmac[-_]?key|app[-_]?key|consumer[-_]?key|credential|credentials|bearer|oauth2?[-_]?bearer|cookie|cookies|dpop|jwt|basic[-_]?auth|authorization|proxy[-_]?authorization)$|^(?:auth|pass|pat|pgpassword|pgpass|mysql[-_]?pwd|(?:db|redis|smtp|ldap|proxy|auth)[-_]?pwd|x[-_]?api[-_]?key|x[-_]?auth[-_]?token)$/i;
+  /(?:^|[-_])(?:token|secret|password|passwd|passphrase|api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|auth[-_]?key|client[-_]?key|session[-_]?key|webhook[-_]?key|license[-_]?key|provision(?:ing)?[-_]?key|service[-_]?key|ssh[-_]?key|tls[-_]?key|ssl[-_]?key|jwt[-_]?key|hmac[-_]?key|app[-_]?key|consumer[-_]?key|credential|credentials|bearer|oauth2?[-_]?bearer|cookie|cookies|dpop|jwt|basic[-_]?auth|authorization|proxy[-_]?authorization)(?:[-_](?:base|value|v?\d+))?$|^(?:auth|pass|pat|pgpassword|pgpass|mysql[-_]?pwd|(?:db|redis|smtp|ldap|proxy|auth)[-_]?pwd|x[-_]?api[-_]?key|x[-_]?auth[-_]?token)$/i;
 
 const SENSITIVE_QUERY_NAME_RE =
   /(?:token|ticket|signature|credential|secret|password|passwd|authorization|proof|api.?key|^sig$|^code$|^dpop$|^auth$|^key$)/i;

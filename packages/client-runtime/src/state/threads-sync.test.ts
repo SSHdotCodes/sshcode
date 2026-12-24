@@ -33,9 +33,11 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
+  type ConnectionAttemptError,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
+import { environmentMismatchError } from "../connection/errors.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -150,6 +152,11 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   readonly snapshotUserTurnLimit?: number;
   readonly initialConfig?: RpcSession.RpcSession["initialConfig"];
   readonly onSnapshotLoad?: Effect.Effect<void>;
+  readonly prepared?: PreparedConnection | null;
+  readonly sessionPrepared?: PreparedConnection;
+  readonly sessionHttpBaseUrl?: string;
+  readonly startOnOpeningSession?: boolean;
+  readonly onLoadPrepared?: (prepared: PreparedConnection) => void;
 }) {
   const inputs = yield* Queue.unbounded<TestThreadInput>();
   const observed = yield* Queue.unbounded<EnvironmentThreadState>();
@@ -199,21 +206,28 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
         ),
       ),
   } as unknown as WsRpcProtocolClient;
+  const initialSession: RpcSession.RpcSession = {
+    ...testSession(client, options),
+    ...(options?.initialConfig ? { initialConfig: options.initialConfig } : {}),
+    ...(options?.sessionPrepared ? { prepared: options.sessionPrepared } : {}),
+    ...(options?.sessionHttpBaseUrl ? { httpBaseUrl: options.sessionHttpBaseUrl } : {}),
+  };
   const supervisorSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
-    Option.some({
-      ...testSession(client, options),
-      ...(options?.initialConfig ? { initialConfig: options.initialConfig } : {}),
-    }),
+    options?.startOnOpeningSession ? Option.none() : Option.some(initialSession),
+  );
+  const openingSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+    options?.startOnOpeningSession ? Option.some(initialSession) : Option.none(),
   );
   const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
-    Option.some(PREPARED),
+    options?.prepared === null ? Option.none() : Option.some(options?.prepared ?? PREPARED),
   );
   const snapshotLoader = ThreadSnapshotLoader.ThreadSnapshotLoader.of({
     ...(options?.snapshotUserTurnLimit === undefined
       ? {}
       : { snapshotUserTurnLimit: options.snapshotUserTurnLimit }),
-    load: (_prepared, threadId) =>
+    load: (loadPrepared, threadId) =>
       Ref.getAndUpdate(loaderCalls, (count) => count + 1).pipe(
+        Effect.tap(() => Effect.sync(() => options?.onLoadPrepared?.(loadPrepared))),
         Effect.tap(() => options?.onSnapshotLoad ?? Effect.void),
         Effect.map((call) => {
           const unavailable = { _tag: "unavailable" } satisfies ThreadSnapshotLoadResult;
@@ -230,6 +244,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     target: TARGET,
     state: supervisorState,
     session: supervisorSession,
+    openingSession,
     prepared,
     connect: Effect.void,
     disconnect: Effect.void,
@@ -329,6 +344,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     lastSnapshotUserTurnLimit,
     supervisorState,
     supervisorSession,
+    openingSession,
     savedThreads,
     removedThreads,
     wakeups,
@@ -2754,6 +2770,38 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("lets go of a failed page of older messages once the computer is back", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        cached: BASE_PROJECTION,
+        cachedHistory: { historyCursor: "older", hasMoreHistory: true },
+        prepared: null,
+      });
+      const setPhase = (phase: SupervisorConnectionState["phase"]) =>
+        SubscriptionRef.set<SupervisorConnectionState>(harness.supervisorState, {
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          network: "online",
+          phase,
+        });
+      yield* setPhase("connecting");
+      yield* awaitThreadState(harness.observed, (state) => state.history.historyCursor === "older");
+      expect(yield* harness.loadEarlier()).toMatchObject({ _tag: "error" });
+      yield* awaitThreadState(harness.observed, (state) => state.history.error !== null);
+
+      yield* setPhase("connected");
+      const state = yield* awaitThreadState(
+        harness.observed,
+        (state) => state.history.error === null,
+      );
+      expect(state.history).toMatchObject({
+        historyCursor: "older",
+        hasMoreHistory: true,
+        loading: false,
+      });
+    }),
+  );
+
   it.effect("does not overwrite a live snapshot when the supervisor becomes ready", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ cached: BASE_PROJECTION });
@@ -3049,5 +3097,280 @@ describe("EnvironmentThreads", () => {
       }
       expect(yield* Ref.get(harness.subscriptionCount)).toBe(2);
     }),
+  );
+
+  it.effect(
+    "keeps live thread status live when prewarming a speculative replacement and the live session wins (TH1)",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ cached: BASE_PROJECTION, completionMarker: true });
+        yield* Queue.offer(harness.inputs, synchronized());
+        yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+
+        const spareSubscribed = yield* Deferred.make<void>();
+        const spareInputs = yield* Queue.unbounded<TestThreadInput>();
+        const spareClient = {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+            Stream.fromEffect(Deferred.succeed(spareSubscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(spareInputs)),
+            ),
+        } as unknown as WsRpcProtocolClient;
+        const spareSession = testSession(spareClient, { completionMarker: true });
+
+        const statuses: string[] = [];
+        yield* SubscriptionRef.changes(harness.threadState).pipe(
+          Stream.runForEach((value) => Effect.sync(() => void statuses.push(value.status))),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        // Speculative replacement prewarms on openingSession while live session is active.
+        yield* SubscriptionRef.set(harness.openingSession, Option.some(spareSession));
+        yield* Deferred.await(spareSubscribed);
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+        // Live session wins probe -> openingSession clears; thread status must never have flipped.
+        yield* SubscriptionRef.set(harness.openingSession, Option.none());
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+        expect(statuses.every((status) => status === "live")).toBe(true);
+        expect((yield* SubscriptionRef.get(harness.threadState)).status).toBe("live");
+      }),
+  );
+
+  it.effect(
+    "keeps live thread status live and skips HTTP loads when prewarming on the refresh/no-data branch",
+    () =>
+      Effect.gen(function* () {
+        const requestId = RuntimeRequestId.make("pending-without-item");
+        const liveWithMissingItem: OrchestrationV2ThreadProjection = {
+          ...BASE_PROJECTION,
+          runtimeRequests: [
+            {
+              id: requestId,
+              nodeId: null,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: BASE_PROJECTION.updatedAt,
+              resolvedAt: null,
+            },
+          ] as unknown as OrchestrationV2ThreadProjection["runtimeRequests"],
+        };
+        const harness = yield* makeHarness({
+          httpSnapshot: {
+            _tag: "present",
+            snapshot: { snapshotSequence: 5, projection: liveWithMissingItem },
+          },
+          completionMarker: true,
+        });
+        yield* Queue.offer(harness.inputs, synchronized());
+        yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" && Option.isSome(value.data),
+        );
+        const loaderCallsBeforePrewarm = yield* Ref.get(harness.loaderCalls);
+
+        const spareSubscribed = yield* Deferred.make<void>();
+        const spareInputs = yield* Queue.unbounded<TestThreadInput>();
+        const spareClient = {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+            Stream.fromEffect(Deferred.succeed(spareSubscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(spareInputs)),
+            ),
+        } as unknown as WsRpcProtocolClient;
+        const spareSession = testSession(spareClient, { completionMarker: true });
+
+        const statuses: string[] = [];
+        yield* SubscriptionRef.changes(harness.threadState).pipe(
+          Stream.runForEach((value) => Effect.sync(() => void statuses.push(value.status))),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        // Speculative replacement enters the refreshSavedCopy branch while live session is active.
+        yield* SubscriptionRef.set(harness.openingSession, Option.some(spareSession));
+        yield* Deferred.await(spareSubscribed);
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+        // Live session wins probe -> openingSession clears; status must stay live and no HTTP load fired.
+        yield* SubscriptionRef.set(harness.openingSession, Option.none());
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+        expect(statuses.every((status) => status === "live")).toBe(true);
+        expect((yield* SubscriptionRef.get(harness.threadState)).status).toBe("live");
+        expect(yield* Ref.get(harness.loaderCalls)).toBe(loaderCallsBeforePrewarm);
+      }),
+  );
+
+  it.effect(
+    "holds a cold HTTP thread snapshot until initialConfig proves identity and drops it on mismatch",
+    () =>
+      Effect.gen(function* () {
+        const identity = yield* Deferred.make<never, ConnectionAttemptError>();
+        const loaded = yield* Deferred.make<void>();
+        const spoofed: OrchestrationV2ThreadProjection = {
+          ...BASE_PROJECTION,
+          thread: { ...BASE_PROJECTION.thread, title: "Spoofed host thread" },
+        };
+        const harness = yield* makeHarness({
+          httpSnapshot: {
+            _tag: "present",
+            snapshot: { snapshotSequence: 99, projection: spoofed },
+          },
+          initialConfig: Deferred.await(identity),
+          onSnapshotLoad: Deferred.succeed(loaded, undefined).pipe(Effect.asVoid),
+        });
+
+        // TLS DNS route may prefetch in parallel, but must hold the result while identity is pending.
+        yield* Deferred.await(loaded);
+        yield* settle;
+        expect(yield* Ref.get(harness.loaderCalls)).toBe(1);
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+        expect(yield* Ref.get(harness.savedThreads)).toEqual([]);
+        expect(yield* Ref.get(harness.subscriptionCount)).toBe(0);
+
+        // Identity proof fails (environment mismatch): held snapshot must never be applied or saved.
+        yield* Deferred.fail(
+          identity,
+          environmentMismatchError({
+            expected: TARGET.environmentId,
+            actual: EnvironmentId.make("wrong-env"),
+          }),
+        );
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+        expect(yield* Ref.get(harness.savedThreads)).toEqual([]);
+        expect(yield* Ref.get(harness.subscriptionCount)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "does not mark a thread deleted or remove cached data when a mismatched host returns HTTP missing",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          httpSnapshot: { _tag: "missing" },
+          initialConfig: Effect.fail(
+            environmentMismatchError({
+              expected: TARGET.environmentId,
+              actual: EnvironmentId.make("wrong-env"),
+            }),
+          ),
+        });
+        yield* settle;
+        yield* TestClock.adjust("10 seconds");
+        yield* settle;
+        expect((yield* SubscriptionRef.get(harness.threadState)).status).not.toBe("deleted");
+        expect(yield* Ref.get(harness.removedThreads)).toEqual([]);
+        expect(yield* Ref.get(harness.subscriptionCount)).toBe(0);
+      }),
+  );
+
+  it.effect.each(["http://127.0.0.1:3773", "https://192.168.1.5:3773", "https://[::1]:3773"])(
+    "makes zero HTTP thread loads before identity proof on unverified host %s",
+    (httpBaseUrl) =>
+      Effect.gen(function* () {
+        const unverifiedPrepared: PreparedConnection = {
+          ...PREPARED,
+          httpBaseUrl,
+          socketUrl: `${httpBaseUrl.replace(/^http/, "ws")}/ws`,
+        };
+        const identity = yield* Deferred.make<never, ConnectionAttemptError>();
+        const harness = yield* makeHarness({
+          prepared: unverifiedPrepared,
+          sessionPrepared: unverifiedPrepared,
+          httpSnapshot: PRESENT_SNAPSHOT,
+          initialConfig: Deferred.await(identity),
+        });
+        yield* settle;
+        expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+
+        yield* Deferred.fail(
+          identity,
+          environmentMismatchError({
+            expected: TARGET.environmentId,
+            actual: EnvironmentId.make("wrong-env"),
+          }),
+        );
+        yield* settle;
+        expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+        expect(yield* Ref.get(harness.savedThreads)).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "discards a held HTTP thread snapshot when its opening session is withdrawn before identity resolves",
+    () =>
+      Effect.gen(function* () {
+        const identity = yield* Deferred.make<{ readonly threadResumeCompletionMarker: boolean }>();
+        const loaded = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          startOnOpeningSession: true,
+          httpSnapshot: {
+            _tag: "present",
+            snapshot: {
+              snapshotSequence: 42,
+              projection: {
+                ...BASE_PROJECTION,
+                thread: { ...BASE_PROJECTION.thread, title: "Withdrawn opening thread" },
+              },
+            },
+          },
+          initialConfig: Deferred.await(identity) as never,
+          onSnapshotLoad: Deferred.succeed(loaded, undefined).pipe(Effect.asVoid),
+        });
+        yield* Deferred.await(loaded);
+        yield* settle;
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+
+        // Withdraw openingSession before initialConfig resolves, then resolve late.
+        yield* SubscriptionRef.set(harness.openingSession, Option.none());
+        yield* settle;
+        yield* Deferred.succeed(identity, { threadResumeCompletionMarker: true });
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+        expect(yield* Ref.get(harness.savedThreads)).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "loads the HTTP thread snapshot from the session's own prepared route instead of supervisor.prepared",
+    () =>
+      Effect.gen(function* () {
+        const ownPrepared: PreparedConnection = {
+          ...PREPARED,
+          httpBaseUrl: "https://own-route.example.test",
+          socketUrl: "wss://own-route.example.test/ws",
+        };
+        const otherPrepared: PreparedConnection = {
+          ...PREPARED,
+          httpBaseUrl: "https://other-route.example.test",
+          socketUrl: "wss://other-route.example.test/ws",
+        };
+        const loadedUrls: Array<string> = [];
+        const harness = yield* makeHarness({
+          prepared: otherPrepared,
+          sessionPrepared: ownPrepared,
+          httpSnapshot: PRESENT_SNAPSHOT,
+          onLoadPrepared: (loaded) => {
+            loadedUrls.push(loaded.httpBaseUrl);
+          },
+        });
+        yield* Queue.offer(harness.inputs, synchronized());
+        yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" && Option.isSome(value.data),
+        );
+        expect(loadedUrls).toEqual(["https://own-route.example.test"]);
+      }),
   );
 });

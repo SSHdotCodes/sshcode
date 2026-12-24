@@ -4,6 +4,7 @@ import { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import { ChevronsUpDownIcon, SearchIcon, XIcon } from "lucide-react";
 import * as React from "react";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
@@ -162,8 +163,9 @@ function ComboboxPopup({
   const { chipsRef, multiple } = React.use(ComboboxContext);
   const anchor = anchorProp ?? (multiple ? chipsRef : undefined);
 
+  const viewHidden = useKeptViewHidden();
   return (
-    <ComboboxPrimitive.Portal>
+    <ComboboxPrimitive.Portal hidden={viewHidden}>
       <ComboboxPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

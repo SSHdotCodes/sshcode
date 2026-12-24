@@ -6,6 +6,7 @@ import {
   isSameSchedule,
   nextScheduledRunAt,
   parseTimeOfDay,
+  runAtAfterClockSetBack,
 } from "./Schedule.ts";
 
 describe("scheduled task schedule calculation", () => {
@@ -29,6 +30,33 @@ describe("scheduled task schedule calculation", () => {
       DateTime.makeUnsafe("2026-07-01T16:00:00.000Z"),
     );
     expect(next ? DateTime.formatIso(DateTime.toUtc(next)) : null).toBe("2026-07-01T16:01:00.000Z");
+  });
+
+  it("moves only runs that a clock set back left out of reach", () => {
+    const at = (value: string) =>
+      DateTime.setZone(DateTime.makeUnsafe(value), DateTime.zoneMakeOffset(0));
+    const moved = (
+      schedule: Parameters<typeof runAtAfterClockSetBack>[0],
+      dueAt: string,
+      now: string,
+    ) => {
+      const next = runAtAfterClockSetBack(schedule, at(dueAt), at(now));
+      return next && DateTime.formatIso(DateTime.toUtc(next));
+    };
+    const hourly = { type: "interval", everyMs: 3_600_000 } as const;
+    expect(moved(hourly, "2026-07-01T10:00:00.000Z", "2026-07-01T09:00:00.000Z")).toBeNull();
+    expect(moved(hourly, "2026-07-03T10:00:00.000Z", "2026-07-01T09:00:00.000Z")).toBe(
+      "2026-07-01T10:00:00.000Z",
+    );
+    const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
+    expect(moved(daily, "2026-07-02T09:00:00.000Z", "2026-07-01T10:00:00.000Z")).toBeNull();
+    // Its 9:00 already ran: a second of correction must not run it again.
+    expect(moved(daily, "2026-07-02T09:00:00.000Z", "2026-07-01T08:59:59.000Z")).toBeNull();
+    expect(moved(daily, "2026-07-09T09:00:00.000Z", "2026-07-01T08:00:00.000Z")).toBe(
+      "2026-07-01T09:00:00.000Z",
+    );
+    const once = { type: "once", runAt: "2026-07-09T09:00:00.000Z" } as const;
+    expect(moved(once, "2026-07-09T09:00:00.000Z", "2026-07-01T08:00:00.000Z")).toBeNull();
   });
 
   it("skips to the next matching fixed-time weekday", () => {

@@ -216,6 +216,7 @@ export function ThreadChatUsageRows({
       : null,
   );
   const rows = result.data ? threadUsageRows(result.data, threadId, clock) : [];
+  const refreshing = result.data?.refreshing === true;
   const foldOpen = useSyncExternalStore(subscribeUsageFold, readUsageFold, readUsageFold);
   // A lone stat needs no fold.
   const folds = rows.length > 1;
@@ -239,7 +240,7 @@ export function ThreadChatUsageRows({
       {folds ? (
         <UsageFoldRow
           label="Usage"
-          value={chatUsageSummary(rows)}
+          value={`${chatUsageSummary(rows)}${refreshing ? " · updating…" : ""}`}
           expanded={foldOpen}
           onPress={() => setUsageFoldOpen(!foldOpen)}
         />

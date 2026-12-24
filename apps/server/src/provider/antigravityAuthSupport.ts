@@ -1,7 +1,12 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
-import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import type {
+  AntigravityAuthMethod,
+  ProviderInstanceConfigMap,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Crypto from "effect/Crypto";
@@ -169,11 +174,15 @@ export function antigravityProfileSettings(auth: AntigravityAuthConfig): string 
   })}\n`;
 }
 
-export interface AntigravityAuthorizationUrl {
-  readonly authorizationUrl: string;
-  readonly redirectUri: string;
-  readonly state: string;
-}
+export type AntigravityAuthorizationUrl =
+  | { readonly kind: "onboarding"; readonly authorizationUrl: string }
+  | { readonly kind: "google"; readonly authorizationUrl: string; readonly redirectUri: string }
+  | {
+      readonly kind: "google-v2";
+      readonly authorizationUrl: string;
+      readonly redirectUri: string;
+      readonly state: string;
+    };
 
 function authSupportError(detail: string) {
   return new AcpErrors.AcpTransportError({ detail, cause: undefined });
@@ -190,6 +199,8 @@ export function isAntigravitySignInRequiredError(error: unknown): boolean {
 export interface AntigravityInstanceDirectories {
   /** GEMINI_HOME for the agent. Holds the instance's Google sign-in. */
   readonly profile: string;
+  readonly cliDataDirectory: string;
+  readonly privateCli: boolean;
   /**
    * Parent of the per-process directories the agent unpacks into. It sits
    * beside the profile, not inside it: the agent unpacks members up to 120
@@ -199,15 +210,72 @@ export interface AntigravityInstanceDirectories {
   readonly runtimeTemp: string;
 }
 
+export interface ResolveAntigravityInstanceDirectoriesOptions {
+  /** Effective home directories of other configured Antigravity instances. */
+  readonly peerHomes?: ReadonlyArray<string>;
+}
+
+const canonicalAntigravityHome = (path: Path.Path, directory: string) => {
+  const resolved = path.resolve(directory);
+  return path.sep === "\\" ? resolved.toLowerCase() : resolved;
+};
+
+/**
+ * Effective home directories of every other configured Antigravity instance.
+ * Additional instances sharing a custom home with another instance isolate
+ * their agy CLI login the same way instances sharing the host home do.
+ */
+export const resolveAntigravityPeerHomes = Effect.fn("resolveAntigravityPeerHomes")(function* (
+  instanceId: ProviderInstanceId,
+  providerInstances: ProviderInstanceConfigMap | undefined,
+) {
+  if (!providerInstances) return [] as ReadonlyArray<string>;
+  const platform = yield* HostProcess.Platform;
+  const hostHome = yield* HostProcess.HomeDirectory;
+  const baseEnv = yield* HostProcess.Environment;
+  const peerHomes: Array<string> = [];
+  for (const [otherId, entry] of Object.entries(providerInstances)) {
+    if (otherId === instanceId || entry.driver !== "antigravity") continue;
+    const otherEnvironment = yield* mergeProviderInstanceEnvironment(entry.environment, baseEnv);
+    peerHomes.push(resolveAntigravityUserHome(platform, otherEnvironment, hostHome));
+  }
+  return peerHomes;
+});
+
 /** Hashes the instance ID so case-only differences stay separate on case-insensitive filesystems. */
 export const resolveAntigravityInstanceDirectories = Effect.fn(
   "resolveAntigravityInstanceDirectories",
-)(function* (stateDir: string, instanceId: ProviderInstanceId) {
+)(function* (
+  stateDir: string,
+  instanceId: ProviderInstanceId,
+  userHome?: string,
+  options?: ResolveAntigravityInstanceDirectoriesOptions,
+) {
   const crypto = yield* Crypto.Crypto;
   const path = yield* Path.Path;
   const key = Hex.encode(yield* crypto.digest("SHA-256", new TextEncoder().encode(instanceId)));
+  const profile = path.join(stateDir, "providers", "antigravity", key);
+  const hostHome = yield* HostProcess.HomeDirectory;
+  const home = userHome ?? hostHome;
+  const resolvedHome = canonicalAntigravityHome(path, home);
+  const sharesHome =
+    resolvedHome === canonicalAntigravityHome(path, hostHome) ||
+    (options?.peerHomes?.some(
+      (peerHome) =>
+        peerHome.trim().length > 0 && canonicalAntigravityHome(path, peerHome) === resolvedHome,
+    ) ??
+      false);
+  // Keep the default CLI login and homes explicitly separated by the environment.
+  // Additional instances sharing the host home or another instance's custom home
+  // must never inherit or collide on that agy login.
+  const privateCli = instanceId !== "antigravity" && sharesHome;
   return {
-    profile: path.join(stateDir, "providers", "antigravity", key),
+    profile,
+    privateCli,
+    cliDataDirectory: path.join(
+      privateCli ? profile : path.join(home, ".gemini"),
+      "antigravity-cli",
+    ),
     runtimeTemp: path.join(stateDir, "antigravity-tmp", key.slice(0, 12)),
   } satisfies AntigravityInstanceDirectories;
 });
@@ -288,7 +356,7 @@ const linkAntigravityUserSkills = Effect.fn("linkAntigravityUserSkills")(functio
   const path = yield* Path.Path;
   const userGemini = path.join(input.userHome, ".gemini");
   const links = antigravityUserSkillDirectories(path, input.profileDirectory);
-  const targets = antigravityUserSkillDirectories(path, path.join(input.userHome, ".gemini"));
+  const targets = antigravityUserSkillDirectories(path, userGemini);
   const configLink = links[0];
   const configTarget = targets[0];
   yield* Effect.gen(function* () {
@@ -727,6 +795,8 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly cwd: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
+  /** Use the private Google profile for agy acp and its terminal login. */
+  readonly privateCli?: boolean;
   /** Per-process temp directory. Defaults to the profile's shared temp directory. */
   readonly runtimeTempDirectory?: string;
 }): AcpSessionRuntime.AcpSpawnInput & { cwd: string; env: NodeJS.ProcessEnv } {
@@ -741,9 +811,10 @@ export function buildAntigravityAcpSpawnInput(input: {
         }
       : {};
   const executable = input.installation.executablePath;
+  const privateCli = input.installation.harnessPath === null && input.privateCli;
   const args =
     input.installation.harnessPath === null
-      ? ["acp"]
+      ? ["acp", ...(privateCli ? ["--gemini-dir", input.profile.geminiHome] : [])]
       : input.profile.platform === "linux"
         ? ["--uid="]
         : [];
@@ -764,6 +835,9 @@ export function buildAntigravityAcpSpawnInput(input: {
         input.runtimeTempDirectory,
       ),
       ...cliProject,
+      ...(privateCli
+        ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true", AGY_ENABLE_SHARED_SERVER: "false" }
+        : {}),
       ...(input.installation.harnessPath === null
         ? {}
         : { ANTIGRAVITY_HARNESS_PATH: input.installation.harnessPath }),
@@ -771,6 +845,27 @@ export function buildAntigravityAcpSpawnInput(input: {
     extendEnv: false,
   };
 }
+
+/**
+ * Only agy acp accepts --gemini-dir. Print mode looks under ~/.gemini regardless
+ * of GEMINI_HOME. Give just the probe a temporary home pointing at the same
+ * directory, leaving the user's home intact for tools run by the agent.
+ */
+export const antigravityCliUsageEnvironment = Effect.fn("antigravityCliUsageEnvironment")(
+  function* (profile: AntigravityProfile, env: NodeJS.ProcessEnv) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-home-" });
+    yield* Effect.tryPromise(() =>
+      NodeFSP.symlink(
+        profile.geminiHome,
+        path.join(home, ".gemini"),
+        symlinkKind(profile.platform),
+      ),
+    );
+    return { ...env, HOME: home, ...(profile.platform === "win32" ? { USERPROFILE: home } : {}) };
+  },
+);
 
 export function buildAntigravityCliLoginCommand(
   spawn: ReturnType<typeof buildAntigravityAcpSpawnInput>,
@@ -780,6 +875,49 @@ export function buildAntigravityCliLoginCommand(
   return { command: spawn.command, args: [...spawn.args, "--login"], cwd: spawn.cwd, env };
 }
 
+// agy 1.5.32 invokes the system opener with stderr disconnected. Relay the
+// helper's markers to ACP stderr through a private FIFO. Descriptor 3 keeps
+// the relay alive between both opens and lets it exit when agy exits.
+const launchWithBrowserPipe = `set -e
+test -x "$1"
+command -p mkfifo -m 600 "$2"
+exec 3<>"$2"
+command -p cat <"$2" 3>&- >&2 &
+shift 2
+exec "$@"`;
+
+export const withAntigravityBrowserShim = Effect.fn("withAntigravityBrowserShim")(function* (
+  spawn: ReturnType<typeof buildAntigravityAcpSpawnInput>,
+  profile: AntigravityProfile,
+  runtimeTempDirectory: string,
+) {
+  if (profile.platform !== "darwin" && profile.platform !== "linux") return spawn;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = path.join(runtimeTempDirectory, "browser");
+  if (directory.includes(":")) {
+    return yield* authSupportError("The Antigravity browser helper path cannot contain a colon.");
+  }
+  const opener = path.join(directory, profile.platform === "darwin" ? "open" : "xdg-open");
+  const pipe = path.join(directory, "urls");
+  // Pass the opener's argument to the same preflighted Node helper as BROWSER.
+  const helper = profile.browserCommand.replace("'%s'", '"$1"');
+  yield* fs.makeDirectory(directory, { mode: 0o700 }).pipe(
+    Effect.andThen(
+      fs.writeFileString(opener, `#!/bin/sh\nexec ${helper} 2>${quoteBrowserArgument(pipe)}\n`, {
+        mode: 0o700,
+      }),
+    ),
+    Effect.mapError(() => authSupportError("Could not create the Antigravity browser helper.")),
+  );
+  return {
+    ...spawn,
+    command: "/bin/sh",
+    args: ["-c", launchWithBrowserPipe, "agy-sign-in", opener, pipe, spawn.command, ...spawn.args],
+    env: { ...spawn.env, PATH: `${directory}:${spawn.env.PATH ?? "/usr/bin:/bin"}` },
+  };
+});
+
 /** Reads only the public authorization request, never an OAuth token file. */
 export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAuthorizationUrl")(
   function* (
@@ -787,34 +925,47 @@ export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAutho
   ): Effect.fn.Return<AntigravityAuthorizationUrl, AcpErrors.AcpError> {
     const invalidUrl = () =>
       authSupportError("Antigravity returned an invalid Google sign-in URL.");
-    if (authorizationUrl.length > maxAuthorizationUrlLength || /\s/.test(authorizationUrl)) {
+    if (authorizationUrl.length > maxAuthorizationUrlLength || /[\s#]/.test(authorizationUrl)) {
       return yield* invalidUrl();
     }
     const url = yield* decodeUrl(authorizationUrl).pipe(Effect.mapError(invalidUrl));
+    if (
+      Number(url.port) >= 1_024 &&
+      authorizationUrl === `http://127.0.0.1:${url.port}/onboarding${url.search}` &&
+      (url.search === "?login=true&acpOnboarding=1" || url.search === "?acpOnboarding=1&login=true")
+    ) {
+      return { kind: "onboarding", authorizationUrl };
+    }
     const state = url.searchParams.get("state");
     const redirectUri = url.searchParams.get("redirect_uri");
+    const v2 = url.pathname === "/o/oauth2/v2/auth";
     if (
-      url.origin !== "https://accounts.google.com" ||
-      url.pathname !== "/o/oauth2/v2/auth" ||
-      url.username !== "" ||
-      url.password !== "" ||
-      url.hash !== "" ||
-      url.searchParams.getAll("state").length !== 1 ||
+      (!v2 && url.pathname !== "/o/oauth2/auth") ||
+      !authorizationUrl.startsWith(`https://accounts.google.com${url.pathname}?`) ||
+      url.searchParams.getAll("state").length > 1 ||
+      (state !== null && (state.length === 0 || state.length > 512 || /\s/.test(state))) ||
       url.searchParams.getAll("redirect_uri").length !== 1 ||
       url.searchParams.getAll("response_type").length !== 1 ||
       url.searchParams.get("response_type") !== "code" ||
-      state === null ||
-      state.length === 0 ||
-      state.length > 512 ||
-      /\s/.test(state) ||
-      redirectUri === null ||
-      !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/$/.test(redirectUri)
+      redirectUri === null
     ) {
       return yield* invalidUrl();
     }
     const redirect = yield* decodeUrl(redirectUri).pipe(Effect.mapError(invalidUrl));
     if (Number(redirect.port) < 1_024) return yield* invalidUrl();
-    return { authorizationUrl, redirectUri, state };
+    if (v2) {
+      if (state === null || redirectUri !== `http://127.0.0.1:${redirect.port}/`) {
+        return yield* invalidUrl();
+      }
+      return { kind: "google-v2", authorizationUrl, redirectUri, state };
+    }
+    if (
+      redirectUri !== `http://localhost:${redirect.port}/auth/callback` &&
+      redirectUri !== `http://127.0.0.1:${redirect.port}/auth/callback`
+    ) {
+      return yield* invalidUrl();
+    }
+    return { kind: "google", authorizationUrl, redirectUri };
   },
 );
 

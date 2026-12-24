@@ -15,6 +15,7 @@ export interface WorkspaceConnectionState {
   readonly isLoadingConnections: boolean;
   readonly hasConnections: boolean;
   readonly hasReadyEnvironment: boolean;
+  readonly hasConnectedEnvironment?: boolean;
   readonly hasConnectingEnvironment: boolean;
   readonly connectingEnvironments: ReadonlyArray<WorkspaceEnvironment>;
   readonly connectionState: EnvironmentConnectionPhase;
@@ -73,12 +74,18 @@ export function projectWorkspaceConnectionState(input: {
       environment.connectionState === "reconnecting",
   );
 
+  const hasReadyEnvironment =
+    input.networkStatus !== "offline" &&
+    activeEnvironments.some((environment) => environment.connectionState === "connected");
+  const hasConnectedEnvironment =
+    hasReadyEnvironment ||
+    activeEnvironments.some((environment) => environment.hasConnected === true);
+
   return {
     isLoadingConnections: !input.isReady,
     hasConnections: input.environments.length > 0,
-    hasReadyEnvironment:
-      input.networkStatus !== "offline" &&
-      activeEnvironments.some((environment) => environment.connectionState === "connected"),
+    hasReadyEnvironment,
+    ...(hasConnectedEnvironment ? { hasConnectedEnvironment: true } : {}),
     hasConnectingEnvironment: connectingEnvironments.length > 0,
     connectingEnvironments,
     connectionState: overallConnectionState(activeEnvironments, input.networkStatus),

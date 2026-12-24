@@ -13,6 +13,7 @@ import {
 } from "@t3tools/shared/projectSettings";
 
 import { usedModels } from "@t3tools/shared/continueOnModel";
+import { rememberedOptionsForModel } from "@t3tools/shared/harnessDefaults";
 
 export function findCatalogModel(
   provider: T3ServerConfig["providers"][number] | undefined,
@@ -65,6 +66,7 @@ export function matchNewTaskModelOnComputer(
   projectId: ProjectId | null,
   selection: ModelSelection,
   sourceDriver: string | null,
+  source: "draft" | "history" = "draft",
 ): ModelSelection | null {
   const match = (provider: T3ServerConfig["providers"][number]) => {
     if (
@@ -91,7 +93,13 @@ export function matchNewTaskModelOnComputer(
   if (!target) return null;
 
   const descriptors = target.model.capabilities?.optionDescriptors ?? [];
-  const options = selection.options?.filter(({ id, value }) =>
+  // A draft can carry an explicit choice. A different chat's effort is
+  // only history, and must yield to the destination's projected default.
+  const selected =
+    source === "history"
+      ? rememberedOptionsForModel(descriptors, selection.options)
+      : selection.options;
+  const options = selected?.filter(({ id, value }) =>
     descriptors.some(
       (descriptor) =>
         descriptor.id === id &&
@@ -131,6 +139,7 @@ export function usedModelOnComputer(
       driver ??
         config.providers.find((provider) => provider.instanceId === selection.instanceId)?.driver ??
         null,
+      "history",
     );
     if (matched) return matched;
   }

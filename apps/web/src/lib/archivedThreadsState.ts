@@ -8,6 +8,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 
 import { orchestrationEnvironment } from "../state/orchestration";
+import { environmentShell } from "../state/shell";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
 function archivedSnapshotAtom(environmentId: EnvironmentId) {
@@ -19,6 +20,7 @@ function archivedSnapshotAtom(environmentId: EnvironmentId) {
 
 const archivedSnapshotsAtom = createArchivedThreadSnapshotsAtomFamily({
   getSnapshotAtom: archivedSnapshotAtom,
+  getShellStateAtom: environmentShell.stateValueAtom,
   labelPrefix: "web:archived-thread-snapshots",
 });
 
@@ -48,4 +50,42 @@ export function useArchivedThreadSnapshots(environmentIds: ReadonlyArray<Environ
     ...result,
     refresh,
   };
+}
+
+export interface ArchivedThreadGroup<
+  TProject extends { readonly title: string; readonly workspaceRoot?: string | null },
+  TThread extends { readonly title: string; readonly environmentId: EnvironmentId },
+> {
+  readonly project: TProject;
+  readonly threads: ReadonlyArray<TThread>;
+}
+
+/**
+ * Filters archived thread groups by case-insensitive whitespace-separated terms across
+ * thread title, project title, workspace path, and environment label.
+ */
+export function filterArchivedThreadGroups<
+  TProject extends { readonly title: string; readonly workspaceRoot?: string | null },
+  TThread extends { readonly title: string; readonly environmentId: EnvironmentId },
+>(
+  groups: ReadonlyArray<ArchivedThreadGroup<TProject, TThread>>,
+  query: string,
+  environmentLabels: ReadonlyMap<EnvironmentId, string>,
+): ReadonlyArray<ArchivedThreadGroup<TProject, TThread>> {
+  const terms = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((term) => term.length > 0);
+  if (terms.length === 0) return groups;
+  return groups.flatMap((group) => {
+    const projectHaystack =
+      `${group.project.title} ${group.project.workspaceRoot ?? ""}`.toLowerCase();
+    const matching = group.threads.filter((thread) => {
+      const envLabel = environmentLabels.get(thread.environmentId) ?? thread.environmentId;
+      const haystack = `${thread.title} ${projectHaystack} ${envLabel}`.toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+    return matching.length > 0 ? [{ project: group.project, threads: matching }] : [];
+  });
 }

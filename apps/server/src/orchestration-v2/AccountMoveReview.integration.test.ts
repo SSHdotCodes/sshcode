@@ -38,6 +38,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 as caps } from "./Adapters/CodexAdapterV2.ts";
 import { GrokProviderCapabilitiesV2 } from "@t3tools/provider-grok/testing";
+import { THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX } from "./NotificationMailbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -96,6 +97,8 @@ const reviewFixture = Effect.fnUntraced(function* (
     readonly holdSecondTurn?: Deferred.Deferred<void>;
     /** Destination-account runs, by run ordinal, that stop at a usage limit. */
     readonly limitedTargetRunOrdinals?: ReadonlySet<number>;
+    /** The source account takes a steer and never reports that its agent read it. */
+    readonly sourceLeavesSteersUnread?: boolean;
   } = {},
 ) {
   const driver = options.driver ?? codex;
@@ -313,8 +316,17 @@ const reviewFixture = Effect.fnUntraced(function* (
               });
             }),
           steerTurn: (input) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               acceptedSteers.push(input.message.text);
+              if (options.sourceLeavesSteersUnread)
+                yield* PubSub.publish(events, {
+                  type: "steer.updated",
+                  driver,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  messageId: input.message.messageId,
+                  status: "pending",
+                });
             }),
           interruptTurn: (input) =>
             Effect.gen(function* () {
@@ -2321,6 +2333,59 @@ it.effect.each([
         assert.isEmpty(after.turnItems.filter((item) => item.type === "run_interrupt_result"));
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped),
+);
+
+it.live("news the old account never read reaches the new one once", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("account-move-unread-news");
+    const fixture = yield* reviewFixture("unread-news", { sourceLeavesSteersUnread: true });
+    yield* Effect.gen(function* () {
+      const { o, worker } = yield* startSource(workspace);
+      const id = MessageId.make(`${THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX}peer`);
+      const unread = yield* watch(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "notification" &&
+          event.payload.status === "pending",
+      );
+      yield* o.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("peer-answer"),
+        threadId: root,
+        messageId: id,
+        text: "peer answered",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "peer answered",
+        },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* worker.drain();
+      yield* Fiber.join(unread);
+      assert.deepEqual(fixture.acceptedSteers, ["peer answered"]);
+      const delivered = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.userMessageId === id &&
+          event.payload.status === "completed",
+      );
+      yield* EffectWorker.runDaemon.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* applyImmediately();
+      yield* Fiber.join(delivered);
+      yield* worker.drain();
+      const turns = yield* Ref.get(fixture.captured);
+      assert.lengthOf(
+        turns.filter((turn) => turn.text.includes("peer answered")),
+        1,
+      );
+      assert.isTrue(turns.every((turn) => turn.modelSelection.instanceId === target.instanceId));
+      assert.lengthOf(fixture.sourceStarts, 1);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
 );
 
 it.live.each(["steer", "queue"] as const)(

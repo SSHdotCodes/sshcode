@@ -20,7 +20,7 @@ import {
 export const TERMINAL_SESSION_LABEL = "Terminal session";
 /** Older servers omit `claudeRemoteControl`. Do not call the Remote Control RPCs. */
 export const TERMINAL_HOST_UPDATE_MESSAGE =
-  "Update SSHCode on this machine to use Terminal sessions.";
+  "Update SSHCode on this computer to use Terminal sessions.";
 export const TERMINAL_MESSAGE_MAX_LENGTH = 100_000;
 
 export type TerminalHostPhase =
@@ -66,14 +66,14 @@ export function terminalHostPhase(input: {
   if (input.environmentId === null) {
     return input.starting === true
       ? { phase: "loading", message: null }
-      : { phase: "absent", message: "No machine is connected." };
+      : { phase: "absent", message: "No computer is connected." };
   }
   if (!input.connected) {
     return input.connecting
       ? { phase: "reconnecting", message: "Reconnecting…" }
       : {
           phase: "disconnected",
-          message: "Disconnected. Sessions appear again when this machine reconnects.",
+          message: "Disconnected. Sessions appear again when this computer reconnects.",
         };
   }
   if (!input.configLoaded) return { phase: "loading", message: null };

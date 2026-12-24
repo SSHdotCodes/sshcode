@@ -1,5 +1,8 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  deriveThreadQueueWorkflowState,
+  queueHoldExplanation,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type {
   ChatAttachment as ContractChatAttachment,
@@ -19,6 +22,8 @@ import {
 import { useId, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
+import { useCommittedRef } from "../../hooks/useCommittedRef";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { threadEnvironment } from "../../state/threads";
 import { useThreadProjection } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -89,12 +94,20 @@ export function QueuedRunsControl({
     [projection],
   );
   const queued = workflow?.queuedRuns ?? [];
+  const queuedRef = useCommittedRef(queued);
+  // A message that started or left on its own needs no notice: the click has nothing left to do.
+  const reportRefusal = (
+    result: Parameters<typeof toastCommandFailure>[0],
+    title: string,
+    runId?: RunId,
+  ) => {
+    if (runId === undefined || queuedRef.current.some(({ run }) => run.id === runId))
+      toastCommandFailure(result, title);
+  };
   const activeRun = workflow?.activeRun ?? null;
   const canReorder = workflow?.canReorder === true;
   const isHeld = workflow?.isHeld === true;
-  const waitingOnBackground =
-    isHeld &&
-    queued.every(({ run }) => !run.queueHeld || run.queueHoldReason?.kind === "background_work");
+  const holdExplanation = workflow ? queueHoldExplanation(workflow) : null;
   const queueLabel = isHeld ? "Queue held" : "Queued";
   const deliveryAction = workflow?.canSendNow
     ? "sendNow"
@@ -187,10 +200,11 @@ export function QueuedRunsControl({
   const move = async (runId: RunId, beforeRunId: RunId | null) => {
     setBusyRunId(runId);
     try {
-      await reorder({
+      const result = await reorder({
         environmentId: props.environmentId,
         input: { threadId: props.threadId, runId, beforeRunId },
       });
+      reportRefusal(result, "Could not move the queued message", runId);
     } finally {
       setBusyRunId(null);
     }
@@ -215,15 +229,17 @@ export function QueuedRunsControl({
     setBusyRunId(queuedRunId);
     try {
       if (action === "sendNow") {
-        await interrupt({
+        const result = await interrupt({
           environmentId: props.environmentId,
           input: { threadId: props.threadId, runId: activeRun.id, sendQueuedRunId: queuedRunId },
         });
+        reportRefusal(result, "Could not send the queued message", queuedRunId);
       } else {
-        await promote({
+        const result = await promote({
           environmentId: props.environmentId,
           input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
         });
+        reportRefusal(result, "Could not steer with the queued message", queuedRunId);
       }
     } finally {
       deliveryInFlightRef.current = false;
@@ -267,10 +283,11 @@ export function QueuedRunsControl({
   const remove = async (runId: RunId) => {
     setBusyRunId(runId);
     try {
-      await cancel({
+      const result = await cancel({
         environmentId: props.environmentId,
         input: { threadId: props.threadId, runId },
       });
+      reportRefusal(result, "Could not remove the queued message", runId);
     } finally {
       setBusyRunId(null);
     }
@@ -307,9 +324,9 @@ export function QueuedRunsControl({
         </ComposerBanner.Row>
         {isHeld ? (
           <ComposerBanner.Row>
-            {waitingOnBackground && (
-              <ComposerBanner.Content className="text-2xs text-muted-foreground/80">
-                Starts when the earlier background work finishes.
+            {holdExplanation && (
+              <ComposerBanner.Content className="text-2xs text-muted-foreground">
+                {holdExplanation}
               </ComposerBanner.Content>
             )}
             <ComposerBanner.Actions className="ml-auto">
@@ -320,10 +337,11 @@ export function QueuedRunsControl({
                 onClick={async () => {
                   setResuming(true);
                   try {
-                    await resume({
+                    const result = await resume({
                       environmentId: props.environmentId,
                       input: { threadId: props.threadId },
                     });
+                    reportRefusal(result, "Could not send the queued messages");
                   } finally {
                     setResuming(false);
                   }
@@ -335,7 +353,7 @@ export function QueuedRunsControl({
           </ComposerBanner.Row>
         ) : expanded && workflow?.steeringUnavailableReason ? (
           <ComposerBanner.Row>
-            <ComposerBanner.Content className="text-2xs text-muted-foreground/80">
+            <ComposerBanner.Content className="text-2xs text-muted-foreground">
               {workflow.steeringUnavailableReason}
             </ComposerBanner.Content>
           </ComposerBanner.Row>

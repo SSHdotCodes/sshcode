@@ -838,7 +838,9 @@ it.live(
           const listed = yield* ask(inner, entry.methods[0]!, path);
           expect(listed.responses[0]?.head.s, `${entry.id} ${entry.methods[0]}`).toBe(200);
           for (const method of INNER_METHODS) {
-            if (entry.methods.includes(method as RouteMethod)) continue;
+            // Another entry can own the same path for a method of its own.
+            const listing = reachable.filter((other) => other.path === entry.path);
+            if (listing.some((other) => other.methods.includes(method as RouteMethod))) continue;
             reached.length = 0;
             const fake = yield* ask(inner, method, path);
             expect(fake.responses[0]?.head.s, `${entry.id} ${method}`).toBe(404);

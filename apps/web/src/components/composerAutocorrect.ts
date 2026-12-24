@@ -26,13 +26,13 @@ export interface ComposerAutocorrectFix {
   readonly confidence: number;
 }
 
-/** Structurally the shared AutocorrectEngine; a fake in tests. */
+/** Structurally the RemoteCorrector; a fake in tests. */
 export interface ComposerAutocorrector {
+  /** "skipped" when no words around it could ever get this one changed: it needs no second look. */
   readonly correct: (
     request: ComposerAutocorrectRequest,
     signal?: AbortSignal,
-  ) => Promise<ComposerAutocorrectFix | null>;
-  readonly needsCheck?: (request: ComposerAutocorrectRequest) => boolean;
+  ) => Promise<ComposerAutocorrectFix | "skipped" | null>;
   readonly learnWord: (word: string) => void;
 }
 
@@ -126,6 +126,8 @@ const CONTEXT_BEFORE = 320;
 const CONTEXT_AFTER = 80;
 /** Words this short wait for the next word before their only look. */
 const SHORT_WORD_LENGTH = 3;
+/** A stalled worker must not hold up the composer's one-at-a-time checks. */
+const CORRECT_TIMEOUT_MS = 20_000;
 /** Chips and other inline atoms take one position each; one stand-in character keeps offsets equal. */
 const LEAF_TEXT = "￼";
 
@@ -151,9 +153,17 @@ export function isLettersOnlyFix(original: string, replacement: string): boolean
   if (!/^[A-Za-z']+$/.test(replacement)) return false;
   const originalCase = casePattern(original);
   if (originalCase === "other" || casePattern(replacement) !== originalCase) return false;
-  // Apostrophes may not appear, vanish or move.
-  const apostrophes = (word: string) => word.replace(/[A-Za-z]/g, "");
-  if (apostrophes(original) !== apostrophes(replacement)) return false;
+  // Apostrophes may not appear, vanish or move. Letters may still be added
+  // or dropped before them ("goverment's") or after them ("they'r"), so an
+  // apostrophe stays put when it keeps its place from the start or the end.
+  if (!/^[A-Za-z']+$/.test(original)) return false;
+  const apostrophes = (word: string, fromEnd: boolean) =>
+    [...word]
+      .flatMap((char, index) => (char === "'" ? [fromEnd ? word.length - index : index] : []))
+      .join(",");
+  const samePlace = (fromEnd: boolean) =>
+    apostrophes(original, fromEnd) === apostrophes(replacement, fromEnd);
+  if (!samePlace(false) && !samePlace(true)) return false;
   return letterSkeleton(original).length > 0;
 }
 
@@ -398,17 +408,19 @@ async function runCheck(
     : (composerAutocorrectKey
         .getState(view.state)
         ?.unfixed.findLast((candidate) => candidate.to <= job.from)?.id ?? null);
-  if (corrector.needsCheck && !corrector.needsCheck(request)) {
-    settle(view, id, null, recheckOf);
-    if (previousId !== null) {
-      const previous = composerAutocorrectKey
-        .getState(view.state)
-        ?.unfixed.find((candidate) => candidate.id === previousId);
-      if (previous) check(view, previous, context, previous.id);
-    }
-    return;
-  }
-  const result = await corrector.correct(request, job.abort.signal).catch(() => null);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const answer = await Promise.race([
+    corrector.correct(request, job.abort.signal).catch(() => null),
+    new Promise<null>((resolve) => {
+      timeout = setTimeout(() => {
+        job.abort.abort();
+        resolve(null);
+      }, CORRECT_TIMEOUT_MS);
+    }),
+  ]).finally(() => {
+    if (timeout !== undefined) clearTimeout(timeout);
+  });
+  const result = answer === "skipped" ? null : answer;
   if (view.isDestroyed) return;
   const current = composerAutocorrectKey
     .getState(view.state)
@@ -425,8 +437,7 @@ async function runCheck(
   const caretInWord = head >= current.from && head <= current.to;
   let fixedTo: number | null = null;
   if (!usable || !result || !empty || caretInWord) {
-    const keepForRecheck =
-      !usable && !isFollowUp && (!corrector.needsCheck || corrector.needsCheck(request));
+    const keepForRecheck = !usable && !isFollowUp && answer !== "skipped";
     settle(
       view,
       id,

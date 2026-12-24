@@ -102,6 +102,7 @@ export interface ChatMessage {
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
+  readonly senderLabel?: string;
   readonly linkedPeer?: ThreadLinkPeer;
   readonly createdAt: string;
   readonly updatedAt: string;

@@ -6,7 +6,7 @@ database (`orchestration_v2_projection_threads` and `orchestration_v2_projection
     node scripts/usage-report/cli.ts --db <path> [--days N] [--until <ISO time>] [--top N] [--json]
 
 - `--db` (required): the state database, opened read-only. Point it at a copy, not the live
-  `~/.t3/userdata/statev2.sqlite`.
+  `~/.sshcode/userdata/statev2.sqlite`.
 - `--until` (default now) and `--days` (default 14): the window is `[until - days × 24h, until]`.
 - `--top` (default 15): how many chats to list.
 - `--json`: print the report as JSON instead of text tables.

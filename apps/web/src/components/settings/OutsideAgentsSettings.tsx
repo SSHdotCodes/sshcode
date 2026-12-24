@@ -49,7 +49,7 @@ function accessLabel(agent: OutsideAgentConnection): string {
 }
 
 /**
- * Settings → Connections → Outside agents: the switch that lets agents
+ * Settings › Connections › Outside agents: the switch that lets agents
  * SSHCode did not start sign in, setup, pending requests, and connected apps.
  */
 export function OutsideAgentsSettings(props: {

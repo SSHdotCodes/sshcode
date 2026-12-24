@@ -872,11 +872,33 @@ export const make = Effect.gen(function* () {
       Option.isSome(provided) ? inside(provided.value.session) : outside(),
     );
 
+  const isPlaintextRpcTicketMint = (request: HttpServerRequest.HttpServerRequest): boolean => {
+    if (request.method !== "POST") return false;
+    const url = HttpServerRequest.toURL(request);
+    if (Option.isNone(url)) return false;
+    return (
+      url.value.pathname === "/api/auth/websocket-ticket/rpc" ||
+      url.value.pathname === "/api/auth/websocket-ticket"
+    );
+  };
+
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
   ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> =>
     insideSession(Effect.succeed, () =>
-      authenticateRequestCredential(request).pipe(Effect.map((login) => login.session)),
+      authenticateRequestCredential(request).pipe(
+        Effect.flatMap((login) =>
+          requirePolicy().enforced &&
+          login.session.subject === "cloud-connect" &&
+          !isPlaintextRpcTicketMint(request)
+            ? Effect.fail(
+                new ServerAuthInvalidCredentialError({
+                  diagnostic: "This computer requires an encrypted connection for remote sign-ins.",
+                }),
+              )
+            : Effect.succeed(login.session),
+        ),
+      ),
     );
 
   /** Only a credential bound to a proof key can prove that it belongs to one handshake. */
@@ -1063,9 +1085,10 @@ export const make = Effect.gen(function* () {
               ? new ServerAuthScopeNotGrantedError({})
               : toBootstrapExchangeError(cause),
           ),
-          // Every exchange passes here: a relay-minted grant gets the declared 401 (A-E7a.5).
+          // Every exchange passes here: an untrusted relay-minted grant gets the declared 401 (A-E7a.5).
           Effect.filterOrFail(
-            (grant) => !E2eRequire.refusesSubject(requirePolicy(), grant.subject),
+            (grant) =>
+              !E2eRequire.refusesSubject(requirePolicy(), grant.subject, grant.proofKeyThumbprint),
             () => new ServerAuthInvalidCredentialError({}),
           ),
         );
@@ -1392,14 +1415,17 @@ export const make = Effect.gen(function* () {
   const issueWebSocketTicket: EnvironmentAuth["Service"]["issueWebSocketTicket"] = (
     session,
     input,
-  ) =>
-    sessions
+  ) => {
+    // Under require mode, a DPoP-bound ticket minted on the bare path is always RPC-only.
+    const audience =
+      input?.use ?? (requirePolicy().enforced && session.proofKeyThumbprint ? "rpc" : undefined);
+    return sessions
       .issueWebSocketToken(session.sessionId, {
-        ...(input?.use ? { audience: input.use } : {}),
-        ...(input?.use === "media" && session.proofKeyThumbprint && input.ownerMediaRoute
+        ...(audience ? { audience } : {}),
+        ...(audience === "media" && session.proofKeyThumbprint && input?.ownerMediaRoute
           ? { ownerMediaRoute: input.ownerMediaRoute }
           : {}),
-        ...((input?.use === undefined || input.use === "rpc") && session.proofKeyThumbprint
+        ...((audience === undefined || audience === "rpc") && session.proofKeyThumbprint
           ? { proofKeyThumbprint: session.proofKeyThumbprint }
           : {}),
       })
@@ -1414,6 +1440,7 @@ export const make = Effect.gen(function* () {
         ),
         Effect.withSpan("EnvironmentAuth.issueWebSocketTicket"),
       );
+  };
 
   const authenticateHttpRequest: EnvironmentAuth["Service"]["authenticateHttpRequest"] = (
     request,
@@ -1511,6 +1538,11 @@ export const make = Effect.gen(function* () {
       const inside = yield* Effect.serviceOption(E2eRequestSession);
       if (Option.isSome(inside)) return inside.value.session;
       const login = yield* authenticateUpgradeCredential(request, use);
+      if (requirePolicy().enforced && login.session.subject === "cloud-connect") {
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "This computer requires an encrypted connection for remote sign-ins.",
+        });
+      }
       const thumbprint = login.session.proofKeyThumbprint;
       const known =
         use === "rpc" && thumbprint !== undefined
@@ -1686,8 +1718,12 @@ export const layer = Layer.effect(EnvironmentAuth, make).pipe(
 );
 
 const layerStorage = Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerConfig);
+const layerRuntimeRequire = E2eRequire.layerActive.pipe(
+  Layer.provideMerge(E2eDevices.layer),
+  Layer.provideMerge(layerStorage),
+);
 
 export const layerRuntime = layer.pipe(
-  Layer.provideMerge(layerStorage),
+  Layer.provideMerge(layerRuntimeRequire),
   Layer.provideMerge(ServerEnvironment.layerIdentity),
 );

@@ -316,12 +316,14 @@ export const make = Effect.gen(function* () {
           return;
         void runPromise(
           Effect.gen(function* () {
+            if (yield* Ref.get(desktopState.quitting)) {
+              return yield* Ref.set(desktopState.openedWhileQuitting, true);
+            }
             const mainWindow = yield* electronWindow.currentMainOrFirst;
             if (Option.isSome(mainWindow)) {
               yield* electronWindow.reveal(mainWindow.value);
               return;
             }
-            if (yield* Ref.get(desktopState.quitting)) return;
             yield* electronApp.whenReady;
             yield* desktopWindow.activate;
           }).pipe(

@@ -95,6 +95,10 @@
       "types": "./src/overviewDigest.ts",
       "default": "./src/overviewDigest.ts"
     },
+    "./broadcast": {
+      "types": "./src/broadcast.ts",
+      "default": "./src/broadcast.ts"
+    },
     "./overview-actions": {
       "types": "./src/overviewActions.ts",
       "default": "./src/overviewActions.ts"
@@ -122,6 +126,10 @@
     "./secret-request": {
       "types": "./src/secretRequest.ts",
       "default": "./src/secretRequest.ts"
+    },
+    "./scheduled-task-history": {
+      "types": "./src/scheduledTaskHistory.ts",
+      "import": "./src/scheduledTaskHistory.ts"
     },
     "./scheduled-task-webhook": {
       "types": "./src/scheduledTaskWebhook.ts",
@@ -166,6 +174,10 @@
     "./rpc": {
       "types": "./src/rpc/index.ts",
       "default": "./src/rpc/index.ts"
+    },
+    "./rpc/fast-codec": {
+      "types": "./src/rpc/fastCodec.ts",
+      "default": "./src/rpc/fastCodec.ts"
     },
     "./operations": {
       "types": "./src/operations/index.ts",
@@ -311,6 +323,10 @@
       "types": "./src/state/runtime.ts",
       "default": "./src/state/runtime.ts"
     },
+    "./state/plan-work": {
+      "types": "./src/state/planWork.ts",
+      "default": "./src/state/planWork.ts"
+    },
     "./state/usage-contributors": {
       "types": "./src/state/usageContributors.ts",
       "default": "./src/state/usageContributors.ts"
@@ -343,6 +359,10 @@
       "types": "./src/state/outdatedServerUpdate.ts",
       "default": "./src/state/outdatedServerUpdate.ts"
     },
+    "./state/same-data": {
+      "types": "./src/state/sameData.ts",
+      "default": "./src/state/sameData.ts"
+    },
     "./state/session": {
       "types": "./src/state/session.ts",
       "default": "./src/state/session.ts"
@@ -350,6 +370,10 @@
     "./state/usage-access": {
       "types": "./src/state/usageAccess.ts",
       "default": "./src/state/usageAccess.ts"
+    },
+    "./state/shared-choices": {
+      "types": "./src/state/sharedChoices.ts",
+      "default": "./src/state/sharedChoices.ts"
     },
     "./state/shared-settings": {
       "types": "./src/state/sharedSettings.ts",
@@ -399,6 +423,10 @@
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
     },
+    "./state/restart-agent": {
+      "types": "./src/state/restartAgent.ts",
+      "import": "./src/state/restartAgent.ts"
+    },
     "./state/subagent-takeover": {
       "types": "./src/state/subagentTakeover.ts",
       "default": "./src/state/subagentTakeover.ts"
@@ -410,6 +438,26 @@
     "./state/thread-sort": {
       "types": "./src/state/threadSort.ts",
       "default": "./src/state/threadSort.ts"
+    },
+    "./state/chat-order": {
+      "types": "./src/state/chatOrder.ts",
+      "default": "./src/state/chatOrder.ts"
+    },
+    "./state/usage-model-row": {
+      "types": "./src/state/usageModelRow.ts",
+      "default": "./src/state/usageModelRow.ts"
+    },
+    "./state/limit-card": {
+      "types": "./src/state/limitCard.ts",
+      "default": "./src/state/limitCard.ts"
+    },
+    "./state/chat-dividers": {
+      "types": "./src/state/chatDividers.ts",
+      "default": "./src/state/chatDividers.ts"
+    },
+    "./state/provider-error-presentation": {
+      "types": "./src/state/providerErrorPresentation.ts",
+      "default": "./src/state/providerErrorPresentation.ts"
     },
     "./state/thread-inbox": {
       "types": "./src/state/threadInbox.ts",
@@ -434,6 +482,10 @@
     "./state/thread-workflows": {
       "types": "./src/state/threadWorkflows.ts",
       "default": "./src/state/threadWorkflows.ts"
+    },
+    "./state/send-once": {
+      "types": "./src/state/sendOnce.ts",
+      "default": "./src/state/sendOnce.ts"
     },
     "./state/composer-dispatch": {
       "types": "./src/state/composerDispatch.ts",
@@ -503,6 +555,18 @@
       "types": "./src/work-log/scrollAnchor.ts",
       "default": "./src/work-log/scrollAnchor.ts"
     },
+    "./mac-only-settings": {
+      "types": "./src/macOnlySettings.ts",
+      "default": "./src/macOnlySettings.ts"
+    },
+    "./pull-request-reference": {
+      "types": "./src/pullRequestReference.ts",
+      "default": "./src/pullRequestReference.ts"
+    },
+    "./pull-request-link-input": {
+      "types": "./src/pullRequestLinkInput.ts",
+      "default": "./src/pullRequestLinkInput.ts"
+    },
     "./thread-pull-request-compatibility": {
       "types": "./src/threadPullRequestCompatibility.ts",
       "default": "./src/threadPullRequestCompatibility.ts"
@@ -570,6 +634,14 @@
     "./pull-request-markdown": {
       "types": "./src/pullRequestMarkdown.ts",
       "default": "./src/pullRequestMarkdown.ts"
+    },
+    "./pull-request-actions": {
+      "types": "./src/pullRequestActions.ts",
+      "default": "./src/pullRequestActions.ts"
+    },
+    "./project-entry-path": {
+      "types": "./src/projectEntryPath.ts",
+      "default": "./src/projectEntryPath.ts"
     },
     "./image-markup": {
       "types": "./src/imageMarkup.ts",
@@ -662,6 +734,10 @@
     "./new-chat-model": {
       "types": "./src/newChatModel.ts",
       "default": "./src/newChatModel.ts"
+    },
+    "./auto-model": {
+      "types": "./src/autoModel.ts",
+      "default": "./src/autoModel.ts"
     },
     "./chat-row-details": {
       "types": "./src/chatRowDetails.ts",

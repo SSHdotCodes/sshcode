@@ -3,7 +3,11 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { guardHttpResponseWriteErrors } from "./httpResponseErrorGuard.ts";
+import {
+  allowLongUpload,
+  exemptLongUploadsFromRequestTimeout,
+  guardHttpResponseWriteErrors,
+} from "./httpResponseErrorGuard.ts";
 
 const servers: NodeHttp.Server[] = [];
 
@@ -100,5 +104,48 @@ describe("guardHttpResponseWriteErrors", () => {
     await expect(fetchStatus(port, "/")).resolves.toBe(200);
     expect(responseErrorListeners).toBeGreaterThan(0);
     expect(writeErrors).toEqual([]);
+  });
+});
+
+describe("exemptLongUploadsFromRequestTimeout", () => {
+  it("keeps the request limit on every request but an accepted upload", async () => {
+    const server = exemptLongUploadsFromRequestTimeout(
+      NodeHttp.createServer({ requestTimeout: 50, connectionsCheckingInterval: 10 }),
+    );
+    const uploadArrived = Promise.withResolvers<void>();
+    server.on("request", (request, response) => {
+      if (request.url === "/upload") {
+        allowLongUpload(request);
+        uploadArrived.resolve();
+      }
+      request.resume().on("end", () => response.end());
+    });
+    const port = await listen(server);
+    // Each request sends its headers and holds back its body.
+    const open = (path: string) => {
+      const request = NodeHttp.request({
+        host: "127.0.0.1",
+        port,
+        path,
+        method: "POST",
+        agent: false,
+        headers: { "content-length": 1 },
+      });
+      request.on("error", () => {});
+      request.flushHeaders();
+      return request;
+    };
+
+    const upload = open("/upload");
+    await uploadArrived.promise;
+    const other = open("/other");
+    // Only the server can end this request, and Node checks the older upload in the same pass.
+    await new Promise((resolve) => other.once("close", resolve));
+
+    const uploaded = new Promise<number | undefined>((resolve) =>
+      upload.once("response", (response) => resolve(response.statusCode)),
+    );
+    upload.end("x");
+    await expect(uploaded).resolves.toBe(200);
   });
 });

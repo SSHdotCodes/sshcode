@@ -364,6 +364,30 @@ it.effect(
     ),
 );
 
+it.effect(
+  "an open the server's browser never answers fails before the agent's program gives up",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* makeBroker;
+        const received = yield* Deferred.make<void>();
+        const requests = requestsFrom(yield* broker.connect(makeHost(), { preferred: true }));
+        yield* Stream.runForEach(requests, () => Deferred.succeed(received, undefined)).pipe(
+          Effect.forkScoped,
+        );
+        const opening = yield* broker
+          .invoke({ scope, operation: "open", input: {} })
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(received);
+        yield* TestClock.adjust("59 seconds");
+        expect(opening.pollUnsafe()).toMatchObject({
+          _tag: "Success",
+          value: { _tag: "PreviewAutomationTimeoutError", operation: "open" },
+        });
+      }),
+    ),
+);
+
 it.effect("preserves bounded request and remote selector diagnostics", () => {
   const locator = "role=button[name='request-secret']";
   const remoteMessage = "Unexpected token near remote-secret.";

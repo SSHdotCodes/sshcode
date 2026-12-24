@@ -13,6 +13,8 @@ import {
   parseGrokModelsCliOutput,
 } from "./status.ts";
 
+const decodeGrokSettings = Schema.decodeEffect(GrokSettings);
+
 it.layer(NodeServices.layer)("Grok status", (it) => {
   it.effect("trusts the ACP agent's cached login when the model listing reports signed out", () =>
     Effect.gen(function* () {
@@ -48,7 +50,7 @@ it.layer(NodeServices.layer)("Grok status", (it) => {
         `,
       });
       const snapshot = yield* checkGrokProviderStatus(
-        yield* Schema.decodeEffect(GrokSettings)({ enabled: true, binaryPath }),
+        yield* decodeGrokSettings({ enabled: true, binaryPath }),
         { ...process.env, XAI_API_KEY: "" },
       );
       expect(snapshot.status).toBe("ready");
@@ -89,7 +91,7 @@ it.layer(NodeServices.layer)("Grok status", (it) => {
       });
       const path = yield* Path.Path;
       const snapshot = yield* checkGrokProviderStatus(
-        yield* Schema.decodeEffect(GrokSettings)({
+        yield* decodeGrokSettings({
           enabled: true,
           binaryPath: path.relative(process.cwd(), binaryPath),
         }),

@@ -10,6 +10,7 @@ import {
   threadDetailToShell,
   type EnvironmentThreadStatus,
   type ThreadHistoryMeta,
+  type WorkingSubagent,
 } from "@t3tools/client-runtime/state/threads";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -18,11 +19,11 @@ import type { ScopedProjectRef, ScopedThreadRef, ServerConfig } from "@t3tools/c
 import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { createKeeper } from "../lib/keepValue";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import {
-  allEnvironmentProjectSnapshotsReadyAtom,
   allEnvironmentShellsBootstrappedAtom,
   environmentShellLoadedAtom,
   environmentShell,
@@ -32,6 +33,7 @@ import {
   environmentThreadDetails,
   environmentThreadShells,
   threadFamilies,
+  projectWorkShells,
   threadPickerShells,
 } from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
@@ -67,7 +69,6 @@ const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make(EMPTY_VISIBLE_TURN_ITEMS).pipe(
 const EMPTY_THREAD_HISTORY_ATOM = Atom.make<ThreadHistoryMeta>(EMPTY_THREAD_HISTORY_META).pipe(
   Atom.withLabel("web-thread-history:empty"),
 );
-
 const activeEnvironmentIdAtom = Atom.make<EnvironmentId | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("web-active-environment-id"),
@@ -147,6 +148,21 @@ export function useThreadShells(
   );
 }
 
+/**
+ * Chats without their subagents, archived ones included. Most rows are subagents and most
+ * updates come from them, so a view that never shows one stays still while they work.
+ */
+export function useTopLevelThreadShells(enabled = true): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(
+    enabled ? environmentThreadShells.topLevelThreadShellsAtom : EMPTY_THREAD_SHELLS_ATOM,
+  );
+}
+
+/** Top-level chats plus the subagents that can add to a "needs you" or unread mark themselves. */
+export function useAttentionThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(environmentThreadShells.attentionThreadShellsAtom);
+}
+
 export function useAllEnvironmentShellsBootstrapped(): boolean {
   return useAtomValue(allEnvironmentShellsBootstrappedAtom);
 }
@@ -161,19 +177,16 @@ export function useEnvironmentShellLoaded(environmentId: EnvironmentId | null): 
   return useAtomValue(atom);
 }
 
-export function useAllEnvironmentProjectSnapshotsReady(): boolean {
-  return useAtomValue(allEnvironmentProjectSnapshotsReadyAtom);
-}
-
+/** `withLastWork` adds the idle subagents that can be a project's last work. */
 export function useThreadShellsForProjectRefs(
   refs: ReadonlyArray<ScopedProjectRef>,
-  includeIdleSubagents = false,
+  withLastWork = false,
 ): ReadonlyArray<EnvironmentThreadShell> {
-  const shells = includeIdleSubagents ? threadPickerShells : environmentThreadShells;
+  const shells = withLastWork ? projectWorkShells : environmentThreadShells;
   return useAtomValue(shells.threadShellsForProjectRefsAtom(refs));
 }
 
-/** Load omitted project chats before an action that chooses among all of them. */
+/** Load a project's last work, idle subagents included, before an action that goes on from it. */
 export async function loadProjectThreadShells(ref: ScopedProjectRef) {
   const state = appAtomRegistry.get(environmentShell.stateValueAtom(ref.environmentId));
   if (
@@ -181,13 +194,18 @@ export async function loadProjectThreadShells(ref: ScopedProjectRef) {
     state.snapshot._tag === "Some" &&
     state.snapshot.value.idleAppOwnedSubagentsOmitted === true
   ) {
-    await Effect.runPromise(
-      AtomRegistry.getResult(appAtomRegistry, threadFamilies.allFamilyAtom(ref.environmentId), {
-        suspendOnWaiting: true,
-      }).pipe(Effect.ignore),
+    // If the optional read fails or is interrupted, use the shells already available.
+    await Effect.runPromiseExit(
+      AtomRegistry.getResult(
+        appAtomRegistry,
+        threadFamilies.projectsFamilyAtom(ref.environmentId),
+        {
+          suspendOnWaiting: true,
+        },
+      ),
     );
   }
-  return appAtomRegistry.get(threadPickerShells.threadShellsForProjectRefsAtom([ref]));
+  return appAtomRegistry.get(projectWorkShells.threadShellsForProjectRefsAtom([ref]));
 }
 
 export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | null {
@@ -270,10 +288,69 @@ export function useChildThreadInputs(ref: ScopedThreadRef | null) {
   );
 }
 
+const NO_WORKING_SUBAGENTS_ATOM = Atom.make<ReadonlyArray<WorkingSubagent>>([]);
+
+/** The subagents of a lead that have work left, wherever they run. */
+export function useWorkingSubagents(lead: ScopedThreadRef | null): ReadonlyArray<WorkingSubagent> {
+  return useAtomValue(
+    lead === null ? NO_WORKING_SUBAGENTS_ATOM : environmentThreadShells.workingSubagentsAtom(lead),
+  );
+}
+
 export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadAtom(ref),
   );
+}
+
+function partAtom<Whole, Part>(whole: Atom.Atom<Whole | null>, select: (whole: Whole) => Part) {
+  const keep = createKeeper<Part | null>();
+  return Atom.make((get): Part | null => {
+    const value = get(whole);
+    return keep(value === null ? null : select(value));
+  });
+}
+
+/**
+ * One part of a chat's row, such as its branch. A working chat's whole row changes several times
+ * a second. `select` returns a value or a flat object of them, and must be the same function on
+ * every render.
+ */
+export function useThreadShellPart<Part>(
+  ref: ScopedThreadRef | null,
+  select: (shell: EnvironmentThreadShell) => Part,
+): Part | null {
+  const key = ref === null ? null : threadKey(ref);
+  const atom = useMemo(
+    () =>
+      partAtom(
+        key === null
+          ? EMPTY_THREAD_SHELL_ATOM
+          : environmentThreadShells.threadShellAtom(parseThreadKey(key)),
+        select,
+      ),
+    [key, select],
+  );
+  return useAtomValue(atom);
+}
+
+/** One part of an open chat, read like `useThreadShellPart`. The whole changes as text streams. */
+export function useThreadProjectionPart<Part>(
+  ref: ScopedThreadRef | null,
+  select: (projection: EnvironmentThread["projection"]) => Part,
+): Part | null {
+  const key = ref === null ? null : threadKey(ref);
+  const atom = useMemo(
+    () =>
+      partAtom(
+        key === null
+          ? EMPTY_THREAD_PROJECTION_ATOM
+          : environmentThreadDetails.threadAtom(parseThreadKey(key)),
+        (thread: EnvironmentThread) => select(thread.projection),
+      ),
+    [key, select],
+  );
+  return useAtomValue(atom);
 }
 
 export function useThreadStatus(ref: ScopedThreadRef | null): EnvironmentThreadStatus {
@@ -431,6 +508,15 @@ export function readEnvironmentSupportsAutoSettleOptOut(environmentId: Environme
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
       .threadAutoSettleOptOut === true
+  );
+}
+
+/** Whether the environment's server keeps a chat's notifications muted, phone alerts included.
+    Same version-skew contract as settlement. */
+export function readEnvironmentSupportsNotificationMute(environmentId: EnvironmentId): boolean {
+  return (
+    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
+      .threadNotificationMute === true
   );
 }
 

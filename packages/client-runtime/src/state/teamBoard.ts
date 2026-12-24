@@ -518,6 +518,17 @@ export function teamBoardHasHistory(snapshot: TeamBoardSnapshot | null): boolean
   return teamBoardHistory(snapshot) !== null;
 }
 
+/**
+ * What a chat's "Team board" opens: the board itself while a push runs or when it is the only
+ * one kept, else the list of past pushes. Null hides it.
+ */
+export function teamBoardOpens(snapshot: TeamBoardSnapshot | null): "board" | "history" | null {
+  if (teamBoardPill(snapshot, null) !== null) return "board";
+  const history = teamBoardHistory(snapshot);
+  if (history === null) return null;
+  return history.kind === "ended" ? "board" : "history";
+}
+
 /** "3 past pushes", or "10+ past pushes" while older pages remain. */
 export function teamBoardHistoryLabel(history: TeamBoardHistory, postCount: number): string {
   if (history.kind === "ended") {
@@ -812,28 +823,6 @@ export function teamBoardFiles(
 ): ReadonlyArray<TeamBoardFile> {
   if (taskId == null) return files;
   return files.filter((file) => file.agents.some((agent) => agent.author.taskId === taskId));
-}
-
-type TeamBoardDriver = OrchestrationV2Subagent["driver"];
-const DRIVER_ENTRY = "\u0001";
-const DRIVER_PAIR = "\u0002";
-
-/**
- * Authors' providers as a string that changes only when one does, so a client can memoize the
- * lookup on it and rows keep their props while the chat's task records churn.
- */
-export function teamBoardDriversKey(subagents: ReadonlyArray<OrchestrationV2Subagent>): string {
-  return subagents.map((task) => `${task.id}${DRIVER_PAIR}${task.driver}`).join(DRIVER_ENTRY);
-}
-
-export function teamBoardDriversFromKey(key: string): ReadonlyMap<string, TeamBoardDriver> {
-  if (key.length === 0) return new Map();
-  return new Map(
-    key.split(DRIVER_ENTRY).map((entry) => {
-      const [taskId, driver] = entry.split(DRIVER_PAIR) as [string, TeamBoardDriver];
-      return [taskId, driver];
-    }),
-  );
 }
 
 export function teamBoardAuthorKey(author: TeamBoardPost["author"]): string {

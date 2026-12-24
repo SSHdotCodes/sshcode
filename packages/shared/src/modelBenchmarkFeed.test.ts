@@ -273,6 +273,31 @@ describe("the built-in table", () => {
     });
   });
 
+  it("pairs claude-sonnet-5-6 task sizes with the matching live speeds at each effort", () => {
+    const sizes = {
+      max: 221098,
+      xhigh: 100196,
+      high: 56733,
+      medium: 32059,
+      low: 24620,
+    } as const;
+    const rows = Object.keys(sizes).map((effort, index) =>
+      row(effort === "max" ? "claude-sonnet-5-6" : `claude-sonnet-5-6-${effort}`, {
+        name: `Claude Sonnet 5.6 (${effort})`,
+        intelligenceIndex: 59,
+        outputTokensPerSecond: 160 + index,
+      }),
+    );
+    const matched = benchmarkFeedRowsFor(MODEL_BENCHMARKS, ["claude-sonnet-5-6"], rows);
+    const next = applyBenchmarkFeed(MODEL_BENCHMARKS, feed(matched));
+    Object.entries(sizes).forEach(([effort, size], index) => {
+      expect(benchmarkFor("claude-sonnet-5-6", benchmarksAtEffort(next, effort))).toMatchObject({
+        outputTokensPerTask: size,
+        outputTokensPerSecond: 160 + index,
+      });
+    });
+  });
+
   it.each([
     ["gemini-3.8-flash", "gemini-3-8-flash", "high", 98940],
     ["gemini-4-argon", "gemini-4-argon", "high", 116368],
@@ -298,6 +323,8 @@ describe("the built-in table", () => {
     ["mistral-5-0-flash", "mistral-5-0-flash", "max", 135458],
     ["mistral-5-0-nano", "mistral-5-0-nano", "max", 134369],
     ["gemini-helium-medium", "gemini-helium-medium", "medium", 44277],
+    ["claude-sonnet-5-6", "claude-sonnet-5-6", "max", 221098],
+    ["claude-sonnet-5-6-medium", "claude-sonnet-5-6-medium", "medium", 32059],
   ] as const)("pairs %s with its published task size and live speed", (id, slug, effort, size) => {
     const rows = benchmarkFeedRowsFor(
       MODEL_BENCHMARKS,

@@ -36,6 +36,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as Electron from "electron";
 
+import { focusedMainWindow, isChatWindow } from "../electron/chatWindows.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -426,9 +427,12 @@ async function captureSource({
   let linuxWindow: LinuxWindowMetadata | undefined;
   let linuxFeedback: LinuxCaptureFeedback | undefined;
   let linuxActivationFailure: { readonly cause: unknown } | undefined;
+  // A capture is added to a message in the main window, never in a chat's own window.
   const destinationWindow =
-    Electron.BrowserWindow.getFocusedWindow() ??
-    Electron.BrowserWindow.getAllWindows().find((window) => !window.isDestroyed());
+    focusedMainWindow() ??
+    Electron.BrowserWindow.getAllWindows().find(
+      (window) => !window.isDestroyed() && !isChatWindow(window),
+    );
   const destinationWindowBounds = destinationWindow?.getBounds();
   {
     const revealPreparation =

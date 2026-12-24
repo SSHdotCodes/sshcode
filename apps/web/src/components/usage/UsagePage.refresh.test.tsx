@@ -284,7 +284,7 @@ it.each([0, 1])(
     });
     expect(state.refreshProviders).toHaveBeenCalledWith({
       environmentId: `test-${environmentNumber}`,
-      input: {},
+      input: { limitsOnly: true },
     });
     expect(
       JSON.stringify(renderer.toJSON(), (key, value) => (key === "props" ? undefined : value)),
@@ -368,7 +368,10 @@ it("waits for connection and refreshes new environments during a slow refresh", 
   state.presentations = new Map([...state.presentations, [nextId, presentation]]);
   await act(() => renderer.update(<UsagePage />));
   expect(state.refreshProviders).toHaveBeenCalledTimes(2);
-  expect(state.refreshProviders).toHaveBeenLastCalledWith({ environmentId: nextId, input: {} });
+  expect(state.refreshProviders).toHaveBeenLastCalledWith({
+    environmentId: nextId,
+    input: { limitsOnly: true },
+  });
   await act(() => finishRefresh());
 });
 
@@ -399,7 +402,7 @@ it("keeps manual refresh busy until the already-running automatic check settles"
   expect(button().props["aria-busy"]).toBe(false);
   expect(state.refreshProviders).toHaveBeenCalledTimes(2);
   expect(state.refreshProviders).toHaveBeenLastCalledWith(
-    expect.objectContaining({ input: { fresh: true } }),
+    expect.objectContaining({ input: { fresh: true, limitsOnly: true } }),
   );
 });
 

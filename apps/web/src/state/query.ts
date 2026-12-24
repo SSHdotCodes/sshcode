@@ -17,7 +17,8 @@ export interface EnvironmentQueryView<A, E = unknown> {
   readonly refresh: () => void;
 }
 
-export function formatEnvironmentQueryError(cause: Cause.Cause<unknown>): string {
+export function formatEnvironmentQueryError(cause: Cause.Cause<unknown>): string | null {
+  if (Cause.hasInterruptsOnly(cause)) return null;
   const error = Cause.squash(cause);
   return error instanceof Error && error.message.trim().length > 0
     ? error.message
@@ -41,7 +42,7 @@ export function useEnvironmentQuery<A, E>(
     error: result._tag === "Failure" ? formatEnvironmentQueryError(result.cause) : null,
     failure:
       result._tag === "Failure" ? Option.getOrNull(Cause.findErrorOption(result.cause)) : null,
-    isPending: atom !== null && result.waiting,
+    isPending: atom !== null && (result.waiting || AsyncResult.isInterrupted(result)),
     isSuccess: result._tag === "Success",
     refresh,
   };

@@ -31,6 +31,8 @@
  */
 import type { UsageTokenTotals } from "@t3tools/contracts";
 
+import { memoizeText } from "./memoizeText.ts";
+
 export type ModelPickKind = "quality" | "value" | "speed" | "frugal";
 export const MODEL_PICK_KINDS = ["quality", "value", "speed", "frugal"] as const;
 
@@ -454,7 +456,7 @@ export function benchmarksAtEffort<
 }
 
 /** Lower-case id without harness prefixes, account suffixes or punctuation variants. */
-export function normalizeModelId(id: string): string {
+export const normalizeModelId = memoizeText((id) => {
   let value = id.toLowerCase();
   // Some harnesses key a model as a JSON pair: ["machine","model"].
   value = value.replace(/[[\]"]/g, "").replace(/,/g, "/");
@@ -465,7 +467,7 @@ export function normalizeModelId(id: string): string {
     .replace(/[._\s]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
-}
+});
 
 function containsAtBoundary(haystack: string, needle: string): boolean {
   let from = 0;
@@ -480,24 +482,36 @@ function containsAtBoundary(haystack: string, needle: string): boolean {
   return false;
 }
 
+/** Each table's names, normalized once, and the row every asked model id found. */
+const benchmarkLookups = new WeakMap<
+  PickBenchmarks["models"],
+  (normalizedId: string) => PickBenchmarkModel | undefined
+>();
+
 /** The benchmark row for a model id; the longest matching name wins. */
 export function benchmarkFor(
   model: string,
   benchmarks: PickBenchmarks,
 ): PickBenchmarkModel | undefined {
-  const normalized = normalizeModelId(model);
-  let best: PickBenchmarkModel | undefined;
-  let bestLength = 0;
-  for (const row of benchmarks.models) {
-    for (const name of [row.id, ...(row.aliases ?? [])]) {
-      const key = normalizeModelId(name);
-      if (key.length > bestLength && containsAtBoundary(normalized, key)) {
-        best = row;
-        bestLength = key.length;
+  let lookup = benchmarkLookups.get(benchmarks.models);
+  if (lookup === undefined) {
+    const names = benchmarks.models.flatMap((row) =>
+      [row.id, ...(row.aliases ?? [])].map((name) => ({ row, key: normalizeModelId(name) })),
+    );
+    lookup = memoizeText((normalized) => {
+      let best: PickBenchmarkModel | undefined;
+      let bestLength = 0;
+      for (const { row, key } of names) {
+        if (key.length > bestLength && containsAtBoundary(normalized, key)) {
+          best = row;
+          bestLength = key.length;
+        }
       }
-    }
+      return best;
+    });
+    benchmarkLookups.set(benchmarks.models, lookup);
   }
-  return best;
+  return lookup(normalizeModelId(model));
 }
 
 const GENERIC_WINDOW_WORDS = new Set([

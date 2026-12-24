@@ -1345,6 +1345,8 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   childWork?: { readonly directory: string; readonly typeName: string },
   sessionLog?: {
     readonly directory: string;
+    /** The instance's own folder, which the app passes before the CLI's. */
+    readonly profile?: string;
     readonly onPromptEnd: Effect.Effect<void>;
     readonly resume?: boolean;
     readonly onWaitingForWake?: Effect.Effect<void>;
@@ -1529,7 +1531,12 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     },
     ...(childWork === undefined && sessionLog === undefined
       ? {}
-      : { childWorkDirectories: [childWork?.directory ?? sessionLog!.directory] }),
+      : {
+          childWorkDirectories: [
+            ...(sessionLog?.profile === undefined ? [] : [sessionLog.profile]),
+            childWork?.directory ?? sessionLog!.directory,
+          ],
+        }),
   });
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
     runtimeMode: "full-access",
@@ -2850,6 +2857,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "antigravity-silent-" });
+    const profile = path.join(directory, "antigravity-acp");
+    yield* fs.makeDirectory(profile);
     const conversations = path.join(directory, "conversations");
     yield* fs.makeDirectory(conversations);
     const database = yield* Effect.acquireRelease(
@@ -2872,7 +2881,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       { kind: "other", title: "Check notes" },
       { agentVersion: "1.5.25", holdsFirstPrompt: true },
       undefined,
-      { directory, onPromptEnd: Effect.void },
+      { directory, profile, onPromptEnd: Effect.void },
     );
     yield* opened.startTurn(1, false);
     yield* opened.awaitFirstPrompt;
@@ -2885,7 +2894,21 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       toolCallId: opened.command.toolCallId,
       status: "completed",
     });
-    return { ...opened, directory };
+    return {
+      ...opened,
+      directory,
+      addStep: (index: number, type: number, payload: Uint8Array) => {
+        add.run(index, type, 3, payload);
+      },
+      untilRetry: (attempt: number) =>
+        opened.until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "error" &&
+            event.turnItem.status === "running" &&
+            event.turnItem.retry?.attempt === attempt,
+        ),
+    };
   });
 
   it.effect.each([
@@ -3044,6 +3067,66 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         yield* opened.throughTerminal;
         assert.equal(opened.cancels(), scenario === "restart" ? 1 : 0);
       }).pipe(Effect.provide(layerSession)),
+  );
+
+  // agy 1.6.3 records each failed model request as an error step and sends its client nothing.
+  it.effect("shows the model requests agy retries, and that one got through", () =>
+    Effect.gen(function* () {
+      const nested = (field: number, bytes: Uint8Array) => {
+        const varint = (value: number): number[] =>
+          value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...varint(value >> 7)];
+        return Buffer.concat([
+          Buffer.from([...varint(field * 8 + 2), ...varint(bytes.length)]),
+          bytes,
+        ]);
+      };
+      const failed = (attempt: number) =>
+        nested(
+          24,
+          nested(
+            3,
+            nested(
+              2,
+              Buffer.from(
+                `API error (attempt ${attempt}): Error 503, Message: The model is overloaded. Please try again later., Status: UNAVAILABLE, Details: []`,
+              ),
+            ),
+          ),
+        );
+      const opened = yield* openSilentPrompt({ status: 2 });
+      opened.addStep(5, 17, failed(1));
+      yield* TestClock.adjust("4 seconds");
+      yield* opened.untilRetry(1);
+      opened.addStep(6, 17, failed(2));
+      yield* TestClock.adjust("4 seconds");
+      yield* opened.untilRetry(2);
+      // Nothing new was recorded, so nothing is repeated.
+      yield* TestClock.adjust("8 seconds");
+      opened.addStep(7, 15, Buffer.from([0xa2, 0x01, 0]));
+      yield* opened.send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Here is the chart." },
+      });
+      const rows = (yield* opened.until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "error" &&
+          event.turnItem.status === "completed",
+      )).flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "error"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.lengthOf(rows, 1);
+      assert.equal(rows[0]?.retry?.attempt, 2);
+      assert.deepInclude(rows[0]?.failure, {
+        code: "UNAVAILABLE",
+        message: "The model is overloaded. Please try again later.",
+      });
+      yield* opened.finishFirstPrompt;
+      const terminal = (yield* opened.throughTerminal).at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
   );
 
   const errorScenarios = [

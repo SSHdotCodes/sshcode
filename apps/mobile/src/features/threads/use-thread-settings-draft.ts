@@ -91,12 +91,25 @@ export function useThreadSettingsDraft(props: {
     [pendingModel, pendingOptions, props.selectedModel],
   );
   const descriptors = useMemo(() => {
-    if (pendingModel)
-      return resolveProviderOptionDescriptors({
-        capabilities: pendingModel.capabilities,
-        selections: pendingModel.selection.options,
-      });
-    return props.optionDescriptors.map((descriptor) => {
+    const source = pendingModel
+      ? resolveProviderOptionDescriptors({
+          capabilities: pendingModel.capabilities,
+          selections: pendingModel.selection.options,
+        })
+      : props.optionDescriptors;
+    const resetId = pendingPick?.effort?.value === null ? pendingPick.effort.id : undefined;
+    if (!resetId && (pendingModel || !pendingOptions)) return source;
+    return source.map((descriptor) => {
+      // The sheet received currentValue with the previous selection applied.
+      // Reset previews the projected choice until Save updates the draft.
+      if (descriptor.type === "select" && resetId === descriptor.id) {
+        const currentValue =
+          descriptor.effortSource === "personal"
+            ? (descriptor.harnessValue ?? descriptor.nativeValue)
+            : (descriptor.options.find((choice) => choice.isDefault)?.id ?? descriptor.nativeValue);
+        return { ...descriptor, currentValue };
+      }
+      if (pendingModel) return descriptor;
       const value = pendingOptions?.find((option) => option.id === descriptor.id)?.value;
       if (descriptor.type === "boolean" && typeof value === "boolean")
         return { ...descriptor, currentValue: value };
@@ -104,7 +117,7 @@ export function useThreadSettingsDraft(props: {
         return { ...descriptor, currentValue: value };
       return descriptor;
     });
-  }, [pendingModel, pendingOptions, props.optionDescriptors]);
+  }, [pendingModel, pendingOptions, pendingPick, props.optionDescriptors]);
   const applyOptionChange = (id: string, value: string | boolean) => {
     const descriptor = descriptors.find((candidate) => candidate.id === id);
     if (descriptor?.type === "select" && descriptor.promptInjectedValues?.length) {

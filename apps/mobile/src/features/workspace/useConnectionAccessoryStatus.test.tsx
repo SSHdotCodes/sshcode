@@ -68,7 +68,29 @@ describe("connection accessory", () => {
     expect(render(connected)).toBe("quiet");
     // A second interruption gets its own grace period.
     expect(render(connecting)).toBe("quiet");
-    expect(advance(799)).toBe("quiet");
+    expect(advance(1_999)).toBe("quiet");
+    expect(advance(1)).toBe("connecting");
+  });
+
+  it("does not mention a drop that recovers within two seconds, whatever it reported", () => {
+    render(connected);
+    render({ ...connecting, connectionError: "The connection closed." });
+    expect(advance(900)).toBe("quiet");
+    render(connecting);
+    expect(advance(1_000)).toBe("quiet");
+    expect(render(connected)).toBe("quiet");
+    expect(advance(5_000)).toBe("quiet");
+  });
+
+  it("keeps a short drop quiet even when mounted mid-drop after a prior connection", () => {
+    expect(
+      render({
+        ...connecting,
+        hasConnectedEnvironment: true,
+        connectionError: "The connection closed.",
+      }),
+    ).toBe("quiet");
+    expect(advance(1_999)).toBe("quiet");
     expect(advance(1)).toBe("connecting");
   });
 

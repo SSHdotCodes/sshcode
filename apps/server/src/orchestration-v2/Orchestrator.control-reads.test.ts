@@ -148,9 +148,7 @@ it.effect("message dispatch seeks control items without walking the thread's too
           query.includes("MIN(ordinal) AS ordinal") || query.includes("node.kind IN ('tool_call'"),
       ),
     );
-    const nodeRead = statements.find((query) =>
-      query.includes("SELECT payload_json, node.node_id"),
-    );
+    const nodeRead = statements.find((query) => query.includes("AS payload_json, node.node_id"));
     assert.ok(nodeRead);
     const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${nodeRead}`);
     assert.match(
@@ -2918,6 +2916,109 @@ it.effect(
       const deleted = yield* projections.getThreadProjection(threadId);
       assert.isNotNull(deleted.thread.deletedAt);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("commands about live work or one turn leave the chat's other ended turns unread", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:light-run-reads");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-light-run-reads"),
+      threadId,
+      projectId: ProjectId.make("project:light-run-reads"),
+      title: "Light reads",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const runId = (ordinal: number) => RunId.make(`run:light-run-reads:${ordinal}`);
+    const run = (ordinal: number, status: "failed" | "completed" | "running") =>
+      projections.apply({
+        id: EventId.make(`light-run-reads:${ordinal}:${status}`),
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: runId(ordinal),
+          threadId,
+          ordinal,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`message:light-run-reads:${ordinal}`),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: status === "running" ? null : now,
+          checkpointId: null,
+          contextHandoffId: null,
+          ...(status === "failed"
+            ? {
+                automaticProviderRetry: {
+                  status: "scheduled" as const,
+                  attempt: 1,
+                  scheduledAt: DateTime.formatIso(now),
+                },
+              }
+            : {}),
+        },
+      });
+    yield* run(1, "failed");
+    yield* run(2, "completed");
+    yield* run(3, "running");
+
+    const { statements, tracer } = traceStatements();
+    const accepts = (name: string, command: object) =>
+      orchestrator
+        .dispatch({ ...command, commandId: CommandId.make(name), threadId } as never)
+        .pipe(Effect.withTracer(tracer), Effect.result, Effect.map(Result.isSuccess));
+    const bindWorktree = {
+      type: "thread.metadata.update",
+      worktreePath: "/repo/worktree",
+      branch: "task",
+    };
+    const setTools = {
+      type: "thread.tool-overrides.set",
+      toolOverrides: { mcpServers: { github: true } },
+    };
+    // Work in progress refuses both, and ended turns alone refuse neither.
+    assert.isFalse(yield* accepts("bind-while-running", bindWorktree));
+    assert.isFalse(yield* accepts("tools-while-running", setTools));
+    assert.isFalse(
+      yield* accepts("stop-unknown-subagent", {
+        type: "subagent.stop",
+        runId: runId(3),
+        subagentId: NodeId.make("unknown"),
+      }),
+    );
+    assert.isTrue(
+      yield* accepts("cancel-one-retry", { type: "provider-retry.cancel", runId: runId(1) }),
+    );
+    yield* run(3, "completed");
+    assert.isTrue(yield* accepts("tools-once-ended", setTools));
+    assert.isTrue(yield* accepts("bind-once-ended", bindWorktree));
+
+    const after = yield* projections.getThreadProjection(threadId);
+    assert.equal(after.runs[0]?.automaticProviderRetry?.status, "cancelled");
+    assert.equal(after.thread.worktreePath, "/repo/worktree");
+    assert.deepEqual(
+      statements.filter(
+        (query) =>
+          /FROM orchestration_v2_projection_runs\s[^]*ORDER BY ordinal ASC/.test(query) &&
+          !/status IN|run_id IN/.test(query),
+      ),
+      [],
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a change to a thread's tool overrides keeps its session until a safe turn start", () =>

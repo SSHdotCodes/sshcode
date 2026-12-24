@@ -20,12 +20,14 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   layer as healthLayer,
+  makeHealthEventFilter,
   makeModelAvailabilityTracker,
   providerHealthUpdate,
 } from "./ProviderHealthReactor.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { makeModelFailureTracker, modelFailureNote } from "../provider/modelFailures.ts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 
 const at = DateTime.makeUnsafe("2026-11-03T20:00:00.000Z");
@@ -478,6 +480,31 @@ it.effect("keeps processing provider health after one failed run lookup", () =>
   }),
 );
 
+it("lets one output item per run through at a time, and the first after any error", () => {
+  let now = 0;
+  const passes = makeHealthEventFilter(() => now);
+  const output = (run: string): OrchestrationV2DomainEvent => ({
+    ...errorItem({ class: "usage_limit" }),
+    type: "turn-item.updated",
+    runId: RunId.make(run),
+    payload: {
+      ...errorItem({ class: "usage_limit" }).payload,
+      type: "assistant_message",
+      status: "running",
+      text: "working...",
+    } as never,
+  });
+  expect([passes(output("a")), passes(output("a")), passes(output("b"))]).toEqual([
+    true,
+    false,
+    true,
+  ]);
+  now = 2_000;
+  expect([passes(output("a")), passes(output("a"))]).toEqual([true, false]);
+  expect(passes(errorItem({ class: "billing_error" }))).toBe(true);
+  expect(passes(output("a"))).toBe(true);
+});
+
 it.effect(
   "skips setProviderRecentFailure clears on streaming output when provider has no recentFailure",
   () =>
@@ -560,6 +587,17 @@ describe("providerHealthUpdate", () => {
     expect(activeProviderFailure(snapshot, Date.parse(resetAt))).toBeNull();
     expect(providerHealthUpdate(errorItem({ class: kind }, "running"))).toBeNull();
     expect(providerHealthUpdate(runUpdated("completed"))?.failure).toBeNull();
+  });
+
+  it("a model the account cannot use says nothing about the account", () => {
+    const failure = makeProviderFailure({
+      class: "provider_error",
+      code: "modelNotFound",
+      message: "The model `gpt-9` does not exist or you do not have access to it.",
+    });
+    expect(
+      providerHealthUpdate(errorItem({ class: failure.class, message: failure.message })),
+    ).toBeNull();
   });
 
   it("uses a reported billing reset and bounds failures with no reset", () => {

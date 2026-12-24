@@ -68,7 +68,10 @@ const trackProjects = Effect.gen(function* () {
     }
   }
 
-  yield* orchestrator.streamDomainEvents.pipe(
+  const events = Orchestrator.streamDomainEventsFiltered(orchestrator, {
+    eventTypes: ["thread.deleted", "thread.created", "thread.metadata-updated"],
+  });
+  yield* events.pipe(
     Stream.runForEach((event) =>
       Effect.gen(function* () {
         if (event.type === "thread.deleted") {

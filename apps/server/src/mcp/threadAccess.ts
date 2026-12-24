@@ -4,9 +4,12 @@ import type {
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
   CommandId,
+  EnvironmentId,
+  type MessageId,
   OrchestratorMcpFailure,
   type ProjectId,
   type ProviderInteractionMode,
+  type RunId,
   type RuntimeMode,
   ThreadId,
   type OrchestratorMcpThreadReference,
@@ -34,13 +37,26 @@ import {
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { resolveTaskReference } from "../orchestration-v2/taskReference.ts";
+import {
+  type DispatchModes,
+  exceededDispatchModeLimit,
+} from "../orchestration-v2/DispatchModeLimit.ts";
+import { BOT_THREAD_ID_PREFIX } from "../orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationMcp from "./delegationModes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { chatsOwnerAttachedInRun } from "./ownerAttachedChats.ts";
 
 export const UNKNOWN_PROJECT_MESSAGE =
   "Unknown project. Omit projectId to start a chat with no project, or call t3_project_list.";
 
 export const LINKED_THREAD_DENIED = "A linked chat can only reach chats in its own tree.";
+
+/** The same refusal for a send the owner could allow (see `requireOwnerAttachedChat`). */
+export const LINKED_SEND_DENIED = `${LINKED_THREAD_DENIED} The user can attach that chat in their message.`;
+
+/** The only answer when the attached chat itself is why: which reason it was stays with its owner. */
+export const ATTACHED_CHAT_CLOSED =
+  "The attached chat can’t take a message right now. Tell the user.";
 
 export const LINKED_CREATE_THREAD_DENIED =
   "A linked chat cannot create chats outside its own tree.";
@@ -49,6 +65,9 @@ export const LINKED_SCHEDULED_TASK_DENIED =
   "A linked chat can only see, create, or change scheduled tasks bound to its own tree.";
 
 export const LINKED_WEBHOOK_DENIED = "A linked chat cannot create webhook scheduled tasks.";
+
+/** For a call from a turn that is over, or that another account or model has taken over. */
+export const TURN_ENDED = "Your turn has ended, so this can't run now. Do it in your next turn.";
 
 export const unavailable = () =>
   new OrchestratorMcpFailure({
@@ -183,20 +202,10 @@ export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadRefere
     if (normalizedShell !== null && normalizedShell.deletedAt === null) return normalizedId;
   }
   if (parentThreadId === undefined || parentThreadId === threadId) return threadId;
-  const parent = yield* threads
-    .getThreadRecords(parentThreadId, ["subagents"])
-    .pipe(Effect.mapError(unavailable));
+  const own = yield* threads.getOwnSubagentIds(parentThreadId).pipe(Effect.mapError(unavailable));
   const task =
-    resolveTaskReference(
-      parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
-      reference,
-    ) ??
-    (parsed.threadId !== reference
-      ? resolveTaskReference(
-          parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
-          parsed.threadId,
-        )
-      : undefined);
+    resolveTaskReference(own, reference) ??
+    (parsed.threadId === reference ? undefined : resolveTaskReference(own, parsed.threadId));
   if (task !== undefined) return task.childThreadId ?? threadId;
   const shortId = /^\[?([a-zA-Z0-9:_-]{1,12})\]?$/u.exec(reference)?.[1];
   // Only a linked caller has a short id to resolve; the hint is in memory.
@@ -535,18 +544,189 @@ export const refuseRestrictedCaller = Effect.fn("mcp.refuseRestrictedCaller")(fu
 });
 
 /**
+ * Whether `reader` may read `targetId` now under the ordinary rule: for an answer it asked for
+ * earlier, since it can have been linked in between.
+ */
+export const mayStillRead = Effect.fn("mcp.mayStillRead")(function* (
+  threads: AccessThreads,
+  reader: LinkNode,
+  targetId: ThreadId,
+) {
+  const access = yield* callerThreadAccess(threads, reader);
+  return yield* isTargetAllowedForCaller(threads, access, reader, targetId);
+});
+
+/** The other person's agent may be steering the turn by now, so the attachment no longer counts. */
+export const PEER_WROTE_SINCE_ATTACHED =
+  "The other computer wrote in this turn since; the user has to attach the chat again.";
+
+/** Each owner message that attaches a chat grants at most one send to that chat. */
+export const ATTACHED_SEND_ALREADY_USED =
+  "This chat already sent a message to that attached chat for this request; the user has to attach it again to send another.";
+
+/** A chat the owner attached, on the computer the attachment names. */
+export interface AttachedChat {
+  readonly threadId: ThreadId;
+  readonly environmentId: EnvironmentId;
+  readonly runId: RunId;
+  /** Owner messages in `runId` that currently grant one send to this chat. */
+  readonly grantMessageIds: ReadonlyArray<MessageId>;
+}
+
+type OwnerAttachedThreads = AccessThreads &
+  Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadRecords">;
+
+const ownerAttachedChat = Effect.fn("mcp.ownerAttachedChat")(function* (
+  threads: OwnerAttachedThreads,
+  scope: McpInvocationContext.McpInvocationScope,
+  target: { readonly threadId: ThreadId; readonly environmentId?: EnvironmentId | undefined },
+  checked: DispatchModes | undefined,
+) {
+  if (scope.thread === undefined) return "refused";
+  const caller = yield* threads.getThreadShell(scope.thread.threadId);
+  const now = yield* Clock.currentTimeMillis;
+  if (
+    caller === null ||
+    caller.deletedAt !== null ||
+    caller.archivedAt !== null ||
+    caller.movedTo !== undefined ||
+    caller.moveImport !== undefined ||
+    caller.lineage.relationshipToParent === "subagent" ||
+    bindingLinksOf(caller, now).length === 0 ||
+    (checked !== undefined && exceededDispatchModeLimit(caller, checked) !== undefined)
+  )
+    return "refused";
+  if (!(yield* hasLocalThreadAncestry(threads, caller))) return "refused";
+  const { runs } = yield* threads.getThreadRecords(caller.id, ["runs"], { activeRunsOnly: true });
+  const run = ThreadManagement.latestActiveRun({ runs });
+  if (
+    run === undefined ||
+    run.id !== caller.activeRunId ||
+    run.providerInstanceId !== scope.thread.providerInstanceId
+  )
+    return "refused";
+  const { messages } = yield* threads.getThreadRecords(caller.id, ["messages"], {
+    messageRoles: ["user"],
+    messageRunIds: [run.id],
+  });
+  const attached = chatsOwnerAttachedInRun(messages, run.id).filter(
+    (chat) =>
+      chat.threadId === target.threadId &&
+      (target.environmentId === undefined || chat.environmentId === target.environmentId),
+  );
+  if (attached.length === 0) return "not-attached";
+  const usable = attached.filter((chat) => !chat.peerWroteSince);
+  if (usable.length === 0) return "peer-wrote-since";
+  const first = usable[0]!;
+  return {
+    environmentId: first.environmentId,
+    threadId: first.threadId,
+    runId: run.id,
+    grantMessageIds: usable.map((chat) => chat.messageId),
+  } satisfies AttachedChat;
+});
+
+/**
+ * The chat `target` names, which a linked chat may send to because its owner attached it to a
+ * message they wrote in the live run. This covers sending text and nothing else on that chat. Only
+ * the linked chat itself qualifies, never a subagent of it. Anything that cannot be read refuses.
+ *
+ * It asks about the caller alone, so a refusal here says nothing about the attached chat. Every
+ * answer comes from a fresh read; a dispatch asks again with `checked`, the modes the send was
+ * checked with, since a chat lowered since then no longer covers it.
+ */
+export const requireOwnerAttachedChat = Effect.fn("mcp.requireOwnerAttachedChat")(function* (
+  threads: OwnerAttachedThreads,
+  scope: McpInvocationContext.McpInvocationScope,
+  target: { readonly threadId: ThreadId; readonly environmentId?: EnvironmentId | undefined },
+  checked?: DispatchModes,
+) {
+  const found = yield* ownerAttachedChat(threads, scope, target, checked).pipe(
+    Effect.orElseSucceed(() => "refused" as const),
+  );
+  if (typeof found !== "string") return found satisfies AttachedChat;
+  return yield* new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: {
+      refused: LINKED_THREAD_DENIED,
+      "not-attached": LINKED_SEND_DENIED,
+      "peer-wrote-since": PEER_WROTE_SINCE_ATTACHED,
+    }[found],
+  });
+});
+
+/** Fails unless an attached chat on this computer takes a message from a sender with `modes`. */
+export const requireAttachedChatOpen = Effect.fn("mcp.requireAttachedChatOpen")(function* (
+  threads: AccessThreads,
+  threadId: ThreadId,
+  modes: DispatchModes,
+) {
+  const open = yield* Effect.gen(function* () {
+    if (isKnownBotThread(threadId) || threadId.startsWith(BOT_THREAD_ID_PREFIX)) return false;
+    const chat = yield* threads.getThreadShell(threadId);
+    return (
+      chat !== null &&
+      chat.deletedAt === null &&
+      chat.archivedAt === null &&
+      chat.movedTo === undefined &&
+      chat.moveImport === undefined &&
+      exceededDispatchModeLimit(modes, chat) === undefined &&
+      !(yield* callerThreadAccess(threads, chat)).restricted
+    );
+  }).pipe(Effect.orElseSucceed(() => false));
+  if (!open) return yield* attachedChatClosed();
+});
+
+export const attachedChatClosed = () =>
+  new OrchestratorMcpFailure({ code: "capability_denied", message: ATTACHED_CHAT_CLOSED });
+
+type TargetLinkNode = LinkNode &
+  Partial<Pick<OrchestrationV2ThreadShell, "deletedAt" | "movedTo" | "moveImport">>;
+
+/**
  * Refuses any linked chat (and its bound descendants) from reaching a chat outside its
- * own tree. Unshared chats pass without restriction.
+ * own tree. Unshared chats pass without restriction. `send` is for `t3_thread_send` alone: a
+ * linked chat may then also reach a chat its owner attached, and the answer is that chat when only
+ * the attachment let it through. Nothing has been asked of the attached chat then.
  */
 export const refuseOutsideLinkedTree = Effect.fn("mcp.refuseOutsideLinkedTree")(function* (
   threads: AccessThreads,
   caller: LinkNode | undefined,
   targetId: ThreadId,
-  targetShell?: LinkNode | null,
+  targetShell?: TargetLinkNode | null,
+  send?: {
+    readonly threads: OwnerAttachedThreads;
+    readonly scope: McpInvocationContext.McpInvocationScope;
+  },
 ) {
   const access = yield* callerThreadAccess(threads, caller);
-  if (!access.restricted) return;
-  if (yield* isTargetAllowedForCaller(threads, access, caller, targetId, targetShell)) return;
+  if (!access.restricted) return undefined;
+  if (yield* isTargetAllowedForCaller(threads, access, caller, targetId, targetShell))
+    return undefined;
+  if (send !== undefined) {
+    const here =
+      targetShell !== undefined
+        ? targetShell
+        : yield* threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
+    const named = parseThreadReference(targetId);
+    const liveHere =
+      here !== null &&
+      here.deletedAt == null &&
+      here.movedTo === undefined &&
+      here.moveImport === undefined;
+    return yield* requireOwnerAttachedChat(
+      send.threads,
+      send.scope,
+      liveHere
+        ? { threadId: targetId, environmentId: send.scope.environmentId }
+        : {
+            threadId: ThreadId.make(named.threadId),
+            ...(named.environmentId === undefined
+              ? {}
+              : { environmentId: EnvironmentId.make(named.environmentId) }),
+          },
+    );
+  }
   return yield* new OrchestratorMcpFailure({
     code: "capability_denied",
     message: LINKED_THREAD_DENIED,
@@ -756,7 +936,7 @@ export function assertLiveCaller({ caller, scope }: Caller) {
     ? Effect.fail(
         new OrchestratorMcpFailure({
           code: "parent_not_active",
-          message: "The calling provider no longer owns an active thread run.",
+          message: TURN_ENDED,
         }),
       )
     : Effect.void;

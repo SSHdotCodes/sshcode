@@ -11,10 +11,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import {
-  PROVIDER_STAT_CACHE_MAX_AGE_MS,
-  parseGenericCliVersion,
-} from "@t3tools/provider-core/server/snapshotProbe";
+import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
 
 export interface ProbedOpenCode {
   readonly generation: "v1" | "v2";
@@ -216,7 +213,7 @@ export const probeOpenCodeRuntime = (
     : probeOpenCodeBinary(settings.binaryPath, environment);
 
 /** Longest a binary version probe is reused while the executable stat looks unchanged. */
-export const OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS = PROVIDER_STAT_CACHE_MAX_AGE_MS;
+export const OPENCODE_BINARY_PROBE_CACHE_MAX_AGE_MS = 60 * 60_000;
 
 /**
  * One instance's runtime, remembered after the first successful probe. Settings changes rebuild

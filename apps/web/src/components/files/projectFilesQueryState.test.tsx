@@ -275,7 +275,7 @@ describe("project query refresh", () => {
       try {
         const unavailable = {
           data: null,
-          error: sessionError ?? "This environment is not connected.",
+          error: sessionError ?? "This computer is not connected.",
           isPending: false,
         };
         expect(useProjectFileQuery(environmentId, "/repo", "src/preview.ts")).toMatchObject(

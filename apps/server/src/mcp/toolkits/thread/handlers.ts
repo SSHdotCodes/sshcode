@@ -406,9 +406,15 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     Effect.gen(function* () {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
+      const byOwnAgent = caller?.id === projection.thread.id;
       if (input.action === "settle") {
         return yield* threads
-          .settleThread({ ...common, byOwnAgent: caller?.id === projection.thread.id })
+          .settleThread({ ...common, byOwnAgent })
+          .pipe(Effect.mapError(dispatchFailure));
+      }
+      if (input.action === "archive") {
+        return yield* threads
+          .archiveThread({ ...common, byOwnAgent })
           .pipe(Effect.mapError(dispatchFailure));
       }
       let command: OrchestrationV2Command;

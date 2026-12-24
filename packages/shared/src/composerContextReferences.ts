@@ -91,6 +91,18 @@ export function sanitizeComposerContextLabel(label: string, kind: ComposerContex
   return cleaned.length > 0 ? cleaned : kind;
 }
 
+/**
+ * A review selection can be arbitrarily large, but the wire schema bounds `text` and `diff`.
+ * Clamp at the same boundary so an oversized selection still sends, marked where it was cut,
+ * rather than failing to encode at send time.
+ */
+const TRUNCATION_MARKER = "\n… truncated …";
+
+export function clampContextText(value: string, max: number): string {
+  if (value.length <= max) return value;
+  return `${value.slice(0, Math.max(0, max - TRUNCATION_MARKER.length))}${TRUNCATION_MARKER}`;
+}
+
 export function formatComposerContextReference(reference: {
   kind: ComposerContextKind;
   contextId: ComposerContextId;
@@ -161,6 +173,32 @@ export function replaceComposerContextReferences(
   return result + text.slice(cursor);
 }
 
+/** What a sent message's chip reads: its label, marked when what it pointed at is gone. */
+export function sentContextReferenceLabel(
+  reference: Pick<ComposerContextReferenceOccurrence, "contextId" | "label">,
+  records: ReadonlyArray<ComposerContextRecord> | undefined,
+): string {
+  return records?.some((record) => record.contextId === reference.contextId)
+    ? reference.label
+    : `${reference.label} (unavailable)`;
+}
+
+/** The attachments a sent message already shows as chips in its text. */
+export function chippedAttachmentIds(
+  text: string,
+  records: ReadonlyArray<ComposerContextRecord> | undefined,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!records?.length) return ids;
+  const referenced = new Set<string>(
+    collectComposerContextReferences(text).map((reference) => reference.contextId),
+  );
+  for (const record of records) {
+    if ("attachmentId" in record && referenced.has(record.contextId)) ids.add(record.attachmentId);
+  }
+  return ids;
+}
+
 /**
  * Removes every inline context reference in `removedIds` along with one neighbouring
  * space each so prose doesn't join and removing the last chip leaves an empty string.
@@ -196,7 +234,7 @@ const CONTEXT_LINK_PREFIX = /!?\[([^\]\n]*)\]\(t3-context:[^)\s]*(?:\)|\.{3}|…
 
 /**
  * One line of text with context chips written as their labels, for titles and previews:
- * "[AI Tracker Bot megathread](t3-context://v1/thread/…)" reads "AI Tracker Bot megathread".
+ * "[Release notes](t3-context://v1/thread/…)" reads "Release notes".
  */
 export function plainContextText(text: string): string {
   const replaced = text.includes("](t3-context:")

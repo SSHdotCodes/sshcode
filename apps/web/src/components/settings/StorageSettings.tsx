@@ -5,6 +5,7 @@ import type {
   StorageCleanupSettings,
   StorageCleanupInput,
   WorktreeCleanupRules,
+  ExecutionEnvironmentPlatformOs,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { Fragment, useMemo, useRef, useState } from "react";
@@ -50,6 +51,23 @@ import {
   useUpdateScopedSettings,
 } from "./useScopedSettings";
 
+/**
+ * The setting is a path on each server it applies to, so its example follows their OS: a drive
+ * letter only for Windows.
+ */
+export function worktreesLocationDescription(
+  oses: ReadonlyArray<ExecutionEnvironmentPlatformOs | undefined>,
+): string {
+  const windows = oses.filter((os) => os === "windows").length;
+  const example =
+    windows === 0
+      ? "such as ~/worktrees"
+      : windows === oses.length
+        ? "on any drive, such as D:\\worktrees"
+        : "such as ~/worktrees, or D:\\worktrees on Windows";
+  return `Folder where new worktrees are created, ${example}. Existing worktrees stay where they are. Leave it empty to use SSHCode's own folder.`;
+}
+
 function WorktreesDirectoryRow() {
   const { connectedEnvironments, targets } = useSettingsScope();
   const settings = useScopedSettings();
@@ -68,9 +86,11 @@ function WorktreesDirectoryRow() {
   return (
     <SettingsRow
       {...searchableSetting("storage-worktrees-location")}
-      description={
-        "Folder where new worktrees are created, on any drive, such as D:\\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the SSHCode home folder."
-      }
+      description={worktreesLocationDescription(
+        connectedEnvironments.map(
+          (environment) => environment.serverConfig?.environment.platform.os,
+        ),
+      )}
       serverScoped
       settingKeys={["worktreesDirectory"]}
       resetAction={
@@ -83,6 +103,7 @@ function WorktreesDirectoryRow() {
       }
       control={
         <Input
+          size="sm"
           key={`${scopeKey}:${mixed}:${settings.worktreesDirectory}`}
           aria-label="Worktree location"
           autoCapitalize="none"
@@ -559,7 +580,7 @@ export function StorageSettingsPanel() {
           key
         ] !== settings[key],
     )
-      ? "Mixed across selected machines"
+      ? "Mixed across selected computers"
       : undefined;
   const update = (patch: Partial<StorageCleanupSettings>) =>
     updateSettings({ storageCleanup: patch });
@@ -577,7 +598,7 @@ export function StorageSettingsPanel() {
   ) {
     return (
       <SettingsScopeNotice target="all">
-        Update the selected machines to configure project worktree cleanup.
+        Update the selected computers to configure project worktree cleanup.
       </SettingsScopeNotice>
     );
   }
@@ -597,7 +618,7 @@ export function StorageSettingsPanel() {
           )
           .map((environment) => environment.environmentId)}
       >
-        Update the selected environments to use storage cleanup, or choose a machine that supports
+        Update SSHCode on the selected computers to use storage cleanup, or choose one that supports
         it.
       </SettingsScopeNotice>
     );
@@ -616,7 +637,7 @@ export function StorageSettingsPanel() {
                 ? "Keep this project's worktrees until you delete them manually."
                 : mode === "custom"
                   ? "Use these rules for this project."
-                  : "Use each machine's worktree cleanup settings."
+                  : "Use each computer's worktree cleanup settings."
             }
             serverScoped
             settingKeys={["worktreeCleanup"]}
@@ -690,7 +711,7 @@ export function StorageSettingsPanel() {
                   status={[
                     ruleStatus("worktreeSettledAfterDays"),
                     environments.length > connectedEnvironments.length
-                      ? "Offline machines will not get this setting"
+                      ? "Offline computers will not get this setting"
                       : undefined,
                   ]
                     .filter(Boolean)

@@ -997,7 +997,7 @@ const make = Effect.gen(function* () {
                           result.status === "held" ||
                           result.status === "idle"
                             ? "pending"
-                            : result.status === "starting"
+                            : result.status === "starting" || result.status === "paused"
                               ? "running"
                               : (result.status as WorkflowRunAgent["status"]),
                         ...(result.childThreadLink ? { threadLink: result.childThreadLink } : {}),
@@ -1024,7 +1024,7 @@ const make = Effect.gen(function* () {
         reason: "compile",
         message: input.model
           ? "Choose an available compile model."
-          : "No ready provider can compile workflows. Set one up in Settings → Providers.",
+          : "No ready provider can compile workflows. Set one up in Settings › Providers.",
       });
     if (!generation.rewriteProse)
       return yield* new WorkflowsError({
@@ -1334,7 +1334,7 @@ const make = Effect.gen(function* () {
                         status:
                           result.status === "queued" || result.status === "held"
                             ? "pending"
-                            : result.status === "starting"
+                            : result.status === "starting" || result.status === "paused"
                               ? "running"
                               : result.status,
                       }
@@ -1953,7 +1953,9 @@ const make = Effect.gen(function* () {
     if (operation.type === "save") yield* scheduleNaming(operation.workflow.id);
   });
 
-  const threadChanges = threads.streamDomainEvents.pipe(
+  const threadChanges = Threads.streamDomainEventsFiltered(threads, {
+    eventTypes: ["run.updated", "subagent.updated", "runtime-request.updated"],
+  }).pipe(
     Stream.filter(
       (e) =>
         e.type === "run.updated" ||

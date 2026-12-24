@@ -153,7 +153,7 @@ const make = Effect.gen(function* () {
   const publish = PubSub.publish(changed, undefined);
   const off = new OutsideAgentsError({
     message:
-      "Outside agents are off in SSHCode. Turn them on in Settings → Connections → Outside agents, then sign in again.",
+      "Outside agents are off in SSHCode. Turn them on in Settings › Connections › Outside agents, then sign in again.",
   });
 
   const openSignIns = Effect.gen(function* () {
@@ -168,7 +168,7 @@ const make = Effect.gen(function* () {
       if ((yield* Ref.get(acceptingUntil)) <= now) {
         return yield* new OutsideAgentsError({
           message:
-            "SSHCode isn't taking new agents right now. In SSHCode, open Settings → Connections → Outside agents, choose Connect an agent, then sign in again.",
+            "SSHCode isn't taking new agents right now. In SSHCode, open Settings › Connections › Outside agents, choose Connect an agent, then sign in again.",
         });
       }
       yield* live(now);

@@ -1,9 +1,15 @@
+import { pendingSubagentRequestsByThread } from "@t3tools/client-runtime/state/threads";
 import type { ClientSettings } from "@t3tools/contracts/settings";
+import { COMPLETION_ALERT_SETTLE_MS } from "@t3tools/shared/agentAwareness";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   type DesktopNotification,
   type DesktopNotificationResponse,
   EnvironmentId,
+  NodeId,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2UserInputQuestion,
+  RunId,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -17,29 +23,38 @@ const state = vi.hoisted(() => ({
   mode: "off" as ClientSettings["notificationMode"],
   soundEvents: "needs-you" as ClientSettings["notificationSoundEvents"],
   inApp: true,
+  privacy: false,
   active: { environmentId: "env-1", threadId: "other-thread" },
   focused: true,
   visible: "visible",
   live: true,
+  runId: "run-1",
   completedAt: null as string | null,
   archivedAt: null as string | null,
   snoozedUntil: null as string | null,
   input: false,
   inputRequestId: "request-1",
   approval: false,
+  plan: false,
   sessionError: false,
   turnError: false,
   limited: false,
   helper: false,
   subagent: false,
   bot: false,
-  background: [] as Array<{ taskId: string; kind: "command" | "monitor" }>,
+  background: [] as ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   delegatedChild: null as "running" | "approval" | "input" | null,
   nestedChild: false,
   recoveredAncestor: false,
+  awayRequest: false,
+  muted: false,
   add: vi.fn(
-    (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
-      "toast-1",
+    (_toast: {
+      title: string;
+      description: string;
+      onClose: () => void;
+      actionProps: { onClick: () => void };
+    }) => "toast-1",
   ),
   close: vi.fn(),
   navigate: vi.fn(),
@@ -79,7 +94,7 @@ function mockThreadShell() {
     forkedFrom: null,
     createdBy: "user",
     creationSource: "web",
-    latestRunId: "run-1",
+    latestRunId: state.runId,
     activeRunId: null,
     status: state.completedAt
       ? "completed"
@@ -94,7 +109,7 @@ function mockThreadShell() {
         : null,
     latestVisibleMessage: null,
     latestUserMessageAt: null,
-    hasActionableProposedPlan: false,
+    hasActionableProposedPlan: state.plan,
     pendingBackgroundTasks: state.background,
     itemCount: 0,
     visibleItemCount: 0,
@@ -109,6 +124,7 @@ function mockThreadShell() {
     settledAt: null,
     lastVisitedAt: null,
     deletedAt: null,
+    ...(state.muted ? { notificationsMuted: true } : {}),
   };
 }
 
@@ -154,10 +170,15 @@ vi.mock("@effect/atom-react", () => ({
       ? new Set(state.bot ? ["thread-1"] : [])
       : atom === "snapshot"
         ? { threads: mockThreads(true) }
-        : {
-            status: state.live ? "live" : "disconnected",
-            snapshot: Option.some({ threads: mockThreads(false) }),
-          },
+        : atom === "requests"
+          ? new Map([
+              ...pendingSubagentRequestsByThread(mockThreads(true) as never),
+              ...(state.awayRequest ? [[ThreadId.make("thread-1"), "approval"] as const] : []),
+            ])
+          : {
+              status: state.live ? "live" : "disconnected",
+              snapshot: Option.some({ threads: mockThreads(false) }),
+            },
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
@@ -168,7 +189,10 @@ vi.mock("../hooks/useSettings", () => ({
     select: (
       settings: Pick<
         ClientSettings,
-        "notificationMode" | "notificationSoundEvents" | "inAppNotificationsEnabled"
+        | "notificationMode"
+        | "notificationSoundEvents"
+        | "inAppNotificationsEnabled"
+        | "screenRecordingPrivacy"
       >,
     ) => unknown,
   ) =>
@@ -176,6 +200,7 @@ vi.mock("../hooks/useSettings", () => ({
       notificationMode: state.mode,
       notificationSoundEvents: state.soundEvents,
       inAppNotificationsEnabled: state.inApp,
+      screenRecordingPrivacy: state.privacy,
     }),
   getClientSettings: () => ({
     notificationMode: state.mode,
@@ -191,6 +216,7 @@ vi.mock("../state/shell", () => ({
 vi.mock("../state/notificationRequests", () => ({ notificationThreadProjection: "load" }));
 vi.mock("../state/threads", () => ({
   botThreadIdsAtom: () => "bots",
+  environmentThreadShells: { pendingSubagentRequestsAtom: () => "requests" },
   threadFamilies: { snapshotAtom: () => "snapshot" },
   threadEnvironment: {
     waitForSendConnection: "wait",
@@ -215,6 +241,7 @@ vi.mock("./ui/toast", () => ({
   toastManager: { add: state.add, close: state.close },
 }));
 
+import { type OpenChatWindow, useChatWindowsStore } from "../chatWindow/chatWindows";
 import { useSplitChatStore } from "../splitChatStore";
 import {
   ThreadNotificationCoordinator,
@@ -230,28 +257,39 @@ async function render() {
   });
 }
 
+async function advance(ms = COMPLETION_ALERT_SETTLE_MS) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
 async function complete() {
   state.completedAt = "2026-09-13T10:00:00.000Z";
   await render();
+  await advance();
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   vi.clearAllMocks();
   useSplitChatStore.setState({ split: null });
   Object.assign(state, {
     mode: "off",
     soundEvents: "needs-you",
     inApp: true,
+    privacy: false,
     active: { environmentId: "env-1", threadId: "other-thread" },
     focused: true,
     visible: "visible",
     live: true,
+    runId: "run-1",
     completedAt: null,
     archivedAt: null,
     snoozedUntil: null,
     input: false,
     inputRequestId: "request-1",
     approval: false,
+    plan: false,
     sessionError: false,
     turnError: false,
     limited: false,
@@ -262,6 +300,8 @@ beforeEach(() => {
     delegatedChild: null,
     nestedChild: false,
     recoveredAncestor: false,
+    awayRequest: false,
+    muted: false,
   });
   stableParent = null;
   state.nativeListeners.clear();
@@ -286,10 +326,129 @@ beforeEach(() => {
 afterEach(async () => {
   await act(() => renderer?.unmount());
   renderer = undefined;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
+describe("a chat in a window of its own", () => {
+  const own = { environmentId: "env-1", threadId: "thread-1" };
+  const openWindow = vi.fn(async () => true);
+  const setWindows = (windows: ReadonlyArray<OpenChatWindow>) =>
+    act(() => useChatWindowsStore.setState({ windows }));
+
+  beforeEach(() => {
+    enableNative();
+    openWindow.mockClear();
+    Object.assign(window.desktopBridge!, { chatWindows: { open: openWindow } });
+  });
+  afterEach(() => useChatWindowsStore.setState({ windows: [] }));
+
+  it("raises no alert while the user looks at it there", async () => {
+    await setWindows([{ ...own, focused: true }]);
+    await render();
+    await complete();
+    expect(state.showNative).not.toHaveBeenCalled();
+    expect(state.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ ...own, focused: false }],
+    [{ environmentId: "env-1", threadId: "another", focused: true }],
+  ])("still alerts with %o", async (open) => {
+    await setWindows([open]);
+    await render();
+    await complete();
+    expect(state.showNative).toHaveBeenCalledOnce();
+  });
+
+  it("opens that window from the alert, not the main one", async () => {
+    await setWindows([{ ...own, focused: false }]);
+    await render();
+    await complete();
+    await nativeResponse({ type: "click" });
+    expect(openWindow).toHaveBeenCalledExactlyOnceWith(own);
+    expect(state.navigate).not.toHaveBeenCalled();
+  });
+});
+
 describe("thread notifications", () => {
+  it.each([true, false])(
+    "stays quiet between delegated wakes and alerts on the final run with focus=%s",
+    async (focused) => {
+      enableNative();
+      state.focused = focused;
+      state.soundEvents = "all";
+      await render();
+      state.completedAt = "2026-09-13T10:00:00.000Z";
+      for (const delivery of ["pending", "claimed"] as const) {
+        state.background = derivePendingBackgroundWork({
+          latestRun: { id: RunId.make(state.runId), ordinal: 2, status: "completed" },
+          turnItems: [],
+          providerThreads: [],
+          subagents: [
+            {
+              id: NodeId.make("review"),
+              origin: "app_owned",
+              childThreadId: ThreadId.make("review"),
+              status: "completed",
+              title: "Review",
+              prompt: "",
+              completionDelivery: { state: delivery },
+            },
+          ],
+        });
+        await render();
+        await advance(6_000);
+      }
+      state.background = [];
+      state.runId = "run-2";
+      state.completedAt = null;
+      await render();
+      state.completedAt = "2026-09-13T10:01:00.000Z";
+      await render();
+      await advance(COMPLETION_ALERT_SETTLE_MS - 1);
+      expect(state.sound).not.toHaveBeenCalled();
+      expect(state.add).not.toHaveBeenCalled();
+      expect(state.notification).not.toHaveBeenCalled();
+      expect(state.showNative).not.toHaveBeenCalled();
+      await advance(1);
+      expect(state.sound).toHaveBeenCalledExactlyOnceWith("completion", expect.any(Function));
+      expect(focused ? state.add : state.showNative).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ title: "Finished" }),
+      );
+    },
+  );
+
+  it("restarts confirmation after a late wake and preserves it across unrelated renders", async () => {
+    await render();
+    state.completedAt = "2026-09-13T10:00:00.000Z";
+    await render();
+    await advance(1_000);
+    state.background = [{ taskId: "watch", kind: "monitor" }];
+    await render();
+    await advance();
+    state.background = [];
+    await render();
+    await advance(COMPLETION_ALERT_SETTLE_MS - 1);
+    await render();
+    expect(state.add).not.toHaveBeenCalled();
+    await advance(1);
+    expect(state.add).toHaveBeenCalledOnce();
+  });
+
+  it("cancels an unconfirmed finish immediately when the agent asks a question", async () => {
+    await render();
+    state.completedAt = "2026-09-13T10:00:00.000Z";
+    await render();
+    state.input = true;
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Question" }),
+    );
+    await advance();
+    expect(state.add).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])("keeps subagents silent with focus=%s", async (focused) => {
     state.subagent = true;
     state.focused = focused;
@@ -343,6 +502,17 @@ describe("thread notifications", () => {
     await render();
     expect(state.add).toHaveBeenCalledTimes(1);
     expect(state.add).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Approval needed", description: "Fix the login form" }),
+    );
+  });
+
+  it("alerts on the lead when its subagent on another computer asks for approval", async () => {
+    state.mode = "notifications-and-sound";
+    await render();
+    state.awayRequest = true;
+    await render();
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ title: "Approval needed", description: "Fix the login form" }),
     );
   });
@@ -451,6 +621,7 @@ describe("thread notifications", () => {
     expect(state.add).not.toHaveBeenCalled();
     state.background = [{ taskId: "dev", kind: "command" }];
     await render();
+    await advance();
     expect(state.add).toHaveBeenCalledTimes(1);
     expect(state.add).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Finished" }));
   });
@@ -523,6 +694,97 @@ describe("thread notifications", () => {
       tag: "env-1:thread-1",
       silent: true,
     });
+  });
+
+  describe("in a muted chat", () => {
+    const NOTHING_SHOWN = () => {
+      expect(state.sound).not.toHaveBeenCalled();
+      expect(state.add).not.toHaveBeenCalled();
+      expect(state.notification).not.toHaveBeenCalled();
+      expect(state.showNative).not.toHaveBeenCalled();
+    };
+
+    it.each([
+      ["finished turn", true],
+      ["finished turn", false],
+      ["question", true],
+      ["question", false],
+      ["approval", true],
+      ["failure", false],
+    ] as const)("keeps a %s silent with focus=%s, also after unmuting", async (event, focused) => {
+      enableNative();
+      Object.assign(state, { mode: "both", soundEvents: "all", focused, muted: true });
+      await render();
+      if (event === "question") state.input = true;
+      if (event === "approval") state.approval = true;
+      if (event === "failure") state.turnError = true;
+      if (event === "finished turn") await complete();
+      else await render();
+      await advance();
+      NOTHING_SHOWN();
+      state.muted = false;
+      await render();
+      await advance();
+      NOTHING_SHOWN();
+    });
+
+    it.each(["approval", "input"] as const)("keeps its subagent's %s silent", async (request) => {
+      enableNative();
+      Object.assign(state, { mode: "both", muted: true, delegatedChild: "running" });
+      await render();
+      state.delegatedChild = request;
+      await render();
+      await advance();
+      NOTHING_SHOWN();
+    });
+
+    it("drops a finish still waiting to be confirmed", async () => {
+      state.soundEvents = "all";
+      await render();
+      state.completedAt = "2026-09-13T10:00:00.000Z";
+      await render();
+      state.muted = true;
+      await render();
+      await advance();
+      state.muted = false;
+      await render();
+      await advance();
+      NOTHING_SHOWN();
+    });
+
+    it("alerts again for what happens after unmuting", async () => {
+      state.muted = true;
+      await render();
+      await complete();
+      state.muted = false;
+      await render();
+      state.runId = "run-2";
+      state.completedAt = null;
+      state.input = true;
+      await render();
+      expect(state.add).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("closes the chat's open in-app alert when it is muted", async () => {
+    await render();
+    state.input = true;
+    await render();
+    expect(state.add).toHaveBeenCalledOnce();
+    expect(state.close).not.toHaveBeenCalled();
+    state.muted = true;
+    await render();
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+  });
+
+  it("leaves an in-app alert that already closed alone when the chat is muted", async () => {
+    await render();
+    state.input = true;
+    await render();
+    state.add.mock.calls[0]![0].onClose();
+    state.muted = true;
+    await render();
+    expect(state.close).not.toHaveBeenCalled();
   });
 
   it("names questions, key requests and finished chats", () => {
@@ -651,6 +913,7 @@ describe("mac notification responses", () => {
     expect(state.showNative).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Question",
+        subtitle: "Fix the login form",
         body: question.question,
         tag: "env-1:thread-1",
         actions: ["First choice (Recommended)", "Second choice", "Third choice"],
@@ -863,6 +1126,7 @@ describe("mac notification responses", () => {
       else if (condition === "sessionError") state.sessionError = true;
       else state.limited = true;
       await render();
+      if (condition === "completedAt") await advance();
       expect(state.showNative).toHaveBeenCalledWith(
         expect.objectContaining({ actions: [], hasReply: false }),
       );
@@ -970,6 +1234,100 @@ describe("mac notification responses", () => {
     state.active = { environmentId: "env-1", threadId: "third-thread" };
     state.completedAt = "2026-09-13T10:01:00.000Z";
     await render();
+    await advance();
     expect(state.add).toHaveBeenCalledOnce();
+  });
+
+  it.each(["active-tab", "split-pane", "chat-window"] as const)(
+    "stays silent when the user is already looking at the chat (%s)",
+    async (where) => {
+      state.mode = "notifications-and-sound";
+      state.soundEvents = "all";
+      const env = EnvironmentId.make("env-1");
+      if (where === "active-tab") {
+        state.focused = true;
+        state.active = { environmentId: "env-1", threadId: "thread-1" };
+      } else if (where === "split-pane") {
+        state.focused = true;
+        useSplitChatStore.setState({
+          split: {
+            panes: [
+              { environmentId: env, threadId: ThreadId.make("other-thread") },
+              { environmentId: env, threadId: ThreadId.make("thread-1") },
+            ],
+            orientation: "horizontal",
+            ratio: 0.5,
+          },
+        });
+      } else {
+        state.focused = false;
+        useChatWindowsStore.setState({
+          windows: [
+            {
+              environmentId: env,
+              threadId: ThreadId.make("thread-1"),
+              focused: true,
+            } satisfies OpenChatWindow,
+          ],
+        });
+      }
+      await render();
+      state.input = true;
+      await render();
+      expect(state.sound).not.toHaveBeenCalled();
+      expect(state.add).not.toHaveBeenCalled();
+      expect(state.notification).not.toHaveBeenCalled();
+      expect(state.showNative).not.toHaveBeenCalled();
+      useChatWindowsStore.setState({ windows: [] });
+    },
+  );
+
+  it("hides chat titles and question details when screen-recording privacy is on", async () => {
+    state.privacy = true;
+    state.focused = true;
+    state.inApp = true;
+    await render();
+    state.input = true;
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Question", description: "Chat" }),
+    );
+    expect(state.add.mock.calls[0]![0].description).not.toContain("Fix the login form");
+
+    state.input = false;
+    enableNative();
+    await render();
+    state.input = true;
+    await render();
+    await act(async () => {});
+    expect(state.loadProjection).not.toHaveBeenCalled();
+    expect(state.showNative).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Question",
+        body: "Chat",
+        actions: [],
+        hasReply: false,
+      }),
+    );
+  });
+
+  it("alerts immediately as needs-you when a plan is ready to review", async () => {
+    state.mode = "notifications-and-sound";
+    state.soundEvents = "needs-you";
+    state.focused = true;
+    await render();
+    state.completedAt = "2026-09-13T10:00:00.000Z";
+    state.plan = true;
+    await render();
+    expect(state.sound).toHaveBeenCalledExactlyOnceWith("input", expect.any(Function));
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Plan ready", description: "Fix the login form" }),
+    );
+    // Acting on the plan clears the toast and does not replay a duplicate Finished alert.
+    state.plan = false;
+    await render();
+    await advance();
+    expect(state.close).toHaveBeenCalledWith("toast-1");
+    expect(state.add).toHaveBeenCalledTimes(1);
   });
 });

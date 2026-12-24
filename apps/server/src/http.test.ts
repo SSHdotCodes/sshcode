@@ -27,6 +27,10 @@ import {
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
+import {
+  DESKTOP_BACKEND_PROOF_HEADER,
+  isValidDesktopBackendProof,
+} from "@t3tools/shared/desktopBootstrapToken";
 import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
 
 import * as ServerConfig from "./config.ts";
@@ -380,6 +384,7 @@ it.layer(
         // App pages (agent sign-in, pairing) are never framed by another site.
         expect(response.headers["content-security-policy"]).toBe("frame-ancestors 'none'");
         expect(response.headers["x-frame-options"]).toBe("DENY");
+        expect(response.headers["cross-origin-opener-policy"]).toBe("same-origin-allow-popups");
       }
       const head = yield* request("/", {
         method: "HEAD",
@@ -946,5 +951,23 @@ describe("downloadContentDisposition", () => {
     expect(downloadContentDisposition("bad\ud800name.pdf")).toBe(
       `attachment; filename="bad_name.pdf"; filename*=UTF-8''bad%EF%BF%BDname.pdf`,
     );
+  });
+});
+
+describe("desktopBackendProofHeader", () => {
+  it("returns an HMAC proof header for a valid challenge and omits it for older apps or invalid challenges", () => {
+    const secret = "d".repeat(64);
+    const challenge = "0123456789abcdef0123456789abcdef";
+
+    // Older desktop apps send no challenge header; server stays backward-compatible.
+    expect(ServerHttp.desktopBackendProofHeader(secret, undefined)).toBeUndefined();
+    expect(ServerHttp.desktopBackendProofHeader(undefined, challenge)).toBeUndefined();
+    expect(ServerHttp.desktopBackendProofHeader(secret, "short")).toBeUndefined();
+
+    const headers = ServerHttp.desktopBackendProofHeader(secret, challenge);
+    expect(headers).toBeDefined();
+    expect(
+      isValidDesktopBackendProof(secret, challenge, headers![DESKTOP_BACKEND_PROOF_HEADER]!),
+    ).toBe(true);
   });
 });

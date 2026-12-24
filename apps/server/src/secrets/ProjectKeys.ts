@@ -8,6 +8,7 @@ import {
   keyDestination,
   projectProvider,
   projectProviders,
+  requestedKeyProvider,
   sameProjectSlot,
   type ApiKeyDevice,
   type ApiKeyManageInput,
@@ -15,7 +16,14 @@ import {
   type ProjectKey,
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
-import { active, revised, safeForOneUse, validEndpoint, type StoredKey } from "./ApiKeyLedger.ts";
+import {
+  active,
+  revised,
+  safeForOneUse,
+  validateConnection,
+  validEndpoint,
+  type StoredKey,
+} from "./ApiKeyLedger.ts";
 import { apiKeyProvider } from "./ApiKeyProvider.ts";
 
 type Assignment = Extract<ApiKeyManageInput, { action: "assign" }>;
@@ -38,7 +46,7 @@ export function allowedProjectKey(item: ApiKeyMetadata, key: ProjectKey) {
   )
     return false;
   if (conflictsWithProjectProvider(item.name, provider)) return false;
-  if (key.custom && (defaultApiKeyOrigin(key.provider) || key.provider === "GEMINI_API_KEY_ULTRA"))
+  if (key.custom && (defaultApiKeyOrigin(key.provider) || key.provider === "GEMINI_API_KEY_AUTO"))
     return false;
   // A provider recorded from the request card is the key's issuer, like a standard name.
   if (item.provider !== undefined && !keyDestination(item)) return false;
@@ -168,6 +176,21 @@ export function projectTarget(item: ApiKeyMetadata, device?: ApiKeyDevice) {
     return apiKeyProvider(item, device);
   return projectProvider(key)?.origin;
 }
+
+/** Whether a saved key lacks only its provider, so the owner can confirm one instead of pasting
+ * again. A key with a tool the provider would rule out keeps that tool and gets the paste box. */
+export const lacksOnlyProvider = (
+  item: ApiKeyMetadata,
+  provider: string,
+  device: ApiKeyDevice | undefined,
+) =>
+  item.provider === undefined &&
+  !assignedProjectKey(item) &&
+  !projectTarget(item, device) &&
+  !item.originalMacCopy &&
+  !(device === "Remote" && item.macManaged) &&
+  !!requestedKeyProvider(item.name, provider) &&
+  (item.connections ?? []).every((c) => validateConnection(c, { name: item.name, provider }));
 
 export function projectListing(rows: readonly ApiKeyMetadata[]) {
   const keys = new Map<

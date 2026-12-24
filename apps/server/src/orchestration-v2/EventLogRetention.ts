@@ -20,15 +20,14 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
+import { deleteEvents } from "./EventLogDelete.ts";
+
 /** How long thread events stay. Resuming needs minutes; older cursors get a snapshot. */
 export const RETENTION_PERIOD = Duration.days(2);
 /** Events read per slice, for both the age scan and the deletable-row scan. */
 export const RETENTION_SLICE = 5_000;
 /** Between raising the floor and deleting below it, so a replay that passed the old floor finishes. */
 const RETENTION_GRACE = Duration.seconds(5);
-/** Deletes run on the event loop's connection, and freeing a payload reads its overflow pages. */
-const DELETE_BATCH_ROWS = 200;
-const DELETE_BATCH_BYTES = 2 * 1024 * 1024;
 
 /**
  * Where expired history ends, scanning from `fromSequence`: the first event at
@@ -50,7 +49,7 @@ export const expiredRange = (input: {
       WHERE sequence >= ${input.fromSequence}
       ORDER BY sequence
       LIMIT ${limit}
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeSqliteClient.backgroundRead);
     for (const row of rows) {
       // An unreadable date counts as old rather than holding retention back forever.
       if (Date.parse(row.occurred_at) >= input.cutoffMillis) {
@@ -108,29 +107,8 @@ export const trimExpiredEvents = (input: {
           )
         ORDER BY event.sequence
         LIMIT ${RETENTION_SLICE}
-      `.pipe(NodeSqliteClient.readOnly);
-      let batch: number[] = [];
-      let batchBytes = 0;
-      const flush = Effect.gen(function* () {
-        if (batch.length === 0) return;
-        yield* sql`DELETE FROM orchestration_events WHERE sequence IN ${sql.in(batch)}`;
-        deleted += batch.length;
-        batch = [];
-        batchBytes = 0;
-        // Let requests through between batches.
-        yield* Effect.yieldNow;
-      });
-      for (const row of rows) {
-        if (
-          batch.length >= DELETE_BATCH_ROWS ||
-          (batch.length > 0 && batchBytes + row.bytes > DELETE_BATCH_BYTES)
-        ) {
-          yield* flush;
-        }
-        batch.push(row.sequence);
-        batchBytes += row.bytes;
-      }
-      yield* flush;
+      `.pipe(NodeSqliteClient.backgroundRead);
+      deleted += yield* deleteEvents(rows);
       if (rows.length < RETENTION_SLICE) break;
       afterSequence = rows[rows.length - 1]?.sequence ?? input.belowSequence;
     }

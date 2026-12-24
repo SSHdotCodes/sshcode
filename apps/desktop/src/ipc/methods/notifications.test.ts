@@ -20,14 +20,17 @@ const native = vi.hoisted(() => ({
   restore: vi.fn(),
   show: vi.fn(),
   focus: vi.fn(),
+  focusApp: vi.fn(),
   webContents: { id: 1, send: vi.fn(), once: vi.fn(), removeListener: vi.fn() },
-  listeners: new Map<string, () => void>(),
+  listeners: new Map<string, (event?: unknown, window?: unknown) => void>(),
   instances: [] as TestNotification[],
   showEvent: "show",
 }));
 vi.mock("electron", () => ({
   app: {
-    on: (event: string, listener: () => void) => native.listeners.set(event, listener),
+    focus: native.focusApp,
+    on: (event: string, listener: (event?: unknown, window?: unknown) => void) =>
+      native.listeners.set(event, listener),
     removeListener: (event: string) => native.listeners.delete(event),
   },
   BrowserWindow: {
@@ -37,6 +40,7 @@ vi.mock("electron", () => ({
   Notification: Object.assign(native.create, { isSupported: native.supported }),
 }));
 
+import { addChatWindow, removeChatWindow } from "../../electron/chatWindows.ts";
 import * as ElectronApp from "../../electron/ElectronApp.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import { installNotifications } from "./notifications.ts";
@@ -45,6 +49,7 @@ const notification: DesktopNotification = {
   id: "alert-1",
   tag: "environment:chat",
   title: "Question",
+  subtitle: "Fix the login form",
   body: "Which approach?",
   actions: ["First (Recommended)", "Second"],
   hasReply: true,
@@ -126,6 +131,7 @@ it.effect("delivers silent mac alerts with actions and reply together", () =>
       expect(native.create).toHaveBeenCalledExactlyOnceWith({
         id: "1:environment:chat",
         title: "Question",
+        subtitle: "Fix the login form",
         body: "Which approach?",
         actions: [
           { type: "button", text: "First (Recommended)" },
@@ -270,6 +276,7 @@ it.effect("restores the requesting window when a stale action needs the chat", (
       await focus(event, undefined);
       expect(native.restore).toHaveBeenCalledOnce();
       expect(native.show).toHaveBeenCalledOnce();
+      expect(native.focusApp).toHaveBeenCalledExactlyOnceWith({ steal: true });
       expect(native.focus).toHaveBeenCalledOnce();
     }),
   ),
@@ -330,4 +337,46 @@ it.effect.each(["browser-window-focus", "before-quit", "disposal"])(
         }),
       ),
     ),
+);
+
+it.effect("leaves the main window where it is for a chat that has a window of its own", () =>
+  withHandlers((show) =>
+    Effect.promise(async () => {
+      const chatWindow = {
+        isDestroyed: () => false,
+        webContents: { getURL: () => "t3code://app/#/environment/chat" },
+      } as unknown as Electron.BrowserWindow;
+      addChatWindow(chatWindow);
+      try {
+        await show(event, notification);
+        native.instances[0]!.emit("click");
+        expect(native.webContents.send).toHaveBeenCalledOnce();
+        expect(native.focus).not.toHaveBeenCalled();
+        await show(event, { ...notification, id: "alert-2", tag: "environment:other" });
+        native.instances[1]!.emit("click");
+        expect(native.focus).toHaveBeenCalledOnce();
+      } finally {
+        removeChatWindow(chatWindow);
+      }
+    }),
+  ),
+);
+
+it.effect("still alerts about other chats while one chat's own window is in front", () =>
+  withHandlers((show) =>
+    Effect.promise(async () => {
+      const chatWindow = {} as Electron.BrowserWindow;
+      addChatWindow(chatWindow);
+      try {
+        native.getFocusedWindow.mockReturnValue(chatWindow);
+        expect(await show(event, notification)).toBe(true);
+        native.listeners.get("browser-window-focus")!({}, chatWindow);
+        expect(native.instances[0]!.close).not.toHaveBeenCalled();
+        native.listeners.get("browser-window-focus")!({}, {});
+        expect(native.instances[0]!.close).toHaveBeenCalled();
+      } finally {
+        removeChatWindow(chatWindow);
+      }
+    }),
+  ),
 );

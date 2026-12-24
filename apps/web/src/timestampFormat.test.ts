@@ -56,6 +56,52 @@ describe("formatShortTimestamp", () => {
   });
 });
 
+describe("formatResetMoment", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+  const at = (day: number, hour: number, minute = 0, second = 0) =>
+    new Date(2026, 11, day, hour, minute, second).getTime();
+  // A Thursday.
+  const now = at(24, 12, 30);
+
+  async function formatterFor(locale: string) {
+    vi.stubGlobal("window", { desktopBridge: { getSystemLocale: () => locale } });
+    vi.resetModules();
+    const { formatResetMoment } = await import("./timestampFormat");
+    return (when: number, format: "locale" | "12-hour" | "24-hour" = "locale") =>
+      // ICU can separate the day period with a narrow no-break space.
+      formatResetMoment(when, format, now).replace(/[\u00a0\u202f]/g, " ");
+  }
+
+  it("says the time today, the weekday this week and the date after that", async () => {
+    const format = await formatterFor("en-US");
+    expect(format(at(24, 18, 7))).toBe("6:07 PM");
+    expect(format(at(24, 18))).toBe("6 PM");
+    expect(format(at(25, 9))).toBe("Fri 9 AM");
+    expect(format(at(30, 23, 59))).toBe("Wed 11:59 PM");
+    // The same weekday a week on would read as today's.
+    expect(format(at(31, 9))).toBe("Dec 31");
+    expect(format(at(38, 9))).toBe("Jan 7");
+  });
+
+  it("takes a reset reported a second early as its minute", async () => {
+    const format = await formatterFor("en-US");
+    expect(format(at(25, 8, 59, 59))).toBe("Fri 9 AM");
+  });
+
+  it("follows the clock setting and the locale", async () => {
+    const us = await formatterFor("en-US");
+    expect(us(at(25, 9), "24-hour")).toBe("Fri 09:00");
+    const german = await formatterFor("de-DE");
+    expect(german(at(24, 18, 7))).toBe("18:07");
+    expect(german(at(25, 9))).toBe("Fr., 09:00");
+    expect(german(at(38, 9))).toBe("7. Jan.");
+    expect(german(at(24, 18, 7), "12-hour")).toBe("6:07 PM");
+  });
+});
+
 describe("resolveWeekStartsOn", () => {
   it.each([
     ["en-US", 0],

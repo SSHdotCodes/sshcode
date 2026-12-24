@@ -45,6 +45,7 @@ import * as Schema from "effect/Schema";
 
 import { getInitialServerConfig, request } from "../rpc/client.ts";
 import { awaitSendSession, sendWithSocketRecovery, withSendTimeout } from "../rpc/pendingSend.ts";
+import { runToStop } from "../state/threadExecution.ts";
 
 interface CommandMetadata {
   readonly commandId?: CommandId;
@@ -137,6 +138,10 @@ export type MarkThreadUnreadInput = ThreadCommandInput;
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly modelPick?: ModelPickerChoice;
   readonly accountTipDismissed?: true;
+  /** The model menu that offers Auto's stronger model was opened. */
+  readonly autoModelOutgrownSeen?: true;
+  /** Mutes or unmutes the chat's notifications on every device. */
+  readonly notificationsMuted?: boolean;
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
   readonly modelSelection?: ModelSelection;
@@ -175,6 +180,8 @@ export interface SetThreadToolOverridesInput extends ThreadCommandInput {
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly modelPick?: ModelPickerChoice;
+    /** Auto: the server picks the model, and `modelSelection` is what it falls back to. */
+    readonly autoModel?: boolean;
     readonly projectId: ProjectId;
     readonly title: string;
     readonly modelSelection: ModelSelection;
@@ -214,6 +221,8 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
   /** Replay the same command after a lost socket. The phone outbox handles its own retries. */
   readonly resendAfterSocketLoss?: boolean;
+  /** Called right before each try leaves. A turn that fails before the first cannot have arrived. */
+  readonly onSend?: () => void;
 }
 
 export interface InterruptThreadTurnInput extends ThreadCommandInput {
@@ -242,6 +251,8 @@ export interface DismissThreadUserInputInput extends ThreadCommandInput {
 }
 
 export interface RevertThreadCheckpointInput extends ThreadCommandInput {
+  /** @deprecated A rewind is always sent again after a lost socket. */
+  readonly resendAfterSocketLoss?: boolean;
   readonly restoreFiles?: boolean;
   readonly checkpointId?: string;
   readonly scopeId?: string;
@@ -636,7 +647,9 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
       input.regenerateTitle !== undefined ||
       input.linkedPullRequest !== undefined ||
       input.limitRecovery !== undefined ||
-      input.accountTipDismissed === true
+      input.accountTipDismissed === true ||
+      input.autoModelOutgrownSeen === true ||
+      input.notificationsMuted !== undefined
     ) {
       result = yield* dispatch({
         type: "thread.metadata.update",
@@ -644,6 +657,10 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
         commandId,
         threadId: input.threadId,
         ...(input.accountTipDismissed === true ? { accountTipDismissed: true } : {}),
+        ...(input.autoModelOutgrownSeen === true ? { autoModelOutgrownSeen: true } : {}),
+        ...(input.notificationsMuted === undefined
+          ? {}
+          : { notificationsMuted: input.notificationsMuted }),
         ...(input.title === undefined ? {} : { title: input.title }),
         ...(input.branch === undefined ? {} : { branch: input.branch }),
         ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
@@ -773,7 +790,10 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
       title: input.titleSeed ?? thread.title,
       generateTitle: input.titleSeed !== undefined,
       modelSelection: input.modelSelection ?? thread.modelSelection,
-      ...(bootstrap?.modelPick && { modelPick: bootstrap.modelPick }),
+      // With Auto nobody picked this model, so it carries no picker receipt.
+      ...(bootstrap?.autoModel === true
+        ? { autoModel: true }
+        : bootstrap?.modelPick && { modelPick: bootstrap.modelPick }),
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,
@@ -874,8 +894,9 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
 }, withSendTimeout);
 
 export const submitPreparedThreadTurn = Effect.fn("EnvironmentCommands.submitPreparedThreadTurn")(
-  function* (turn: PreparedThreadTurn, resendAfterSocketLoss = false) {
+  function* (turn: PreparedThreadTurn, resendAfterSocketLoss = false, onSend?: () => void) {
     const attempt = Effect.gen(function* () {
+      onSend?.();
       if ("type" in turn) return yield* dispatch(turn);
       return yield* request(ORCHESTRATION_V2_WS_METHODS.launchThread, turn);
     });
@@ -892,6 +913,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   return yield* submitPreparedThreadTurn(
     yield* prepareThreadTurn(input),
     input.resendAfterSocketLoss,
+    input.onSend,
   );
 });
 
@@ -918,16 +940,13 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
   let runId = input.runId ?? (input.turnId as RunId | undefined);
   if (runId === undefined) {
     const projection = yield* getProjection(input.threadId);
-    runId = projection.runs.findLast(
-      (run) =>
-        run.status === "preparing" ||
-        run.status === "starting" ||
-        run.status === "running" ||
-        (input.keepHelpers !== true &&
-          (run.status === "waiting" || run.automaticProviderRetry?.status === "scheduled")),
-    )?.id;
+    runId = runToStop(projection.runs, input.keepHelpers === true)?.id;
     if (runId === undefined && input.keepHelpers !== true) {
-      runId = backgroundWorkInterruptTarget(projection)?.id;
+      const recovery = projection.thread.limitRecovery;
+      runId =
+        recovery?.autoResume && recovery.delegated !== undefined
+          ? recovery.runId
+          : backgroundWorkInterruptTarget(projection)?.id;
     }
     if (runId === undefined) {
       if (input.keepHelpers === true) return { sequence: 0 };
@@ -1010,14 +1029,16 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
       input.scopeId !== undefined &&
       (yield* supportsServerResolvedCommandContext())
     ) {
-      return yield* dispatch({
-        type: "checkpoint.rollback",
-        ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
-        commandId: yield* allocateCommandId(input),
-        threadId: input.threadId,
-        scopeId: CheckpointScopeId.make(input.scopeId),
-        checkpointId: CheckpointId.make(input.checkpointId),
-      });
+      return yield* sendWithSocketRecovery(
+        dispatch({
+          type: "checkpoint.rollback",
+          ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
+          commandId: yield* allocateCommandId(input),
+          threadId: input.threadId,
+          scopeId: CheckpointScopeId.make(input.scopeId),
+          checkpointId: CheckpointId.make(input.checkpointId),
+        }),
+      );
     }
     const projection = yield* getProjection(input.threadId);
     let checkpoint = projection.checkpoints.find(
@@ -1049,14 +1070,17 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
         target,
       });
     }
-    return yield* dispatch({
-      type: "checkpoint.rollback",
-      ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      scopeId: checkpoint.scopeId,
-      checkpointId: checkpoint.id,
-    });
+    // Only the answer can be lost. The message is gone then, and the caller has to hear of it.
+    return yield* sendWithSocketRecovery(
+      dispatch({
+        type: "checkpoint.rollback",
+        ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        scopeId: checkpoint.scopeId,
+        checkpointId: checkpoint.id,
+      }),
+    );
   },
 );
 

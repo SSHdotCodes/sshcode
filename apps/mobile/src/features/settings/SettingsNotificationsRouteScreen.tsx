@@ -88,10 +88,10 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       ? "Install a newer app build to enable notifications"
       : agentAwarenessPlatform.subtitle;
   // Two greyed switches with no reason look broken. A build signed with a free Apple team
-  // cannot receive push at all, so say that, and where alerts come from meanwhile.
+  // cannot receive push at all, so say that.
   const pushUnavailableNote =
     Platform.OS === "ios" && !agentAwarenessPushAvailable
-      ? "Not available in this build: Apple allows push only for apps signed with a paid developer account. Phone alerts set up in the Mac app's Settings still reach this phone."
+      ? "Not available in this build: Apple allows push only for apps signed with a paid developer account."
       : null;
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();

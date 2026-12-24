@@ -11,6 +11,7 @@ import {
   WorktreeMcpHandoffInput,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -18,6 +19,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -373,9 +375,7 @@ const expectTypedFailure = (exit: Exit.Exit<unknown, unknown>, expected: object)
 // make several calls against the SAME instance (the in-flight guard lives in
 // the layer's closure, so a fresh layer per call would never see it).
 const resolveService = (harness: ReturnType<typeof makeHarness>) =>
-  Effect.gen(function* () {
-    return yield* WorktreeMcpService.WorktreeMcpService;
-  }).pipe(Effect.provide(harness.layer));
+  Layer.build(harness.layer).pipe(Effect.map(Context.get(WorktreeMcpService.WorktreeMcpService)));
 
 const runHandoff = (
   harness: ReturnType<typeof makeHarness>,
@@ -934,6 +934,28 @@ describe("t3_worktree_handoff", () => {
       yield* Deferred.succeed(gate, undefined);
       const firstExit = yield* Fiber.join(first);
       expect(Exit.isSuccess(firstExit)).toBe(true);
+      expect(harness.createWorktree).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it.effect("answers within a minute while a large checkout goes on, then with its result", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      const harness = makeHarness({ createWorktreeGate: Deferred.await(gate) });
+      const service = yield* resolveService(harness);
+      const handoff = service.handoff(harness.scope, { branch: "feature/large" });
+
+      const first = yield* Effect.forkChild(handoff);
+      yield* TestClock.adjust("50 seconds");
+      expectTypedFailure(first.pollUnsafe()!, {
+        code: "handoff_in_progress",
+        message: expect.stringContaining("still being created"),
+      });
+
+      // It ends while nobody waits. The next call gets that end, not a second worktree.
+      yield* Deferred.succeed(gate, undefined);
+      yield* TestClock.adjust("1 minute");
+      expect(yield* handoff).toMatchObject({ branch: "feature/large" });
       expect(harness.createWorktree).toHaveBeenCalledTimes(1);
     }),
   );

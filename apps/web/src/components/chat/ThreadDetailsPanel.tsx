@@ -76,7 +76,8 @@ export interface ThreadDetailsPanelProps extends Pick<
   usage?: ThreadDetailsUsageInput | undefined;
 }
 
-export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+/** Beside a chat that redraws with its streamed reply, so it redraws only for props of its own. */
+export const ThreadDetailsPanel = memo(function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const privateLabel = usePrivacyLabel();
   const displayChatTitle = props.chatTitle
     ? privateLabel("Chat", props.threadId, props.chatTitle)
@@ -230,4 +231,4 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       )}
     </ThreadDetailsCard>
   );
-}
+});

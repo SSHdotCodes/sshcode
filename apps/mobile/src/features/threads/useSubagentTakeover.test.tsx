@@ -101,8 +101,11 @@ const sources: OrchestrationV2SubagentTakeoverSource[] = [
 ];
 
 /** Mounts the hook as the chat header does: a More-menu entry, then its Android sheet. */
-function Harness() {
-  const takeover = useSubagentTakeover(environmentId, thread);
+function Harness(props: { readonly threadId?: ThreadId }) {
+  const takeover = useSubagentTakeover(environmentId, {
+    environmentId,
+    id: props.threadId ?? thread.id,
+  });
   return (
     <>
       <button type="button" aria-label="More menu entry" onClick={takeover?.onPress} />
@@ -196,5 +199,25 @@ describe("useSubagentTakeover", () => {
       "Release notes · 4 subagents",
       "Cancel",
     ]);
+  });
+
+  it("drops a stale Android picker when switching chats before sources finish loading", async () => {
+    const deferred = Promise.withResolvers<{
+      _tag: "Success";
+      value: OrchestrationV2SubagentTakeoverSource[];
+    }>();
+    state.load.mockReturnValueOnce(deferred.promise);
+    act(() => root.render(<Harness threadId={ThreadId.make("chat-a")} />));
+    act(() => {
+      control("More menu entry").click();
+    });
+    act(() => root.render(<Harness threadId={ThreadId.make("chat-b")} />));
+    await act(async () => {
+      deferred.resolve({ _tag: "Success", value: sources });
+      await deferred.promise;
+    });
+
+    expect(host.querySelector("section")).toBeNull();
+    expect(state.takeOver).not.toHaveBeenCalled();
   });
 });

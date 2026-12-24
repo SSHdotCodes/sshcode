@@ -1,5 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
@@ -41,6 +42,48 @@ export const EMPTY_CONNECTION_CATALOG_DOCUMENT: ConnectionCatalogDocument = Obje
   remoteDpopTokens: [],
   disabledEnvironmentIds: [],
 });
+
+const readableEntries = <S extends Schema.Codec<unknown, unknown>>(entry: S) => {
+  const decode = Schema.decodeUnknownOption(entry);
+  return (values: unknown): ReadonlyArray<S["Type"]> =>
+    Array.isArray(values) ? values.flatMap((value) => Option.toArray(decode(value))) : [];
+};
+const readableTargets = readableEntries(PersistedConnectionTarget);
+const readableProfiles = readableEntries(ConnectionProfile);
+const readableCredentials = readableEntries(StoredConnectionCredential);
+const readableTokens = readableEntries(TokenStore.RemoteDpopAccessToken);
+const readableEnvironmentIds = readableEntries(EnvironmentId);
+const readableGitHubPermissions = readableEntries(StoredGitHubRoutingPermission);
+
+/**
+ * What can still be read of a saved catalog that does not decode as a whole, or null when none
+ * of it can. One entry this version does not know, such as after going back to an older one,
+ * must not cost every saved computer.
+ */
+export function salvageConnectionCatalog(raw: string): ConnectionCatalogDocument | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") return null;
+  const saved = parsed as Record<string, unknown>;
+  return {
+    schemaVersion: 1,
+    targets: readableTargets(saved.targets),
+    profiles: readableProfiles(saved.profiles),
+    credentials: readableCredentials(saved.credentials),
+    remoteDpopTokens: readableTokens(saved.remoteDpopTokens),
+    disabledEnvironmentIds: readableEnvironmentIds(saved.disabledEnvironmentIds),
+    ...(saved.restingEnvironmentIds === undefined
+      ? {}
+      : { restingEnvironmentIds: readableEnvironmentIds(saved.restingEnvironmentIds) }),
+    ...(saved.githubRoutingPermissions === undefined
+      ? {}
+      : { githubRoutingPermissions: readableGitHubPermissions(saved.githubRoutingPermissions) }),
+  };
+}
 
 export function replaceCatalogValue<A>(
   values: ReadonlyArray<A>,

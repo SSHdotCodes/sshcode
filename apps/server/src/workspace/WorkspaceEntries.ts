@@ -89,8 +89,14 @@ export type WorkspaceEntriesError = typeof WorkspaceEntriesError.Type;
 export class WorkspaceEntries extends Context.Service<
   WorkspaceEntries,
   {
+    /**
+     * Lists the folders in the folder `input` names. `resolvedParentPath` is read in its place:
+     * the real path a scope check resolved, so a symlink swapped in after the check cannot
+     * redirect the listing. Entries are still reported under the folder `input` names.
+     */
     readonly browse: (
       input: FilesystemBrowseInput,
+      options?: { readonly resolvedParentPath?: string },
     ) => Effect.Effect<FilesystemBrowseResult, WorkspaceEntriesBrowseError>;
     readonly list: (
       input: ProjectListEntriesInput,
@@ -134,6 +140,20 @@ const resolveBrowseTarget = Effect.fn("WorkspaceEntries.resolveBrowseTarget")(fu
     expandHomePath(input.cwd, yield* HostProcess.HomeDirectory),
     input.partialPath,
   );
+});
+
+const browsesTheFolderItself = (partialPath: string) =>
+  /[\\/]$/.test(partialPath) || partialPath === "~";
+
+/** The folder a browse lists: the path itself when it ends in a separator, else its parent. */
+export const browseParentPath = Effect.fn("WorkspaceEntries.browseParentPath")(function* (
+  input: FilesystemBrowseInput,
+  path: Path.Path,
+) {
+  const resolvedInputPath = yield* resolveBrowseTarget(input, path);
+  return browsesTheFolderItself(input.partialPath)
+    ? resolvedInputPath
+    : path.dirname(resolvedInputPath);
 });
 
 /** @public Service construction is part of the canonical Effect module API. */
@@ -189,14 +209,23 @@ export const make = Effect.gen(function* () {
   );
 
   const browse: WorkspaceEntries["Service"]["browse"] = Effect.fn("WorkspaceEntries.browse")(
-    function* (input) {
+    function* (input, options) {
       const resolvedInputPath = yield* resolveBrowseTarget(input, path);
-      const endsWithSeparator = /[\\/]$/.test(input.partialPath) || input.partialPath === "~";
+      const endsWithSeparator = browsesTheFolderItself(input.partialPath);
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
+      const resolvedParentPath = options?.resolvedParentPath;
 
       const dirents = yield* Effect.tryPromise({
-        try: () => NodeFSP.readdir(parentPath, { withFileTypes: true }),
+        try: async () => {
+          if (resolvedParentPath === undefined)
+            return await NodeFSP.readdir(parentPath, { withFileTypes: true });
+          const read = await NodeFSP.readdir(resolvedParentPath, { withFileTypes: true });
+          // A folder on the checked path swapped for a symlink while it was read leaves it.
+          if ((await NodeFSP.realpath(resolvedParentPath)) !== resolvedParentPath)
+            throw new Error("The folder changed while it was listed.");
+          return read;
+        },
         catch: (cause) =>
           new WorkspaceEntriesReadDirectoryError({
             cwd: input.cwd,

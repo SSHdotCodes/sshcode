@@ -13,6 +13,7 @@ import {
   smokeRamp,
 } from "@t3tools/client-runtime/new-chat-smoke";
 
+import { appHasAttention, subscribeAppAttention } from "../../appAttention";
 import { observeResize } from "../../lib/observeResize";
 
 /** CSS pixels from one mosaic tile to the next. */
@@ -229,20 +230,35 @@ export function ChatDither(props: {
     let pulseAt = 0;
     let swell = 0;
     let flareAt: number | null = null;
+    // When the wave was held still, and how long it has been held in all: it goes on from the
+    // picture it stopped at.
+    let heldAt: number | null = null;
+    let heldFor = 0;
     let lastScene: Scene | null = null;
     let pulseTones: Uint8Array | null = null;
     let image: ImageData | null = null;
+    /** The frame's size as the observer last reported it, or null before its first report. */
+    let size: { readonly width: number; readonly height: number } | null = null;
+    const observed = typeof ResizeObserver !== "undefined";
     const stopPulse = () => {
       if (pulseTimer !== 0) window.clearTimeout(pulseTimer);
       if (pulse !== 0) cancelAnimationFrame(pulse);
       pulseTimer = 0;
       pulse = 0;
     };
+    /**
+     * The endless wave holds still while nobody can be watching, like every other decoration: it
+     * redraws much of the chat, which costs the most in a window left in view behind another app.
+     * A flare, and the wave dying down, still play to their end.
+     */
+    const held = () =>
+      document.hidden ||
+      (propsRef.current.activity === "working" && flareAt === null && !appHasAttention());
     const reduceMotion = () =>
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
     const measure = (): Scene | null => {
-      const area = frame.getBoundingClientRect();
+      const area = size ?? frame.getBoundingClientRect();
       if (area.width === 0 || area.height === 0) return null;
       const { tint, coreDark, coreLight } = propsRef.current;
       const background = rgbOf("var(--background)", canvas);
@@ -322,10 +338,13 @@ export function ChatDither(props: {
       pulse = 0;
       const scene = lastScene;
       if (animation !== 0 || shownRef.current !== "embers" || scene === null) return;
-      if (document.hidden) {
+      if (held()) {
+        heldAt ??= now;
         pulseAt = 0;
         return;
       }
+      if (heldAt !== null) heldFor += now - heldAt;
+      heldAt = null;
       const elapsed = pulseAt === 0 ? 1000 / PULSE_FPS : Math.min(250, now - pulseAt);
       pulseAt = now;
       const target = propsRef.current.activity === "working" ? PULSE_SWELL : 0;
@@ -341,7 +360,7 @@ export function ChatDither(props: {
       const field = embersOf(scene);
       const size = scene.columns * scene.rows;
       if (pulseTones === null || pulseTones.length !== size) pulseTones = new Uint8Array(size);
-      emberMosaicAt(field, now / 1000, swell, 1 + flare, pulseTones);
+      emberMosaicAt(field, (now - heldFor) / 1000, swell, 1 + flare, pulseTones);
       if (image === null || image.width !== scene.columns || image.height !== scene.rows) {
         // No grid yet at this size: draw it whole once, then only the embers move.
         paint(scene, pixelsOf("embers", scene));
@@ -365,7 +384,7 @@ export function ChatDither(props: {
         pulseTimer !== 0 ||
         animation !== 0 ||
         shownRef.current !== "embers" ||
-        document.hidden
+        held()
       )
         return;
       if (propsRef.current.activity !== "working" && swell === 0 && flareAt === null) return;
@@ -379,7 +398,9 @@ export function ChatDither(props: {
     };
 
     const settle = () => {
-      if (animation !== 0) return;
+      // The observer reports the size before the first paint. Measuring sooner would lay out
+      // the whole chat an extra time on every switch to it.
+      if (animation !== 0 || (observed && size === null)) return;
       const scene = measure();
       if (scene === null) return;
       lastScene = scene;
@@ -468,16 +489,20 @@ export function ChatDither(props: {
       kick();
     };
     const inherited = running;
-    // A dissolve the previous view was playing, interrupted by the swap a moment ago.
-    if (
-      inherited !== null &&
-      inherited.to === shownRef.current &&
-      performance.now() - inherited.at < 1000
-    ) {
-      dissolve(inherited.from, inherited.to, inherited.elapsed);
-    } else {
-      settle();
-    }
+    const start = () => {
+      if (animation !== 0) return;
+      // A dissolve the previous view was playing, interrupted by the swap a moment ago.
+      if (
+        inherited !== null &&
+        inherited === running &&
+        inherited.to === shownRef.current &&
+        performance.now() - inherited.at < 1000
+      ) {
+        dissolve(inherited.from, inherited.to, inherited.elapsed);
+      } else {
+        settle();
+      }
+    };
 
     let queued = 0;
     const schedule = () => {
@@ -487,14 +512,21 @@ export function ChatDither(props: {
           settle();
         });
     };
-    const stopResize = observeResize(frame, schedule);
+    const stopResize = observeResize(frame, ([entry]) => {
+      const first = size === null;
+      size = entry!.contentRect;
+      // The first report comes ahead of the paint, so the backdrop is there from the first frame.
+      if (first) start();
+      else schedule();
+    });
+    if (!observed) start();
     // A theme switch recolours the page without resizing anything.
     const themeObserver = new MutationObserver(schedule);
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class", "style", "data-theme", "data-theme-id"],
     });
-    const onVisibilityChange = () => {
+    const onAttentionChange = () => {
       if (document.hidden) {
         stopPulse();
         pulseAt = 0;
@@ -502,11 +534,11 @@ export function ChatDither(props: {
         kick();
       }
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    const stopAttention = subscribeAppAttention(onAttentionChange);
     return () => {
       stopResize();
       themeObserver.disconnect();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopAttention();
       if (queued !== 0) cancelAnimationFrame(queued);
       if (animation !== 0) cancelAnimationFrame(animation);
       stopPulse();

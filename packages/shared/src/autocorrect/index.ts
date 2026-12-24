@@ -1,4 +1,4 @@
-export { parseAutocorrectDictionary } from "./dictionary.ts";
+export { parseAutocorrectDictionary, prepareAutocorrectDictionary } from "./dictionary.ts";
 export { createAutocorrectEngine, DEFAULT_AUTOCORRECT_THRESHOLDS } from "./engine.ts";
 export {
   AUTOCORRECT_HOST_PAGE_MARKER,

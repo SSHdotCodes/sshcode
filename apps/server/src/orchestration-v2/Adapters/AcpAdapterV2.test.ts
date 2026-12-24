@@ -82,6 +82,7 @@ import {
   registerXAiBackgroundTaskTracking,
 } from "@t3tools/provider-grok/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -94,6 +95,7 @@ import {
   acpIsAppOwnedWakeTurn,
   acpPostSettleMonitorPromptShouldSuppress,
   acpPostSettleWakeEvidence,
+  acpBufferWake,
   acpPostSettleWakeShouldBuffer,
   acpProjectedCommandExitCode,
   acpToolCallDiffPatch,
@@ -1102,6 +1104,172 @@ const runLinkedTerminal = (listed: boolean) =>
         notify({ sessionId, update }),
     };
   });
+
+/** A turn whose agent says what the test tells it to, until `finish` or `die`. */
+const openScriptedTurn = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const instanceId = ProviderInstanceId.make("acp-test-scripted-turn");
+  const threadId = ThreadId.make("thread-acp-scripted-turn");
+  const promptEnds = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+  const prompted = yield* Deferred.make<void>();
+  let notify: Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0];
+  let onTermination: AcpAdapterV2RuntimeInput["onTermination"] | undefined;
+  let extension: AcpAdapterV2ExtensionContext | undefined;
+  const adapter = yield* makeAcpAdapterV2({
+    instanceId,
+    selfInvocation: yield* resolveSelfInvocation(),
+    flavor: {
+      driver: ACP_TEST_DRIVER,
+      capabilities: AcpProviderCapabilitiesV2,
+      steer: () => Effect.void,
+      steerWaitsForNextReply: true,
+      registerExtensions: (context) =>
+        Effect.sync(() => {
+          extension = context;
+        }),
+      makeRuntime: makeMockRuntime({
+        captureInput: (input) => {
+          onTermination = input.onTermination;
+        },
+        childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+        mockAgentPath: yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        ),
+        wrapRuntime: (runtime) => ({
+          ...runtime,
+          handleSessionUpdate: (handler) =>
+            Effect.sync(() => {
+              notify = handler;
+            }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+          prompt: () =>
+            Deferred.succeed(prompted, undefined).pipe(Effect.andThen(Deferred.await(promptEnds))),
+        }),
+      }),
+    },
+  });
+  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: process.cwd(),
+  });
+  const modelSelection = { instanceId, model: "default" } as const;
+  const runtime = yield* adapter.openSession({
+    threadId,
+    providerSessionId: ProviderSessionId.make("provider-session-acp-scripted-turn"),
+    modelSelection,
+    runtimePolicy,
+  });
+  const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+  const input = makeTurnInput({
+    threadId,
+    providerThread,
+    instanceId,
+    runtimePolicy,
+    now: yield* DateTime.now,
+    ordinal: 1,
+  });
+  const started = yield* Deferred.make<ProviderTurnId>();
+  const collected = yield* runtime.events.pipe(
+    Stream.tap((event) =>
+      event.type === "provider_turn.updated"
+        ? Deferred.succeed(started, event.providerTurn.id)
+        : Effect.void,
+    ),
+    Stream.takeUntil((event) => event.type === "turn.terminal"),
+    Stream.runCollect,
+    Effect.forkScoped,
+  );
+  yield* runtime.startTurn(input);
+  yield* Deferred.await(prompted);
+  const sessionId = "mock-session-1";
+  return {
+    say: (text: string) =>
+      notify({
+        sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      }),
+    steer: Effect.gen(function* () {
+      yield* runtime.steerTurn({
+        threadId,
+        runId: input.runId,
+        providerThread,
+        providerTurnId: yield* Deferred.await(started),
+        message: { ...input.message, messageId: MessageId.make("scripted-steer"), text: "Also." },
+      });
+    }),
+    endReply: Effect.suspend(() => extension!.endReply({ sessionId })),
+    retry: Effect.suspend(() =>
+      extension!.reportProviderRetry({
+        sessionId,
+        failure: makeProviderFailure({ message: "Overloaded", class: "provider_error" }),
+        attempt: 1,
+      }),
+    ),
+    finish: Deferred.succeed(promptEnds, { stopReason: "end_turn" }),
+    die: Effect.suspend(() =>
+      onTermination!(new EffectAcpErrors.AcpProcessExitedError({ code: 19 })),
+    ),
+    /** The chat's steers, finished messages and ending, in order. */
+    outline: Effect.map(Fiber.join(collected), (events) =>
+      Array.from(events).flatMap((event) =>
+        event.type === "steer.updated"
+          ? [`steer ${event.status}${event.atPromptStart ? ", moved here" : ""}`]
+          : event.type === "turn_item.updated" &&
+              event.turnItem.type === "assistant_message" &&
+              !event.turnItem.streaming
+            ? [`message ${event.turnItem.text}`]
+            : event.type === "turn.terminal"
+              ? [`turn ${event.status}`]
+              : [],
+      ),
+    ),
+  };
+});
+
+it.live("reads a steer with the reply after the one it came in during, as a new message", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn;
+    yield* turn.say("First ");
+    yield* turn.steer;
+    yield* turn.say("reply.");
+    yield* turn.endReply;
+    yield* turn.say("Second reply.");
+    yield* turn.endReply;
+    yield* turn.finish;
+    assert.deepEqual(yield* turn.outline, [
+      "steer pending",
+      "message First reply.",
+      "steer completed, moved here",
+      "message Second reply.",
+      "turn completed",
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("leaves a steer unread when the agent dies holding it, so the chat queues it again", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn;
+    yield* turn.say("First reply.");
+    yield* turn.steer;
+    yield* turn.die;
+    assert.deepEqual(yield* turn.outline, ["steer pending", "message First reply.", "turn failed"]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("keeps a retried reply apart from the half written before it", () =>
+  Effect.gen(function* () {
+    const turn = yield* openScriptedTurn;
+    yield* turn.say("Half a re");
+    yield* turn.retry;
+    yield* turn.say("The whole reply.");
+    yield* turn.finish;
+    assert.deepEqual(yield* turn.outline, [
+      "message Half a re",
+      "message The whole reply.",
+      "turn completed",
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
 
 it.live("keeps a completed tool's status when its linked ACP terminal streams output", () =>
   Effect.gen(function* () {
@@ -2678,6 +2846,69 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.live("reads why a Hermes turn failed from the reply that explains it", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const instanceId = ProviderInstanceId.make("hermes-failed-turn");
+      const threadId = ThreadId.make("thread-hermes-failed-turn");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          capabilities: AcpProviderCapabilitiesV2,
+          promptFailure: (cause, options) =>
+            acpRegistryPromptFailure("local", cause, false, undefined, options?.replyText),
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+            ),
+            environment: {
+              T3_ACP_HERMES_FAILED_REPLY:
+                "custom rejected your API key.\n\nProvider said: HTTP 401: Incorrect API key provided.\n\nYour request was not processed.",
+            },
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-hermes-failed-turn"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        }),
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const terminal = events.at(-1);
+      assert.isTrue(terminal?.type === "turn.terminal" && terminal.status === "failed");
+      if (terminal?.type !== "turn.terminal" || terminal.status !== "failed") return;
+      assert.equal(terminal.failure.message, "HTTP 401: Incorrect API key provided.");
+      assert.equal(terminal.failure.class, "authentication_error");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.live.each(["failed", "recovered", "completed", "cancelled"] as const)(
     "projects Mistral retry notices and their %s outcome",
     (outcome) =>
@@ -2763,6 +2994,189 @@ describe("AcpAdapterV2", () => {
           assert.equal(retries.at(-1)?.title, "Provider recovered");
         }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  // Updates recorded from Grok 1.0.112.
+  const encodeXaiSessionUpdates = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+  const grokReply = {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "Done." },
+  };
+  const retryReason = "API error (status 500 Internal Server Error): server exploded";
+  it.live.each([
+    {
+      name: "a compaction from start to end, with its token counts",
+      stopReason: "end_turn",
+      updates: [
+        {
+          sessionUpdate: "auto_compact_started",
+          tokens_used: 1337,
+          context_window: 4000,
+          percentage: 33,
+          reason: "Context window 33% full",
+        },
+        {
+          sessionUpdate: "auto_compact_completed",
+          tokens_before: 1337,
+          tokens_after: 329,
+          elapsed_ms: 5,
+          summary_preview: null,
+        },
+        grokReply,
+      ],
+      expected: [
+        { type: "compaction", status: "running", before: 1337 },
+        { type: "compaction", status: "completed", before: 1337, after: 329 },
+      ],
+      items: 1,
+    },
+    {
+      name: "a compaction that failed, without the terminal's /new advice",
+      stopReason: "end_turn",
+      updates: [
+        { sessionUpdate: "auto_compact_started", tokens_used: 1028, context_window: 1100 },
+        {
+          sessionUpdate: "auto_compact_failed",
+          error:
+            "it'll retry on the next turn, or start a new session using /new.\ndegenerate summary (2 chars for ~1343 input tokens)",
+        },
+        grokReply,
+      ],
+      expected: [
+        { type: "compaction", status: "running", before: 1028 },
+        {
+          type: "compaction",
+          status: "failed",
+          summary: "degenerate summary (2 chars for ~1343 input tokens)",
+        },
+      ],
+      items: 1,
+    },
+    {
+      name: "each retry with Grok's own count, then the recovery",
+      stopReason: "end_turn",
+      updates: [
+        ...[1, 2].map((attempt) => ({
+          sessionUpdate: "retry_state",
+          type: "retrying",
+          attempt,
+          max_retries: 50,
+          reason: retryReason,
+          error_type: "api",
+        })),
+        grokReply,
+      ],
+      expected: [
+        { type: "error", status: "running", attempt: 1, maxAttempts: 50, message: retryReason },
+        { type: "error", status: "running", attempt: 2, maxAttempts: 50, message: retryReason },
+        { type: "error", status: "completed", attempt: 2, maxAttempts: 50, message: retryReason },
+      ],
+      items: 1,
+    },
+    {
+      name: "why the user's own hook ended the turn",
+      stopReason: "cancelled",
+      updates: [
+        { sessionUpdate: "hook_run_started", event_name: "user_prompt_submit", count: 1 },
+        {
+          sessionUpdate: "hook_annotation",
+          message: "\u26a0 Prompt blocked by global/h: blocked here",
+        },
+      ],
+      expected: [
+        {
+          type: "system_notice",
+          status: "completed",
+          message: "Prompt blocked by global/h: blocked here",
+        },
+      ],
+      items: 1,
+    },
+  ])("shows $name when Grok reports it", ({ updates, stopReason, expected, items }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("grok-session-updates");
+      const adapter = yield* makeGrokAdapterV2({
+        instanceId,
+        settings: DEFAULT_GROK_SETTINGS,
+        environment: {},
+        hostPlatform: yield* HostProcess.Platform,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) =>
+          makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            environment: {
+              T3_ACP_XAI_SESSION_UPDATES: encodeXaiSessionUpdates(updates),
+              T3_ACP_XAI_STOP_REASON: stopReason,
+            },
+          })(input).pipe(Effect.flatMap(makeXAiPromptCompletionRuntime)),
+      });
+      const threadId = ThreadId.make("thread-grok-session-updates");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-grok-session-updates"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        }),
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const shown = events.flatMap((event) => {
+        if (event.type !== "turn_item.updated") return [];
+        const item = event.turnItem;
+        const base = { id: item.id, type: item.type, status: item.status };
+        if (item.type === "compaction")
+          return [
+            {
+              ...base,
+              ...(item.summary === undefined ? {} : { summary: item.summary }),
+              ...(item.beforeTokenCount === undefined ? {} : { before: item.beforeTokenCount }),
+              ...(item.afterTokenCount === undefined ? {} : { after: item.afterTokenCount }),
+            },
+          ];
+        if (item.type === "error")
+          return [
+            {
+              ...base,
+              attempt: item.retry?.attempt,
+              maxAttempts: item.retry?.maxAttempts,
+              message: item.failure.message,
+            },
+          ];
+        return item.type === "system_notice" ? [{ ...base, message: item.message }] : [];
+      });
+      assert.deepEqual<ReadonlyArray<unknown>>(
+        shown.map(({ id: _id, ...item }) => item),
+        expected,
+      );
+      assert.equal(new Set(shown.map(({ id }) => id)).size, items);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.live.each([
@@ -23967,6 +24381,50 @@ describe("acpPostSettleWakeShouldBuffer", () => {
 
     assert.isTrue(acpPostSettleWakeShouldBuffer(toolUpdate, true));
     assert.isTrue(acpPostSettleWakeShouldBuffer(agentMessage, false));
+  });
+});
+
+describe("acpBufferWake", () => {
+  const update = (toolCallId: string, fields: object) =>
+    ({
+      sessionId: "session-wake-buffer",
+      update: { sessionUpdate: "tool_call_update", toolCallId, ...fields },
+    }) as EffectAcpSchema.SessionNotification;
+  // The shape Grok 1.0.41 repeats for every line of a monitor.
+  const output = (toolCallId: string, text: string) =>
+    update(toolCallId, {
+      content: [{ type: "content", content: { type: "text", text } }],
+      rawOutput: { type: "Bash", output: [...text].map((char) => char.charCodeAt(0)) },
+    });
+
+  it("keeps one copy of the output a running monitor repeats", () => {
+    const started = update("monitor", { status: "completed", rawOutput: { type: "Monitor" } });
+    let buffer = acpBufferWake([], started);
+    for (let line = 1; line <= 500; line++) {
+      buffer = acpBufferWake(buffer, output("monitor", "tick\n".repeat(line)));
+      buffer = acpBufferWake(buffer, output("other", "tock\n".repeat(line)));
+    }
+    // The start keeps the status that the output updates never mention.
+    assert.deepEqual(buffer, [
+      started,
+      output("monitor", "tick\n".repeat(500)),
+      output("other", "tock\n".repeat(500)),
+    ]);
+  });
+
+  it("keeps an update that says something the later one does not", () => {
+    const titled = update("monitor", { title: "Watch the build", content: [] });
+    const later = output("monitor", "tick\n");
+    const chunk = {
+      sessionId: "session-wake-buffer",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } },
+    } as EffectAcpSchema.SessionNotification;
+    const elsewhere = { ...later, sessionId: "another-session" };
+    const frames = [titled, later, chunk, chunk, elsewhere];
+    assert.deepEqual(
+      frames.reduce<Array<EffectAcpSchema.SessionNotification>>(acpBufferWake, []),
+      frames,
+    );
   });
 });
 

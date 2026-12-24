@@ -36,7 +36,9 @@ const RESPONSE_HEADERS = new Set([
   "x-content-type-options",
 ]);
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
-const BODY_RECORD_BYTES = 16 * 1024;
+const UPLOAD_PROGRESS_STEP_BYTES = 128 * 1024;
+const MAX_BODY_WRITE_BYTES = 1024 * 1024;
+const COALESCE_PULL_BYTES = 256 * 1024;
 
 /** A request on the pseudo-origin that could not be carried. Extends TypeError like `fetch`. */
 export class EnvironmentFetchError extends TypeError {
@@ -104,11 +106,15 @@ async function writeBody(
   };
   if ("bytes" in body) {
     const { bytes } = body;
-    for (let offset = 0; offset < bytes.length; offset += BODY_RECORD_BYTES) {
-      const end = Math.min(bytes.length, offset + BODY_RECORD_BYTES);
+    if (bytes.length === 0) {
+      await stream.writeBody(bytes, true);
+      return;
+    }
+    const step = onProgress ? UPLOAD_PROGRESS_STEP_BYTES : MAX_BODY_WRITE_BYTES;
+    for (let offset = 0; offset < bytes.length; offset += step) {
+      const end = Math.min(bytes.length, offset + step);
       await write(bytes.subarray(offset, end), end === bytes.length);
     }
-    if (bytes.length === 0) await stream.writeBody(bytes, true);
     return;
   }
   for (;;) {
@@ -119,8 +125,9 @@ async function writeBody(
       await stream.writeBody(new Uint8Array(0), true);
       return;
     }
-    for (let offset = 0; offset < value.length; offset += BODY_RECORD_BYTES) {
-      await write(value.subarray(offset, offset + BODY_RECORD_BYTES), false);
+    const step = onProgress ? UPLOAD_PROGRESS_STEP_BYTES : MAX_BODY_WRITE_BYTES;
+    for (let offset = 0; offset < value.length; offset += step) {
+      await write(value.subarray(offset, offset + step), false);
     }
   }
 }
@@ -386,9 +393,30 @@ export function makeEnvironmentFetch(options: {
                     }
                   }
                 } else {
-                  // Credit follows what the caller actually reads.
-                  stream.consume(chunk.bytes.length);
-                  if (chunk.bytes.length > 0) pending.push(chunk.bytes);
+                  // Coalesce consecutive already-queued body records (up to COALESCE_PULL_BYTES)
+                  // so disk/stream consumers perform fewer per-chunk writes while keeping backpressure exact.
+                  let total = chunk.bytes.length;
+                  const batch: Uint8Array[] = chunk.bytes.length > 0 ? [chunk.bytes] : [];
+                  while (
+                    queued.length > 0 &&
+                    total + queued[0]!.bytes.length <= COALESCE_PULL_BYTES
+                  ) {
+                    const more = queued.shift()!;
+                    total += more.bytes.length;
+                    if (more.bytes.length > 0) batch.push(more.bytes);
+                  }
+                  stream.consume(total);
+                  if (batch.length === 1) {
+                    pending.push(batch[0]!);
+                  } else if (batch.length > 1) {
+                    const merged = new Uint8Array(total);
+                    let at = 0;
+                    for (const part of batch) {
+                      merged.set(part, at);
+                      at += part.length;
+                    }
+                    pending.push(merged);
+                  }
                 }
                 continue;
               }

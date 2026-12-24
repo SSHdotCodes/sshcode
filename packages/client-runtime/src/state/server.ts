@@ -723,6 +723,9 @@ export function resolveServerConfigValue(
   return initialConfig ?? projection?.config ?? null;
 }
 
+/** How often an open run history looks again for runs that ended. */
+const SCHEDULED_TASK_HISTORY_REFRESH_MS = 5_000;
+
 export function createServerEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<
     EnvironmentRegistry.EnvironmentRegistry | Persistence.EnvironmentCacheStore | R,
@@ -1201,6 +1204,12 @@ export function createServerEnvironmentAtoms<R, E>(
     transform: decodeSideChatStream,
   });
 
+  /** Live scheduled-task list: snapshot on subscribe, fresh list after every server-side change. */
+  const scheduledTasksLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:scheduled-tasks:live",
+    tag: WS_METHODS.scheduledTasksSubscribe,
+  });
+
   return {
     configValueAtom,
     casualVoice: createEnvironmentRpcCommand(runtime, {
@@ -1468,6 +1477,9 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:scheduled-task:runs",
       tag: WS_METHODS.scheduledTasksListRuns,
       staleTimeMs: 0,
+      // A dispatch changes the live list. How the agent's run ended does not, so look again.
+      refreshTrigger: ({ environmentId }) => scheduledTasksLive({ environmentId, input: {} }),
+      refreshIntervalMs: SCHEDULED_TASK_HISTORY_REFRESH_MS,
     }),
     scheduledTaskWebhookPreview: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:scheduled-task:webhook-preview",
@@ -1478,16 +1490,14 @@ export function createServerEnvironmentAtoms<R, E>(
     scheduledTaskWebhookDeliveries: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:scheduled-task:webhook-deliveries",
       tag: WS_METHODS.scheduledTasksListWebhookDeliveries,
+      refreshTrigger: ({ environmentId }) => scheduledTasksLive({ environmentId, input: {} }),
+      refreshIntervalMs: SCHEDULED_TASK_HISTORY_REFRESH_MS,
     }),
     scheduledTaskWebhookDelivery: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:scheduled-task:webhook-delivery",
       tag: WS_METHODS.scheduledTasksGetWebhookDelivery,
     }),
-    /** Live scheduled-task list: snapshot on subscribe, fresh list after every server-side change. */
-    scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-tasks:live",
-      tag: WS_METHODS.scheduledTasksSubscribe,
-    }),
+    scheduledTasksLive,
     threadCatchUp: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:thread-catch-up",
       tag: ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp,
@@ -1518,6 +1528,24 @@ export function createServerEnvironmentAtoms<R, E>(
       // Matches how long the server keeps one corpus: asking sooner only repeats it.
       refreshIntervalMs: 180_000,
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
+      execute: (input, emit) =>
+        request(WS_METHODS.serverGetThreadUsage, input).pipe(
+          Effect.flatMap((usage) =>
+            usage.refreshing === true
+              ? emit(usage).pipe(
+                  Effect.andThen(
+                    request(WS_METHODS.serverGetThreadUsage, { ...input, awaitRefresh: true }),
+                  ),
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not refresh chat usage.").pipe(
+                      Effect.annotateLogs({ ...safeErrorLogAttributes(error) }),
+                      Effect.as(usage),
+                    ),
+                  ),
+                )
+              : Effect.succeed(usage),
+          ),
+        ),
     }),
     /** Settings > Agents' token cost line; the server caches request sizes for an hour. */
     agentTokenCost: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -1852,6 +1880,25 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:owner-phones:claim",
       tag: WS_METHODS.ownerPhonesClaim,
     }),
+    encryptedOnly: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:owner-phones:encrypted-only",
+      idleTtlMs: 0,
+      refreshIntervalMs: 15_000,
+      execute: (_input: Record<string, never>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.ownerPhonesEncryptedOnlyGet, {}).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
+    setEncryptedOnly: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:owner-phones:set-encrypted-only",
+      tag: WS_METHODS.ownerPhonesEncryptedOnlySet,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId }) => environmentId,
+      },
+    }),
     // Off the config lane: answering a card must not queue behind settings
     // edits. One answer per card at a time.
     answerSecretRequest: createEnvironmentRpcCommand(runtime, {
@@ -1874,6 +1921,21 @@ export function createServerEnvironmentAtoms<R, E>(
     recordAutoModelFeedback: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:auto-model-feedback",
       tag: WS_METHODS.serverRecordAutoModelFeedback,
+    }),
+    /** Call when a new chat is on Auto, so the router has loaded by the time it is sent. */
+    prepareAutoModel: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:prepare-auto-model",
+      tag: WS_METHODS.serverPrepareAutoModel,
+      concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
+    }),
+    autoModelReport: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:auto-model-report",
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetAutoModelReport>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.serverGetAutoModelReport, input).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
     }),
     decideAutoModelTask: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:auto-model-decision",

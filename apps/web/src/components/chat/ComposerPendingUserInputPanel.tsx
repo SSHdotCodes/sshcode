@@ -270,11 +270,17 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     return () => document.removeEventListener("keydown", handler);
   }, [activeQuestion, handleOptionSelection, isCollapsed, responseDisabled]);
 
+  const customAnswerActive = progress.customAnswer.trim().length > 0;
+
+  // Typing a custom answer supersedes a pending single-select auto-advance.
+  useEffect(() => {
+    if (customAnswerActive) clearAutoAdvance();
+  }, [clearAutoAdvance, customAnswerActive]);
+
   if (!activeQuestion) {
     return null;
   }
 
-  const customAnswerActive = progress.customAnswer.trim().length > 0;
   const hasOptionImages = activeQuestion.options.some((option) => option.image !== undefined);
   const tileAspectRatio = questionTileAspectRatio(
     activeQuestion.options.map((option) => option.image),

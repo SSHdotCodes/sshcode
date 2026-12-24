@@ -29,12 +29,9 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 export function ChatTools({
   environmentId,
   threadId,
-  compact = false,
 }: {
   environmentId: EnvironmentId;
   threadId: ThreadId;
-  /** An icon instead of the label, where a split pane needs the room for the title. */
-  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<ThreadToolOverrides | null>(null);
@@ -56,35 +53,29 @@ export function ChatTools({
   };
   return (
     <>
-      {compact ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                aria-label="Chat tools"
-                className="shrink-0"
-                onClick={openTools}
-              />
-            }
-          >
-            <WrenchIcon />
-          </TooltipTrigger>
-          <TooltipPopup side="bottom">Chat tools</TooltipPopup>
-        </Tooltip>
-      ) : (
-        <Button size="sm" variant="ghost" onClick={openTools}>
-          Chat tools
-        </Button>
-      )}
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Chat tools"
+              className="shrink-0"
+              onClick={openTools}
+            />
+          }
+        >
+          <WrenchIcon />
+        </TooltipTrigger>
+        <TooltipPopup side="bottom">Chat tools</TooltipPopup>
+      </Tooltip>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup>
           <DialogHeader>
             <DialogTitle>Chat tools</DialogTitle>
             <DialogDescription>
               Choose which MCP servers and skills this chat uses. Each follows its project and
-              environment defaults until you change it.
+              computer defaults until you change it.
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>

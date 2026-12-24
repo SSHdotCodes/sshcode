@@ -108,11 +108,12 @@ export function normalizeCliError(
     if (
       error.message.includes(`Command not found: ${cliName}`) ||
       lower.includes(`spawn ${cliName}`) ||
+      lower.startsWith("notfound: childprocess.spawn") ||
       lower.includes("enoent")
     ) {
       return new TextGenerationError({
         operation,
-        detail: `${cliLabel(cliName)} is required but not available on PATH.`,
+        detail: `SSHCode could not find the ${cliLabel(cliName)}. Install it, or set its binary path in Settings › Providers.`,
         cause: error,
       });
     }

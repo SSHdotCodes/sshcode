@@ -16,6 +16,7 @@ import {
   accountAcceptsModel,
   accountPickReason,
   accountPickSummary,
+  accountStandingForModel,
   accountSwitchTip,
   newSessionAccountKeys,
   pickAccountForNewSession,
@@ -100,6 +101,39 @@ const reason = (
   const picked = pick(providers, instanceId, model);
   return picked === null ? null : accountPickReason(picked, (id) => names[id] ?? id);
 };
+
+it("counts Google's limits for its own models before their names are known", () => {
+  const provider = {
+    instanceId: "antigravity",
+    models: [],
+    usageLimits: {
+      checkedAt: "2026-12-23T12:00:00.000Z",
+      windows: ["Gemini · Weekly", "Claude & GPT · Weekly", "Go · Weekly"].map((label) => ({
+        id: label,
+        label,
+        kind: "weekly",
+        usedPercent: 100,
+      })),
+    },
+  } as unknown as ServerProvider;
+  const labels = (model: string) =>
+    usageWindowsForModel(provider, model).map((window) => window.label);
+  expect(labels("gemini-4-neon")).toEqual(["Gemini · Weekly"]);
+  expect(labels("claude-opus-5-5")).toEqual(["Claude & GPT · Weekly"]);
+  expect(labels("google-other")).toEqual([]);
+  expect(labels("opencode-go/glm-5")).toEqual(["Go · Weekly"]);
+  const minimax = {
+    instanceId: "minimax",
+    models: [],
+    usageLimits: {
+      checkedAt: "2026-12-23T12:00:00.000Z",
+      windows: [{ id: "m4", label: "M4 · Weekly", kind: "weekly", usedPercent: 80 }],
+    },
+  } as unknown as ServerProvider;
+  expect(usageWindowsForModel(minimax, "minimax-m4").map((window) => window.label)).toEqual([
+    "M4 · Weekly",
+  ]);
+});
 
 describe("usageWindowsForModel", () => {
   it("keeps metered allowances that do not constrain the model out of account routing", () => {
@@ -937,7 +971,13 @@ describe("what holds an account back", () => {
   it("never picks an unconfirmed sibling when the seed is signed out, nor seeds one in the picker", () => {
     const signedOutSeed = account("one", [weekly(50, 50)], { auth: { status: "unauthenticated" } });
     const unconfirmedSibling = account("two", [weekly(20, 50)], { auth: { status: "unknown" } });
+    expect(accountStandingForModel(signedOutSeed, opus, NOW)).toMatchObject({
+      state: "out",
+      refusal: "sign-in",
+    });
     expect(pick([signedOutSeed, unconfirmedSibling], "one", opus)).toBeNull();
+    const confirmedSibling = account("two", [weekly(80, 50)]);
+    expect(pick([signedOutSeed, confirmedSibling], "one", opus)?.instanceId).toBe("two");
 
     // New-chat picker (`preferAsked: false`) must not recommend an unconfirmed sibling over a
     // confirmed plan even when the unconfirmed sibling reports more cached quota.
@@ -981,5 +1021,158 @@ describe("what holds an account back", () => {
         expect(pick(providers, "claudeAgent_work", model)?.instanceId).toBe("claudeAgent_work");
       }
     }
+  });
+});
+
+describe("with the work running on each account", () => {
+  /** One more session adds half a point an hour to a week's limit, four to a five-hour one. */
+  const loaded = (
+    provider: ServerProvider,
+    running: number,
+    percentPerHour: Readonly<Record<string, number>>,
+    more: Partial<NonNullable<ServerProvider["accountLoad"]>> = {},
+  ): ServerProvider => ({
+    ...provider,
+    accountLoad: {
+      running,
+      windows: Object.entries(percentPerHour).map(([id, perHour]) => ({
+        id,
+        percentPerHour: perHour,
+        sessionPercentPerHour: id === "five_hour" ? 4 : 0.5,
+      })),
+      ...more,
+    },
+  });
+
+  it("passes over the account that is busy although its reading shows more left", () => {
+    const one = account("one", [weekly(30, 100)]);
+    const two = account("two", [weekly(40, 100)]);
+    expect(pick([one, two], "one", opus)?.instanceId).toBe("one");
+    const busy = [loaded(one, 25, { seven_day: 12.5 }), loaded(two, 0, { seven_day: 0 })] as const;
+    expect(pick(busy, "one", opus)?.instanceId).toBe("two");
+    expect(reason(busy, "one", opus)).toBe("Max 1 already has 25 agents running");
+    // Agents of another computer that sends no counts are in the measured pace alone.
+    const elsewhere = [loaded(one, 0, { seven_day: 12.5 }), busy[1]];
+    expect(reason(elsewhere, "one", opus)).toBe("Max 1 is being used up faster right now");
+  });
+
+  it("still spends first what would expire unused, until the work there covers it", () => {
+    const soon = account("one", [weekly(70, 9)]);
+    const later = account("two", [weekly(10, 120)]);
+    const idle = [loaded(soon, 0, { seven_day: 0 }), loaded(later, 0, { seven_day: 0 })];
+    expect(pick(idle, "two", opus)?.instanceId).toBe("one");
+    expect(reason(idle, "two", opus)).toBe(
+      "its limit resets sooner, so what is left on it is used first",
+    );
+    const covered = [loaded(soon, 20, { seven_day: 10 }), idle[1]!];
+    expect(pick(covered, "one", opus)?.instanceId).toBe("two");
+  });
+
+  it("counts an account that would run out within the job as tight, but never refuses it", () => {
+    const one = loaded(account("one", [weekly(80, 100)]), 30, { seven_day: 25 });
+    const two = loaded(account("two", [weekly(90, 160)]), 2, { seven_day: 1 });
+    const picked = pick([one, two], "one", opus)!;
+    expect(picked.standings.map(({ state }) => state)).toEqual(["tight", "open"]);
+    expect(reason([one, two], "one", opus)).toBe(
+      "Max 1 would run out in about 50 minutes with 30 agents running",
+    );
+    // It resets before that: the work there goes on.
+    const resets = loaded(account("one", [weekly(80, 0.5)]), 30, { seven_day: 25 });
+    expect(pick([resets, two], "one", opus)?.standings[0]?.state).toBe("open");
+    // No other account has room: the one that lasts longer takes the work.
+    const both = [one, loaded(account("two", [weekly(85, 160)]), 30, { seven_day: 25 })];
+    expect(pick(both, "two", opus)?.instanceId).toBe("one");
+  });
+
+  it("holds a session limit to its own pace once that is known", () => {
+    const one = account("one", [weekly(40, 100), session(60, 4)]);
+    const two = account("two", [weekly(45, 100)]);
+    // By the readings alone a part-used session limit counts against its account.
+    expect(pick([one, two], "one", opus)?.instanceId).toBe("two");
+    const rest = loaded(two, 0, { seven_day: 0 });
+    const quiet = loaded(one, 0, { seven_day: 0, five_hour: 0 });
+    expect(pick([quiet, rest], "one", opus)?.instanceId).toBe("one");
+    const busy = loaded(one, 6, { seven_day: 3, five_hour: 24 });
+    expect(pick([busy, rest], "one", opus)?.standings[0]?.state).toBe("tight");
+    // The line under which a session limit cuts new work short stays.
+    const nearlyUsed = loaded(account("one", [weekly(40, 100), session(90, 0.5)]), 0, {
+      seven_day: 0,
+      five_hour: 0,
+    });
+    expect(pick([nearlyUsed, rest], "one", opus)?.standings[0]?.state).toBe("tight");
+  });
+
+  it("weighs the model: a Fable session needs twice the room of an Opus one", () => {
+    const provider = (percentPerHour: number) =>
+      loaded(account("one", [weekly(80, 100)]), 20, { seven_day: percentPerHour });
+    const other = loaded(account("two", [weekly(90, 160)]), 0, { seven_day: 0 });
+    // 20% left at 12.6 an hour, or 12.6 and one Fable session more.
+    expect(pick([provider(12.6), other], "one", opus)?.standings[0]?.state).toBe("open");
+    expect(pick([provider(12.6), other], "one", fable)?.standings[0]?.state).toBe("tight");
+  });
+
+  it("leaves an account that just turned work away, for the models it refused", () => {
+    const roomy = account("one", [weekly(20, 100)]);
+    const other = loaded(account("two", [weekly(60, 100)]), 0, { seven_day: 0 });
+    const refusing = (refused: NonNullable<ServerProvider["accountLoad"]>["refused"]) => [
+      loaded(roomy, 3, { seven_day: 1 }, { refused }),
+      other,
+    ];
+    const until = inHours(0.05);
+    expect(reason(refusing({ kind: "failing", until }), "one", opus)).toBe(
+      "Max 1 is failing right now",
+    );
+    expect(reason(refusing({ kind: "limit", until }), "one", opus)).toBe(
+      "Max 1 recently reached a usage limit",
+    );
+    // An account that is nearly out still works, and one that refuses work may not.
+    const nearlyOut = loaded(account("two", [weekly(97, 100)]), 0, { seven_day: 0 });
+    const [refused] = refusing({ kind: "limit", until });
+    expect(pick([refused!, nearlyOut], "one", opus)?.instanceId).toBe("two");
+    expect(reason(refusing({ kind: "sign-in", until }), "one", opus)).toBe(
+      "Max 1 had a sign-in problem moments ago",
+    );
+    expect(reason(refusing({ kind: "limit", until, modelIds: [fable] }), "one", opus)).toBeNull();
+    expect(reason(refusing({ kind: "failing", until: inHours(-0.01) }), "one", opus)).toBeNull();
+  });
+
+  it("decides by the readings alone where no load is sent, a measured pace or not", () => {
+    const paced = account("one", [{ ...weekly(30, 100), recentPercentPerHour: 25 }]);
+    const two = account("two", [weekly(40, 100)]);
+    expect(pick([paced, two], "one", opus)).toEqual(
+      pick([account("one", [weekly(30, 100)]), two], "one", opus),
+    );
+  });
+
+  it("does not share load with a backup account, nor tell a running chat to move over it", () => {
+    const one = loaded(account("one", [weekly(75, 100)]), 30, { seven_day: 20 });
+    const two = loaded(account("two", [weekly(80, 100)]), 0, { seven_day: 0 });
+    expect(pick([one, two], "one", opus)?.instanceId).toBe("two");
+    const backup = { ...two, backupFor: one.instanceId };
+    expect(pick([one, backup], "one", opus)?.instanceId).toBe("one");
+    // A backup beside two primaries still lets those primaries balance load with each other.
+    const thirdBackup = {
+      ...loaded(account("three", [weekly(10, 100)]), 0, { seven_day: 0 }),
+      backupFor: one.instanceId,
+    };
+    expect(pick([one, two, thirdBackup], "one", opus)?.instanceId).toBe("two");
+    const tip = accountSwitchTip(
+      [one, loaded(account("two", [weekly(10, 100)]), 0, { seven_day: 0 })],
+      { instanceId: "one", model: opus },
+      { now: NOW, nameOf: (id) => names[id] ?? id },
+    );
+    expect(tip).toBeNull();
+  });
+
+  it("prefers a fresh open account over one that only looks empty because its reading is old", () => {
+    const fresh = account("one", [weekly(30, 100), session(20)]);
+    const staleEmpty = account("two", [weekly(0, 100), session(0)], {
+      usageLimits: {
+        checkedAt: inHours(-3),
+        windows: [weekly(0, 100), session(0)],
+      },
+    });
+    expect(pick([fresh, staleEmpty], "two", opus)?.instanceId).toBe("one");
+    expect(pick([fresh, staleEmpty], "one", opus)?.instanceId).toBe("one");
   });
 });

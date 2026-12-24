@@ -60,7 +60,7 @@ export function SettingsScopeSentence() {
   if (scope === null || SETTINGS_DEVICE_ONLY_PATHS.has(pathname)) return null;
   // A legacy checkout link names one environment without `machine`.
   const acrossAll = !scope.search.machine && scope.scope.kind !== "checkout";
-  // "All environments" writes to the connected ones only; name them so the
+  // "All computers" writes to the connected ones only; name them so the
   // reach of a change is visible without opening the picker.
   const reachedMachines =
     acrossAll && !scope.singleEnvironment
@@ -145,7 +145,7 @@ function EnvironmentScopeMenu({
   );
   return (
     <ScopeMenu
-      ariaLabel="Environment scope"
+      ariaLabel="Computers"
       icon={
         selected ? (
           <EnvironmentMachineIcon
@@ -163,10 +163,10 @@ function EnvironmentScopeMenu({
               settingsScopeEnvironmentLabel(selected, environments),
             )
           : environmentValue !== ALL_ENVIRONMENTS_VALUE
-            ? "Unavailable environment"
+            ? "Unavailable computer"
             : singleEnvironment
-              ? "No environments"
-              : "All environments"
+              ? "No computers"
+              : "All computers"
       }
     >
       <MenuRadioGroup
@@ -180,7 +180,7 @@ function EnvironmentScopeMenu({
             <MenuRadioItem value={ALL_ENVIRONMENTS_VALUE} closeOnClick>
               <span className="flex min-w-0 items-center gap-2">
                 <LayersIcon aria-hidden className="size-3.5" />
-                <span className="min-w-0 flex-1 truncate">All environments</span>
+                <span className="min-w-0 flex-1 truncate">All computers</span>
                 <MenuRadioItemIndicator />
               </span>
             </MenuRadioItem>

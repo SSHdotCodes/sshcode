@@ -21,7 +21,7 @@ describe("a key's provider", () => {
     expect(requestedKeyProvider("SIDE_KEY", "MODAL_TOKEN_SECRET")).toBeUndefined();
     expect(requestedKeyProvider("OPENAI_API_KEY", "OPENROUTER_API_KEY")).toBeUndefined();
     expect(requestedKeyProvider("ASIDE_OPENROUTER_API_KEY", "ANTHROPIC_API_KEY")).toBeUndefined();
-    expect(requestedKeyProvider("GEMINI_API_KEY_ULTRA", "GEMINI_API_KEY")).toBeUndefined();
+    expect(requestedKeyProvider("GEMINI_API_KEY_AUTO", "GEMINI_API_KEY")).toBeUndefined();
   });
 
   it("sets the destination, and a contradicting record has none", () => {

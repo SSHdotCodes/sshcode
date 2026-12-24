@@ -12,11 +12,12 @@
  * (design v3 §9.4, §9.6 and amendments S4, A-E0a). Effect's router is the only
  * authority for which entry a request reaches: the guard runs after the router
  * picked a route, before the route's middleware and handler, so it never
- * re-derives the route from the target. The mode is fixed when the server is
- * assembled (`RouteGate`, default `off`). In `off`, the only mode a shipped
- * build has, nothing is wrapped: every registration installs the handler it
- * was given. `observe` (tests) records each decision and allows it; E7a adds
- * `require`.
+ * re-derives the route from the target. The mode is configured when the server
+ * is assembled (`RouteGate`, default `off`). In `off`, nothing is wrapped:
+ * every registration installs the handler it was given. `observe` records each
+ * decision and allows it. `require` enforces the route policy whenever
+ * `isEnforced` returns true (wired live to `E2eRequire` when the encrypted
+ * socket is mounted).
  */
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -34,6 +35,8 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+
+import { structuralRefusalStatus } from "./routeGate.ts";
 
 /** Classes under require mode, design v3 §9.6 with A-E7c.1's `mcp`. */
 export type RouteAccess =
@@ -149,6 +152,11 @@ export interface RouteEntry {
   readonly bind?: ReadonlyArray<string>;
   /** Drives the target (input sockets, interactive previews, device tuning). */
   readonly operate?: boolean;
+  /**
+   * When true, require mode denies this route before its handler on a plaintext
+   * connection and accepts it only through the encrypted inner route.
+   */
+  readonly requireEncrypted?: boolean;
 }
 
 export const ROUTE_REGISTRATIONS = {
@@ -192,6 +200,13 @@ export const ROUTE_REGISTRATIONS = {
     listener: "main",
     kind: "raw",
     routes: [{ method: "POST", path: "/api/attachments/upload/*" }],
+  },
+  attachmentUploadStatus: {
+    id: "attachmentUploadStatus",
+    file: "http.ts",
+    listener: "main",
+    kind: "raw",
+    routes: [{ method: "GET", path: "/api/attachments/upload/*" }],
   },
   staticAndDev: {
     id: "staticAndDev",
@@ -697,6 +712,16 @@ export const ROUTE_ENTRIES: ReadonlyArray<RouteEntry> = [
     transport: "session",
   },
   {
+    id: "attachments.uploadStatus",
+    registration: "attachmentUploadStatus",
+    methods: GET_HEAD,
+    path: "/api/attachments/upload/*",
+    auth: "signed upload URL minted for a session",
+    access: "session",
+    inner: "allowed",
+    transport: "session",
+  },
+  {
     id: "attachments.upload",
     registration: "attachmentUpload",
     methods: ["POST"],
@@ -1063,12 +1088,53 @@ export class InnerRouteExpectation extends Context.Service<
   { readonly entryId: string }
 >()("t3/http/routeRegistry/InnerRouteExpectation") {}
 
+const entriesById = new Map<string, RouteEntry>(
+  [...ROUTE_ENTRIES, ...RESPONDER_ENTRIES].map((entry) => [entry.id, entry]),
+);
+
+/**
+ * Policy decision for one route under `require` mode on a plaintext connection.
+ * - `allow`: plaintext handler runs (the route's own auth/require rules apply).
+ * - `deny`: refused with 404 before the route's middleware or handler runs.
+ * - `require-encrypted`: refused with 404 on a plaintext connection before the
+ *   handler runs; accepted inside an end-to-end encrypted session when the entry
+ *   allows inner dispatch (`inner: "allowed"`).
+ */
+export type RoutePlaintextPolicy = "allow" | "deny" | "require-encrypted";
+
+const PLAINTEXT_DENIED_ACCESS: ReadonlySet<RouteAccess> = new Set([
+  "debug",
+  "local-activity",
+  "control",
+  "unrouted",
+]);
+
+/**
+ * Default require-mode policy for a registry entry on a plaintext connection.
+ *
+ * Routes refused under require (`debug`, `local-activity`, `control`,
+ * `unrouted`) are denied before their handler runs. Entries marked
+ * `requireEncrypted` are denied on plaintext and accepted only through the
+ * encrypted inner route. Session, bootstrap, descriptor, static, relay-signed,
+ * hook, agent, mcp, ticket, and e2e-socket entries remain reachable on
+ * plaintext so desktop bootstrap, allow-listed `t3 pair` sessions, local
+ * agents, webhooks, relay checks, and the E2E socket itself keep working while
+ * `E2eRequire` enforces credentials.
+ */
+export const plaintextRequirePolicy = (entry: RouteEntry): RoutePlaintextPolicy => {
+  if (entry.requireEncrypted) return "require-encrypted";
+  if (PLAINTEXT_DENIED_ACCESS.has(entry.access)) return "deny";
+  return "allow";
+};
+
 /**
  * `off`: the guard is not installed (the encrypted socket is switched off).
- * `observe`: every request's decision is recorded and allowed. E7a adds
- * `require`.
+ * `observe`: every request's decision is recorded and allowed.
+ * `require`: enforces the route policy while `isEnforced` returns true (default
+ * true; wired to `E2eRequire` on a live server so toggling require takes effect
+ * immediately without restart).
  */
-export type RouteGateMode = "off" | "observe";
+export type RouteGateMode = "off" | "observe" | "require";
 
 /** Request facts the guard reports beside the entry. */
 export interface RouteTransport {
@@ -1105,6 +1171,8 @@ export interface RouteDecision {
   /** Values a wildcard handler resolved and uses (device host and serial, preview tab). */
   readonly bound?: Readonly<Record<string, string | undefined>>;
   readonly transport: RouteTransport;
+  /** HTTP status sent when the guard refused the request before its handler. */
+  readonly refused?: 400 | 404;
 }
 
 /** What the guard installed, reported once per route or middleware at assembly. */
@@ -1126,6 +1194,17 @@ export type RouteInstall =
 
 export interface RouteGateSettings {
   readonly mode: RouteGateMode;
+  /**
+   * For `mode: "require"`, whether enforcement is currently active. Defaults to
+   * `true` when omitted; the live server wires this to `E2eRequire` so require
+   * mode can be toggled without reassembling the router.
+   */
+  readonly isEnforced?: () => boolean;
+  /**
+   * Optional override for an entry's plaintext policy in `require` mode.
+   * Defaults to `plaintextRequirePolicy`.
+   */
+  readonly policyFor?: (entry: RouteEntry) => RoutePlaintextPolicy;
   readonly onDecision?: (decision: RouteDecision) => void;
   readonly onInstall?: (install: RouteInstall) => void;
 }
@@ -1133,9 +1212,9 @@ export interface RouteGateSettings {
 const OFF: RouteGateSettings = { mode: "off" };
 
 /**
- * The guard's mode for the server being assembled: `observe` while the
- * encrypted socket is mounted (`E2eSocketRoute.layerRouteGate`), otherwise the
- * default, `off`.
+ * The guard's mode for the server being assembled: `require` wired to
+ * `E2eRequire` while the encrypted socket is mounted
+ * (`E2eSocketRoute.layerRouteGate`), otherwise the default, `off`.
  */
 export const RouteGate = Context.Reference<RouteGateSettings>("t3/http/routeRegistry/RouteGate", {
   defaultValue: () => OFF,
@@ -1195,6 +1274,27 @@ class RequestDecided extends Context.Service<RequestDecided, { decided: boolean 
 
 type RecordDecision = (decision: RouteDecision) => Effect.Effect<void>;
 
+const isRequireEnforced = (settings: RouteGateSettings): boolean =>
+  settings.mode === "require" && (settings.isEnforced ? settings.isEnforced() : true);
+
+const plaintextRefusalStatus = (
+  settings: RouteGateSettings,
+  decision: RouteDecision,
+): 404 | undefined => {
+  if (decision.problem !== undefined || decision.entryId === null) return 404;
+  const entry = entriesById.get(decision.entryId);
+  if (entry === undefined) return 404;
+  if (entry.upgrade === "required") {
+    if (decision.transport.nodeUpgrade === false || !decision.transport.upgradeHeader) {
+      return 404;
+    }
+  } else if (decision.transport.nodeUpgrade === true || decision.transport.upgradeHeader) {
+    return 404;
+  }
+  const policy = (settings.policyFor ?? plaintextRequirePolicy)(entry);
+  return policy === "allow" ? undefined : 404;
+};
+
 /**
  * One guarded router's decision sink. Problems warn at most once a minute per
  * router, so a caller cannot drive the log rate.
@@ -1205,10 +1305,15 @@ const makeRecord = (settings: RouteGateSettings): RecordDecision => {
     Effect.flatMap(Clock.currentTimeMillis, (now) => {
       if (now - lastProblemWarningAt < MISMATCH_WARNING_INTERVAL_MS) return Effect.void;
       lastProblemWarningAt = now;
-      return Effect.logWarning("route guard could not name the entry (observe mode)", {
-        registration: decision.registration,
-        problem: decision.problem,
-      });
+      return Effect.logWarning(
+        isRequireEnforced(settings)
+          ? "route guard refused unidentified request (require mode)"
+          : "route guard could not name the entry (observe mode)",
+        {
+          registration: decision.registration,
+          problem: decision.problem,
+        },
+      );
     });
   return (decision) =>
     Effect.withFiber((fiber) => {
@@ -1396,23 +1501,47 @@ type InstalledRoute = HttpRouter.Route<never, never>;
 
 /** The guard in front of one installed route: after the router chose it, before its middleware. */
 /**
- * The handler, or 404 when an inner request reached a route other than the
- * entry the registry matched for it (R1-M2). Plaintext requests carry no
- * expectation and always get the handler.
+ * Decides whether the route handler runs or the guard answers 404 before it.
+ * - Inner (end-to-end) requests carry `InnerRouteExpectation` and are accepted
+ *   only when the router matched that exact entry with no problem (R1-M2).
+ * - Plaintext requests when require is off (or in observe mode) always run.
+ * - Plaintext requests when require is enforced are refused with 404 before
+ *   the handler when the entry is denied/require-encrypted, fails closed
+ *   (`problem` or null entry), or mismatches upgrade requirements.
  */
 const admit = (
+  settings: RouteGateSettings,
   fiber: { readonly context: Context.Context<never> },
   decision: RouteDecision,
   handler: Effect.Effect<HttpServerResponse.HttpServerResponse>,
-) => {
+): {
+  readonly decision: RouteDecision;
+  readonly effect: Effect.Effect<HttpServerResponse.HttpServerResponse>;
+} => {
   const expected = Context.getOrUndefined(fiber.context, InnerRouteExpectation);
-  return expected === undefined ||
-    (decision.problem === undefined && decision.entryId === expected.entryId)
-    ? handler
-    : Effect.succeed(HttpServerResponse.empty({ status: 404 }));
+  if (expected !== undefined) {
+    return decision.problem === undefined && decision.entryId === expected.entryId
+      ? { decision, effect: handler }
+      : {
+          decision: { ...decision, refused: 404 },
+          effect: Effect.succeed(HttpServerResponse.empty({ status: 404 })),
+        };
+  }
+  if (!isRequireEnforced(settings)) {
+    return { decision, effect: handler };
+  }
+  const refused = plaintextRefusalStatus(settings, decision);
+  if (refused !== undefined) {
+    return {
+      decision: { ...decision, refused },
+      effect: Effect.succeed(HttpServerResponse.empty({ status: refused })),
+    };
+  }
+  return { decision, effect: handler };
 };
 
 const guardRoute = (
+  settings: RouteGateSettings,
   record: RecordDecision,
   registration: RouteRegistrationId | undefined,
   route: { readonly method: string; readonly path: string },
@@ -1437,7 +1566,8 @@ const guardRoute = (
         entryId: target.entryIds[0] ?? null,
         ...(target.problem ? { problem: target.problem } : {}),
       };
-      return Effect.andThen(record(decision), admit(fiber, decision, handler));
+      const admitted = admit(settings, fiber, decision, handler);
+      return Effect.andThen(record(admitted.decision), admitted.effect);
     }
     const dispatched = target.dispatch(request);
     return Effect.flatMap(
@@ -1451,7 +1581,8 @@ const guardRoute = (
             ? { problem: "foreign-entry" as const }
             : {}),
         };
-        return Effect.andThen(record(decision), admit(fiber, decision, handler));
+        const admitted = admit(settings, fiber, decision, handler);
+        return Effect.andThen(record(admitted.decision), admitted.effect);
       },
     );
   });
@@ -1474,6 +1605,7 @@ const answered = (exit: Exit.Exit<unknown, unknown>) =>
   );
 
 const guardMiddleware = (
+  settings: RouteGateSettings,
   record: RecordDecision,
   registration: RouteRegistrationId | undefined,
   fn: GlobalMiddlewareFn,
@@ -1493,15 +1625,20 @@ const guardMiddleware = (
     const wrapped = fn(inner);
     return Effect.withFiber((fiber) => {
       const request = Context.getUnsafe(fiber.context, HttpServerRequest.HttpServerRequest);
+      const expected = Context.getOrUndefined(fiber.context, InnerRouteExpectation);
       const probe = { reached: false };
-      return wrapped.pipe(
-        Effect.provideService(ResponderProbe, probe),
-        // Only an answer counts: a response, or a failure that becomes one
-        // (HttpServerRespondable). An interruption or other failure gave none.
-        Effect.onExit((exit) => {
-          if (probe.reached || !answered(exit)) return Effect.void;
+      return Effect.flatMap(
+        Effect.exit(wrapped.pipe(Effect.provideService(ResponderProbe, probe))),
+        (exit) => {
+          const replay = Exit.isSuccess(exit)
+            ? Effect.succeed(exit.value)
+            : Effect.failCause(exit.cause);
+          // Only an answer counts: a response, or a failure that becomes one
+          // (HttpServerRespondable). An interruption or other failure gave none.
+          if (probe.reached || !answered(exit)) return replay;
           const answers = declaration?.kind === "middleware" && declaration.answers === true;
-          return record({
+          const refuse = !answers && expected === undefined && isRequireEnforced(settings);
+          const decision: RouteDecision = {
             kind: "middleware",
             registration,
             entryId: answers ? entryId : null,
@@ -1517,8 +1654,13 @@ const guardMiddleware = (
             headFallback: false,
             params: {},
             transport: transportOf(request),
-          });
-        }),
+            ...(refuse ? { refused: 404 as const } : {}),
+          };
+          return Effect.andThen(
+            record(decision),
+            refuse ? Effect.succeed(HttpServerResponse.empty({ status: 404 })) : replay,
+          );
+        },
       );
     });
   };
@@ -1583,7 +1725,10 @@ const makeGuardedRouter = (
         });
         let handler = route.handler;
         for (const fn of middleware) handler = fn(handler);
-        return { ...route, handler: guardRoute(record, registration, route, target, handler) };
+        return {
+          ...route,
+          handler: guardRoute(settings, record, registration, route, target, handler),
+        };
       });
       return real
         .addAll(guarded)
@@ -1613,7 +1758,7 @@ const makeGuardedRouter = (
           ...(tag === undefined ? { problem: "untagged-middleware" as const } : {}),
         });
         return real.addGlobalMiddleware(
-          guardMiddleware(record, tag, fn as unknown as GlobalMiddlewareFn),
+          guardMiddleware(settings, record, tag, fn as unknown as GlobalMiddlewareFn),
         );
       },
     });
@@ -1630,11 +1775,21 @@ const makeGuardedRouter = (
     },
   });
   // Added first, so it is the outermost global middleware: the router's own
-  // 404 passes through every other one before it reaches this. A 404 from a
-  // route that already has its decision is that route's answer, not the router's.
+  // 404 passes through every other one before it reaches this. Under require
+  // mode, non-canonical plaintext targets are refused with 400 before any
+  // middleware or route runs. A 404 from a route that already has its decision
+  // is that route's answer, not the router's.
   const notFound: GlobalMiddlewareFn = (app) =>
     Effect.withFiber((fiber) => {
       const request = Context.getUnsafe(fiber.context, HttpServerRequest.HttpServerRequest);
+      const expected = Context.getOrUndefined(fiber.context, InnerRouteExpectation);
+      if (
+        expected === undefined &&
+        isRequireEnforced(settings) &&
+        structuralRefusalStatus(request.method, request.url) !== undefined
+      ) {
+        return Effect.succeed(HttpServerResponse.empty({ status: 400 }));
+      }
       const mark = { decided: false };
       return app.pipe(
         Effect.tapError((error) =>

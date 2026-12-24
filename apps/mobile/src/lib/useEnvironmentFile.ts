@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useState } from "react";
 import {
   environmentFileIdentity,
   loadEnvironmentFile,
+  peekEnvironmentFile,
   type FileProgress,
 } from "./environmentFileCache";
 
@@ -19,6 +20,7 @@ export function useEnvironmentFile(
   );
   const encryptedUri = uri !== null && pseudoOriginTarget(uri) !== null ? uri : null;
   const identity = encryptedUri === null ? undefined : environmentFileIdentity(resource);
+  const cachedUri = encryptedUri === null ? null : peekEnvironmentFile(encryptedUri, identity);
   const [local, setLocal] = useState<{
     readonly source: string;
     readonly identity: string | undefined;
@@ -26,7 +28,7 @@ export function useEnvironmentFile(
     readonly error: unknown;
   } | null>(null);
   useEffect(() => {
-    if (encryptedUri === null) return;
+    if (encryptedUri === null || cachedUri !== null) return;
     const abort = new AbortController();
     void loadEnvironmentFile(encryptedUri, identity, {
       signal: abort.signal,
@@ -40,8 +42,9 @@ export function useEnvironmentFile(
       },
     );
     return () => abort.abort();
-  }, [encryptedUri, identity]);
+  }, [cachedUri, encryptedUri, identity]);
   if (encryptedUri === null) return { uri, error: null };
+  if (cachedUri !== null) return { uri: cachedUri, error: null };
   if (local?.source !== encryptedUri || local.identity !== identity)
     return { uri: null, error: null };
   return local;

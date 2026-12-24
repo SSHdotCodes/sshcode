@@ -47,6 +47,16 @@ describe("Claude login expiry", () => {
     expect(storedLoginFromCredentials("")).toBe(undefined);
   });
 
+  it("counts an entry with blank tokens or a passed expiry as signed out", () => {
+    const stored = (oauth: object) => JSON.stringify({ claudeAiOauth: oauth });
+    expect(storedLoginFromCredentials(stored({ accessToken: "", refreshToken: " " }))).toBe(
+      undefined,
+    );
+    const login = stored({ refreshToken: "r", refreshTokenExpiresAt: 1_000 });
+    expect(storedLoginFromCredentials(login, 999)).toEqual({ expiresAt: 1_000 });
+    expect(storedLoginFromCredentials(login, 1_000)).toBe(undefined);
+  });
+
   it("warns two days ahead, then six hours ahead, and not after it ran out", () => {
     const expiresAt = 1_000 * HOUR;
     expect(dueLoginExpiryWarning(expiresAt, expiresAt - 72 * HOUR)).toBeUndefined();

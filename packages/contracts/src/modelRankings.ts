@@ -82,7 +82,7 @@ export class ModelRankingsSaveError extends Schema.TaggedError<ModelRankingsSave
       case "base-required":
         return "This client must supply the saved model family rankings before editing. Reload or update the client and try again.";
       case "unsupported":
-        return "Update this environment to save model family rankings safely across clients.";
+        return "Update SSHCode on this computer to save model family rankings safely across clients.";
     }
   }
 }

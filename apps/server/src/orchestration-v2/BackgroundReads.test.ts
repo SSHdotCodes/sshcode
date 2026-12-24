@@ -20,11 +20,16 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as EventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ChatControls from "../sessionBoxes/chatControls.ts";
+import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { listDueTasks } from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { readThreadCatchUp } from "./threadCatchUp.ts";
 
 it.effect(
   "routes scheduler, shell watermark and thread replay reads to the reader and preserves transaction visibility",
@@ -51,6 +56,7 @@ it.effect(
           store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: true }),
           store.getSignedOutStops({ since: now, messagePrefix: "signed out" }),
           events.latestApplicationSequence,
+          store.getExecutionResources(undefined, true),
         ]).pipe(
           Effect.withTracer(tracer),
           Effect.provideService(Statement.SpanPropagationEnabled, true),
@@ -59,7 +65,7 @@ it.effect(
           spans
             .filter((span) => span.name === "sqlite")
             .map((span) => span.attributes.get("db.connection")),
-          Array(5).fill("reader"),
+          Array(6).fill("reader"),
         );
         // Retry finds failed runs by status. The other sweeps already have
         // candidate run IDs from the sparse error index.
@@ -188,7 +194,7 @@ it.effect(
         yield* Deferred.await(entered);
         const waiting = Tracer.make({
           span(options) {
-            if (options.name === "sqlite.statement.wait") Deferred.doneUnsafe(release, Effect.void);
+            if (/^sqlite\.\w+\.wait$/.test(options.name)) Deferred.doneUnsafe(release, Effect.void);
             return new Tracer.NativeSpan(options);
           },
         });
@@ -207,38 +213,137 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("reads a Workstation turn start's run, the live runs and their activity on the reader", () =>
-  Effect.gen(function* () {
-    const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-    const database = Sqlite.layerFromPath(dir + "/workstation-reads.sqlite");
-    yield* Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const spans: Tracer.NativeSpan[] = [];
+it.effect(
+  "the reads over all history half a minute after a start leave the main thread alone",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const connections = new Map<string, unknown>();
+      const done = yield* Deferred.make<void>();
+      const reads = {
+        "subagents with their original run": "task.updated_at) AS finished_at",
+        "hours with activity": "substr(requested_at, 1, 13)",
+      };
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
-          spans.push(span);
+          const end = span.end.bind(span);
+          span.end = (...args) => {
+            end(...args);
+            const text = String(span.attributes.get("db.query.text"));
+            for (const [name, part] of Object.entries(reads)) {
+              if (text.includes(part)) connections.set(name, span.attributes.get("db.connection"));
+            }
+            if (connections.size === 2) Deferred.doneUnsafe(done, Effect.void);
+          };
           return span;
         },
       });
-      // Every turn start reads its run's model; Workstation's slot lines read the live runs and
-      // their attempts. None of them should queue behind the writer.
-      const runId = RunId.make("run:workstation-reads");
-      yield* Effect.all([
-        store.getRunModel(ThreadId.make("thread:workstation-reads"), runId),
-        store.getLiveThreadRuns(),
-        store.getRunActivity([runId]),
-      ]).pipe(
+      yield* Effect.gen(function* () {
+        yield* ProjectionStore.ProjectionStoreV2;
+        yield* TestClock.adjust("31 seconds");
+        yield* Deferred.await(done);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provideMerge(Sqlite.layerFromPath(dir + "/history.sqlite")),
+            Layer.provide(
+              Layer.succeed(ChatControls.ChatControls, {
+                ...ChatControls.make().store,
+                needsActivityIndex: () => true,
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(SubagentRankings.SubagentRankings)({
+                attachPending: () => Effect.succeed({ attached: 0, remaining: 0 }),
+                record: () => Effect.void,
+              }),
+            ),
+          ),
+        ),
         Effect.withTracer(tracer),
         Effect.provideService(Statement.SpanPropagationEnabled, true),
       );
-      const connections = spans
-        .filter((span) => span.name === "sqlite")
-        .map((span) => span.attributes.get("db.connection"));
-      assert.lengthOf(connections, 4);
-      assert.deepEqual([...new Set(connections)], ["reader"]);
+      assert.deepEqual(Object.fromEntries(connections), {
+        "subagents with their original run": "reader",
+        "hours with activity": "reader",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("counts what a chat did since the last visit on the reader", () =>
+  Effect.gen(function* () {
+    const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const database = Sqlite.layerFromPath(dir + "/catch-up.sqlite");
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:catch-up");
+      const { thread } = idleThreadProjection(liveThreadShell(threadId));
+      yield* store.apply({
+        id: EventId.make("event:catch-up"),
+        type: "thread.created",
+        threadId,
+        occurredAt: thread.updatedAt,
+        payload: thread,
+      });
+      const connections: Array<unknown> = [];
+      const tracer = Tracer.make({
+        span: (options) =>
+          Object.assign(new Tracer.NativeSpan(options), {
+            attribute: (key: string, value: unknown) => {
+              if (key === "db.connection") connections.push(value);
+            },
+          }),
+      });
+      yield* readThreadCatchUp(sql, {
+        threadId,
+        since: "2026-01-01T00:00:00.000Z",
+        through: "2026-12-01T00:00:00.000Z",
+      }).pipe(
+        Effect.withTracer(tracer),
+        Effect.provideService(Statement.SpanPropagationEnabled, true),
+      );
+      // One transaction, so all its reads run where it began.
+      assert.deepEqual(connections, ["reader"]);
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "reads a Workstation turn start's run, the live runs and their activity on the reader",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const database = Sqlite.layerFromPath(dir + "/workstation-reads.sqlite");
+      yield* Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const spans: Tracer.NativeSpan[] = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        });
+        // Every turn start reads its run's model; Workstation's slot lines read the live runs and
+        // their attempts. None of them should queue behind the writer.
+        const runId = RunId.make("run:workstation-reads");
+        yield* Effect.all([
+          store.getRunModel(ThreadId.make("thread:workstation-reads"), runId),
+          store.getLiveThreadRuns(),
+          store.getRunActivity([runId]),
+        ]).pipe(
+          Effect.withTracer(tracer),
+          Effect.provideService(Statement.SpanPropagationEnabled, true),
+        );
+        const connections = spans
+          .filter((span) => span.name === "sqlite")
+          .map((span) => span.attributes.get("db.connection"));
+        assert.lengthOf(connections, 4);
+        assert.deepEqual([...new Set(connections)], ["reader"]);
+      }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

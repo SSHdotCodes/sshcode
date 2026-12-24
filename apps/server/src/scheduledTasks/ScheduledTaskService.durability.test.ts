@@ -327,13 +327,29 @@ it.effect(
 it.effect("preserves unreadable or malformed state instead of overwriting accepted work", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const file = yield* statePath;
+    const kept = Effect.gen(function* () {
+      const folder = path.dirname(file);
+      const names = (yield* fs.readDirectory(folder)).filter((name) =>
+        name.startsWith("scheduled-task-state.json.unreadable-"),
+      );
+      return yield* Effect.forEach(names, (name) => fs.readFileString(path.join(folder, name)));
+    });
     yield* fs.writeFileString(file, "broken", { mode: 0o600 });
+    yield* Effect.gen(function* () {
+      const state = yield* State.ScheduledTaskState;
+      yield* state.update((current) => ({ ...current, runs: [...current.runs] }));
+    }).pipe(Effect.provide(State.layer));
+    assert.deepEqual(yield* kept, ["broken"]);
+    // Something that cannot even be read is left where it is.
+    yield* fs.remove(file);
+    yield* fs.makeDirectory(file);
     const failure = yield* Effect.gen(function* () {
       yield* State.ScheduledTaskState;
     }).pipe(Effect.provide(State.layer), Effect.flip);
     assert.equal(failure.message, "Could not load scheduled task state.");
-    assert.equal(yield* fs.readFileString(file), "broken");
+    assert.isTrue(yield* fs.exists(file));
   }).pipe(Effect.provide(layerFiles)),
 );
 

@@ -207,7 +207,7 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
           Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, guardedSettings)),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
-              list: Effect.succeed({
+              listSoon: Effect.succeed({
                 hostStatus: "idle",
                 hostStatuses: {},
                 hosts: [],
@@ -1084,7 +1084,7 @@ it.effect(
           Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
-              list: Effect.succeed({
+              listSoon: Effect.succeed({
                 hostStatus: "idle",
                 hostStatuses: {},
                 hosts: [],

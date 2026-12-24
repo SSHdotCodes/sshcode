@@ -37,6 +37,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   filterSharedServerPatch,
+  resolveAutoModelEnabled,
   splitSharedServerPatch,
   supportsSharedSettingsSync,
 } from "@t3tools/client-runtime/state/shared-settings";
@@ -57,12 +58,21 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { toastManager } from "~/components/ui/toast";
 import { isHostedStaticApp } from "~/hostedPairing";
-import { primaryServerSettingsAtom, serverEnvironment } from "~/state/server";
+import {
+  environmentServerConfigsAtom,
+  primaryServerSettingsAtom,
+  serverEnvironment,
+} from "~/state/server";
 import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
+import { pendingSettingsAtom, withPendingSettings } from "~/state/pendingSettings";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useSaveServerSettings } from "./usePendingSettings";
 import { useTheme } from "./useTheme";
 import { environmentSession, readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import { noteFollowUpChoice } from "~/state/sharedChoices";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { onWindowMessage, postToOtherWindows } from "~/chatWindow/windowMessages";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
 
@@ -98,6 +108,19 @@ function replaceClientSettingsSnapshot(settings: ClientSettings): void {
   clientSettingsSnapshot = settings;
   emitClientSettingsChange();
 }
+
+/** Shows a change in the app's other windows at once, so none of them saves over it later. */
+function shareClientSettings(patch: ClientSettingsPatch): void {
+  postToOtherWindows({ type: "settings", patch });
+}
+
+onWindowMessage((message) => {
+  if (message.type !== "settings") return;
+  const apply = () =>
+    replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...message.patch });
+  if (clientSettingsHydrationStatus === "ready") apply();
+  else void hydrateClientSettings().then(apply, () => undefined);
+});
 
 function setClientSettingsHydrationStatus(nextStatus: ClientSettingsHydrationStatus): void {
   if (clientSettingsHydrationStatus === nextStatus) {
@@ -193,6 +216,7 @@ export function persistClientSettingsPatch(
   patch: ClientSettingsPatch,
   persist: (settings: ClientSettings) => Promise<void> = defaultClientSettingsPersistence,
 ): Promise<void> {
+  if (patch.followUpBehavior !== undefined) noteFollowUpChoice(patch.followUpBehavior);
   // Patches queued before hydration must publish before newer optimistic patches.
   const deferPatch =
     clientSettingsHydrationStatus !== "ready" || deferredClientSettingsPatchCount > 0;
@@ -200,6 +224,7 @@ export function persistClientSettingsPatch(
     deferredClientSettingsPatchCount += 1;
   } else {
     replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+    shareClientSettings(patch);
   }
   return enqueueClientSettingsPersistence(async () => {
     if (deferPatch) {
@@ -208,6 +233,7 @@ export function persistClientSettingsPatch(
           await hydrateClientSettings();
         }
         replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+        shareClientSettings(patch);
       } finally {
         deferredClientSettingsPatchCount -= 1;
       }
@@ -241,6 +267,12 @@ export async function persistClientSettingsUpdate(
       await persist(next);
       if (getClientSettingsSnapshot() === current) {
         replaceClientSettingsSnapshot(next);
+        shareClientSettings(
+          Struct.pick(
+            next,
+            Struct.keys(next).filter((key) => next[key] !== current[key]),
+          ),
+        );
         return next;
       }
     }
@@ -328,8 +360,34 @@ export function mergeEnvironmentSettings(
     ...clientSettings,
     ...serverSettings,
     ...resolveModelPreferences(serverSettings, clientSettings),
+    autoModelEnabled: resolveAutoModelEnabled(serverSettings, clientSettings.autoModelEnabled),
     workflowsBeta: serverSettings.workflowsBeta === true,
   };
+}
+
+/**
+ * Flips the Auto switch on every connected server that holds the owner's switch and lets this
+ * session change settings, and in this device's own copy, which older servers still use.
+ */
+export function useSetAutoModelEnabled() {
+  const persist = useSaveServerSettings();
+  return useCallback(
+    (enabled: boolean) => {
+      void persistClientSettingsPatch({ autoModelEnabled: enabled });
+      for (const [environmentId, config] of appAtomRegistry.get(environmentServerConfigsAtom)) {
+        if (
+          config.environment.capabilities.autoModelSwitch === true &&
+          readEnvironmentScope(environmentId, AuthSettingsWriteScope)
+        ) {
+          void persist({ environmentId, input: { patch: { autoModelEnabled: enabled } } }).then(
+            (result) =>
+              toastCommandFailure(result, `Auto was not saved on ${config.environment.label}`),
+          );
+        }
+      }
+    },
+    [persist],
+  );
 }
 
 const pendingModelPreferencesMigrations = new Set<EnvironmentId>();
@@ -415,7 +473,7 @@ export function useEnvironmentIdentificationMode(): EnvironmentIdentificationMod
 }
 
 /**
- * Whether the legacy sidebar (Settings → General → Legacy features) replaces
+ * Whether the legacy sidebar (Settings › General › Legacy features) replaces
  * the default one.
  *
  * Held at the default sidebar until client settings hydrate: the pre-hydration
@@ -459,7 +517,9 @@ export function useUpdateEnvironmentModelPreferences(environmentId: EnvironmentI
         });
         return;
       }
-      return save({ environmentId, input: { patch: prepared } });
+      const result = await save({ environmentId, input: { patch: prepared } });
+      toastCommandFailure(result, "Model preferences not saved");
+      return result;
     },
     [environmentId, save, settings],
   );
@@ -537,6 +597,15 @@ export function useToggleEnvironmentModelFavorite(environmentId: EnvironmentId |
 }
 
 const noEnvironmentSettingsAtom = Atom.make<ServerSettings | null>(null);
+/** One environment's settings with this window's unconfirmed edits, for controls to show. */
+const shownServerSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get): ServerSettings | null => {
+    const settings = get(serverEnvironment.settingsValueAtom(environmentId));
+    return settings === null
+      ? null
+      : withPendingSettings(settings, get(pendingSettingsAtom(environmentId)));
+  }),
+);
 
 /** Model pickers may render before a settings target has been selected. */
 /** One environment's server settings, or null before they load or without an environment. */
@@ -544,7 +613,7 @@ export function useEnvironmentServerSettings(
   environmentId: EnvironmentId | null,
 ): ServerSettings | null {
   return useAtomValue(
-    environmentId ? serverEnvironment.settingsValueAtom(environmentId) : noEnvironmentSettingsAtom,
+    environmentId ? shownServerSettingsAtom(environmentId) : noEnvironmentSettingsAtom,
   );
 }
 
@@ -575,7 +644,7 @@ export function useEnvironmentSettings<T = UnifiedSettings>(
   environmentId: EnvironmentId,
   selector?: (settings: UnifiedSettings) => T,
 ): T {
-  const serverSettings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const serverSettings = useAtomValue(shownServerSettingsAtom(environmentId));
   useMigrateModelPreferences(environmentId, serverSettings);
   return useMergedSettings(serverSettings ?? DEFAULT_SERVER_SETTINGS, selector);
 }
@@ -661,10 +730,7 @@ export function useSharedSettingsSyncTargetIds(
 function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
   // Mount this session even on pages without a visible permission-gated control.
   useEnvironmentScope(environmentId, AuthSettingsWriteScope);
-  const persist = useAtomCommand(serverEnvironment.updateSettings, {
-    label: "server settings update",
-    reportFailure: false,
-  });
+  const persist = useSaveServerSettings();
   const { environments } = useEnvironments();
   const persistServerSettings = useCallback(
     async (request: Parameters<typeof persist>[0]) => {
@@ -698,7 +764,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
         toastManager.add({
           type: "warning",
           title: "Setting not saved",
-          description: `This connection lacks permission to change settings on ${environments.find((target) => target.environmentId === environmentId)?.label ?? "the selected environment"}.`,
+          description: `This connection lacks permission to change settings on ${environments.find((target) => target.environmentId === environmentId)?.label ?? "the selected computer"}.`,
         });
       }
       if (Object.keys(serverPatch).length > 0 && canWriteServerPatch) {
@@ -785,8 +851,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
                 .map(({ label }) => label);
               toastManager.add({
                 type: "error",
-                title:
-                  saved.length > 0 ? "Setting saved on some environments" : "Setting not saved",
+                title: saved.length > 0 ? "Setting saved on some computers" : "Setting not saved",
                 description: [
                   ...failures,
                   ...(saved.length > 0 ? [`Saved on ${saved.join(", ")}.`] : []),

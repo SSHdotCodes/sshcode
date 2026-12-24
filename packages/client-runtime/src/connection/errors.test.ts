@@ -7,6 +7,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  isComputerAwayBehindRelay,
   mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
@@ -14,7 +15,11 @@ import {
 import { DPOP_RETRY_HINT, DPOP_UNKNOWN_HINT } from "../relay/errorPresentation.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
-import { RemoteEnvironmentAuthFetchError, RemoteEnvironmentAuthTimeoutError } from "../rpc/http.ts";
+import {
+  RemoteEnvironmentAuthFetchError,
+  RemoteEnvironmentAuthTimeoutError,
+  RemoteEnvironmentAuthUndeclaredStatusError,
+} from "../rpc/http.ts";
 
 describe("mapManagedRelayError", () => {
   it("keeps a timeout reported by the relay distinct from a local network failure", () => {
@@ -31,7 +36,7 @@ describe("mapManagedRelayError", () => {
     );
     expect(mapped).toMatchObject({
       reason: "timeout",
-      detail: "Relay timed out while contacting the environment endpoint.",
+      detail: "Relay timed out while contacting the computer.",
       traceId: "trace-server-timeout",
     });
   });
@@ -55,7 +60,7 @@ describe("mapManagedRelayError", () => {
     expect(mapConnectRefusal("managed_endpoint_allocation_not_ready")).toMatchObject({
       _tag: "ConnectionTransientError",
       reason: "endpoint-unavailable",
-      detail: "The environment's T3 Connect tunnel is still being set up.",
+      detail: "The computer's T3 Connect tunnel is still being set up.",
       traceId: "trace-connect-refused",
     });
     expect(mapConnectRefusal("endpoint_provider_not_managed")).toMatchObject({
@@ -133,10 +138,10 @@ describe("mapRemoteDpopEnvironmentError", () => {
       traceId: "trace-descriptor",
     });
     expect(mapRemoteEnvironmentError(error, "relay").message).toBe(
-      "The environment credential is invalid.",
+      "The sign-in to this computer is no longer valid.",
     );
     expect(mapRemoteDpopEnvironmentError(error).message).toBe(
-      `The environment credential is invalid. ${DPOP_UNKNOWN_HINT}`,
+      `The sign-in to this computer is no longer valid. ${DPOP_UNKNOWN_HINT}`,
     );
   });
 
@@ -154,6 +159,24 @@ describe("mapRemoteDpopEnvironmentError", () => {
     });
   });
 
+  it.each([
+    [530, "relay", true],
+    [502, "relay", true],
+    // T3 Connect itself is busy or down, which every client sees at once.
+    [503, "relay", false],
+    [429, "relay", false],
+    [401, "relay", false],
+  ] as const)(
+    "reads HTTP %i over T3 Connect as a computer that is away: %s %s",
+    (status, method, away) => {
+      const error = new RemoteEnvironmentAuthUndeclaredStatusError(
+        "https://environment.example.test/api/auth/websocket-ticket",
+        status,
+      );
+      expect(isComputerAwayBehindRelay(mapRemoteEnvironmentError(error, method))).toBe(away);
+    },
+  );
+
   it("does not present a generic environment auth error as confirmed clock skew", () => {
     const mapped = mapRemoteDpopEnvironmentError(
       new EnvironmentAuthInvalidError({
@@ -163,7 +186,9 @@ describe("mapRemoteDpopEnvironmentError", () => {
       }),
     );
 
-    expect(mapped.message).toBe(`The environment credential is invalid. ${DPOP_UNKNOWN_HINT}`);
+    expect(mapped.message).toBe(
+      `The sign-in to this computer is no longer valid. ${DPOP_UNKNOWN_HINT}`,
+    );
   });
 
   it("uses a neutral hint for a non-clock DPoP error from a new server", () => {
@@ -176,6 +201,8 @@ describe("mapRemoteDpopEnvironmentError", () => {
       }),
     );
 
-    expect(mapped.message).toBe(`The environment credential is invalid. ${DPOP_RETRY_HINT}`);
+    expect(mapped.message).toBe(
+      `The sign-in to this computer is no longer valid. ${DPOP_RETRY_HINT}`,
+    );
   });
 });

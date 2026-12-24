@@ -20,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { vi } from "vite-plus/test";
 
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ANTIGRAVITY_AUTH_BROWSER_MARKER } from "./antigravityAuthSupport.ts";
@@ -30,6 +31,13 @@ import {
 } from "./antigravityRelease.ts";
 
 import antigravityInitialize from "../../../../packages/effect-acp/test/fixtures/antigravity-initialize.json" with { type: "json" };
+
+// Releases with unknown sizes reserve several GiB even for the tiny fixture archives.
+const statfs = vi.hoisted(() => vi.fn(async () => ({ bsize: 4096n, bavail: 2n ** 21n })));
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof import("node:fs/promises")>()),
+  statfs,
+}));
 
 const serverContents = "antigravity runtime\n";
 const harnessContents = "local harness\n";
@@ -442,6 +450,21 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
       expect(requests).toEqual([]);
       expect(validations).toEqual([]);
     }).pipe(Effect.provideService(HostProcess.IsExecutable, true)),
+  );
+
+  it.effect("refuses a download without enough space and keeps the active release", () =>
+    Effect.gen(function* () {
+      const { installation, requests, validations } = yield* makeHarness({ previous: true });
+      statfs.mockResolvedValueOnce({ bsize: 4096n, bavail: 0n });
+      yield* installation.start;
+      expect(yield* terminalState(installation)).toMatchObject({
+        phase: "failed",
+        message: expect.stringContaining("MiB of free space"),
+      });
+      expect(requests).toEqual([]);
+      expect(validations).toEqual([]);
+      yield* expectPreviousRelease(installation);
+    }),
   );
 
   it.effect("verifies both files before activating a streamed download", () =>

@@ -73,8 +73,8 @@ export function GitHubRoutingSettings({
       }
     >
       <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">
-        Machines you trust here can read PR data through each other's GitHub access. Enable both
-        machines. Read and act may use broader permissions than the machine that owns them. This
+        Computers you trust here can read PR data through each other's GitHub access. Enable both
+        computers. Read and act may use broader permissions than the computer that owns them. This
         applies only to this device.
       </p>
       {environments.map((environment) => (

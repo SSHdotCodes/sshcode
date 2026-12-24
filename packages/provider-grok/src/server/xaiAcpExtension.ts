@@ -8,8 +8,13 @@ import * as Schema from "effect/Schema";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import type {
+  AcpAdapterV2CompactionReport,
+  AcpAdapterV2ExtensionContext,
+} from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 
 const xAiStopReasonMissingMetaKey = "xAiStopReasonMissing";
 export const xAiRateLimitedErrorCode = -32003;
@@ -49,7 +54,17 @@ const XAiSessionUpdateNotification = Schema.Struct({
     child_session_id: Schema.optional(Schema.String),
     status: Schema.optional(Schema.String),
     output: Schema.optional(Schema.NullOr(Schema.String)),
-    error: Schema.optional(Schema.NullOr(Schema.String)),
+    // Text for a subagent or a compaction, an object for a failed turn.
+    error: Schema.optional(Schema.Unknown),
+    // auto_compact_*, retry_state and hook_annotation
+    type: Schema.optional(Schema.Unknown),
+    tokens_used: Schema.optional(Schema.Unknown),
+    tokens_before: Schema.optional(Schema.Unknown),
+    tokens_after: Schema.optional(Schema.Unknown),
+    attempt: Schema.optional(Schema.Unknown),
+    max_retries: Schema.optional(Schema.Unknown),
+    reason: Schema.optional(Schema.Unknown),
+    message: Schema.optional(Schema.Unknown),
   }),
   _meta: Schema.optional(Schema.Unknown),
 });
@@ -597,7 +612,7 @@ export function xAiSubagentFinishedNotice(
   if (update.sessionUpdate !== "subagent_finished" || childSessionId === undefined) return null;
   const status = update.status;
   if (status !== "completed" && status !== "failed" && status !== "cancelled") return null;
-  const text = status === "completed" ? update.output : update.error;
+  const text = status === "completed" ? update.output : textOrUndefined(update.error);
   return {
     sessionId: notification.sessionId,
     childSessionId,
@@ -606,23 +621,102 @@ export function xAiSubagentFinishedNotice(
   };
 }
 
+const textOrUndefined = (value: unknown) => (typeof value === "string" ? value : undefined);
+
+const positiveCount = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+/** Null for an update that is not about Grok shortening its own context. */
+export function xAiCompactionReport(
+  notification: XAiSessionUpdateNotification,
+): AcpAdapterV2CompactionReport | null {
+  const { sessionId, update } = notification;
+  switch (update.sessionUpdate) {
+    case "auto_compact_started": {
+      const beforeTokens = positiveCount(update.tokens_used);
+      return {
+        sessionId,
+        status: "running",
+        ...(beforeTokens === undefined ? {} : { beforeTokens }),
+      };
+    }
+    case "auto_compact_completed": {
+      const beforeTokens = positiveCount(update.tokens_before);
+      const afterTokens = positiveCount(update.tokens_after);
+      return {
+        sessionId,
+        status: "completed",
+        ...(beforeTokens === undefined ? {} : { beforeTokens }),
+        ...(afterTokens === undefined ? {} : { afterTokens }),
+      };
+    }
+    case "auto_compact_failed": {
+      // Its first line tells terminal users to type /new.
+      const error = textOrUndefined(update.error)
+        ?.split("\n")
+        .filter((line) => !/(?:^|\s)\/new\b/u.test(line))
+        .join("\n")
+        .trim();
+      return { sessionId, status: "failed", ...(error ? { error } : {}) };
+    }
+    case "auto_compact_cancelled":
+      return { sessionId, status: "failed", error: "Compaction was stopped." };
+    default:
+      return null;
+  }
+}
+
 /**
- * Finishes background subagents from Grok's `subagent_finished`. These arrive
- * on the session notification methods that also carry turn completion; a
- * runtime from {@link makeXAiPromptCompletionRuntime} settles its prompt from
- * each notification before passing it to this handler.
+ * Shows what Grok reports about its own session: a background subagent's end, a
+ * compaction, an API retry (up to 50 of them) and a hook that stopped something. These
+ * arrive on the session notification methods that also carry turn completion, and each
+ * method keeps one handler; a runtime from {@link makeXAiPromptCompletionRuntime} settles
+ * its prompt from each notification before passing it to this handler.
  */
-export const registerXAiSubagentFinished = (
-  runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">,
-  finish: (notice: XAiSubagentFinishedNotice) => Effect.Effect<void>,
-): Effect.Effect<void> =>
+export const registerXAiSessionUpdates = (
+  context: Pick<
+    AcpAdapterV2ExtensionContext,
+    "endReply" | "finishSubagent" | "reportCompaction" | "reportNotice" | "reportProviderRetry"
+  > & {
+    readonly runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">;
+  },
+): Effect.Effect<void, EffectAcpErrors.AcpError> =>
   Effect.forEach(
     xAiSessionNotificationMethods,
     (method) =>
-      runtime.handleExtNotification(method, XAiSessionUpdateNotification, (notification) => {
-        const notice = xAiSubagentFinishedNotice(notification);
-        return notice === null ? Effect.void : finish(notice);
-      }),
+      context.runtime.handleExtNotification(
+        method,
+        XAiSessionUpdateNotification,
+        (notification) => {
+          const { sessionId, update } = notification;
+          const finished = xAiSubagentFinishedNotice(notification);
+          if (finished !== null) return context.finishSubagent(finished);
+          const compaction = xAiCompactionReport(notification);
+          if (compaction !== null) return context.reportCompaction(compaction);
+          if (update.sessionUpdate === "retry_state" && update.type === "retrying") {
+            const attempt = positiveCount(update.attempt);
+            const maxAttempts = positiveCount(update.max_retries);
+            return context.reportProviderRetry({
+              sessionId,
+              failure: makeProviderFailure({
+                message: textOrUndefined(update.reason),
+                class: "provider_error",
+                retryable: true,
+              }),
+              ...(attempt === undefined ? {} : { attempt }),
+              ...(maxAttempts === undefined ? {} : { maxAttempts }),
+            });
+          }
+          if (update.sessionUpdate === "response_completed") return context.endReply({ sessionId });
+          if (update.sessionUpdate === "hook_annotation") {
+            const message = textOrUndefined(update.message)
+              ?.replace(/^\u26a0\ufe0f?\s*/u, "")
+              .trim();
+            if (message) return context.reportNotice({ sessionId, message });
+          }
+          return Effect.void;
+        },
+      ),
     { discard: true },
   );
 

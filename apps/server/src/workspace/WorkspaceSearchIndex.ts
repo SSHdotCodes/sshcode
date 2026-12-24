@@ -32,7 +32,9 @@ import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 // Node single-executable (only built-ins resolve there), so load it through
 // `require`, which reads from the real filesystem in every runtime.
 const requireForFff = NodeModule.createRequire(import.meta.url);
-const { FileFinder } = requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node");
+// Loaded with the first index, not at server start. `require` keeps the module.
+const loadFileFinder = () =>
+  (requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node")).FileFinder;
 
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
@@ -336,7 +338,7 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
 ) {
   const result = yield* Effect.try({
     try: () =>
-      FileFinder.create({
+      loadFileFinder().create({
         basePath: cwd,
         disableMmapCache: true,
         // Content indexing costs scan CPU and memory, so only the on-demand

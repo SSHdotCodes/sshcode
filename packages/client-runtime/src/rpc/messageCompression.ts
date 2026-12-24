@@ -13,6 +13,7 @@ import * as Predicate from "effect/Predicate";
 import { Inflate, DecodeUTF8 } from "fflate";
 
 import { loadMarksEnabled, markLoad } from "../loadMarks.ts";
+import { withFastStreamCodecs } from "./fastCodec.ts";
 
 // Raw DEFLATE expands at most about 1032x. Feed up to 8 KiB when far from the limit,
 // shrinking back to 1 KiB near maxOutputBytes so worst-case overshoot stays roughly 1 MiB.
@@ -70,6 +71,7 @@ function inflateMessage(data: Uint8Array): string {
  */
 export const inflatingJson = RpcSerialization.RpcSerialization.of({
   ...RpcSerialization.json,
+  codecFor: withFastStreamCodecs(RpcSerialization.json.codecFor),
   makeUnsafe: () => {
     const parser = RpcSerialization.json.makeUnsafe();
     let partial: Uint8Array | undefined;
@@ -79,12 +81,11 @@ export const inflatingJson = RpcSerialization.RpcSerialization.of({
         if (typeof data === "string") return parser.decode(data);
         if (
           data.byteLength >= WS_MESSAGE_CHUNK_HEADER_BYTES &&
-          new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0) ===
+          ((data[0]! << 24) | (data[1]! << 16) | (data[2]! << 8) | data[3]!) >>> 0 ===
             WS_MESSAGE_CHUNK_MAGIC
         ) {
-          const header = new DataView(data.buffer, data.byteOffset, data.byteLength);
-          const total = header.getUint32(4);
-          const offset = header.getUint32(8);
+          const total = ((data[4]! << 24) | (data[5]! << 16) | (data[6]! << 8) | data[7]!) >>> 0;
+          const offset = ((data[8]! << 24) | (data[9]! << 16) | (data[10]! << 8) | data[11]!) >>> 0;
           const length = data.byteLength - WS_MESSAGE_CHUNK_HEADER_BYTES;
           if (
             total === 0 ||

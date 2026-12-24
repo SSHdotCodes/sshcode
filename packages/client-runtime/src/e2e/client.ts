@@ -40,6 +40,8 @@ export interface E2ePlatform {
   readonly openSocket: (url: string) => E2eWireSocket;
   readonly client: E2eClientOptions["client"];
   readonly textCodec?: StreamTextCodec;
+  /** Native inflate, held to the same limits. Defaults to `inflateRpcBounded`. */
+  readonly inflateRpc?: E2eClientOptions["inflateRpc"];
   /** Defaults to `performance.now()` and `setTimeout`. */
   readonly clock?: StreamClock;
 }
@@ -149,7 +151,7 @@ const routeWithPins = Effect.fn("clientRuntime.e2e.route")(function* (
     });
   }
   if (address === undefined) {
-    // Discovery refreshes on its own schedule; the next attempt reads it again.
+    // The next attempt asks again.
     return yield* new ConnectionTransientError({
       reason: "relay-unavailable",
       detail: `T3 Connect hasn't listed ${target.label} yet.`,

@@ -20,7 +20,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useStableCallback } from "~/hooks/useStableCallback";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import {
   useFileContextMenu,
@@ -125,7 +125,7 @@ export default function FileBrowserPanel({
   onRefreshSelectedFile,
   workspaceMutationId,
 }: FileBrowserPanelProps) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const composerRef = useComposerHandleContext();
   const fileContextMenu = useFileContextMenu(environmentId);
   const {
@@ -472,6 +472,8 @@ export default function FileBrowserPanel({
     onRefreshSelectedFile?.();
   };
   useWorkspaceMutationRefresh({
+    // The list always reads its folder anew when it opens.
+    firstLoad: !ready && error === null,
     mutationId: workspaceMutationId,
     refresh: () => {
       refreshDirectories();

@@ -11,6 +11,7 @@ type Projection = OrchestrationV2ThreadProjection;
 type Run = Projection["runs"][number];
 type Message = Projection["messages"][number];
 type ProviderSession = Projection["providerSessions"][number];
+type ThreadSessions = Pick<Projection, "thread" | "runs" | "providerThreads" | "providerSessions">;
 
 const ACTIVE_RUN_STATUSES = new Set<Run["status"]>(["preparing", "starting", "running", "waiting"]);
 const MERGE_BACK_RUN_STATUSES = new Set<Run["status"]>(["waiting", "completed"]);
@@ -50,7 +51,7 @@ export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Ru
  * checkpoint is captured. Keep that newest turn available for merge-back
  * instead of falling through to an older fully checkpointed run.
  */
-export function resolveLatestMergeBackRun(projection: Projection): Run | null {
+export function resolveLatestMergeBackRun(projection: Pick<Projection, "runs">): Run | null {
   const latestProviderFinishedRun = projection.runs.reduce<Run | null>(
     (latest, run) =>
       MERGE_BACK_RUN_STATUSES.has(run.status) && (latest === null || run.ordinal > latest.ordinal)
@@ -68,7 +69,7 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
 }
 
-function resolveThreadProviderSession(projection: Projection): ProviderSession | null {
+function resolveThreadProviderSession(projection: ThreadSessions): ProviderSession | null {
   const activeRun = resolveActiveThreadRun(projection);
   const providerThreadId = activeRun?.providerThreadId ?? projection.thread.activeProviderThreadId;
   const activeProviderThread =
@@ -106,11 +107,16 @@ export function threadSupportsProviderHandoff(projection: Projection | null | un
   // The thread's selection may already name another instance: a model picked
   // while idle is saved at once, and the provider thread only follows when the
   // next turn starts. That pick must not lock the chat out of a second one.
+  // A provider that could not even open the chat has nothing to hand over, and
+  // another provider is the only way on.
   return projection.providerThreads.some(
     (thread) =>
       thread.id === projection.thread.activeProviderThreadId &&
       thread.appThreadId === projection.thread.id &&
-      thread.nativeThreadRef !== null,
+      (thread.nativeThreadRef !== null ||
+        projection.runs.every(
+          (run) => run.providerThreadId !== thread.id || run.status === "failed",
+        )),
   );
 }
 
@@ -164,6 +170,18 @@ export function isActiveThreadRunStopping(
   );
 }
 
+/** What releases a held queue on its own, or null when it waits for the user to send it. */
+export function queueHoldExplanation(
+  workflow: Pick<ThreadQueueWorkflowState, "isHeld" | "queuedRuns">,
+): string | null {
+  return workflow.isHeld &&
+    workflow.queuedRuns.every(
+      ({ run }) => !run.queueHeld || run.queueHoldReason?.kind === "background_work",
+    )
+    ? "Starts when the earlier background work finishes."
+    : null;
+}
+
 export function deriveThreadQueueWorkflowState(projection: Projection): ThreadQueueWorkflowState {
   const activeRun = resolveActiveThreadRun(projection);
   const session = resolveThreadProviderSession(projection);
@@ -182,7 +200,7 @@ export function deriveThreadQueueWorkflowState(projection: Projection): ThreadQu
   const steeringUnavailableReason =
     runningTurn?.steeringUnavailable === true ||
     (runningTurn !== undefined && session !== null && steering === null)
-      ? "This turn can't accept a steer."
+      ? "The agent can't take messages during this turn. Queued messages go next."
       : null;
   const userQueuedRuns = getUserQueuedThreadRuns(projection);
   const isHeld = userQueuedRuns.some((run) => run.queueHeld === true);
@@ -253,7 +271,7 @@ export function canForkProjectedAssistantItem(input: {
   return canForkNatively || capabilities.context.supportsFullThreadHandoff;
 }
 
-export function canDetachThreadProviderSession(projection: Projection): boolean {
+export function canDetachThreadProviderSession(projection: ThreadSessions): boolean {
   const session = resolveThreadProviderSession(projection);
   return session !== null && session.status !== "stopped" && session.status !== "error";
 }

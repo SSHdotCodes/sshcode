@@ -1110,7 +1110,7 @@ export const make = Effect.gen(function* () {
         Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(nonRepositoryStatusDetails)),
       );
     const hostingProvider = details.isRepo
-      ? yield* resolveHostingProvider(cwd, details.branch)
+      ? yield* resolveHostingProvider(cwd, details.branch, details.hasOriginRemote)
       : null;
 
     return {
@@ -1442,14 +1442,19 @@ export const make = Effect.gen(function* () {
   const resolveHostingProvider = Effect.fn("resolveHostingProvider")(function* (
     cwd: string,
     branch: string | null,
+    hasOriginRemote: boolean,
   ) {
     const preferredRemoteName =
       branch === null
         ? "origin"
         : ((yield* readConfigValueNullable(cwd, `branch.${branch}.remote`)) ?? "origin");
     const remoteUrl =
-      (yield* readConfigValueNullable(cwd, `remote.${preferredRemoteName}.url`)) ??
-      (yield* readConfigValueNullable(cwd, "remote.origin.url"));
+      preferredRemoteName === "origin"
+        ? hasOriginRemote
+          ? yield* readConfigValueNullable(cwd, "remote.origin.url")
+          : null
+        : ((yield* readConfigValueNullable(cwd, `remote.${preferredRemoteName}.url`)) ??
+          (hasOriginRemote ? yield* readConfigValueNullable(cwd, "remote.origin.url") : null));
 
     const provider = remoteUrl ? detectSourceControlProviderFromGitRemoteUrl(remoteUrl) : null;
     if (!remoteUrl || provider?.kind !== "unknown") return provider;
@@ -2923,6 +2928,7 @@ export const make = Effect.gen(function* () {
       const reuseExistingWorktree = Effect.fn("reuseExistingWorktree")(function* (
         worktreePath: string,
         checkedOutBranch: string,
+        justCreated = false,
       ) {
         if (checkedOutBranch !== localPullRequestBranch) {
           // findLocalHeadBranch also accepts a branch that merely shares the head's bare name —
@@ -2997,9 +3003,10 @@ export const make = Effect.gen(function* () {
             ),
           );
 
-        // Only when the checkout actually moved: another thread may be running in this worktree,
-        // and re-running the setup script under it buys nothing when the code did not change.
-        if (refreshed.moved) {
+        // Only for a new checkout or one that actually moved: another thread may be running in this
+        // worktree, and re-running the setup script under it buys nothing when the code did not
+        // change.
+        if (justCreated || refreshed.moved) {
           yield* maybeRunSetupScript(worktreePath);
         }
 
@@ -3059,11 +3066,15 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      yield* materializePullRequestHeadBranch(
-        input.cwd,
-        pullRequestWithRemoteInfo,
-        localPullRequestBranch,
-      );
+      // A branch that exists already may hold commits nobody pushed. Its worktree starts on them,
+      // and moves to the pull request's head only as any other reused checkout does.
+      const keepsLocalBranch = existingBranchBeforeFetch !== null;
+      if (!keepsLocalBranch)
+        yield* materializePullRequestHeadBranch(
+          input.cwd,
+          pullRequestWithRemoteInfo,
+          localPullRequestBranch,
+        );
 
       const existingBranchAfterFetch = yield* findLocalHeadBranch(input.cwd);
       const existingBranchAfterFetchPath = existingBranchAfterFetch?.worktreePath
@@ -3102,6 +3113,8 @@ export const make = Effect.gen(function* () {
           ),
         },
       );
+      if (keepsLocalBranch)
+        return yield* reuseExistingWorktree(worktree.worktree.path, localPullRequestBranch, true);
       yield* ensureExistingWorktreeUpstream(worktree.worktree.path);
       yield* maybeRunSetupScript(worktree.worktree.path);
 

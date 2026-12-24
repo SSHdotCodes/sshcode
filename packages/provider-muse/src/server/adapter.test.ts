@@ -757,6 +757,113 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("counts a turn Muse refused for its sign-in as a sign-in failure", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      // Muse's words name no sign-in; only its kind does.
+      const message = "your API key from META_API_KEY was rejected — update or unset it";
+      yield* fake.emit("turn/completed", {
+        turnId: nativeId,
+        terminal: "failed",
+        reason: message,
+        error: { kind: "authRequired", message, retryable: false },
+      });
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.equal(terminal.failure?.class, "authentication_error");
+      assert.equal(terminal.failure?.message, message);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  // Muse 1.5 reports the backoff of one model request apart from a retry of the whole turn.
+  it.effect.each([
+    {
+      method: "turn/modelRetryScheduled",
+      details: { httpStatus: 503, errorKind: "server_overloaded" },
+      ending: "completed",
+      answer: { kind: "agentMessage", text: "Here it is" },
+      message: "Muse's model request failed (HTTP 503): server overloaded.",
+    },
+    {
+      method: "turn/modelRetryScheduled",
+      details: { httpStatus: 503, errorKind: "server" },
+      ending: "completed",
+      answer: { kind: "toolCall", tool: "read_file" },
+      message: "Muse's model request failed (HTTP 503): server.",
+    },
+    {
+      method: "turn/modelRetryScheduled",
+      details: { errorKind: "transport" },
+      ending: "completed",
+      answer: { kind: "agentMessage", text: "Here it is" },
+      message: "Connection error.",
+    },
+    {
+      method: "turn/retryScheduled",
+      details: { reason: "connection reset by peer" },
+      ending: "failed",
+      message: "connection reset by peer",
+    },
+  ] as const)("keeps one row for $method and shows how it ended ($message)", (scenario) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      const rows: Array<string> = [];
+      for (const nextAttempt of [2, 3]) {
+        yield* fake.emit(scenario.method, {
+          turnId: nativeId,
+          attempt: nextAttempt - 1,
+          nextAttempt,
+          maxAttempts: 5,
+          retryDelayMs: 2_000,
+          ...scenario.details,
+        });
+        const { turnItem } = yield* harness.takeEvent(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "error",
+        );
+        if (turnItem.type !== "error") return;
+        rows.push(turnItem.id);
+        assert.equal(turnItem.status, "running");
+        assert.equal(turnItem.failure.message, scenario.message);
+        assert.deepEqual(turnItem.retry, {
+          attempt: nextAttempt,
+          maxAttempts: 5,
+          retryDelayMs: 2_000,
+        });
+      }
+      assert.equal(rows[0], rows[1]);
+      if (scenario.ending === "completed") {
+        yield* fake.emit("item/started", {
+          turnId: nativeId,
+          item: {
+            itemId: "answer",
+            turnId: nativeId,
+            status: "inProgress",
+            revision: 1,
+            ...scenario.answer,
+          },
+        });
+        const { turnItem } = yield* harness.takeEvent(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "error",
+        );
+        assert.equal(turnItem.status, "completed");
+        assert.equal(turnItem.id, rows[0]);
+      }
+      yield* fake.emit("turn/completed", {
+        turnId: nativeId,
+        terminal: scenario.ending,
+        ...(scenario.ending === "failed" ? { error: { message: "connection reset by peer" } } : {}),
+      });
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.equal(terminal.status, scenario.ending);
+      if (terminal.status === "failed") assert.equal(terminal.retry?.attempt, 3);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("marks post-turn session/contextUsage thread updates as sessionScoped", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();

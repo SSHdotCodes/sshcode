@@ -197,7 +197,9 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
           Effect.sync(() => {
             state.selectedModels.push(model);
           }),
-        setConfigOption: () => Effect.succeed({ configOptions: [] }),
+        // agy knows no model beyond its list.
+        setConfigOption: (_id, value) =>
+          Effect.fail(AcpRequestError.invalidParams(`Unknown model ID: ${value}`)),
         prompt: (request) =>
           Effect.gen(function* () {
             state.prompts.push(request);

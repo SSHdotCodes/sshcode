@@ -29,6 +29,7 @@ import {
   RuntimeMode,
   ThreadContextRecord,
   type ServerProvider,
+  type MessageId,
   type NewComposerDraft,
   type ScopedProjectRef,
   type ScopedThreadRef,
@@ -98,12 +99,14 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { UnifiedSettings } from "@t3tools/contracts/settings";
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
+import { createSentDraftStorage, type SentDraftIds } from "./sentDraftStorage";
 const isRuntimeMode = Schema.is(RuntimeMode);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
 const isThreadContextRecord = Schema.is(ThreadContextRecord);
 const isSnapShotSource = Schema.is(SnapShotSource);
 const isPreviewAnnotationPayload = Schema.is(PreviewAnnotationPayloadSchema);
+const isElementContextDetails = Schema.is(ElementContextDetails);
 
 export const COMPOSER_DRAFT_STORAGE_KEY = "t3code:composer-drafts:v1";
 const COMPOSER_DRAFT_STORAGE_VERSION = 9;
@@ -129,6 +132,21 @@ const composerStorage = typeof localStorage !== "undefined" ? localStorage : cre
 const draftEntryPrefix = `${COMPOSER_DRAFT_STORAGE_KEY}:thread:`;
 const projectEntryPrefix = `${COMPOSER_DRAFT_STORAGE_KEY}:project:`;
 const preferencesEntryKey = `${COMPOSER_DRAFT_STORAGE_KEY}:preferences`;
+const sentDrafts = createSentDraftStorage({
+  storage: composerStorage,
+  prefix: `${COMPOSER_DRAFT_STORAGE_KEY}:sent:`,
+  hasUserContent: persistedComposerDraftHasUserContent,
+});
+/** Messages the server may have that are a draft in this window again, by message id. */
+const restoredSentDrafts = new Map<
+  MessageId,
+  SentDraftIds & {
+    readonly composerKey: string;
+    /** The chat a new chat's draft becomes. */
+    readonly threadKey: string | null;
+    draft: ComposerThreadDraftState | null;
+  }
+>();
 
 function composerEntryKeys(): string[] {
   const keys: string[] = [];
@@ -164,7 +182,8 @@ function composerStorageEntries(state: PersistedComposerDraftStoreState): Map<st
   if (
     Object.keys(preferences.stickyModelSelectionByProvider ?? {}).length > 0 ||
     Object.keys(preferences.stickyOptionsByModelByProvider ?? {}).length > 0 ||
-    preferences.stickyActiveProvider != null
+    preferences.stickyActiveProvider != null ||
+    preferences.stickyAutoModel === true
   ) {
     entries.set(preferencesEntryKey, preferences);
   }
@@ -184,15 +203,27 @@ const composerDebouncedStorage = new Debouncer(
     const next = composerStorageEntries(
       partializeComposerDraftStoreState(value.state.capturedState),
     );
+    const saveEntry = (key: string, entry: unknown): boolean => {
+      try {
+        composerStorage.setItem(key, JSON.stringify(entry));
+      } catch (error) {
+        // Storage is full. The entry stays unsaved here, so the next save tries it again.
+        console.error("[composer-draft] could not save a draft", error);
+        return false;
+      }
+      lastLocalComposerEntries.set(key, entry);
+      pendingDraftClears.delete(key);
+      return true;
+    };
+    // One draft that does not fit must not keep the others from being saved.
+    const refused: Array<[string, unknown]> = [];
     // Diff against this tab's own snapshot. Another tab may have written or
     // cleared an entry that this tab still holds unchanged in memory.
     for (const [key, entry] of next) {
       if (!pendingDraftClears.has(key) && Equal.equals(entry, lastLocalComposerEntries.get(key))) {
         continue;
       }
-      composerStorage.setItem(key, JSON.stringify(entry));
-      lastLocalComposerEntries.set(key, entry);
-      pendingDraftClears.delete(key);
+      if (!saveEntry(key, entry)) refused.push([key, entry]);
     }
     // Save the destination of a draft move before deleting its source.
     for (const key of new Set([...lastLocalComposerEntries.keys(), ...pendingDraftClears])) {
@@ -204,6 +235,8 @@ const composerDebouncedStorage = new Debouncer(
       lastLocalComposerEntries.delete(key);
       pendingDraftClears.delete(key);
     }
+    // The drafts just removed may have made room.
+    for (const [key, entry] of refused) saveEntry(key, entry);
   },
   { wait: COMPOSER_PERSIST_DEBOUNCE_MS },
 );
@@ -249,6 +282,24 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
         else if (entry === null) delete projects[projectKey];
       }
     }
+    restoredSentDrafts.clear();
+    for (const sent of sentDrafts.restoreInto(drafts, draftThreads, (key) =>
+      composerStorage.setItem(
+        `${draftEntryPrefix}${key}`,
+        JSON.stringify({ draft: drafts[key], draftThread: draftThreads[key] }),
+      ),
+    )) {
+      const session = draftThreads[sent.composerKey];
+      restoredSentDrafts.set(sent.messageId, {
+        ...sent,
+        threadKey: session
+          ? scopedThreadKey(
+              scopeThreadRef(EnvironmentId.make(session.environmentId), session.threadId),
+            )
+          : null,
+        draft: null,
+      });
+    }
     const preferences =
       readComposerEntry<
         Pick<
@@ -256,6 +307,7 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
           | "stickyModelSelectionByProvider"
           | "stickyOptionsByModelByProvider"
           | "stickyActiveProvider"
+          | "stickyAutoModel"
         >
       >(preferencesEntryKey);
     const sticky = preferences === undefined ? base : preferences;
@@ -268,6 +320,7 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
         stickyModelSelectionByProvider: sticky?.stickyModelSelectionByProvider ?? {},
         stickyOptionsByModelByProvider: sticky?.stickyOptionsByModelByProvider ?? {},
         stickyActiveProvider: sticky?.stickyActiveProvider ?? null,
+        ...(sticky?.stickyAutoModel === true && { stickyAutoModel: true }),
       },
     };
   },
@@ -438,10 +491,12 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   // True only when a human picked the selection's account by name (Runs in, the Usage
   // card): the draft then stays on it instead of following the account with room.
   modelAccountPinned: Schema.optionalKey(Schema.Boolean),
+  // True when the chat is on Auto. The selection above is then only what it falls back to.
+  modelAuto: Schema.optionalKey(Schema.Boolean),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
 });
-type PersistedComposerThreadDraftState = typeof PersistedComposerThreadDraftState.Type;
+export type PersistedComposerThreadDraftState = typeof PersistedComposerThreadDraftState.Type;
 
 /**
  * Per-provider record of generic option selections. Used as a transient
@@ -521,7 +576,7 @@ const PersistedDraftThreadState = Schema.Struct({
     ),
   ),
 });
-type PersistedDraftThreadState = typeof PersistedDraftThreadState.Type;
+export type PersistedDraftThreadState = typeof PersistedDraftThreadState.Type;
 
 const PersistedComposerDraftStoreState = Schema.Struct({
   draftsByThreadKey: Schema.Record(Schema.String, PersistedComposerThreadDraftState),
@@ -534,6 +589,7 @@ const PersistedComposerDraftStoreState = Schema.Struct({
     Schema.Record(ProviderInstanceId, Schema.Record(Schema.String, ProviderOptionSelections)),
   ),
   stickyActiveProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+  stickyAutoModel: Schema.optionalKey(Schema.Boolean),
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
 
@@ -607,6 +663,11 @@ export interface ComposerThreadDraftState {
    * account with the most to spare, whoever picked its model.
    */
   modelAccountPinned?: boolean;
+  /**
+   * True when the chat is on Auto: the server picks its model from the first message, and the
+   * active selection is only what the chat runs on when it cannot. Naming a model turns it off.
+   */
+  modelAuto?: boolean;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
 }
@@ -703,6 +764,8 @@ interface ComposerDraftStoreState {
     Record<ProviderInstanceId, Partial<Record<string, ReadonlyArray<ProviderOptionSelection>>>>
   >;
   stickyActiveProvider: ProviderInstanceId | null;
+  /** Auto was used last, so new chats start on it. The sticky model above stays its fallback. */
+  stickyAutoModel: boolean;
   /** Returns the editable composer content for a draft session or server thread. */
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
   /** Looks up the active draft session for a logical project identity. */
@@ -804,8 +867,15 @@ interface ComposerDraftStoreState {
        * thread) rather than a model-only change.
        */
       replaceOptions?: boolean;
+      /**
+       * The chat is on Auto and this is only the model it falls back to. Without it the
+       * selection names the chat's model, which turns Auto off.
+       */
+      auto?: boolean;
     },
   ) => void;
+  /** Puts an unsent chat on Auto and remembers Auto as last used. `fallback` is the model shown. */
+  setAutoModel: (threadRef: ComposerThreadTarget, fallback: ModelSelection) => void;
   /** Replace the model options for one or more providers in the draft. */
   setModelOptions: (
     threadRef: ComposerThreadTarget,
@@ -1550,11 +1620,9 @@ export function deriveEffectiveComposerModelState(input: {
     input.isServerThread && input.threadModelSelection
       ? { [input.threadModelSelection.instanceId]: input.threadModelSelection.options ?? [] }
       : (modelSelectionByProviderToOptions(draft?.modelSelectionByProvider) ??
-        (draftPicksOtherModel
-          ? null
-          : (providerSelectionsFromModelSelection(input.threadModelSelection) ??
-            providerSelectionsFromModelSelection(input.projectModelSelection))) ??
-        null);
+        // The base selection already resolved project defaults. An omitted
+        // effort here must stay omitted through dispatch.
+        (draftPicksOtherModel ? null : providerSelectionsFromModelSelection(baseSelection)));
 
   return {
     selectedModel,
@@ -2250,7 +2318,7 @@ function normalizePersistedDraftsByThreadId(
         : [];
     for (const element of legacyElements) {
       if (
-        !Schema.is(ElementContextDetails)(element) ||
+        !isElementContextDetails(element) ||
         !("id" in element) ||
         typeof element.id !== "string" ||
         !("pickedAt" in element) ||
@@ -2314,6 +2382,7 @@ function normalizePersistedDraftsByThreadId(
     let activeProvider: ProviderInstanceId | null = null;
     let modelSelectionExplicit: true | undefined = undefined;
     let modelAccountPinned: true | undefined = undefined;
+    let modelAuto: true | undefined = undefined;
 
     if (
       draftCandidate.modelSelectionByProvider &&
@@ -2327,6 +2396,7 @@ function normalizePersistedDraftsByThreadId(
       modelSelectionExplicit = draftCandidate.modelSelectionExplicit === true ? true : undefined;
       modelAccountPinned =
         modelSelectionExplicit && draftCandidate.modelAccountPinned === true ? true : undefined;
+      modelAuto = draftCandidate.modelAuto === true ? true : undefined;
     } else {
       // v2 or legacy format: migrate
       const normalizedModelOptions =
@@ -2405,6 +2475,7 @@ function normalizePersistedDraftsByThreadId(
             ...(modelSelectionExplicit &&
               draftCandidate.modelPick && { modelPick: draftCandidate.modelPick }),
             ...(modelAccountPinned ? { modelAccountPinned: true } : {}),
+            ...(modelAuto ? { modelAuto: true } : {}),
           }
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
@@ -2447,6 +2518,7 @@ function stripLegacyModelSeedsFromEmptyDraftSessions(
         modelSelectionExplicit: _modelSelectionExplicit,
         modelPick: _modelPick,
         modelAccountPinned: _modelAccountPinned,
+        modelAuto: _modelAuto,
         ...retained
       } = draft;
       return retained.runtimeMode || retained.interactionMode || retained.autoModel
@@ -2583,6 +2655,7 @@ export function partializeComposerDraftStoreState(
             ...(draft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
             ...(draft.modelPick && { modelPick: draft.modelPick }),
             ...(draft.modelAccountPinned ? { modelAccountPinned: true } : {}),
+            ...(draft.modelAuto ? { modelAuto: true } : {}),
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
@@ -2611,6 +2684,7 @@ export function partializeComposerDraftStoreState(
       state.stickyOptionsByModelByProvider,
     ),
     stickyActiveProvider: state.stickyActiveProvider,
+    ...(state.stickyAutoModel && { stickyAutoModel: true }),
   };
 }
 
@@ -2684,6 +2758,7 @@ function normalizeCurrentPersistedComposerDraftStoreState(
         ? seedStickyOptionsByModel(stickyModelSelectionByProvider)
         : compactStickyOptionsByModel(normalizedPersistedState.stickyOptionsByModelByProvider),
     stickyActiveProvider,
+    ...(normalizedPersistedState.stickyAutoModel === true && { stickyAutoModel: true }),
   };
 }
 
@@ -2867,6 +2942,7 @@ function toHydratedThreadDraft(
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
     ...(persistedDraft.modelPick && { modelPick: persistedDraft.modelPick }),
     ...(persistedDraft.modelAccountPinned ? { modelAccountPinned: true } : {}),
+    ...(persistedDraft.modelAuto ? { modelAuto: true } : {}),
     ...(persistedDraft.autoModel
       ? { autoModel: reviveAutoModelDraft(persistedDraft.autoModel) }
       : {}),
@@ -2932,6 +3008,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         stickyModelSelectionByProvider: {},
         stickyOptionsByModelByProvider: {},
         stickyActiveProvider: null,
+        stickyAutoModel: false,
         getComposerDraft: (target) => getComposerDraftState(get(), target),
         getDraftThreadByLogicalProjectKey: (logicalProjectKey) => {
           return get().getDraftSessionByLogicalProjectKey(logicalProjectKey);
@@ -3356,14 +3433,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               Equal.equals(state.stickyModelSelectionByProvider, nextMap) &&
               Equal.equals(state.stickyOptionsByModelByProvider, nextOptionsByModel)
             ) {
-              return state.stickyActiveProvider === normalized.instanceId
+              return state.stickyActiveProvider === normalized.instanceId && !state.stickyAutoModel
                 ? state
-                : { stickyActiveProvider: normalized.instanceId };
+                : { stickyActiveProvider: normalized.instanceId, stickyAutoModel: false };
             }
             return {
               stickyModelSelectionByProvider: nextMap,
               stickyOptionsByModelByProvider: nextOptionsByModel,
               stickyActiveProvider: normalized.instanceId,
+              stickyAutoModel: false,
             };
           });
         },
@@ -3382,7 +3460,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               base.activeProvider === stickyActiveProvider &&
               base.modelSelectionExplicit === undefined &&
-              base.modelAccountPinned === undefined
+              base.modelAccountPinned === undefined &&
+              (base.modelAuto ?? false) === state.stickyAutoModel
             ) {
               return state;
             }
@@ -3390,12 +3469,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               modelSelectionExplicit: _modelSelectionExplicit,
               modelPick: _modelPick,
               modelAccountPinned: _modelAccountPinned,
+              modelAuto: _modelAuto,
               ...retained
             } = base;
             const nextDraft: ComposerThreadDraftState = {
               ...retained,
               modelSelectionByProvider: nextMap,
               activeProvider: stickyActiveProvider,
+              ...(state.stickyAutoModel && { modelAuto: true }),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3511,7 +3592,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               base.activeProvider === nextActiveProvider &&
               (base.modelSelectionExplicit ?? false) === (opts?.explicit === true) &&
               Equal.equals(base.modelPick, modelPick) &&
-              (base.modelAccountPinned ?? false) === accountPinned
+              (base.modelAccountPinned ?? false) === accountPinned &&
+              (base.modelAuto ?? false) === (opts?.auto === true)
             ) {
               return state;
             }
@@ -3522,6 +3604,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               modelSelectionExplicit: _previousExplicit,
               modelPick: _previousPick,
               modelAccountPinned: _previousPinned,
+              modelAuto: _previousAuto,
               ...restBase
             } = base;
             const nextDraft: ComposerThreadDraftState = {
@@ -3531,6 +3614,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(opts?.explicit === true ? { modelSelectionExplicit: true as const } : {}),
               ...(modelPick && { modelPick }),
               ...(accountPinned ? { modelAccountPinned: true as const } : {}),
+              ...(opts?.auto === true ? { modelAuto: true as const } : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3540,6 +3624,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+        },
+        setAutoModel: (threadRef, fallback) => {
+          get().setModelSelection(threadRef, fallback, {
+            explicit: true,
+            replaceOptions: true,
+            auto: true,
+          });
+          set((state) => (state.stickyAutoModel ? state : { stickyAutoModel: true }));
         },
         setModelOptions: (threadRef, modelOptions) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
@@ -3676,6 +3768,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
             if (
               !options?.modelPick &&
+              !base.modelAuto &&
+              !(options?.persistSticky === true && state.stickyAutoModel) &&
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               Equal.equals(state.stickyModelSelectionByProvider, nextStickyMap) &&
               Equal.equals(state.stickyOptionsByModelByProvider, nextOptionsByModel) &&
@@ -3685,8 +3779,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
 
             // Trait edits are user-driven intent: mark the selection explicit
-            // so later seeds cannot silently replace the chosen options.
-            const { modelSelectionExplicit: _previousExplicit, ...restBase } = base;
+            // so later seeds cannot silently replace the chosen options. Setting up a model
+            // chooses it, so the chat and new ones leave Auto.
+            const {
+              modelSelectionExplicit: _previousExplicit,
+              modelAuto: _previousAuto,
+              ...restBase
+            } = base;
             const nextDraft: ComposerThreadDraftState = {
               ...restBase,
               ...(options?.instanceId ? { activeProvider: instanceKey } : {}),
@@ -3710,6 +3809,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                     stickyModelSelectionByProvider: nextStickyMap,
                     stickyOptionsByModelByProvider: nextOptionsByModel,
                     stickyActiveProvider: nextStickyActiveProvider,
+                    stickyAutoModel: false,
                   }
                 : {}),
             };
@@ -4772,11 +4872,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
           stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
           stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
+          stickyAutoModel: normalizedPersisted.stickyAutoModel === true,
         };
         lastLocalComposerEntries = composerStorageEntries(
           partializeComposerDraftStoreState(hydrated),
         );
         lastCapturedDrafts = draftsByThreadKey;
+        for (const restored of restoredSentDrafts.values()) {
+          restored.draft = draftsByThreadKey[restored.composerKey] ?? null;
+        }
         return hydrated;
       },
     },
@@ -4785,6 +4889,248 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 export const useComposerDraftStore = composerDraftStore;
 export const readComposerDraftStore = composerDraftStore.getState;
+
+/** One chat's draft and session as they are saved, or undefined when nothing is worth saving. */
+function savedComposerEntry(state: ComposerDraftStoreState, threadKey: string): unknown {
+  const draft = state.draftsByThreadKey[threadKey];
+  const draftThread = state.draftThreadsByThreadKey[threadKey];
+  return composerStorageEntries(
+    partializeComposerDraftStoreState({
+      ...state,
+      draftsByThreadKey: draft === undefined ? {} : { [threadKey]: draft },
+      draftThreadsByThreadKey: draftThread === undefined ? {} : { [threadKey]: draftThread },
+    }),
+  ).get(`${draftEntryPrefix}${threadKey}`);
+}
+
+/** Another window's draft, keeping the image and file bytes only this window has. */
+function mergeDraftFromOtherWindow(
+  saved: PersistedComposerThreadDraftState | undefined,
+  local: ComposerThreadDraftState | undefined,
+): ComposerThreadDraftState {
+  const next = saved === undefined ? createEmptyThreadDraft() : toHydratedThreadDraft(saved);
+  if (local === undefined) return next;
+  const files = new Map(local.files.map((file) => [file.id, file]));
+  const images = new Map(local.images.map((image) => [image.id, image]));
+  return {
+    ...next,
+    files: next.files.map((file) => {
+      const own = files.get(file.id);
+      return own?.file ? { ...file, file: own.file } : file;
+    }),
+    images: [
+      ...next.images.map((image) => images.get(image.id) ?? image),
+      // Too large to save, so no other window can know of them.
+      ...local.images.filter((image) => local.nonPersistedImageIds.includes(image.id)),
+    ],
+    nonPersistedImageIds: local.nonPersistedImageIds,
+  };
+}
+
+/**
+ * Another window of the app saved a draft (`raw` is null once it removed one). Taken over here, so
+ * text typed or sent there shows here at once. Text typed here and not saved yet stays: it is
+ * saved a moment later and reaches the other window the same way.
+ */
+export function applyComposerDraftFromOtherWindow(key: string, raw: string | null): void {
+  let entry: unknown;
+  try {
+    entry = raw === null ? null : JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const state = readComposerDraftStore();
+  if (key.startsWith(projectEntryPrefix)) {
+    const projectKey = key.slice(projectEntryPrefix.length);
+    const projects = { ...state.logicalProjectDraftThreadKeyByLogicalProjectKey };
+    if (typeof entry === "string") projects[projectKey] = entry;
+    else delete projects[projectKey];
+    if (typeof entry === "string") lastLocalComposerEntries.set(key, entry);
+    else lastLocalComposerEntries.delete(key);
+    useComposerDraftStore.setState({ logicalProjectDraftThreadKeyByLogicalProjectKey: projects });
+    return;
+  }
+  if (!key.startsWith(draftEntryPrefix)) return;
+  const threadKey = key.slice(draftEntryPrefix.length);
+  const saved = normalizeCurrentPersistedComposerDraftStoreState({
+    draftsByThreadKey: { [threadKey]: (entry as PersistedComposerThread | null)?.draft },
+    draftThreadsByThreadKey: {
+      [threadKey]: (entry as PersistedComposerThread | null)?.draftThread,
+    },
+  });
+  const local = state.draftsByThreadKey[threadKey];
+  const lastSaved = lastLocalComposerEntries.get(key) as PersistedComposerThread | undefined;
+  if ((local?.prompt ?? "") !== (lastSaved?.draft?.prompt ?? "")) return;
+
+  const merged = mergeDraftFromOtherWindow(saved.draftsByThreadKey[threadKey], local);
+  const drafts = { ...state.draftsByThreadKey };
+  if (shouldRemoveDraft(merged)) delete drafts[threadKey];
+  else drafts[threadKey] = merged;
+  const sessions = { ...state.draftThreadsByThreadKey };
+  const session = saved.draftThreadsByThreadKey[threadKey];
+  if (session === undefined) delete sessions[threadKey];
+  else sessions[threadKey] = toHydratedDraftThreadState(session);
+  for (const image of local?.images ?? [])
+    if (!merged.images.includes(image)) revokeObjectPreviewUrl(image.previewUrl);
+
+  // What just arrived is saved already: writing it back would send it round in circles.
+  const next = { ...state, draftsByThreadKey: drafts, draftThreadsByThreadKey: sessions };
+  const nextEntry = savedComposerEntry(next, threadKey);
+  if (nextEntry === undefined) lastLocalComposerEntries.delete(key);
+  else lastLocalComposerEntries.set(key, nextEntry);
+  lastCapturedDrafts = drafts;
+  useComposerDraftStore.setState({ draftsByThreadKey: drafts, draftThreadsByThreadKey: sessions });
+}
+
+/** Messages this window is sending, by message id. */
+const heldSentDrafts = new Map<
+  MessageId,
+  SentDraftIds & { readonly target: ComposerThreadTarget }
+>();
+
+const readSavedDraft = (key: string) =>
+  readComposerEntry<PersistedComposerThread>(`${draftEntryPrefix}${key}`)?.draft;
+
+/**
+ * Saves a message the composer is about to give up, until `settleSentDraft` hears what became of
+ * it. A window that closes in between puts it back into the composer when the app opens again.
+ */
+export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): void {
+  const state = composerDraftStore.getState();
+  const key = resolveComposerDraftKey(state, target);
+  const draft = key ? state.draftsByThreadKey[key] : undefined;
+  if (!key || !draft || !composerDraftHasUserContent(draft)) return;
+  const session = state.draftThreadsByThreadKey[key];
+  const persisted = partializeComposerDraftStoreState({
+    ...state,
+    draftsByThreadKey: { [key]: draft },
+    draftThreadsByThreadKey: session ? { [key]: session } : {},
+  });
+  const persistedDraft = persisted.draftsByThreadKey[key];
+  if (!persistedDraft) return;
+  const draftEntryKey = `${draftEntryPrefix}${key}`;
+  const saved = composerStorage.getItem(draftEntryKey);
+  try {
+    // Its saved draft goes first: storage may not have room for the same pictures twice.
+    composerStorage.removeItem(draftEntryKey);
+    sentDrafts.hold({
+      commandId: ids.commandId,
+      messageId: ids.messageId,
+      composerKey: key,
+      sentAt: Date.now(),
+      draft: persistedDraft,
+      ...(session && { draftThread: persisted.draftThreadsByThreadKey[key]! }),
+    });
+    lastLocalComposerEntries.delete(draftEntryKey);
+    restoredSentDrafts.delete(ids.messageId);
+    heldSentDrafts.set(ids.messageId, { ...ids, target });
+  } catch (error) {
+    console.error("[composer-draft] could not save a message being sent", error);
+    if (saved !== null) composerStorage.setItem(draftEntryKey, saved);
+  }
+}
+
+/**
+ * Ends `holdSentDraft`. `unconfirmed` is for a message put back into the composer that the server
+ * may still have: its ids stay saved, so sending it again after a restart cannot add it twice.
+ */
+export function settleSentDraft(
+  messageId: MessageId,
+  outcome: "confirmed" | "failed" | "unconfirmed",
+): void {
+  const held = heldSentDrafts.get(messageId);
+  if (!held) return;
+  heldSentDrafts.delete(messageId);
+  // A message that is a draft again is saved as one before its copy goes.
+  composerDebouncedStorage.flush();
+  const state = composerDraftStore.getState();
+  const composerKey = resolveComposerDraftKey(state, held.target) ?? "";
+  const draft = state.draftsByThreadKey[composerKey];
+  const saved = readSavedDraft(composerKey);
+  if (outcome === "unconfirmed" && saved && draft) {
+    const session = state.draftThreadsByThreadKey[composerKey];
+    sentDrafts.markRestored(messageId, saved);
+    restoredSentDrafts.set(messageId, {
+      commandId: held.commandId,
+      messageId,
+      composerKey,
+      threadKey: session
+        ? scopedThreadKey(scopeThreadRef(session.environmentId, session.threadId))
+        : null,
+      draft,
+    });
+    return;
+  }
+  // A window opened meanwhile may have put the message back into its composer.
+  if (outcome === "confirmed" && saved && sentDrafts.isMessage(messageId, saved)) {
+    composerStorage.removeItem(`${draftEntryPrefix}${composerKey}`);
+    // Two open windows share a draft, so it may have come back into this composer too.
+    if (draft) state.clearComposerContent(held.target);
+  }
+  sentDrafts.forget(messageId);
+}
+
+/** A sent message that is this composer's draft again and may have reached the server. */
+export function readRestoredSentDraft(
+  target: ComposerThreadTarget,
+): (SentDraftIds & { readonly draft: ComposerThreadDraftState }) | null {
+  if (restoredSentDrafts.size === 0) return null;
+  const targetKey = composerTargetKey(target);
+  const key = resolveComposerDraftKey(composerDraftStore.getState(), target);
+  for (const {
+    composerKey,
+    threadKey,
+    draft,
+    commandId,
+    messageId,
+  } of restoredSentDrafts.values()) {
+    // A new chat's draft moves to the chat itself once the server has it.
+    if (draft && (composerKey === key || threadKey === targetKey)) {
+      return { commandId, messageId, draft };
+    }
+  }
+  return null;
+}
+
+const contentIds = (entries: ReadonlyArray<{ readonly id: string }>) =>
+  entries.map((entry) => entry.id).join();
+
+/**
+ * The server has a message that was put back, so it leaves the composer again. Returns whether it
+ * did: a draft the user has changed since is theirs and stays.
+ */
+export function discardDeliveredSentDraft(target: ComposerThreadTarget): boolean {
+  const restored = readRestoredSentDraft(target);
+  if (!restored) return false;
+  restoredSentDrafts.delete(restored.messageId);
+  sentDrafts.forget(restored.messageId);
+  const store = composerDraftStore.getState();
+  const draft = store.getComposerDraft(target);
+  const unchanged =
+    draft !== null &&
+    draft.prompt === restored.draft.prompt &&
+    contentIds(draft.images) === contentIds(restored.draft.images) &&
+    contentIds(draft.files) === contentIds(restored.draft.files) &&
+    draft.terminalContexts === restored.draft.terminalContexts &&
+    draft.previewAnnotations === restored.draft.previewAnnotations &&
+    draft.reviewComments === restored.draft.reviewComments &&
+    draft.threadContexts === restored.draft.threadContexts;
+  if (unchanged) store.clearComposerContent(target);
+  return unchanged;
+}
+
+// Another window finished sending a message this one had put back when it opened.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (event) => {
+    const messageId = event.newValue === null ? sentDrafts.messageIdOf(event.key) : null;
+    const restored = messageId === null ? undefined : restoredSentDrafts.get(messageId);
+    // A message that failed is saved as that window's draft again, and this window shares it.
+    if (!restored || readSavedDraft(restored.composerKey)) return;
+    discardDeliveredSentDraft(
+      parseScopedThreadKey(restored.composerKey) ?? DraftId.make(restored.composerKey),
+    );
+  });
+}
 
 /** Import a new chat in one update, without switching the selected draft in this project. */
 export function applySyncedNewDraft(
@@ -4914,6 +5260,11 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
     };
   });
   composerDebouncedStorage.flush();
+  sentDrafts.forgetWhere(
+    ({ composerKey, draftThread }) =>
+      (parseScopedThreadKey(composerKey)?.environmentId ?? draftThread?.environmentId) ===
+      environmentId,
+  );
 }
 
 export function useComposerThreadDraft(threadRef: ComposerThreadTarget): ComposerThreadDraftState {

@@ -122,10 +122,19 @@ describe("isLettersOnlyFix", () => {
   it("refuses capitals, punctuation, apostrophes and spacing", () => {
     expect(isLettersOnlyFix("teh", "The")).toBe(false);
     expect(isLettersOnlyFix("dont", "don't")).toBe(false);
+    expect(isLettersOnlyFix("don't", "do'nt")).toBe(false);
+    expect(isLettersOnlyFix("don't", "dont")).toBe(false);
+    expect(isLettersOnlyFix("acommodate", "accommodate")).toBe(true);
     expect(isLettersOnlyFix("ofthe", "of the")).toBe(false);
     expect(isLettersOnlyFix("nacl", "back.")).toBe(false);
     expect(isLettersOnlyFix("NACL", "BACK")).toBe(false);
     expect(isLettersOnlyFix("same", "same")).toBe(false);
+  });
+
+  it("lets letters change on either side of an apostrophe that stays put", () => {
+    expect(isLettersOnlyFix("goverment's", "government's")).toBe(true);
+    expect(isLettersOnlyFix("they'r", "they're")).toBe(true);
+    expect(isLettersOnlyFix("would'nt", "wouldn't")).toBe(false);
   });
 });
 
@@ -211,6 +220,25 @@ describe("ComposerAutocorrectExtension", () => {
     await settle();
     expect(editor.getText()).toBe("thsi ");
     expect(corrector.calls).toHaveLength(0);
+  });
+
+  it("looks again at a kept word once the next one is typed, but not at one that can never change", async () => {
+    const asked: string[] = [];
+    mount({
+      learnWord: () => {},
+      correct: async ({ text, wordStart, wordEnd }) => {
+        const word = text.slice(wordStart, wordEnd);
+        asked.push(word);
+        return word === "good" ? "skipped" : null;
+      },
+    });
+    type("good ");
+    await settle();
+    type("wierdd ");
+    await settle();
+    type("good ");
+    await settle();
+    expect(asked).toEqual(["good", "wierdd", "good", "wierdd"]);
   });
 
   it("leaves the word alone when the caret went back into it", async () => {
@@ -312,5 +340,41 @@ describe("ComposerAutocorrectExtension", () => {
     type("thsi ");
     await settle();
     expect(editor.getText()).toBe("thsi ");
+  });
+
+  it("times out a stalled check so later words still get checked", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const stalledThenHealthy: ComposerAutocorrector = {
+      learnWord: () => {},
+      correct: async (request, signal) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise(() => {
+            signal?.addEventListener("abort", () => {});
+          });
+        }
+        const word = request.text.slice(request.wordStart, request.wordEnd);
+        if (word === "swiycjed") {
+          return {
+            start: request.wordStart,
+            end: request.wordEnd,
+            original: word,
+            replacement: "switched",
+            confidence: 0.99,
+          };
+        }
+        return null;
+      },
+    };
+    try {
+      mount(stalledThenHealthy);
+      type("nacl swiycjed ");
+      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.runAllTimersAsync();
+      expect(editor.getText()).toBe("nacl switched ");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

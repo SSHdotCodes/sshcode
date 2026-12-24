@@ -13,6 +13,8 @@ import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Hex from "effect/encoding/Hex";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -21,6 +23,8 @@ import * as Schema from "effect/Schema";
 
 import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Diffs.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
+import * as JoinNext from "./joinNext.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
@@ -246,12 +250,16 @@ function makeCheckpoint(input: {
 export const layer: Layer.Layer<
   CheckpointServiceV2,
   never,
-  CheckpointStore.CheckpointStore | Crypto.Crypto | IdAllocator.IdAllocatorV2
+  | CheckpointStore.CheckpointStore
+  | Crypto.Crypto
+  | FileSystem.FileSystem
+  | IdAllocator.IdAllocatorV2
 > = Layer.effect(
   CheckpointServiceV2,
   Effect.gen(function* () {
     const checkpointStore = yield* CheckpointStore.CheckpointStore;
     const crypto = yield* Crypto.Crypto;
+    const fileSystem = yield* FileSystem.FileSystem;
     const checkpointRefFor = (input: Parameters<typeof checkpointRefForScopeOrdinal>[0]) =>
       checkpointRefForScopeOrdinal(input).pipe(Effect.provideService(Crypto.Crypto, crypto));
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -264,32 +272,68 @@ export const layer: Layer.Layer<
 
     const ensureScope: CheckpointServiceV2Shape["ensureScope"] = (scope) => Effect.succeed(scope);
 
+    const captureOwnBaseline = (cwd: string, checkpointRef: CheckpointRef) =>
+      Effect.gen(function* () {
+        if (!(yield* isGitCheckpointable(cwd))) return;
+        if (yield* checkpointStore.hasCheckpointRef({ cwd, checkpointRef })) return;
+        yield* checkpointStore.captureCheckpoint({ cwd, checkpointRef });
+      });
+
+    /**
+     * Baselines asked for in one folder while its lock is taken all want the folder as it is
+     * before their turns, so one snapshot serves them and each gets its own ref to it. Sixty
+     * agents started in one folder would otherwise wait for sixty snapshots in a row.
+     */
+    const captureTogether = yield* JoinNext.make<CheckpointRef, void, CheckpointStoreError>(
+      (key, begin) => {
+        const cwd = key.slice(0, key.indexOf("\0"));
+        return withWorkspaceLock(
+          cwd,
+          Effect.gen(function* () {
+            const refs = [...new Set(yield* begin)];
+            const [only] = refs;
+            if (only === undefined) return;
+            if (refs.length === 1) return yield* captureOwnBaseline(cwd, only);
+            if (!(yield* isGitCheckpointable(cwd))) return;
+            const [checkpointRef, ...additionalRefs] = yield* checkpointStore.missingCheckpointRefs(
+              {
+                cwd,
+                checkpointRefs: refs,
+              },
+            );
+            if (checkpointRef === undefined) return;
+            yield* checkpointStore.captureCheckpoint({
+              cwd,
+              checkpointRef,
+              ...(additionalRefs.length === 0 ? {} : { additionalRefs }),
+            });
+          }),
+        );
+      },
+    );
+
     const captureBaseline: CheckpointServiceV2Shape["captureBaseline"] = (input) =>
-      withWorkspaceLock(
-        input.scope.cwd,
-        Effect.gen(function* () {
-          if (!(yield* isGitCheckpointable(input.scope.cwd))) {
-            return;
-          }
-
-          const checkpointRef = yield* checkpointRefFor({
-            scopeId: input.scope.id,
-            ordinalWithinScope: input.ordinalWithinScope,
-          });
-          const exists = yield* checkpointStore.hasCheckpointRef({
-            cwd: input.scope.cwd,
-            checkpointRef,
-          });
-          if (exists) {
-            return;
-          }
-
-          yield* checkpointStore.captureCheckpoint({
-            cwd: input.scope.cwd,
-            checkpointRef,
-          });
-        }),
-      ).pipe(
+      Effect.gen(function* () {
+        const { cwd } = input.scope;
+        const checkpointRef = yield* checkpointRefFor({
+          scopeId: input.scope.id,
+          ordinalWithinScope: input.ordinalWithinScope,
+        });
+        // Shared only between starts that name the folder the same way and mean the same one,
+        // so Git applies the same ignore rules and the lock stays the one its restores take.
+        const folder = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
+        const captureOwn = withWorkspaceLock(cwd, captureOwnBaseline(cwd, checkpointRef));
+        if (folder === null) return yield* captureOwn;
+        const { exit, shared } = yield* captureTogether(`${cwd}\0${folder}`, checkpointRef);
+        if (Exit.isSuccess(exit)) return;
+        if (!shared) return yield* Effect.failCause(exit.cause);
+        // What failed may concern another start's ref, so each one now stands on its own.
+        yield* Effect.logWarning("orchestration V2 shared checkpoint baseline failed", {
+          checkpointRef,
+          cause: exit.cause,
+        });
+        return yield* captureOwn;
+      }).pipe(
         Effect.mapError(
           (cause) =>
             new CheckpointBaselineCaptureError({

@@ -7,6 +7,13 @@ import * as TestClock from "effect/testing/TestClock";
 import * as BrowserObservations from "./BrowserObservations.ts";
 import { chromium } from "playwright-core";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
+import {
+  MISSING_TEST_CHROMIUM_REASON,
+  resolveTestChromiumExecutable,
+} from "./testing/chromiumExecutable.ts";
+
+const chromiumExecutable = resolveTestChromiumExecutable();
+const chromiumSkipReason = chromiumExecutable ? "" : MISSING_TEST_CHROMIUM_REASON;
 
 const snapshot = (tree: string, tabId = "tab-a"): PreviewAutomationSnapshot => ({
   tabId: PreviewTabId.make(tabId),
@@ -26,12 +33,16 @@ const tree = Array.from(
   (_, i) => `- button "Account ${i}" [ref=t3-page-e${i}]`,
 ).join("\n");
 
-it.effect("keeps real quoted control refs usable and preserves unique ARIA row labels", () =>
-  Effect.gen(function* () {
-    const browser = yield* Effect.acquireRelease(
-      Effect.promise(() => chromium.launch({ headless: true })),
-      (browser) => Effect.promise(() => browser.close()),
-    );
+it.effect.skipIf(!chromiumExecutable)(
+  `keeps real quoted control refs usable and preserves unique ARIA row labels${chromiumSkipReason}`,
+  () =>
+    Effect.gen(function* () {
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          chromium.launch({ headless: true, executablePath: chromiumExecutable! }),
+        ),
+        (browser) => Effect.promise(() => browser.close()),
+      );
     const page = yield* Effect.promise(() => browser.newPage());
     const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
     yield* Effect.promise(() =>
@@ -89,12 +100,16 @@ it.effect("keeps real quoted control refs usable and preserves unique ARIA row l
   ),
 );
 
-it.effect("compacts long pages before applying the character budget", () =>
-  Effect.gen(function* () {
-    const browser = yield* Effect.acquireRelease(
-      Effect.promise(() => chromium.launch({ headless: true })),
-      (browser) => Effect.promise(() => browser.close()),
-    );
+it.effect.skipIf(!chromiumExecutable)(
+  `compacts long pages before applying the character budget${chromiumSkipReason}`,
+  () =>
+    Effect.gen(function* () {
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          chromium.launch({ headless: true, executablePath: chromiumExecutable! }),
+        ),
+        (browser) => Effect.promise(() => browser.close()),
+      );
     const page = yield* Effect.promise(() => browser.newPage());
     const cdp = yield* Effect.promise(() => page.context().newCDPSession(page));
     const items = Array.from(

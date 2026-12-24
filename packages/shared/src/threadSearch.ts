@@ -216,9 +216,14 @@ const SNIPPET_LEAD_CHARS = 18;
  * A snippet for a one-line row. When the match sits further in than a row shows, the text
  * before it is cut at a word boundary and marked with "…", so the matched words are visible
  * instead of truncated away. Falls back to the query's longest word when the whole phrase is
- * not in the snippet, and leaves a snippet with no match (a meaning match) as it is.
+ * not in the snippet, and leaves a snippet with no match (a meaning match) as it is. A narrow
+ * row passes a smaller `leadChars`.
  */
-export function focusThreadSearchSnippet(snippet: string, query: string): string {
+export function focusThreadSearchSnippet(
+  snippet: string,
+  query: string,
+  leadChars = SNIPPET_LEAD_CHARS,
+): string {
   const phrase = foldExcerpt(query.trim());
   if (phrase.length === 0) return snippet;
   const { folded, starts } = excerptOffsets(snippet);
@@ -234,8 +239,8 @@ export function focusThreadSearchSnippet(snippet: string, query: string): string
     }
   }
   const offset = starts?.[match] ?? match;
-  if (offset <= SNIPPET_LEAD_CHARS) return snippet;
-  let start = offset - SNIPPET_LEAD_CHARS;
+  if (offset <= leadChars) return snippet;
+  let start = offset - leadChars;
   const space = snippet.indexOf(" ", start);
   if (space !== -1 && space < offset) start = space + 1;
   // Never begin on the second half of a surrogate pair.

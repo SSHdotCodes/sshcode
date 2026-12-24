@@ -248,7 +248,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
-  const replace = (input: Parameters<typeof writeFileStringAtomically>[0]) =>
+  const replace = (input: { readonly filePath: string; readonly contents: string }) =>
     writeFileStringAtomically(input).pipe(Effect.provideContext(files));
   const directory = path.join(config.stateDir, "boards");
   const statsPath = path.join(directory, "stats.jsonl");

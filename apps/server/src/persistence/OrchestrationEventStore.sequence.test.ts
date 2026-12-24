@@ -1,4 +1,4 @@
-import { CommandId, EventId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { CommandId, EventId, ProviderSessionId, RunId, ThreadId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -70,6 +70,28 @@ const seedEvents = Effect.fn("test.seedSequenceEvents")(function* (
     RETURNING sequence, aggregate_kind, application_event_version, stream_id, command_id
   `;
 });
+
+it.effect("refreshes an inherited snapshot when event metadata is malformed", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const threadId = ThreadId.make("source");
+    const [matching, corrupt, unrelated] = yield* seedEvents([
+      { ...eventRow(1, "thread", 2, threadId), metadata_json: '{"runId":"inherited"}' },
+      { ...eventRow(2, "thread", 2, threadId), metadata_json: "{" },
+      { ...eventRow(3, "thread", 2, threadId), metadata_json: '{"runId":"other"}' },
+    ]);
+    assert.ok(matching && corrupt && unrelated);
+    const input = { threadId, runIds: [RunId.make("inherited")] };
+    assert.equal(
+      yield* store.latestRunEventAfter({ ...input, afterSequence: 0 }),
+      corrupt.sequence,
+    );
+    assert.equal(
+      yield* store.latestRunEventAfter({ ...input, afterSequence: corrupt.sequence }),
+      0,
+    );
+  }).pipe(Effect.provide(Layer.fresh(layerEventStore))),
+);
 
 it.effect("keeps application and scoped agent high-water marks separate from legacy history", () =>
   Effect.gen(function* () {

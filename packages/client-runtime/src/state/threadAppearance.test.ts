@@ -179,3 +179,20 @@ it("samples a native thumbnail once across signed URLs and immutable revisions",
     registry.dispose();
   }
 });
+
+it("uses an archived chat's own fields when the live shell doesn't have it", () => {
+  const useAppearance = createUseThreadAppearance({
+    useShell: () => null,
+    usePictureUrl: () => null,
+    usePictureColor: () => null,
+    useCanEdit: () => false,
+    useCommand: () => async () => {},
+    newId: () => "new",
+  });
+  const env = EnvironmentId.make("mac");
+  const chat = ThreadId.make("archived");
+  expect(useAppearance(env, chat).picture.kind).toBe("topic");
+  expect(
+    useAppearance(env, chat, "list", { appearance: { picture: { kind: "none" } } }).picture.kind,
+  ).toBe("none");
+});

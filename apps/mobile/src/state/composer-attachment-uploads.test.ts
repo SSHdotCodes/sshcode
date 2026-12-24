@@ -468,19 +468,44 @@ it.each(["decode", "read", "write"] as const)(
   },
 );
 
-it.each(["http", "network", "permission"] as const)(
+it.each(["refused", "offline", "permission"] as const)(
   "keeps a real %s upload failure blocking Send",
   async (failure) => {
-    if (failure === "http") native.transfer.mockResolvedValueOnce({ status: 503 });
-    if (failure === "network")
-      native.transfer.mockRejectedValueOnce(new Error("Network unavailable"));
+    if (failure === "refused") native.transfer.mockResolvedValueOnce({ status: 507 });
+    if (failure === "offline") native.transfer.mockRejectedValue(new Error("Network unavailable"));
     if (failure === "permission") native.canOperate = false;
-    const queue = worker();
-    await queue.settled();
+    vi.useFakeTimers();
+    try {
+      const queue = worker();
+      await vi.runAllTimersAsync();
+      await queue.settled();
+    } finally {
+      vi.useRealTimers();
+    }
     expect(composerAttachmentUploadBlockReason(sendInput())).toBe(
       "Retry or remove the failed attachment",
     );
     expect([...native.server.values()]).toEqual([]);
+  },
+);
+
+it.each(["proxy error", "dropped connection"] as const)(
+  "sends an upload again after a %s without blocking Send",
+  async (failure) => {
+    if (failure === "proxy error") native.transfer.mockResolvedValueOnce({ status: 503 });
+    else native.transfer.mockRejectedValueOnce(new Error("Network unavailable"));
+    vi.useFakeTimers();
+    try {
+      const queue = worker();
+      await vi.runAllTimersAsync();
+      await queue.settled();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(uploadState()).toEqual({ status: "ready" });
+    expect(composerAttachmentUploadBlockReason(sendInput())).toBeNull();
+    expect(native.transfer).toHaveBeenCalledTimes(2);
+    expect(native.server.size).toBe(1);
   },
 );
 

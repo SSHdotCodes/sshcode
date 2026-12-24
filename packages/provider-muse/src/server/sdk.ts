@@ -10,6 +10,11 @@ import {
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
 import type { RuntimeMode } from "@t3tools/contracts";
+import {
+  cannotStart,
+  isRejectedLaunch,
+  programTooOld,
+} from "@t3tools/provider-core/server/failure";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -179,6 +184,14 @@ export function museInitializeParams(readOnly = false) {
   };
 }
 
+/** The SDK only says "connection reached EOF" when Muse ended instead of answering. */
+function startFailure(code: number | null | undefined, stderrTail: ReadonlyArray<string>) {
+  if (code === 126 || code === 127) return new Error(cannotStart("Muse Code"));
+  return isRejectedLaunch(code, stderrTail.join("\n"))
+    ? new Error(programTooOld("Muse Code"))
+    : undefined;
+}
+
 /** One SDK-owned process. The pre-handshake handle owns cleanup even when initialize never replies. */
 export async function createMuseSdkHost(
   options: MuseSdkHostOptions,
@@ -196,10 +209,10 @@ export async function createMuseSdkHost(
     shutdownTimeoutMs: 10_000,
     ...(options.onProcessExit ? { onProcessExit: options.onProcessExit } : {}),
   });
-  let closePromise: Promise<void> | undefined;
-  const close = () => {
+  let exit: Promise<ProcessExit> | undefined;
+  const close = async () => {
     options.signal?.removeEventListener("abort", onAbort);
-    return (closePromise ??= handshake.close().then(() => undefined));
+    await (exit ??= handshake.close());
   };
   let rejectStartup: (reason: unknown) => void = () => {};
   const onAbort = () => {
@@ -235,7 +248,7 @@ export async function createMuseSdkHost(
     };
   } catch (error) {
     await close();
-    throw error;
+    throw startFailure((await exit)?.code, handshake.child.stderrTail) ?? error;
   } finally {
     clearTimeout(timer);
   }

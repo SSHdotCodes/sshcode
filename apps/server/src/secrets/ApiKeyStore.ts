@@ -4,6 +4,7 @@ import {
   assignedProjectKey,
   MODAL_ID,
   ApiKeyName,
+  projectProvider,
   requestedKeyProvider,
   type ApiKeyManageInput,
   type ApiKeyConnection,
@@ -17,6 +18,7 @@ import {
   metadata,
   revised,
   sameConnectionSlot,
+  sameDestination,
   StoredKey,
   VALID_KEY_ID,
   validateConnection,
@@ -25,7 +27,15 @@ import {
 } from "./ApiKeyLedger.ts";
 import { allowsKeyOrigin } from "./ApiKeyProvider.ts";
 import { editModal } from "./ModalKeys.ts";
-import { assignProjectKey, projectChoice, projectTarget, modalPartner } from "./ProjectKeys.ts";
+import {
+  allowedProjectKey,
+  assignProjectKey,
+  lacksOnlyProvider,
+  projectChoice,
+  projectTarget,
+  modalPartner,
+} from "./ProjectKeys.ts";
+import { addSavedApproval, invalidProject, keyChat, removeApprovals } from "./ProjectAccess.ts";
 import { makeProjectCommands, type ProjectCommands } from "./ProjectCommands.ts";
 import { makeToolGate, type ToolGate } from "./ToolGate.ts";
 import { pinConnection } from "./ToolDestination.ts";
@@ -92,7 +102,39 @@ export class ApiKeyStore extends Context.Service<
       /** A request-bound save keeps previous credentials until finalize. */
       readonly requestId?: string;
     }) => Effect.Effect<ApiKeyMetadata, ApiKeyError>;
-    readonly finalize: (id: string) => Effect.Effect<void, ApiKeyError>;
+    /**
+     * An all-chat key the owner picked on a secret card, with its value for that card's own copy.
+     * `fits` decides on the key as it is now, not as the card listed it. Never return the value
+     * to an agent or client.
+     */
+    readonly readSaved: (
+      id: string,
+      fits: (key: ApiKeyMetadata) => boolean,
+    ) => Effect.Effect<
+      { readonly key: ApiKeyMetadata; readonly value: Redacted.Redacted<string> },
+      ApiKeyError
+    >;
+    /**
+     * Lets one chat use a key the owner picked on its key card, under the name the chat asked for,
+     * and gives the key its `provider` when the owner confirmed one. The value is not copied.
+     * `use` is the name to prepare; `undo` takes back exactly what this call changed.
+     */
+    readonly allowSaved: (input: {
+      readonly id: string;
+      readonly thread: { readonly id: ThreadId; readonly title: string };
+      readonly name: string;
+      readonly provider?: string | undefined;
+      readonly fits: (key: ApiKeyMetadata) => boolean;
+    }) => Effect.Effect<
+      {
+        readonly use: string;
+        readonly label: string;
+        readonly undo: Effect.Effect<void, ApiKeyError>;
+      },
+      ApiKeyError
+    >;
+    /** Whether this call made the key usable. False when an earlier one already had. */
+    readonly finalize: (id: string) => Effect.Effect<boolean, ApiKeyError>;
     readonly list: (
       threadId?: ThreadId,
       options?: { readonly includeShared?: boolean },
@@ -340,7 +382,7 @@ const make = (machine?: Writer) =>
           // joins two-way sync and retains its existing expiry.
           live.push(
             revised(
-              item.name === "GEMINI_API_KEY_ULTRA" ? item : { ...item, macManaged: true },
+              item.name === "GEMINI_API_KEY_AUTO" ? item : { ...item, macManaged: true },
               machine,
               now,
             ),
@@ -395,33 +437,49 @@ const make = (machine?: Writer) =>
             !old.staged,
         );
         if (machine && item.scope === "all") {
-          if (item.revision) return;
+          // A repeated answer: the key is in use already.
+          if (item.revision || !item.staged) return false;
           if (machine === "Remote" && previous.some((row) => row.macManaged))
             return yield* new ApiKeyError({ reason: "owner_required" });
           const prior = previous[0];
           // A replacement from Settings keeps the provider, as it keeps connections.
           const provider = item.provider ?? (prior && active(prior) ? prior.provider : undefined);
           const kept = provider === undefined ? {} : { provider };
-          // A previously local remote entry remains local when rotated.
+          // A provider named on the request card can narrow where a custom-named
+          // key may go. Keep only the connections and default it still allows.
+          const connections = prior?.connections?.filter((c) =>
+            validateConnection(c, { name: item.name, provider }),
+          );
+          const projectKey =
+            prior?.projectKey &&
+            !allowedProjectKey({ ...item, ...kept, connections }, prior.projectKey)
+              ? undefined
+              : prior?.projectKey;
+          const projectPermissions =
+            prior &&
+            active(prior) &&
+            !prior.projectKey?.pairId &&
+            sameDestination(prior, { provider, projectKey, connections })
+              ? prior.projectPermissions
+              : undefined;
+          // A previously local Remote entry remains local when rotated.
           const accepted =
             machine === "Remote" && prior && !prior.revision
               ? {
                   ...metadata(item),
                   ...kept,
-                  connections: prior.connections,
-                  projectKey: prior.projectKey,
+                  connections,
+                  projectKey,
+                  projectPermissions,
                 }
               : revised(
                   {
                     ...item,
                     ...kept,
                     revision: prior?.revision,
-                    connections: prior?.connections,
-                    projectKey: prior && active(prior) ? prior.projectKey : undefined,
-                    projectPermissions:
-                      prior && active(prior) && !prior.projectKey?.pairId
-                        ? prior.projectPermissions
-                        : undefined,
+                    connections,
+                    projectKey: prior && active(prior) ? projectKey : undefined,
+                    projectPermissions,
                     ...(prior?.macManaged ? { macManaged: true as const } : {}),
                   },
                   machine,
@@ -434,7 +492,18 @@ const make = (machine?: Writer) =>
           yield* persist(next);
           yield* finish(next);
           for (const old of previous) dropSuggestions(old.id);
-        } else for (const old of previous) yield* removeUnlocked(old.id);
+        } else {
+          // One write swaps the keys, so a failure never leaves the old one in front.
+          const { staged: _, ...usable } = item;
+          const next = [
+            ...items.filter((row) => row !== item && !previous.includes(row)),
+            { ...usable, retired: previous.map((row) => row.id) },
+          ];
+          yield* persist(next);
+          yield* finish(next);
+          for (const old of previous) dropSuggestions(old.id);
+        }
+        return !!item.staged;
       });
     const propose: NonNullable<ApiKeyStore["Service"]["propose"]> = (
       id,
@@ -449,10 +518,16 @@ const make = (machine?: Writer) =>
         // The server marks custom origins. An agent cannot activate or
         // suppress this warning. The exact proposal is shown to the owner.
         const { providerProxy: _, ...cleanProposal } = proposal;
+        // A project default names a custom-named key's issuer, as a standard name does.
+        const projectOrigin = row?.projectKey && projectProvider(row.projectKey)?.origin;
         const custom =
           row &&
           cleanProposal.target.startsWith("https:") &&
-          !allowsKeyOrigin(row, cleanProposal.target);
+          (!allowsKeyOrigin(row, cleanProposal.target) ||
+            (cleanProposal.kind === "api" &&
+              row.projectKey &&
+              URL.parse(cleanProposal.target)?.origin !==
+                (projectOrigin && new URL(projectOrigin).origin)));
         const connection = pinConnection(
           custom ? { ...cleanProposal, providerProxy: true } : cleanProposal,
           args,
@@ -517,12 +592,23 @@ const make = (machine?: Writer) =>
           // Choosing or removing an API proxy changes the approved recipient.
           ...(binding.kind === "api" ? { projectPermissions: undefined } : {}),
         };
+        // A project default stays usable here and on the other computer.
+        if (
+          add &&
+          binding.kind === "api" &&
+          item.projectKey &&
+          !allowedProjectKey(updated, item.projectKey)
+        )
+          return yield* new ApiKeyError({ reason: "invalid_connection" });
         const next =
           item.revision && machine
             ? revised(updated, machine, yield* Clock.currentTimeMillis)
             : updated;
         yield* persist(items.map((row) => (row === item ? next : row)));
       }).pipe(lock.withPermits(1));
+    /** A remote computer marks the Mac's keys, so a card and the check of its answer read the same row. */
+    const macCopy = (item: ApiKeyMetadata) =>
+      item.macManaged && machine === "Remote" ? { originalMacCopy: true as const } : {};
     const visible = (item: ApiKeyMetadata, threadId: ThreadId, includeShared = true) =>
       (includeShared && item.scope === "all") || item.threadId === threadId;
     const find = (name: string, threadId: ThreadId, includeShared = true) =>
@@ -753,7 +839,7 @@ const make = (machine?: Writer) =>
               ...item,
               ...pending(item),
               storedOn: machine,
-              ...(item.macManaged && machine === "Remote" ? { originalMacCopy: true as const } : {}),
+              ...macCopy(item),
             })),
             ...mirrored.map((item) => ({
               ...item,
@@ -822,7 +908,9 @@ const make = (machine?: Writer) =>
             return metadata(existing);
           }
           const item: StoredKey = {
-            ...((machine || input.assignment) && input.scope === "all"
+            // A key from a request card is usable only once the card is recorded as saved.
+            ...(input.requestId !== undefined ||
+            (input.scope === "all" && (machine || input.assignment))
               ? { staged: true as const }
               : {}),
             id,
@@ -877,6 +965,83 @@ const make = (machine?: Writer) =>
           return metadata(item);
         }).pipe(lock.withPermits(1)),
       finalize: (id) => finalizeUnlocked(id).pipe(lock.withPermits(1)),
+      readSaved: (id, fits) =>
+        Effect.gen(function* () {
+          const unavailable = () => new ApiKeyError({ reason: "unavailable" });
+          const row = (yield* sweepUnlocked).find(
+            (candidate) => candidate.id === id && active(candidate) && candidate.scope === "all",
+          );
+          if (!row || !fits({ ...metadata(row), ...macCopy(row) })) return yield* unavailable();
+          const value = yield* vault.get(id);
+          // Unlocking the credential vault may have taken past the deadline.
+          if (value === undefined || expired(row, yield* Clock.currentTimeMillis))
+            return yield* unavailable();
+          return { key: metadata(row), value };
+        }).pipe(lock.withPermits(1)),
+      allowSaved: ({ id, thread, name, provider, fits }) =>
+        Effect.gen(function* () {
+          const unavailable = () => new ApiKeyError({ reason: "unavailable" });
+          const rows = yield* sweepUnlocked;
+          const row = rows.find((r) => r.id === id && active(r) && visible(r, thread.id));
+          if (
+            !row ||
+            !fits({ ...metadata(row), ...macCopy(row) }) ||
+            (yield* vault.get(id)) === undefined
+          )
+            return yield* unavailable();
+          if (provider !== undefined && !lacksOnlyProvider(row, provider, machine))
+            return yield* unavailable();
+          const now = yield* Clock.currentTimeMillis;
+          if (expired(row, now)) return yield* unavailable();
+          const withProvider = (value: string | undefined, at: number) => (r: StoredKey) => {
+            if (r.id !== id || r.provider === value) return r;
+            const next = { ...r, provider: value };
+            return machine && r.revision ? revised(next, machine, at) : next;
+          };
+          const named = provider === undefined ? rows : rows.map(withProvider(provider, now));
+          // Only an installed app or server asks for approvals, and a chat's own key needs none.
+          const approval = machine && row.scope === "all" ? machine : undefined;
+          const approvalId = yield* crypto.randomUUIDv4().pipe(Effect.mapError(storageError));
+          if (approval && !privateToolChat(thread.id)) return yield* invalidProject();
+          const next = !approval
+            ? named
+            : yield* Effect.try({
+                try: () =>
+                  addSavedApproval(
+                    named,
+                    keyChat(approval, thread.id, thread.title),
+                    id,
+                    approval,
+                    approvalId,
+                    now,
+                    name,
+                  ),
+                catch: unavailable,
+              });
+          if (!next) return yield* unavailable();
+          if (next.some((r, index) => r !== rows[index])) yield* persist(next);
+          return {
+            use: approval ? name : row.name,
+            label: row.label,
+            undo: Effect.gen(function* () {
+              const current = yield* sweepUnlocked;
+              const at = yield* Clock.currentTimeMillis;
+              const without = approval
+                ? yield* Effect.try({
+                    try: () => removeApprovals(current, approval, approvalId, at),
+                    catch: unavailable,
+                  })
+                : current;
+              const undone =
+                provider === undefined
+                  ? without
+                  : without.map((r) =>
+                      r.provider === provider ? withProvider(undefined, at)(r) : r,
+                    );
+              if (undone.some((r, index) => r !== current[index])) yield* persist(undone);
+            }).pipe(lock.withPermits(1)),
+          };
+        }).pipe(lock.withPermits(1)),
       // Settings (no thread) manage this server's own keys; a chat also sees the Mac's copies,
       // except one this server's own key of the same name hides (as `prepare` does).
       list: (threadId, options) =>
@@ -889,7 +1054,12 @@ const make = (machine?: Writer) =>
             .map(metadata);
           if (!includeShared) return own;
           const names = new Set(own.map((item) => item.name));
-          return [...own, ...(yield* liveCopied).filter((item) => !names.has(item.name))];
+          return [
+            ...own,
+            ...(yield* liveCopied)
+              .filter((item) => !names.has(item.name))
+              .map((item) => ({ ...item, originalMacCopy: true as const })),
+          ];
         }).pipe(lock.withPermits(1)),
       canUseProjectKey: (name, id, threadId) =>
         find(name, threadId).pipe(

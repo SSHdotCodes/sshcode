@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off -- File mtimes use the live filesystem clock.
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -13,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
@@ -64,6 +67,32 @@ const fixture = (configured = false) =>
     return { service, root: NodePath.join(directory, "userdata", "tmp"), directory };
   });
 
+/** Holds the creation of one chat's folder until `release`. */
+const holdFolder = Effect.fnUntraced(function* (threadId: string) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { mkdir } = NodeFS.promises;
+  const replaceMkdir = (next: typeof mkdir) =>
+    Effect.sync(() => {
+      NodeFS.promises.mkdir = next;
+      NodeModule.syncBuiltinESMExports();
+    });
+  yield* Effect.acquireRelease(
+    replaceMkdir((async (target: string, options?: NodeFS.MakeDirectoryOptions) => {
+      if (NodePath.basename(target) === ChatTemp.chatTempName(threadId)) {
+        reached.resolve();
+        await release.promise;
+      }
+      return mkdir(target, options);
+    }) as typeof mkdir),
+    () => replaceMkdir(mkdir),
+  );
+  return {
+    reached: Effect.promise(() => reached.promise),
+    release: Effect.sync(() => release.resolve()),
+  };
+});
+
 const exists = (target: string) =>
   Effect.promise(() =>
     NodeFSP.lstat(target).then(
@@ -97,6 +126,41 @@ describe("chat temp directories", () => {
           ),
         ).toBeLessThan(104);
       }
+    }),
+  );
+
+  it.effect("prepares one chat's folder while another chat's is still being made", () =>
+    Effect.gen(function* () {
+      const { service, root } = yield* fixture();
+      const slow = yield* holdFolder("slow");
+      const waiting = yield* Effect.forkChild(service.environment(input("slow")));
+      yield* slow.reached;
+      const directory = NodePath.join(root, ChatTemp.chatTempName("quick"));
+      expect((yield* service.environment(input("quick"))).TMPDIR).toBe(directory);
+      yield* slow.release;
+      expect((yield* Fiber.join(waiting)).TMPDIR).toBe(
+        NodePath.join(root, ChatTemp.chatTempName("slow")),
+      );
+    }),
+  );
+
+  it.effect("does not clean up a chat's folder while its next process prepares it", () =>
+    Effect.gen(function* () {
+      const { service, root } = yield* fixture();
+      const directory = NodePath.join(root, ChatTemp.chatTempName("again"));
+      yield* Effect.scoped(service.environment(input("again")));
+      expect(yield* exists(directory)).toBe(true);
+      const folder = yield* holdFolder("again");
+      const starting = yield* Effect.forkChild(service.environment(input("again")));
+      yield* folder.reached;
+      const cleanup = yield* Effect.forkChild(
+        service.sweep([{ threadId: "again", active: false, removed: true }], NOW),
+        { startImmediately: true },
+      );
+      yield* folder.release;
+      yield* Fiber.join(starting);
+      yield* Fiber.join(cleanup);
+      expect(yield* exists(directory)).toBe(true);
     }),
   );
 
@@ -165,6 +229,47 @@ describe("chat temp directories", () => {
       expect(yield* exists(old)).toBe(false);
       expect(yield* exists(unknown)).toBe(false);
       expect(yield* exists(recent)).toBe(true);
+    }),
+  );
+
+  it.effect("reads a kept folder again only once it could have expired", () =>
+    Effect.gen(function* () {
+      const { service, root } = yield* fixture();
+      const halfDay = 12 * 3_600_000;
+      const folder = NodePath.join(root, ChatTemp.chatTempName("checkout"));
+      const file = NodePath.join(folder, "nested", "file");
+      const modified = (path: string, at: number) =>
+        Effect.promise(() => NodeFSP.utimes(path, at / 1000, at / 1000));
+      yield* Effect.promise(() => NodeFSP.mkdir(NodePath.dirname(file), { recursive: true }));
+      yield* Effect.promise(() => NodeFSP.writeFile(file, "x"));
+      for (const path of [NodePath.dirname(file), folder]) yield* modified(path, NOW - 9 * halfDay);
+      yield* modified(file, NOW);
+
+      let reads = 0;
+      const { readdir } = NodeFS.promises;
+      const replaceReaddir = (next: typeof readdir) =>
+        Effect.sync(() => {
+          NodeFS.promises.readdir = next;
+          NodeModule.syncBuiltinESMExports();
+        });
+      yield* Effect.acquireRelease(
+        replaceReaddir(((target: string) => {
+          if (target.startsWith(folder)) reads += 1;
+          return readdir(target);
+        }) as typeof readdir),
+        () => replaceReaddir(readdir),
+      );
+
+      yield* service.sweep([], NOW + halfDay);
+      expect(reads).toBe(2);
+      for (let sweep = 0; sweep < 20; sweep += 1) yield* service.sweep([], NOW + 5 * halfDay);
+      expect(reads).toBe(2);
+      yield* modified(file, NOW + 5 * halfDay);
+      yield* service.sweep([], NOW + 7 * halfDay);
+      expect(reads).toBe(4);
+      expect(yield* exists(file)).toBe(true);
+      yield* service.sweep([], NOW + 12 * halfDay);
+      expect(yield* exists(folder)).toBe(false);
     }),
   );
 

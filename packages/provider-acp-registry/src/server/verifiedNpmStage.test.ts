@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import { expect, it } from "vite-plus/test";
-import { verifiedNpmStage } from "./verifiedNpmStage.ts";
+import { onlyDropsArguments, verifiedNpmStage } from "./verifiedNpmStage.ts";
 
 const integrity = "sha512-" + "A".repeat(86) + "==";
 const name = "@qwen-code/qwen-code";
@@ -143,3 +143,19 @@ it.runIf(NodePath.sep === "/")("never replaces a directory it did not stage", ()
     },
   ),
 );
+
+it("lets a release drop a retired start-up flag, but not add, change or reorder one", () => {
+  const prior = ["--acp", "--experimental-skills"];
+  expect(onlyDropsArguments(["--acp"], prior)).toBe(true);
+  expect(onlyDropsArguments(prior, prior)).toBe(true);
+  expect(onlyDropsArguments([], [])).toBe(true);
+  for (const next of [
+    ["--acp", "--yolo"],
+    ["--acp", "--experimental-skills", "--yolo"],
+    ["--experimental-skills", "--acp"],
+    ["--acp", "--acp"],
+    ["--ACP"],
+  ])
+    expect(onlyDropsArguments(next, prior), next.join(" ")).toBe(false);
+  expect(onlyDropsArguments(["--acp"], [])).toBe(false);
+});

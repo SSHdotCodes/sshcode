@@ -28,8 +28,9 @@ import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import { ownerKeyRemoved } from "../auth/TrustedOwnerKeys.ts";
+import { isTrustedOwnerKey, ownerKeyRemoved } from "../auth/TrustedOwnerKeys.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import { noteOwnerPhone } from "../requestProvenance.ts";
 import { E2E_SOCKET_PATH, type SessionCredential, type SessionLogin } from "./E2eSocket.ts";
 
 const RPC_SOCKET_PATH = "/ws";
@@ -89,8 +90,14 @@ export const authenticate = (
       // Why it was refused stays here; the client is told only that it was.
       .pipe(Effect.orElseSucceed(() => undefined));
     if (session === undefined) return undefined;
+    // Noted in the same step as the trust check: a key added later finds this session to
+    // reconnect, so no login is left open without the owner rights its key now has.
+    noteOwnerPhone(session);
+    const trustedOwnerPhone =
+      session.subject === "cloud-connect" && isTrustedOwnerKey(session.proofKeyThumbprint);
     return {
       session,
+      trustedOwnerPhone,
       invalidated: sessions
         .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
         // A login that can no longer be checked ends like a revoked one.
@@ -99,9 +106,7 @@ export const authenticate = (
           // An owner phone's encrypted socket and its viewers end when its key is removed,
           // whichever session it is on (renewed sessions included).
           Effect.raceFirst(
-            session.subject === "cloud-connect"
-              ? ownerKeyRemoved(session.proofKeyThumbprint)
-              : Effect.never,
+            trustedOwnerPhone ? ownerKeyRemoved(session.proofKeyThumbprint) : Effect.never,
           ),
         ),
     } satisfies SessionLogin;

@@ -4,7 +4,11 @@ import {
   officialAcpRegistryIconUrlForAgentId,
 } from "@t3tools/contracts";
 
-import { isDevinRegistryIcon, isGeminiRegistryIcon } from "@t3tools/client-runtime/model-makers";
+import {
+  isDevinRegistryIcon,
+  isGeminiRegistryIcon,
+  registryIconMakerLogo,
+} from "@t3tools/client-runtime/model-makers";
 
 import { cn } from "../../lib/utils";
 import { ACPRegistryIcon, DevinIcon, GeminiIcon } from "../Icons";
@@ -87,6 +91,8 @@ export function AcpRegistryAgentIcon({
   const devin = isDevinRegistryIcon(iconUrl);
   // So is Gemini's: Google's mark keeps Google's colours, as in the composer.
   const gemini = isGeminiRegistryIcon(iconUrl);
+  // A glyph that is only a letter (MiniMax Code's "M") gives way to the maker's own logo.
+  const makerLogo = registryIconMakerLogo(iconUrl);
   const [image, setImage] = useState<{
     readonly iconUrl: string;
     readonly source: string;
@@ -101,7 +107,7 @@ export function AcpRegistryAgentIcon({
   const status = currentImage?.status ?? "loading";
 
   useEffect(() => {
-    if (iconUrl === null || devin || gemini) return;
+    if (iconUrl === null || devin || gemini || makerLogo) return;
     let active = true;
     let objectUrl: string | null = null;
     void loadCachedAcpRegistryIcon(iconUrl)
@@ -120,7 +126,7 @@ export function AcpRegistryAgentIcon({
       active = false;
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     };
-  }, [iconUrl, devin, gemini]);
+  }, [iconUrl, devin, gemini, makerLogo]);
 
   if (devin || gemini) {
     return (
@@ -132,6 +138,22 @@ export function AcpRegistryAgentIcon({
         )}
       >
         {devin ? <DevinIcon className="size-full" /> : <GeminiIcon className="size-full" />}
+      </span>
+    );
+  }
+
+  if (makerLogo) {
+    return (
+      <span
+        aria-hidden
+        className={cn(
+          "relative flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted text-muted-foreground",
+          className,
+        )}
+      >
+        <svg viewBox={makerLogo.viewBox} className="size-full" fill="currentColor" aria-hidden>
+          <path d={makerLogo.path} fillRule={makerLogo.evenOdd ? "evenodd" : "nonzero"} />
+        </svg>
       </span>
     );
   }

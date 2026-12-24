@@ -257,5 +257,7 @@ export const makeModelDiscovery = Effect.fn("makeModelDiscovery")(function* (sta
   return {
     refresh,
     present: (providers: readonly ServerProvider[]) => withPublishedFacts(providers, data),
+    /** Changes identity whenever `present` would say something new. */
+    facts: () => data,
   };
 });

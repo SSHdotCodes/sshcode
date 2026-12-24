@@ -307,7 +307,7 @@ it("leads a pool with its account's verdict above the bars, without a second for
   }
 });
 
-it("moves the pool with the most urgent account first and keeps the rest in order", () => {
+it("orders the cards by how much each plan is used, never by which runs out first", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const now = Date.parse("2026-11-10T12:00:00Z");
   state.accounts = [
@@ -316,7 +316,7 @@ it("moves the pool with the most urgent account first and keeps the rest in orde
     ["opencode", "Gamma"],
   ].map(([driver, name]) => ({
     key: name!,
-    sourceKeys: [],
+    sourceKeys: [`mac:${driver}`],
     driver: ProviderDriverKind.make(driver!),
     displayName: name!,
     primary: true,
@@ -343,21 +343,33 @@ it("moves the pool with the most urgent account first and keeps the rest in orde
       root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
     );
   try {
-    render();
-    const before = order();
-    const last = before[2]!;
+    state.presentations = new Map([
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            providers: [
+              { instanceId: "codex", recentUse: 2 },
+              { instanceId: "claudeAgent", recentUse: 30 },
+              { instanceId: "opencode", recentUse: 9 },
+            ],
+          },
+        },
+      ],
+    ]) as unknown as LimitPresentations;
     state.verdict = (account) =>
-      account.key === last
-        ? { text: "Needs a new login.", priority: 5, attention: true }
+      account.key === "Alpha"
+        ? { text: "Runs out tonight.", priority: 5, attention: true }
         : { text: "", priority: 0, attention: false };
     render();
-    expect(order()).toEqual([last, before[0], before[1]]);
-    expect(host.textContent!.indexOf("Needs a new login.")).toBeLessThan(
-      host.textContent!.indexOf(`${last} weekly`),
-    );
+    expect(order()).toEqual(["Beta", "Gamma", "Alpha"]);
+    expect(host.textContent).toContain("Runs out tonight.");
   } finally {
     act(() => root.unmount());
     state.verdict = null;
+    state.presentations = new Map();
     vi.unstubAllGlobals();
   }
 });

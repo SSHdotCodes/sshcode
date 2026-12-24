@@ -126,7 +126,7 @@ export function SidebarUpdateCapsule({
         <span className="pointer-events-none relative min-w-0 flex-1 truncate pl-3 text-xs">
           <span className={cn(view.tone === "failed" && "text-destructive")}>{view.label}</span>
           {view.slow ? (
-            <span className="text-warning tabular-nums"> {view.slow.elapsed}</span>
+            <span className="text-warning-foreground tabular-nums"> {view.slow.elapsed}</span>
           ) : null}
         </span>
         {/* The footer leaves little room, so an action takes the icon's place. */}

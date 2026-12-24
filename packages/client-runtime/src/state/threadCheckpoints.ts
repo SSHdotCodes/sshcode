@@ -13,7 +13,10 @@ import * as DateTime from "effect/DateTime";
 export interface MessageRewindPlan {
   /** Run ordinal to roll back to: the run before the message's own run. */
   readonly turnCount: number;
-  /** False when the workspace has no git checkpoints, so only the conversation rewinds. */
+  /**
+   * False when only the conversation can rewind: the workspace has no git checkpoints, or
+   * the chat works in the project's own folder, where the server never restores files.
+   */
   readonly canRestoreFiles: boolean;
   /** The message is the latest prompt and its run was stopped. */
   readonly stoppedLatestRun: boolean;
@@ -113,7 +116,7 @@ export function deriveMessageRewindPlan(
   const startsNewSession = activeRollbackStartsNewSession(projection);
   return {
     turnCount,
-    canRestoreFiles: target.status === "ready",
+    canRestoreFiles: target.status === "ready" && projection.thread.worktreePath !== null,
     stoppedLatestRun,
     startsNewSession,
     skipConfirmation: stoppedLatestRun && changedNoFiles && !startsNewSession,

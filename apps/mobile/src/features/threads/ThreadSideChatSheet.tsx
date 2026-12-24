@@ -181,7 +181,7 @@ function ThreadSideChatContent({ route }: StaticScreenProps<ThreadSideChatParams
   const canSend =
     draft.trim().length > 0 &&
     !submitting &&
-    queued === undefined &&
+    (queued === undefined || queued.error !== undefined) &&
     (ended || sideChatAcceptsInput(state));
 
   const start = useCallback(

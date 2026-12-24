@@ -48,7 +48,8 @@ function mockSpawn() {
     closing.resolve();
     return shutdown.promise;
   });
-  const handshake = { initialize, close } as unknown as MspHandshake;
+  const stderrTail: string[] = [];
+  const handshake = { initialize, close, child: { stderrTail } } as unknown as MspHandshake;
   vi.mocked(spawnMspConnection).mockReturnValue(handshake);
   const ready = {
     connection: {},
@@ -56,7 +57,7 @@ function mockSpawn() {
     exited: shutdown.promise,
     fingerprintWarning: { warning: "additive optional" },
   } as unknown as SpawnedMspConnection;
-  return { startup, shutdown, closing, initializing, initialize, close, ready };
+  return { startup, shutdown, closing, initializing, initialize, close, ready, stderrTail };
 }
 
 afterEach(() => {
@@ -141,6 +142,21 @@ describe("Muse SDK host", () => {
     expect(fake.close).toHaveBeenCalledOnce();
     fake.shutdown.resolve({ code: 0, signal: null });
     expect(await outcome).toBe(reason);
+  });
+
+  it.each([
+    [127, "env: 'muse': No such file or directory", "Could not start Muse Code."],
+    [2, "muse serve: unexpected argument '--contributor-mode' found", "too old"],
+    [1, "private text", "connection reached EOF"],
+  ])("says why Muse ended with %s instead of answering", async (code, line, expected) => {
+    const fake = mockSpawn();
+    const outcome = createMuseSdkHost({ binaryPath: "muse" }).catch((error: unknown) => error);
+    fake.stderrTail.push(line);
+    fake.startup.reject(new Error("connection reached EOF"));
+    fake.shutdown.resolve({ code, signal: null });
+    const error = await outcome;
+    expect(error).toMatchObject({ message: expect.stringContaining(expected) });
+    expect(String(error)).not.toContain(line);
   });
 
   it("closes rejected initialization and keeps successful schema advisories usable", async () => {

@@ -8,7 +8,7 @@ import {
 } from "@t3tools/shared/harnessMascots";
 import { HarnessMascotTurnDuration } from "./HarnessMascot";
 import { appHasAttention, subscribeAppAttention } from "../appAttention";
-import { useTheme } from "../hooks/useTheme";
+import { useResolvedTheme } from "../hooks/useTheme";
 
 export function MascotSprite({
   id,
@@ -25,7 +25,7 @@ export function MascotSprite({
 }) {
   const completedTurnMs = useContext(HarnessMascotTurnDuration);
   // A flat pet has a second sheet in light ink for dark themes.
-  const dark = useTheme().resolvedTheme === "dark";
+  const dark = useResolvedTheme() === "dark";
   const host = useRef<HTMLSpanElement>(null);
   const elapsed = useRef(0);
   const [player] = useState(() => createHarnessMascotPlayer(id));
@@ -107,6 +107,7 @@ export function MascotSprite({
         pointerEvents: "none",
         overflow: "hidden",
         position: "relative",
+        contain: "strict",
       }}
     >
       <span
@@ -116,13 +117,27 @@ export function MascotSprite({
           height: spriteSize,
           left: inset,
           top: inset,
-          backgroundImage: `url(/mascots/${(dark && displayed.darkFile) || displayed.file})`,
-          backgroundSize: `${displayed.columns * spriteSize}px ${displayed.rows * spriteSize}px`,
-          backgroundPosition: `${-displayed.column * spriteSize}px ${-displayed.row * spriteSize}px`,
-          backgroundRepeat: "no-repeat",
-          imageRendering: pixelArt ? "pixelated" : "auto",
+          overflow: "hidden",
         }}
-      />
+      >
+        <span
+          data-harness-mascot-sheet=""
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: displayed.columns * spriteSize,
+            height: displayed.rows * spriteSize,
+            backgroundImage: `url(/mascots/${(dark && displayed.darkFile) || displayed.file})`,
+            backgroundSize: "100% 100%",
+            backgroundRepeat: "no-repeat",
+            imageRendering: pixelArt ? "pixelated" : "auto",
+            // Shift the decoded sheet on the compositor instead of repainting background-position every frame.
+            transform: `translate3d(${-displayed.column * spriteSize}px, ${-displayed.row * spriteSize}px, 0)`,
+            willChange: still ? "auto" : "transform",
+          }}
+        />
+      </span>
     </span>
   );
 }

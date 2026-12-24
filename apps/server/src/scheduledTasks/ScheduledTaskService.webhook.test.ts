@@ -6,6 +6,7 @@ import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   ScheduledTaskUpsertInput,
+  ScheduledTaskId,
   ScheduledTaskWebhookDeliveryId,
   SecretRequestError,
 } from "@t3tools/contracts";
@@ -33,7 +34,9 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import { makeWebhookCredentials } from "./WebhookCredentials.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
@@ -85,11 +88,18 @@ const withService = <A, E>(
     /** Secrets the user entered for an agent, by ref; consuming one removes it. */
     readonly secretsByRef: Map<string, string>;
   }) => Effect.Effect<A, E, never>,
-  options: { readonly gate?: Deferred.Deferred<void>; readonly relayHookBaseUrl?: string } = {},
+  options: {
+    readonly gate?: Deferred.Deferred<void>;
+    readonly relayHookBaseUrl?: string;
+    readonly initialize?: Effect.Effect<void, never, SqlClient.SqlClient>;
+    readonly webhooks?: ReturnType<typeof makeWebhookCredentials>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<LaunchInput>();
     const secretsByRef = new Map<string, string>();
+    const durableState = yield* ScheduledTaskState.ScheduledTaskState;
+    if (options.initialize) yield* options.initialize;
     const layerDependencies = Layer.mergeAll(
       NodePlatformCrypto.layer,
       Scheduler.layer,
@@ -115,6 +125,10 @@ const withService = <A, E>(
         ScheduledTaskService.ScheduledTaskWebhookOrigin,
         Effect.succeed({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
       ),
+      Layer.succeed(ScheduledTaskState.ScheduledTaskState, {
+        ...durableState,
+        webhooks: options.webhooks ?? durableState.webhooks,
+      }),
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -123,6 +137,91 @@ const withService = <A, E>(
   }).pipe(
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
   );
+
+const legacyToken = "legacy-token";
+const legacySecret = "hook:v1:user-secret";
+const seedLegacyWebhook = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const at = "2026-12-17T00:00:00.000Z";
+  yield* sql`INSERT INTO scheduled_tasks ${sql.insert({
+    task_id: "scheduled-task:legacy",
+    title: "Legacy webhook",
+    prompt: "Review",
+    enabled: 1,
+    schedule_json:
+      '{"type":"webhook","signature":{"header":"x-hub-signature-256","encoding":"hex","prefix":"sha256="}}',
+    project_id: "project-webhook",
+    workspace_strategy_json: '{"type":"root"}',
+    model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+    runtime_mode: "full-access",
+    interaction_mode: "default",
+    created_by: "user",
+    creation_source: "web",
+    created_at: at,
+    updated_at: at,
+    last_run_status: "never",
+    run_count: 0,
+    webhook_token: legacyToken,
+    webhook_secret: legacySecret,
+  })}`;
+}).pipe(Effect.orDie);
+
+it.effect("migrates and accepts a legacy signing secret beginning with the reference prefix", () =>
+  withService(
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const [task] = (yield* service.list()).tasks;
+        assert.exists(task);
+        const [stored] = yield* sql<{ webhook_secret: string }>`
+          SELECT webhook_secret FROM scheduled_tasks WHERE task_id=${task!.id}
+        `;
+        assert.match(stored!.webhook_secret, /^hook:v1:[a-f0-9]{64}$/);
+        const request = requestFor(task!, {
+          token: legacyToken,
+          headers: {
+            "content-type": "application/json",
+            "x-hub-signature-256": githubSignature(legacySecret),
+          },
+        });
+        assert.equal((yield* service.triggerWebhook(request))._tag, "accepted");
+      }),
+    { initialize: seedLegacyWebhook },
+  ),
+);
+
+it.effect(
+  "starts the scheduled task service when a legacy webhook credential cannot be saved",
+  () =>
+    withService(
+      ({ service, sql }) =>
+        Effect.gen(function* () {
+          const id = ScheduledTaskId.make("scheduled-task:legacy");
+          assert.isEmpty((yield* service.listRuns({ id })).runs);
+          const [stored] = yield* sql<{ webhook_token: string; webhook_secret: string }>`
+          SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id=${id}
+        `;
+          assert.deepEqual(stored, { webhook_token: legacyToken, webhook_secret: legacySecret });
+        }),
+      {
+        initialize: seedLegacyWebhook,
+        webhooks: makeWebhookCredentials(
+          ServerSecretStore.ServerSecretStore.of({
+            getOrCreateRandom: () => Effect.succeed(Buffer.alloc(32, 42)),
+            set: () =>
+              Effect.fail(
+                new ServerSecretStore.SecretStorePersistError({
+                  resource: "test credential",
+                  cause: Object.assign(new Error("disk full"), { code: "ENOSPC" }),
+                }),
+              ),
+            get: () => Effect.die("unused"),
+            create: () => Effect.die("unused"),
+            remove: () => Effect.die("unused"),
+          }),
+        ),
+      },
+    ),
+);
 
 // Upstream #42450: the run a relay-delivered webhook starts carries workspace paths.
 it.effect("a relay-delivered webhook keeps the run it starts off the relay tracer", () =>

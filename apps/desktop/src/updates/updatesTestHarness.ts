@@ -34,6 +34,7 @@ export interface UpdatesHarnessOptions {
   readonly downloadUpdate?: Effect.Effect<void>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
   readonly flushMainWindowBounds?: Effect.Effect<void>;
+  readonly mainWindow?: Electron.BrowserWindow;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
   readonly env?: Record<string, string | undefined>;
@@ -119,7 +120,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const layerWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
     create: () => Effect.die("unexpected BrowserWindow creation"),
-    main: Effect.succeedNone,
+    main: Effect.succeed(Option.fromUndefinedOr(options.mainWindow)),
     currentMainOrFirst: Effect.succeedNone,
     focusedMainOrFirst: Effect.succeedNone,
     setMain: () => Effect.void,
@@ -191,6 +192,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
           get: Effect.sync(() => testSettings),
           load: Effect.sync(() => testSettings),
           setMainWindowBounds: () => Effect.die("unexpected main window bounds update"),
+          setChatWindows: () => Effect.die("unexpected chat windows update"),
           setServerExposureMode: () => Effect.die("unexpected server exposure update"),
           setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
           setUpdateChannel: (channel) =>
@@ -270,6 +272,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     ),
     Layer.provide(
       Layer.mock(DesktopWindow.DesktopWindow)({
+        chatWindows: null as never,
         flushMainWindowBounds: options.flushMainWindowBounds ?? Effect.void,
       }),
     ),

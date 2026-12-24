@@ -6,6 +6,7 @@ import {
   pendingThreadSearchJumpAtom,
   resolveThreadSearchActivityAt,
   threadSearchContextTerms,
+  withLoadedMoves,
 } from "@t3tools/client-runtime/state/thread-search";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useNavigation } from "@react-navigation/native";
@@ -75,6 +76,9 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   review: "arrow.triangle.pull",
   copyThreadReference: "link",
 };
+
+const chatKey = (chat: EnvironmentThreadSearchMatch["movedTo"]) =>
+  chat && scopedThreadKey(chat.environmentId, chat.threadId);
 
 function itemIcon(item: CommandPaletteItem): AppSymbolName {
   if (item.kind === "project") return "folder";
@@ -195,11 +199,11 @@ export function CommandPalette(props: {
   const contentMatchByKey = useMemo(
     () =>
       new Map(
-        search.matches
+        withLoadedMoves(search.matches, threads)
           .filter((match) => match.source === "user" || match.source === "assistant")
           .map((match) => [scopedThreadKey(match.environmentId, match.threadId), match]),
       ),
-    [search.matches],
+    [search.matches, threads],
   );
   const matchOrderByKey = useMemo(
     () =>
@@ -382,6 +386,8 @@ export function CommandPalette(props: {
           searchTerms: [...searchAboutTerms, environment],
           searchAboutTerms,
           activityAt: resolveThreadSearchActivityAt(thread),
+          movedFrom: chatKey(thread.source.movedFrom),
+          movedTo: chatKey(thread.source.movedTo),
           run: () => {
             const match = contentMatchByKey.get(scopedThreadKey(thread.environmentId, thread.id));
             if (match?.messageId) appAtomRegistry.set(pendingThreadSearchJumpAtom, match);
@@ -398,6 +404,7 @@ export function CommandPalette(props: {
         title: match.title || "Untitled chat",
         detail: match.archived ? "Archived" : undefined,
         searchTerms: [match.snippet],
+        movedTo: chatKey(match.movedTo),
         run: () => {
           if (match.messageId) appAtomRegistry.set(pendingThreadSearchJumpAtom, match);
           selectThread({ environmentId: match.environmentId, id: match.threadId });

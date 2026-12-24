@@ -53,6 +53,12 @@ iPhone, to choose a default harness and a model, effort, or other select options
 These choices apply to new chats on that server and sync between its connected devices. Each
 selected environment has its own controls, including when a project filter is selected.
 
+For Codex, **Default** follows the effort you use on that model. If you haven't chosen one,
+SSHCode uses the account's effort when the model supports it, then the model's default.
+Modes such as **Persistent** require an explicit choice. Sending at **Default** leaves your
+preference unchanged. To clear a model's saved effort, select **Reset** on Mac or **Default**
+on iPhone.
+
 **Harness config** follows that harness's native configuration. An in-app choice takes priority;
 resetting it follows the native configuration again, then the catalog default when the harness
 has no configured value. Unavailable choices are ignored and shown with an explanation.
@@ -85,6 +91,13 @@ environment is offline or asleep, it delivers after the environment returns.
 Open **Settings → Scheduled tasks** to see, edit, pause, or delete scheduled
 messages. A failed delivery stays there with its error and a retry action.
 To send a delivered message again, choose a new future time.
+
+## Schedules that find nothing
+
+When a schedule that runs more than once a day finds nothing new three times in a
+row, SSHCode asks whether to pause it, in its chat and under
+**Settings → Scheduled tasks**. It keeps running until you answer. After **Keep
+running** it is not asked about again until you edit the schedule.
 
 ## Scheduled tasks on mobile
 

@@ -1,3 +1,4 @@
+import { WORKFLOW_AGENT_STATUS_LABEL } from "@t3tools/client-runtime/workflow-run";
 import { WorkflowIcon } from "lucide-react";
 
 import { cn } from "../../lib/utils";
@@ -42,11 +43,18 @@ export function workflowLeadCounts(agents: ReadonlyArray<WorkflowLineAgentStatus
   };
 }
 
+/** What a run with no agents yet is doing, or how it ended before handing out work. */
+function emptyRunLabel(status: WorkflowLeadSummary["status"]): string {
+  return status === "completed" || status === "failed" || status === "cancelled"
+    ? WORKFLOW_AGENT_STATUS_LABEL[status]
+    : "Planning";
+}
+
 /** The screen-reader sentence for a lead's workflow line. */
 export function workflowLeadLabel(summary: WorkflowLeadSummary): string {
   const { total, done, needs, running, failed } = workflowLeadCounts(summary.agents);
   if (total === 0)
-    return `Workflow ${summary.name}, ${summary.status === "completed" ? "done" : "planning"}`;
+    return `Workflow ${summary.name}, ${emptyRunLabel(summary.status).toLowerCase()}`;
   return [
     `Workflow ${summary.name}: ${done} of ${total} agents done`,
     needs > 0 ? `${needs} need you` : null,
@@ -85,7 +93,7 @@ export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSu
       </span>
       {total === 0 ? (
         <span aria-hidden className="shrink-0 text-muted-foreground/60">
-          {summary.status === "completed" ? "Done" : "Planning"}
+          {emptyRunLabel(summary.status)}
         </span>
       ) : (
         <>

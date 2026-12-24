@@ -9,9 +9,11 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import { flow } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 
 import { parseConfiguredRemoteUrls } from "../git/remoteRefs.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -193,10 +195,18 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     : null;
 });
 
+// Pull request reads resolve every project and tracked folder at once, and entries filled
+// together expire together; uncapped, that started hundreds of Git processes in one burst.
+const GIT_PROCESS_CONCURRENCY = 4;
+
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   options: RepositoryIdentityResolverOptions = {},
 ) {
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const unboundedRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcesses = yield* Semaphore.make(GIT_PROCESS_CONCURRENCY);
+  const processRunner = ProcessRunner.ProcessRunner.of({
+    run: flow(unboundedRunner.run, gitProcesses.withPermits(1)),
+  });
   const fileSystem = options.verifyDirectoryExists
     ? Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem))
     : undefined;

@@ -130,6 +130,18 @@ const EDITABLE_AT_POINT_SCRIPT = `(x, y) => {
 }`;
 const UNATTACHED_FILL_VIEWPORT = { width: 1280, height: 800 } as const;
 const NAVIGATION_TIMEOUT_MS = 15_000;
+/** Past a request's own deadline, but inside the broker's one second of grace. */
+const UNANSWERED_AFTER_MS = 500;
+/** Operations whose page work takes its own `timeoutMs`. */
+const PAGE_TIMED_OPERATIONS: ReadonlySet<string> = new Set([
+  "click",
+  "drag",
+  "hover",
+  "select",
+  "type",
+  "upload",
+  "waitFor",
+]);
 const VIEWER_NAVIGATION_OPTIONS = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
 const ACTION_TIMELINE_LIMIT = 50;
 
@@ -623,6 +635,12 @@ const make = Effect.gen(function* () {
     broadcastControl(tab);
   };
 
+  // A tab's page starts on about:blank; going back there shows a blank page under the old URL.
+  const canGoBack = (history: { currentIndex: number; entries: Array<{ url: string }> } | null) =>
+    history !== null &&
+    history.currentIndex > 0 &&
+    !(history.currentIndex === 1 && history.entries[0]?.url === "about:blank");
+
   const report = (tab: ServerTab, navStatus: PreviewNavStatus) => {
     void tab.cdp
       .send("Page.getNavigationHistory")
@@ -637,7 +655,7 @@ const make = Effect.gen(function* () {
               tabId: tab.tabId,
               serverControlled: true,
               navStatus,
-              canGoBack: index > 0,
+              canGoBack: canGoBack(history),
               canGoForward: index < count - 1,
             })
             .pipe(Effect.ignore),
@@ -773,7 +791,7 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * With a desktop app attached, every tab of this server renders there, so a
+   * With a desktop app attached, a tab of a chat open there renders there, so a
    * new tab waits for its `<webview>` instead of launching headless.
    */
   const desktopRenders = (snapshot: PreviewSessionSnapshot) =>
@@ -984,6 +1002,8 @@ const make = Effect.gen(function* () {
     page.on("crash", () => dropTab(tab, true));
     tabs.set(key, tab);
     reportLiveTabs();
+    // A fast popup has loaded before the tab listened; this resolves at once for it.
+    if (adopted) void page.waitForLoadState("load").then(() => reportLoaded(tab), constVoid);
     // A popup is already loading its own URL, and the desktop loads its tab's.
     if (!adopted && !desktop && snapshot.navStatus._tag === "Loading") {
       tab.initialNavigation = page
@@ -1884,7 +1904,15 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const runOperation = async (request: PreviewAutomationRequest): Promise<unknown> => {
+  /** The request's caller may have timed out, been stopped, or read the user's new message. */
+  const stillAwaited = (request: PreviewAutomationRequest) =>
+    Effect.runPromise(broker.awaits(request.requestId));
+
+  const runOperation = async (
+    request: PreviewAutomationRequest,
+    line: { waiting: boolean },
+  ): Promise<unknown> => {
+    const arrivedAt = Date.now();
     const input = request.input;
     switch (request.operation) {
       case "status": {
@@ -1892,6 +1920,12 @@ const make = Effect.gen(function* () {
           request.tabId === undefined
             ? latestThreadTab(request.threadId, request.agentSessionId, request.restrictedCaller)
             : tabs.get(tabKey(request.threadId, request.tabId));
+        // Without this the reply reads as if the browser itself were unavailable.
+        if (request.tabIdExplicit && candidate === undefined)
+          throw new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationTabNotFoundError",
+            "No preview tab has this id.",
+          );
         return statusWithTitle(
           candidate !== undefined && isTabAllowedForRequest(candidate, request)
             ? candidate
@@ -2139,7 +2173,12 @@ const make = Effect.gen(function* () {
         return executeTabOperation(tab, request);
       });
     }
+    line.waiting = true;
     return tab.control.agent(agentSessionId, async () => {
+      // An action whose caller gave up in line must not happen later: the agent may have repeated it.
+      const timeoutMs = request.timeoutMs - (Date.now() - arrivedAt);
+      if (timeoutMs <= 0 || !(await stillAwaited(request))) throw timedOutInLine(request);
+      line.waiting = false;
       if (tab.dialog)
         throw new BrowserControlInterrupted(
           "A browser dialog is pending. Read preview_status and use preview_dialog first.",
@@ -2150,8 +2189,8 @@ const make = Effect.gen(function* () {
         // The caller stops waiting at its timeout. Free the queue then too, so
         // work that never settles cannot hold up every request behind it.
         return await ServerBrowserPage.withDeadline(
-          executeTabOperation(tab, request),
-          request.timeoutMs,
+          executeTabOperation(tab, { ...request, timeoutMs }),
+          timeoutMs,
           () =>
             new ServerBrowserPage.ServerBrowserOperationError(
               "PreviewAutomationTimeoutError",
@@ -2165,7 +2204,14 @@ const make = Effect.gen(function* () {
   };
 
   const executeTabOperation = async (tab: ServerTab, request: PreviewAutomationRequest) => {
-    const input = request.input;
+    // Page work ends before the request does, or the request's bare timeout wins the race and
+    // the reason (covered, absent, disabled) never reaches the agent.
+    const input: unknown = PAGE_TIMED_OPERATIONS.has(request.operation)
+      ? {
+          ...(request.input as object),
+          timeoutMs: Math.floor(Math.max(request.timeoutMs / 2, request.timeoutMs - 1_000)),
+        }
+      : request.input;
     switch (request.operation) {
       case "navigate": {
         const navigateInput = input as PreviewAutomationNavigateInput;
@@ -2174,7 +2220,7 @@ const make = Effect.gen(function* () {
             tab,
             resolveNavigationUrl(navigateInput),
             navigateInput.readiness ?? "load",
-            navigateInput.timeoutMs ?? request.timeoutMs,
+            Math.min(navigateInput.timeoutMs ?? request.timeoutMs, request.timeoutMs),
           ),
         );
         return statusWithTitle(tab, request.agentSessionId, request.restrictedCaller);
@@ -2257,7 +2303,9 @@ const make = Effect.gen(function* () {
           request.timeoutMs,
         );
       case "waitFor":
-        return ServerBrowserPage.waitFor(tab.page, input as PreviewAutomationWaitForInput);
+        return ServerBrowserPage.waitFor(tab.page, input as PreviewAutomationWaitForInput, () =>
+          stillAwaited(request),
+        );
       case "recordingStart": {
         const recording = await startRecording(tab);
         return { tabId: tab.tabId, recording: true, startedAt: recording.startedAt };
@@ -2265,9 +2313,31 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const timedOutInLine = (request: PreviewAutomationRequest) =>
+    new ServerBrowserPage.ServerBrowserOperationError(
+      "PreviewAutomationTimeoutError",
+      `${request.operation} did not start within ${request.timeoutMs}ms.`,
+      { reason: "queued" },
+    );
+
   const handleRequest = (connectionId: string, request: PreviewAutomationRequest) =>
     Effect.tryPromise({
-      try: () => runOperation(request).finally(() => markUsed(request)),
+      // A call can wait in line behind another on its tab. Answer within the broker's grace even
+      // then: an unanswered call disconnects this host and fails every other agent's call too.
+      try: () => {
+        const line = { waiting: false };
+        return ServerBrowserPage.withDeadline(
+          runOperation(request, line).finally(() => markUsed(request)),
+          request.timeoutMs + UNANSWERED_AFTER_MS,
+          () =>
+            line.waiting
+              ? timedOutInLine(request)
+              : new ServerBrowserPage.ServerBrowserOperationError(
+                  "PreviewAutomationTimeoutError",
+                  `${request.operation} did not finish within ${request.timeoutMs}ms.`,
+                ),
+        );
+      },
       catch: ServerBrowserPage.toOperationError,
     }).pipe(
       Effect.match({
@@ -2462,6 +2532,11 @@ const make = Effect.gen(function* () {
         }
         return;
       case "history":
+        if (
+          num(message.delta) < 0 &&
+          !canGoBack(await tab.cdp.send("Page.getNavigationHistory").catch(() => null))
+        )
+          return;
         await (num(message.delta) < 0
           ? tab.page.goBack(VIEWER_NAVIGATION_OPTIONS)
           : tab.page.goForward(VIEWER_NAVIGATION_OPTIONS));

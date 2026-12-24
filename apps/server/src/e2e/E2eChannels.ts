@@ -154,8 +154,10 @@ export const channelRequestAllowed = (
 // There is no direct route behind a grant. Only the proof of a trusted phone
 // inside the encrypted login can authorize a session-mode viewer.
 const noRoute = requestProvenance({ headers: {}, hostname: undefined, remoteAddress: undefined });
-const trustedPhone = ({ session }: SessionLogin) =>
-  session.subject === "cloud-connect" && isDirectOwnerProof(session, noRoute, { encrypted: true });
+const trustedPhone = (login: SessionLogin) =>
+  login.trustedOwnerPhone !== false &&
+  login.session.subject === "cloud-connect" &&
+  isDirectOwnerProof(login.session, noRoute, { encrypted: true });
 
 interface GrantRecord {
   readonly login?: SessionLogin;

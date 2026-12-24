@@ -2,6 +2,8 @@ import {
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetShellSnapshotError,
+  ProviderInstanceId,
+  RunId,
   RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
@@ -26,10 +28,12 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
+import { buildDayActivity } from "../dayActivity.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
 import {
   applyShellStreamEvents,
@@ -100,19 +104,37 @@ const TARGET = new PrimaryConnectionTarget({
   wsBaseUrl: "wss://family.example.test",
 });
 
-const makeFamilyRuntime = Effect.fnUntraced(function* (supported: boolean) {
+const makeFamilyRuntime = Effect.fnUntraced(function* (
+  supported: boolean,
+  shells?: ReadonlyArray<OrchestrationV2ThreadShell>,
+  config: object = {},
+) {
   let reads = 0;
+  const shellReads: ThreadId[] = [];
   const replies =
     yield* Queue.unbounded<
       Effect.Effect<OrchestrationV2ThreadFamily, OrchestrationV2GetShellSnapshotError>
     >();
+  const requests: unknown[] = [];
   const client = {
-    [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: () =>
-      Effect.sync(() => reads++).pipe(Effect.andThen(Effect.flatten(Queue.take(replies)))),
+    [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: unknown) =>
+      Effect.sync(() => {
+        reads++;
+        requests.push(input);
+      }).pipe(Effect.andThen(Effect.flatten(Queue.take(replies)))),
+    [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: ({ threadId }: { threadId: ThreadId }) =>
+      Effect.suspend(() => {
+        shellReads.push(threadId);
+        return shells
+          ? Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null)
+          : Effect.die("Unknown request tag: orchestration.getThreadShell");
+      }),
   } as unknown as WsRpcProtocolClient;
   const session = {
     client,
-    initialConfig: Effect.succeed((supported ? { shellThreadFamilies: true } : {}) as never),
+    initialConfig: Effect.succeed(
+      (supported ? { shellThreadFamilies: true, ...config } : {}) as never,
+    ),
     ready: Effect.void,
     probe: Effect.void,
     closed: Effect.never,
@@ -151,7 +173,7 @@ const makeFamilyRuntime = Effect.fnUntraced(function* (supported: boolean) {
       ),
     ),
   );
-  return { runtime, replies, supervisor, readCount: () => reads };
+  return { runtime, replies, supervisor, shellReads, requests, readCount: () => reads };
 });
 
 describe("createThreadFamilyAtoms", () => {
@@ -205,6 +227,88 @@ describe("createThreadFamilyAtoms", () => {
     expect(visits).toBeGreaterThan(0);
     registry.dispose();
   });
+
+  it.effect("keeps family rows right while the shell's own rows change", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { runtime, replies } = yield* makeFamilyRuntime(true);
+        const parent = row("parent");
+        const child = row("idle-child", "Finished child", "parent");
+        const other = row("other-child", "Another finished child", "parent");
+        const shell = (
+          snapshotSequence: number,
+          threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+          removedAt: ReadonlyMap<ThreadId, number> = new Map(),
+        ): EnvironmentShellState => ({
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          removedAt,
+          snapshot: Option.some({
+            schemaVersion: 1,
+            snapshotSequence,
+            idleAppOwnedSubagentsOmitted: true,
+            projects: [],
+            archivedThreads: [],
+            threads: [...threads],
+          } as OrchestrationV2ShellSnapshot),
+        });
+        const state = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+          AsyncResult.success(shell(3, [parent])),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => state);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+          Effect.sync(() => registry.dispose()),
+        );
+        const lists = [
+          families.snapshotAtom(TARGET.environmentId),
+          families.allSnapshotAtom(TARGET.environmentId),
+        ];
+        for (const list of lists) registry.mount(list);
+        families.mount(registry, TARGET.environmentId, parent.id);
+        const everything = { snapshotSequence: 3, threads: [parent, child, other] };
+        yield* Queue.offer(replies, Effect.succeed(everything));
+        yield* Queue.offer(replies, Effect.succeed(everything));
+        for (const read of [
+          families.familyAtom(TARGET.environmentId, parent.id),
+          families.allFamilyAtom(TARGET.environmentId),
+        ]) {
+          yield* AtomRegistry.getResult(registry, read, { suspendOnWaiting: true });
+        }
+        yield* Effect.yieldNow;
+        const titles = () =>
+          lists.map((list) => registry.get(list)?.threads.map(({ title }) => title));
+        const show = (next: EnvironmentShellState) => {
+          registry.set(state, AsyncResult.success(next));
+          return titles();
+        };
+        const both = (...names: ReadonlyArray<string>) => [names, names];
+        expect(titles()).toEqual(both("parent", child.title, other.title));
+
+        const renamed = applyShellStreamEvents(
+          shell(3, [parent]).snapshot.pipe(Option.getOrThrow),
+          [
+            {
+              kind: "thread.updated",
+              sequence: 4,
+              location: "active",
+              thread: { ...parent, title: "renamed" },
+            },
+          ],
+        );
+        expect(show({ ...shell(4, []), snapshot: Option.some(renamed) })).toEqual(
+          both("renamed", child.title, other.title),
+        );
+        // The child wakes: its own shell row replaces the copy the family read.
+        const awake = { ...child, title: "Awake child" };
+        expect(show(shell(5, [parent, awake]))).toEqual(both("parent", "Awake child", other.title));
+        // A chat that left after the family was read does not come back from that read.
+        expect(show(shell(6, [parent], new Map([[child.id, 6]])))).toEqual(
+          both("parent", other.title),
+        );
+      }),
+    ),
+  );
 
   it.effect.each([true, false])(
     "reads families only when the server advertises support: %s",
@@ -443,6 +547,307 @@ describe("createThreadFamilyAtoms", () => {
         expect(readCount()).toBe(7);
       }),
     ),
+  );
+
+  it.effect("keeps the merged rows when an opened chat's family adds none", () =>
+    Effect.gen(function* () {
+      const { runtime, replies } = yield* makeFamilyRuntime(true);
+      const parent = row("parent");
+      const other = row("other", "Other chat", undefined, "other");
+      const child = row("idle-child", "Idle child", "parent");
+      const snapshot = {
+        schemaVersion: 1,
+        snapshotSequence: 10,
+        idleSubagentsOmitted: true,
+        projects: [],
+        threads: [parent, other],
+        archivedThreads: [],
+      } as OrchestrationV2ShellSnapshot;
+      const source = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+        AsyncResult.success({
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          snapshot: Option.some(snapshot),
+        } satisfies EnvironmentShellState),
+      );
+      const families = createThreadFamilyAtoms(runtime, () => source);
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+        Effect.sync(() => reg.dispose()),
+      );
+      const merged = families.snapshotAtom(TARGET.environmentId);
+      registry.mount(merged);
+      const open = (threadId: ThreadId, threads: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+        Effect.gen(function* () {
+          const release = families.mount(registry, TARGET.environmentId, threadId);
+          yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 10, threads }));
+          yield* AtomRegistry.getResult(
+            registry,
+            families.familyAtom(TARGET.environmentId, threadId),
+            { suspendOnWaiting: true },
+          );
+          return release;
+        });
+      yield* open(parent.id, [parent, child]);
+      const rows = registry.get(merged)?.threads;
+      expect(rows?.map((thread) => thread.id)).toEqual([parent.id, other.id, child.id]);
+      const closeOther = yield* open(other.id, [other]);
+      expect(registry.get(merged)?.threads).toBe(rows);
+      closeOther();
+      expect(registry.get(merged)?.threads).toBe(rows);
+    }),
+  );
+
+  it.effect.each([true, false])(
+    "counts the day's idle subagents without their rows, from servers that can: %s",
+    (canTellRuns) =>
+      Effect.gen(function* () {
+        const { runtime, replies, requests } = yield* makeFamilyRuntime(true, undefined, {
+          shellAppOwnedSubagentOmission: true,
+        });
+        const now = Date.parse("2026-12-24T15:30:00.000Z");
+        yield* TestClock.setTime(now);
+        const at = (hour: number) => DateTime.makeUnsafe(now + hour * 3_600_000);
+        const lead = row("lead", "Lead", undefined, "lead");
+        const ran = (id: string, start: number, end: number) => ({
+          ...v2ThreadShell,
+          ...row(id, id, "lead", "lead"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          createdAt: at(start),
+          updatedAt: at(end),
+          latestRunId: RunId.make(`run:${id}`),
+          latestRunRequestedAt: at(start),
+          latestRunStartedAt: at(start),
+          latestRunCompletedAt: at(end),
+          latestUserMessageAt: at(start),
+        });
+        const subagents = [ran("one", -3, -1), ran("two", -20, -19), ran("woken", -5, -4)];
+        const shell = (
+          threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+          removedAt: ReadonlyMap<ThreadId, number> = new Map(),
+        ) =>
+          AsyncResult.success<EnvironmentShellState>({
+            ...EMPTY_SHELL_STATE,
+            status: "live",
+            generation: 1,
+            removedAt,
+            snapshot: Option.some({
+              schemaVersion: 1,
+              snapshotSequence: 10,
+              idleAppOwnedSubagentsOmitted: true,
+              projects: [],
+              threads,
+              archivedThreads: [],
+            } as OrchestrationV2ShellSnapshot),
+          });
+        const source = Atom.make(shell([lead]));
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const dayRuns = families.dayRunsAtom(TARGET.environmentId);
+        const filled = yield* Queue.unbounded<void>();
+        registry.subscribe(dayRuns, (runs) => {
+          if (runs.length > 0) Queue.offerUnsafe(filled, undefined);
+        });
+        registry.get(dayRuns);
+        yield* Queue.offer(
+          replies,
+          Effect.succeed(
+            canTellRuns
+              ? {
+                  snapshotSequence: 10,
+                  threads: [],
+                  runs: subagents.map((subagent) => ({
+                    id: subagent.id,
+                    providerInstanceId: subagent.providerInstanceId,
+                    startedAt: subagent.latestRunStartedAt,
+                    completedAt: subagent.latestRunCompletedAt,
+                  })),
+                }
+              : { snapshotSequence: 10, threads: subagents },
+          ),
+        );
+        yield* Queue.take(filled);
+        expect(requests).toEqual([{ all: true, ranSince: "2026-12-23T14:30:00.000Z" }]);
+        const day = () => {
+          const activity = buildDayActivity(registry.get(dayRuns), now, now - 23.5 * 3_600_000);
+          return { ...activity, levels: activity.levels.join("") };
+        };
+        expect(day()).toEqual({
+          // One twenty hours ago, one five hours ago and one three hours to one hour ago.
+          levels: "000440000000000000444440",
+          currentHour: 23,
+          chats: 0,
+          subagents: 3,
+          working: 0,
+          leadSource: "environment-family:codex",
+        });
+        const before = registry.get(dayRuns);
+
+        // One wakes: its own row counts from now on. Another chat's change alters nothing.
+        registry.set(source, shell([lead, subagents[2]!]));
+        expect(registry.get(dayRuns).map((run) => run.id)).toEqual(["one", "two"]);
+        const same = registry.get(dayRuns);
+        registry.set(source, shell([{ ...lead, title: "Renamed" }, subagents[2]!]));
+        expect(registry.get(dayRuns)).toBe(same);
+        // One is deleted.
+        registry.set(source, shell([lead, subagents[2]!], new Map([[ThreadId.make("two"), 12]])));
+        expect(registry.get(dayRuns)).toEqual([before[0]]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("opens a lead with its newest subagents and counts the older ones by id", () =>
+    Effect.gen(function* () {
+      const { runtime, replies, requests } = yield* makeFamilyRuntime(true);
+      const lead = row("lead", "Lead", undefined, "lead");
+      const newest = row("newest", "Newest", "lead", "lead");
+      const older = row("older", "Older", "lead", "lead");
+      const oldest = row("oldest", "Oldest", "lead", "lead");
+      const shell = (
+        threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+        removedAt: ReadonlyMap<ThreadId, number> = new Map(),
+      ) =>
+        AsyncResult.success<EnvironmentShellState>({
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          removedAt,
+          snapshot: Option.some({
+            schemaVersion: 1,
+            snapshotSequence: 10,
+            idleAppOwnedSubagentsOmitted: true,
+            projects: [],
+            threads,
+            archivedThreads: [],
+          } as OrchestrationV2ShellSnapshot),
+        });
+      const source = Atom.make(shell([lead]));
+      const families = createThreadFamilyAtoms(runtime, () => source);
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+        Effect.sync(() => reg.dispose()),
+      );
+      const merged = families.snapshotAtom(TARGET.environmentId);
+      const olderIds = families.olderFinishedIdsAtom(TARGET.environmentId, lead.id);
+      registry.mount(merged);
+      registry.mount(olderIds);
+      const ids = () => registry.get(merged)?.threads.map(({ id }) => id);
+
+      const release = families.mount(registry, TARGET.environmentId, lead.id, "newest");
+      expect(registry.get(olderIds)).toEqual([]);
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({
+          snapshotSequence: 10,
+          threads: [newest],
+          olderFinishedIds: [older.id, oldest.id],
+        }),
+      );
+      yield* AtomRegistry.getResult(
+        registry,
+        families.familyAtom(TARGET.environmentId, lead.id, "newest"),
+        { suspendOnWaiting: true },
+      );
+      yield* Effect.yieldNow;
+      expect(requests).toEqual([{ threadId: lead.id, newest: true }]);
+      expect(ids()).toEqual([lead.id, newest.id]);
+      expect(registry.get(olderIds)).toEqual([older.id, oldest.id]);
+
+      // One deleted since is no longer counted.
+      registry.set(source, shell([lead], new Map([[oldest.id, 11]])));
+      expect(registry.get(olderIds)).toEqual([older.id]);
+
+      // Asking for all of them is a read of its own, and the rows of both stay until released.
+      const releaseAll = families.mount(registry, TARGET.environmentId, lead.id);
+      yield* Queue.offer(
+        replies,
+        Effect.succeed({ snapshotSequence: 12, threads: [newest, older] }),
+      );
+      yield* AtomRegistry.getResult(registry, families.familyAtom(TARGET.environmentId, lead.id), {
+        suspendOnWaiting: true,
+      });
+      yield* Effect.yieldNow;
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toEqual({ threadId: lead.id });
+      expect(new Set(ids())).toEqual(new Set([lead.id, newest.id, older.id]));
+      releaseAll();
+      expect(ids()).toEqual([lead.id, newest.id]);
+      release();
+      expect(ids()).toEqual([lead.id]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([true, false])(
+    "reads only the parents missing above a live child, from servers that can: %s",
+    (single) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const lead = row("lead", "Lead", undefined, "lead");
+          const outer = row("outer", "Finished", "lead", "lead");
+          const middle = row("middle", "Finished", "outer", "lead");
+          const asking = {
+            ...row("asking", "Needs approval", "middle", "lead"),
+            activityRunStatus: "waiting",
+            pendingRuntimeRequest: {
+              id: RuntimeRequestId.make("request"),
+              kind: "command" as const,
+              createdAt: DateTime.makeUnsafe(0),
+            },
+          } as OrchestrationV2ThreadShell;
+          const { runtime, replies, shellReads, readCount } = yield* makeFamilyRuntime(
+            true,
+            single ? [lead, outer, middle, asking] : undefined,
+          );
+          const source = Atom.make(
+            AsyncResult.success<EnvironmentShellState>({
+              ...EMPTY_SHELL_STATE,
+              generation: 1,
+              status: "live",
+              snapshot: Option.some({
+                schemaVersion: 1,
+                snapshotSequence: 7,
+                idleSubagentsOmitted: true,
+                projects: [],
+                threads: [lead, asking],
+                archivedThreads: [],
+              }),
+            }),
+          );
+          const families = createThreadFamilyAtoms(runtime, () => source, {
+            readMissingParentsOnly: true,
+          });
+          const registry = yield* Effect.acquireRelease(
+            Effect.sync(AtomRegistry.make),
+            (registry) => Effect.sync(() => registry.dispose()),
+          );
+          const filled = yield* Queue.unbounded<ReadonlyArray<ThreadId>>();
+          if (!single)
+            yield* Queue.offer(
+              replies,
+              Effect.succeed({ snapshotSequence: 7, threads: [outer, middle] }),
+            );
+          registry.subscribe(
+            families.snapshotAtom(TARGET.environmentId),
+            (snapshot) => {
+              if (snapshot && snapshot.threads.length > 2)
+                Queue.offerUnsafe(
+                  filled,
+                  snapshot.threads.map(({ id }) => id),
+                );
+            },
+            { immediate: true },
+          );
+          const ids = yield* Queue.take(filled);
+          expect(new Set(ids)).toEqual(new Set(["lead", "asking", "middle", "outer"]));
+          expect(
+            pendingSubagentRequestsByThread(
+              registry.get(families.snapshotAtom(TARGET.environmentId))!.threads,
+            ).get(lead.id),
+          ).toBe("approval");
+          expect(shellReads).toEqual(single ? ["middle", "outer"] : ["middle"]);
+          expect(readCount()).toBe(single ? 0 : 1);
+        }),
+      ),
   );
 
   it.effect(

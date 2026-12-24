@@ -83,9 +83,14 @@ interface SyncPort extends LocalStore {
   conflict: (id: string, value: Conflict | null) => void;
 }
 
-// Keep only the fingerprint of the last common text, never another copy of the prompt.
+// Keep only the fingerprint of the last common text (and any unconfirmed writes
+// from this device), never another copy of the prompt.
 // An explicit delete survives an offline restart. Missing local storage is not a delete.
-type Receipt = { base: string; cleared: boolean };
+type Receipt = { base: string; cleared: boolean; pending?: readonly string[] };
+// Every typing pause while offline adds one, so a small cap would forget the write that did
+// arrive before the connection dropped, and its text would come back after the message was sent.
+const MAX_PENDING_WRITES = 256;
+const HASH_RE = /^[a-f0-9]{64}$/;
 function loadReceipts(port: SyncPort, key: string) {
   const result = new Map<string, Receipt>();
   try {
@@ -98,8 +103,21 @@ function loadReceipts(port: SyncPort, key: string) {
           typeof value.base === "string" &&
           /^(?:[a-f0-9]{64})?$/.test(value.base)
         ) {
-          if (composerSyncKey(parseTarget(id)) === id)
-            result.set(id, { base: value.base, cleared: value.cleared === true });
+          if (composerSyncKey(parseTarget(id)) === id) {
+            const pending = Array.isArray(value.pending)
+              ? value.pending
+                  .filter(
+                    (hash: unknown): hash is string =>
+                      typeof hash === "string" && HASH_RE.test(hash),
+                  )
+                  .slice(-MAX_PENDING_WRITES)
+              : [];
+            result.set(id, {
+              base: value.base,
+              cleared: value.cleared === true,
+              ...(pending.length ? { pending } : {}),
+            });
+          }
         }
       }
     }
@@ -107,6 +125,18 @@ function loadReceipts(port: SyncPort, key: string) {
     /* Without receipts, differing local and remote drafts require a choice. */
   }
   return result;
+}
+
+function samePending(left: readonly string[] | undefined, right: readonly string[] | undefined) {
+  const a = left ?? [];
+  const b = right ?? [];
+  return a.length === b.length && a.every((hash, index) => hash === b[index]);
+}
+
+function addPending(pending: readonly string[] | undefined, hash: string): readonly string[] {
+  const filtered = (pending ?? []).filter((entry) => entry !== hash);
+  filtered.push(hash);
+  return filtered.slice(-MAX_PENDING_WRITES);
 }
 
 export function startDraftSync(port: SyncPort) {
@@ -119,10 +149,21 @@ export function startDraftSync(port: SyncPort) {
   let local = port.read();
   let remote: Drafts | null = null;
   let stopped = false;
-  const record = (id: string, base: string, cleared = false) => {
+  const record = (id: string, base: string, cleared = false, pending?: readonly string[]) => {
+    const normalizedPending = pending?.length ? pending.slice(-MAX_PENDING_WRITES) : undefined;
     const old = receipts.get(id);
-    if ((old?.base ?? "") === base && (old?.cleared ?? false) === cleared) return;
-    if (base || cleared) receipts.set(id, { base, cleared });
+    if (
+      (old?.base ?? "") === base &&
+      (old?.cleared ?? false) === cleared &&
+      samePending(old?.pending, normalizedPending)
+    )
+      return;
+    if (base || cleared || normalizedPending)
+      receipts.set(id, {
+        base,
+        cleared,
+        ...(normalizedPending ? { pending: normalizedPending } : {}),
+      });
     else receipts.delete(id);
     try {
       port.writeReceipts(key, JSON.stringify(Object.fromEntries(receipts)));
@@ -186,6 +227,15 @@ export function startDraftSync(port: SyncPort) {
     const { target, base, text } = request;
     const id = composerSyncKey(target);
     sending.set(id, request);
+    if (text) {
+      const saved = receipts.get(id);
+      record(
+        id,
+        saved?.base ?? "",
+        saved?.cleared ?? false,
+        addPending(saved?.pending, draftFingerprint(text)),
+      );
+    }
     void port
       .push(request)
       .catch(() => null)
@@ -215,27 +265,41 @@ export function startDraftSync(port: SyncPort) {
       });
   }
 
-  function reconcile(id: string, flush = false) {
+  function reconcile(id: string, flush = false, fromRemote = false) {
     if (stopped || !remote) return;
     const mine = local.get(id);
+    const other = remote.get(id) ?? "";
+    const otherHash = draftFingerprint(other);
+    // Also while the draft is protected or after a restart: finding a fingerprint we
+    // wrote from this device on the server is never another device's writing.
+    const beforePending = receipts.get(id);
+    if (other && beforePending?.pending?.includes(otherHash)) {
+      const remaining = beforePending.pending.filter((hash) => hash !== otherHash);
+      record(id, otherHash, beforePending.cleared, remaining);
+    }
     if (mine === null) {
       cancel(id);
       dismiss(id);
       return;
     }
     const text = mine ?? "";
-    const other = remote.get(id) ?? "";
     const inFlight = sending.get(id);
     if (inFlight) {
       if (other !== inFlight.text) return;
       sending.delete(id);
-      record(id, draftFingerprint(other), !!other && !text);
+      record(id, otherHash, !!other && !text);
     }
     const saved = receipts.get(id);
     const base = saved?.base ?? "";
     if (text === other) {
       dismiss(id);
       cancel(id);
+      if (!text && !fromRemote && (saved?.cleared || (saved?.pending?.length ?? 0) > 0)) {
+        // Keep the pending write fingerprint and clear marker until a fresh server
+        // snapshot confirms the server stayed empty rather than committing our write.
+        return;
+      }
+      retry.delete(id);
       record(id, draftFingerprint(text));
       return;
     }
@@ -243,7 +307,7 @@ export function startDraftSync(port: SyncPort) {
       adopt(id, other);
       return;
     }
-    if (draftFingerprint(other) !== base) {
+    if (otherHash !== base) {
       // Clearing yesterday's draft must not delete newer writing on another device.
       if (!text) adopt(id, other);
       else conflict(id, other);
@@ -264,8 +328,9 @@ export function startDraftSync(port: SyncPort) {
     for (const id of new Set([...before.keys(), ...local.keys()])) {
       if (before.get(id) === local.get(id)) continue;
       const text = local.get(id);
-      if (text === undefined && before.has(id)) record(id, receipts.get(id)?.base ?? "", true);
-      else if (receipts.get(id)?.cleared) record(id, receipts.get(id)?.base ?? "");
+      const old = receipts.get(id);
+      if (text === undefined && before.has(id)) record(id, old?.base ?? "", true, old?.pending);
+      else if (old?.cleared) record(id, old.base, false, old.pending);
       if (text && !conflicts.has(id)) schedule(id, 360);
       else reconcile(id);
     }
@@ -277,8 +342,14 @@ export function startDraftSync(port: SyncPort) {
       remote = next;
       const ids = new Set([...(prior ?? local).keys(), ...next.keys(), ...receipts.keys()]);
       for (const id of ids) {
-        if (!prior || prior.get(id) !== next.get(id) || sending.has(id) || retry.has(id))
-          reconcile(id);
+        if (
+          !prior ||
+          prior.get(id) !== next.get(id) ||
+          sending.has(id) ||
+          retry.has(id) ||
+          (receipts.get(id)?.pending?.length ?? 0) > 0
+        )
+          reconcile(id, false, true);
       }
     },
     flush() {
@@ -325,6 +396,11 @@ export function createComposerSyncAtoms<R, E>(
   });
   return {
     permissionAtom: write.permissionAtom,
+    /**
+     * Call this as soon as the composers are loaded, also offline: a message sent before the
+     * first connection must be noted as sent, or the server's copy would bring its text back.
+     * The server's drafts are only read once this login may sync them.
+     */
     connect(registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId, store: LocalStore) {
       const sync = startDraftSync({
         ...store,
@@ -346,16 +422,27 @@ export function createComposerSyncAtoms<R, E>(
           registry.set(conflictsAtom, next);
         },
       });
-      const unsubscribe = registry.subscribe(
-        state({ environmentId, input: {} }),
-        (result) => {
-          if (result._tag === "Success") sync.receive(result.value);
+      let unsubscribe = () => {};
+      const stopPermission = registry.subscribe(
+        write.permissionAtom(environmentId),
+        (allowed) => {
+          unsubscribe();
+          unsubscribe = allowed
+            ? registry.subscribe(
+                state({ environmentId, input: {} }),
+                (result) => {
+                  if (result._tag === "Success") sync.receive(result.value);
+                },
+                { immediate: true },
+              )
+            : () => {};
         },
         { immediate: true },
       );
       return {
         flush: sync.flush,
         stop: () => {
+          stopPermission();
           unsubscribe();
           sync.stop();
         },

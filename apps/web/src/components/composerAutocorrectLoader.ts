@@ -1,4 +1,6 @@
 import type { ComposerPersonalWords } from "@t3tools/contracts";
+import type { RemoteCorrector } from "~/autocorrect/remoteCorrector";
+import { isChatWindow } from "~/chatWindow/chatWindowRole";
 import type { ComposerAutocorrector } from "./composerAutocorrect";
 
 /**
@@ -8,16 +10,12 @@ import type { ComposerAutocorrector } from "./composerAutocorrect";
  * corrector is ready simply go unchecked.
  */
 
-interface LoadedCorrector extends ComposerAutocorrector {
-  readonly setPersonalWords: (words: ReadonlyMap<string, number>) => void;
-}
-
 export const AUTOCORRECT_LEARNED_STORAGE_KEY = "sshcode:autocorrect-learned:v1";
 const MAX_LEARNED = 2000;
 const RETRY_AFTER_MS = 60_000;
 const PERSONAL_WORDS_TTL_MS = 30 * 60_000;
 
-let corrector: LoadedCorrector | null = null;
+let corrector: RemoteCorrector | null = null;
 let loading = false;
 let failedAt = 0;
 let personalWords: ReadonlyMap<string, number> | null = null;
@@ -52,11 +50,12 @@ export function rememberLearnedWord(word: string): void {
 
 async function load(): Promise<void> {
   try {
-    const { getAutocorrectEngine } = await import("~/autocorrect");
-    const engine = await getAutocorrectEngine();
-    for (const word of readLearnedWords()) engine.learnWord(word);
-    if (personalWords) engine.setPersonalWords(personalWords);
-    corrector = engine;
+    const started = isChatWindow()
+      ? (await import("~/chatWindow/sharedAutocorrect")).mainWindowCorrector()
+      : await (await import("~/autocorrect/remoteCorrector")).startRemoteCorrector();
+    started.learnWords(readLearnedWords());
+    if (personalWords) started.setPersonalWords(personalWords);
+    corrector = started;
   } catch {
     failedAt = Date.now();
   } finally {

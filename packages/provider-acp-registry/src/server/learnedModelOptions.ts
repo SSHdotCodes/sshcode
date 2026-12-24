@@ -4,6 +4,7 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -15,10 +16,15 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 
 /** How many models' options the file keeps; agents list a few dozen. */
 const MAX_SAVED_MODELS = 256;
+/** Agents with a hosted catalog can change a model's levels without a new version or list. */
+const MAX_READ_AGE_MS = 24 * 60 * 60 * 1_000;
 
 const SavedModel = Schema.Struct({
   slug: Schema.String,
   read: Schema.optionalKey(Schema.Literal(true)),
+  /** The version, model list and sign-in (hashed) the options were read under, and when. */
+  readFor: Schema.optionalKey(Schema.String),
+  readAt: Schema.optionalKey(Schema.Number),
   optionDescriptors: Schema.Array(ProviderOptionDescriptor),
 });
 type SavedModel = typeof SavedModel.Type;
@@ -62,11 +68,15 @@ export function withSavedModelOptions(
   ];
 }
 
-/** The saved entries after a check: models that report options replace theirs, others stay. */
+/**
+ * The saved entries after a check: models that report options replace theirs, others stay.
+ * `reading` names what the check read them under; a chat's own report has none and leaves it.
+ */
 export function rememberModelOptions(
   saved: ReadonlyArray<SavedModel>,
   models: ReadonlyArray<ServerProviderModel>,
   readModelIds: ReadonlySet<string> = new Set(),
+  reading?: { readonly readFor: string; readonly readAt: number },
 ): ReadonlyArray<SavedModel> {
   const previous = new Map(saved.map((entry) => [entry.slug, entry]));
   const reported = models
@@ -83,6 +93,11 @@ export function rememberModelOptions(
           slug: model.slug,
           optionDescriptors: options,
           ...(verified || entry?.read ? { read: true as const } : {}),
+          ...(verified && reading !== undefined
+            ? reading
+            : entry?.readFor !== undefined && entry.readAt !== undefined
+              ? { readFor: entry.readFor, readAt: entry.readAt }
+              : {}),
         },
       ];
     });
@@ -111,32 +126,73 @@ export const makeAcpRegistryLearnedModelOptions = Effect.fn("makeAcpRegistryLear
     );
     let persisted = yield* encodeSaved(yield* Ref.get(saved)).pipe(Effect.orDie);
     const lock = yield* Semaphore.make(1);
+    const save = Effect.fnUntraced(function* (next: ReadonlyArray<SavedModel>) {
+      const contents = yield* encodeSaved(next);
+      yield* Ref.set(saved, next);
+      if (contents === persisted) return;
+      yield* writeFileStringAtomically({ filePath, contents }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      persisted = contents;
+    });
     return {
       readModelIds: Ref.get(saved).pipe(
         Effect.map(
           (entries) => new Set(entries.filter((entry) => entry.read).map((entry) => entry.slug)),
         ),
       ),
+      /** The models read under this same `readFor` within the last day. */
+      readModelIdsFor: (readFor: string) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          return new Set(
+            (yield* Ref.get(saved))
+              .filter(
+                (entry) =>
+                  entry.readFor === readFor &&
+                  entry.readAt !== undefined &&
+                  entry.readAt <= now &&
+                  now - entry.readAt < MAX_READ_AGE_MS,
+              )
+              .map((entry) => entry.slug),
+          );
+        }),
       withSaved: (models: ReadonlyArray<ServerProviderModel>) =>
         Ref.get(saved).pipe(Effect.map((entries) => withSavedModelOptions(models, entries))),
-      remember: (models: ReadonlyArray<ServerProviderModel>, readModelIds?: ReadonlySet<string>) =>
+      remember: (
+        models: ReadonlyArray<ServerProviderModel>,
+        readModelIds?: ReadonlySet<string>,
+        readFor?: string,
+      ) =>
         lock.withPermit(
           Effect.gen(function* () {
             const current = yield* Ref.get(saved);
-            const next = rememberModelOptions(current, models, readModelIds);
-            const contents = yield* encodeSaved(next);
-            yield* Ref.set(saved, next);
-            if (contents === persisted) return;
-            yield* writeFileStringAtomically({ filePath, contents }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fs),
-              Effect.provideService(Path.Path, path),
+            const next = rememberModelOptions(
+              current,
+              models,
+              readModelIds,
+              readFor === undefined
+                ? undefined
+                : { readFor, readAt: yield* Clock.currentTimeMillis },
             );
-            persisted = contents;
+            yield* save(next);
           }).pipe(
             Effect.tapError(() => Effect.logWarning("Could not save ACP model options.")),
             Effect.ignore,
           ),
         ),
+      /** After a sign-in or account change: the options stay, and the next check reads them again. */
+      expireReads: lock.withPermit(
+        Ref.get(saved).pipe(
+          Effect.map((entries) =>
+            entries.map(({ readFor: _readFor, readAt: _readAt, ...entry }) => entry),
+          ),
+          Effect.flatMap(save),
+          Effect.tapError(() => Effect.logWarning("Could not save ACP model options.")),
+          Effect.ignore,
+        ),
+      ),
     };
   },
 );

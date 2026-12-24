@@ -4,6 +4,7 @@ import {
   EnvironmentId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { COMPLETION_ALERT_SETTLE_MS } from "@t3tools/shared/agentAwareness";
 import * as Option from "effect/Option";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -24,8 +25,9 @@ const state = vi.hoisted(() => ({
   loadProjection: vi.fn(),
 }));
 vi.mock("@effect/atom-react", () => ({
-  useAtomValue: ([id, kind]: [string, "shell" | "snapshot" | "bots"]) => {
+  useAtomValue: ([id, kind]: [string, "shell" | "snapshot" | "bots" | "requests"]) => {
     if (kind === "bots") return new Set();
+    if (kind === "requests") return new Map();
     const shell = state.shells.get(id);
     return kind === "shell" ? shell : Option.getOrNull(shell.snapshot);
   },
@@ -44,6 +46,7 @@ vi.mock("../state/environments", () => ({
 vi.mock("../state/notificationRequests", () => ({ notificationThreadProjection: "load" }));
 vi.mock("../state/threads", () => ({
   botThreadIdsAtom: (id: string) => [id, "bots"],
+  environmentThreadShells: { pendingSubagentRequestsAtom: (id: string) => [id, "requests"] },
   threadFamilies: { snapshotAtom: (id: string) => [id, "snapshot"] },
   threadEnvironment: {},
 }));
@@ -62,6 +65,7 @@ vi.mock("../threadNotifications", async (importOriginal) => ({
   setNotificationBadge: state.badge,
 }));
 
+import { useChatWindowsStore } from "../chatWindow/chatWindows";
 import { ThreadNotificationCoordinator } from "./ThreadNotificationCoordinator";
 
 class TestNotification extends EventTarget {
@@ -155,6 +159,14 @@ function shell(overrides: Partial<typeof thread> = {}) {
     snapshot: Option.some({ threads: [toV2ThreadShell({ ...thread, ...overrides })] }),
   };
 }
+function mute(environment = "one") {
+  const { snapshot }: ReturnType<typeof shell> = state.shells.get(environment);
+  const threads = Option.getOrThrow(snapshot).threads.map((chat) => ({
+    ...chat,
+    notificationsMuted: true,
+  }));
+  state.shells.set(environment, { status: "live", snapshot: Option.some({ threads }) });
+}
 function complete(environment = "one", completedAt = "2026-09-13T08:00:00Z") {
   state.shells.set(
     environment,
@@ -166,9 +178,13 @@ async function render() {
     if (renderer) renderer.update(<ThreadNotificationCoordinator />);
     else renderer = create(<ThreadNotificationCoordinator />);
   });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(COMPLETION_ALERT_SETTLE_MS);
+  });
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   vi.clearAllMocks();
   state.mode = "notifications";
   state.inApp = false;
@@ -199,6 +215,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => renderer?.unmount());
   renderer = undefined;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -463,6 +480,63 @@ it.each(["focus", "disable", "remove-environment", "unmount"])(
   },
 );
 
+it.each([false, true])("closes only the muted chat's system alert (native=%s)", async (native) => {
+  if (native) enableNative();
+  await render();
+  complete("one");
+  complete("two");
+  await render();
+  expect(state.badge).toHaveBeenLastCalledWith(2);
+  mute("one");
+  await render();
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  if (native) {
+    const [muted, kept] = state.showNative.mock.calls.map(([notification]) => notification);
+    expect(state.closeNative).toHaveBeenCalledWith(muted!.id);
+    expect(state.closeNative).not.toHaveBeenCalledWith(kept!.id);
+  } else {
+    expect(TestNotification.sent[0]!.close).toHaveBeenCalledOnce();
+    expect(TestNotification.sent[1]!.close).not.toHaveBeenCalled();
+  }
+});
+
+it("takes back only the alert of the chat whose own window the user goes to", async () => {
+  enableNative();
+  await render();
+  complete("one");
+  complete("two");
+  await render();
+  expect(state.badge).toHaveBeenLastCalledWith(2);
+  const [seen, kept] = state.showNative.mock.calls.map(([notification]) => notification);
+  await act(async () =>
+    useChatWindowsStore.setState({
+      windows: [{ environmentId: "one", threadId: "thread", focused: true }],
+    }),
+  );
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  expect(state.closeNative).toHaveBeenCalledWith(seen!.id);
+  expect(state.closeNative).not.toHaveBeenCalledWith(kept!.id);
+  useChatWindowsStore.setState({ windows: [] });
+});
+
+it("never shows a native alert whose details arrive after muting", async () => {
+  enableNative();
+  let resolve!: (value: { _tag: string }) => void;
+  state.loadProjection.mockReturnValue(
+    new Promise((done) => {
+      resolve = done;
+    }),
+  );
+  await render();
+  state.shells.set("one", shell({ hasPendingUserInput: true }));
+  await render();
+  mute("one");
+  await render();
+  await act(async () => resolve({ _tag: "Failure" }));
+  expect(state.showNative).not.toHaveBeenCalled();
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
+
 it("closes native alerts only for environments that leave the client", async () => {
   enableNative();
   await render();
@@ -475,4 +549,76 @@ it("closes native alerts only for environments that leave the client", async () 
   expect(state.badge).toHaveBeenLastCalledWith(1);
   expect(state.closeNative).toHaveBeenCalledWith(removed!.id);
   expect(state.closeNative).not.toHaveBeenCalledWith(kept!.id);
+});
+
+it("retracts the alert and badge when a question is answered or a chat is read elsewhere", async () => {
+  enableNative();
+  await render();
+  state.shells.set("one", shell({ hasPendingUserInput: true }));
+  complete("two", "2026-09-13T08:00:00Z");
+  await render();
+  expect(state.badge).toHaveBeenLastCalledWith(2);
+  const [questionAlert, doneAlert] = state.showNative.mock.calls.map(([n]) => n);
+
+  // Answered on the phone: pending request clears and chat resumes.
+  state.shells.set("one", shell({ hasPendingUserInput: false }));
+  await render();
+  expect(state.closeNative).toHaveBeenCalledWith(questionAlert!.id);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+
+  // Read on the phone: server lastVisitedAt advances past completedAt.
+  const { snapshot: twoSnapshot }: ReturnType<typeof shell> = state.shells.get("two");
+  const twoThreads = Option.getOrThrow(twoSnapshot).threads.map((chat) => ({
+    ...chat,
+    lastVisitedAt: DateTime.makeUnsafe("2026-09-13T08:01:00Z"),
+  }));
+  state.shells.set("two", { status: "live", snapshot: Option.some({ threads: twoThreads }) });
+  await render();
+  expect(state.closeNative).toHaveBeenCalledWith(doneAlert!.id);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
+
+it.each(["snoozed", "archived", "deleted"] as const)(
+  "retracts the alert and badge when a chat is %s",
+  async (action) => {
+    enableNative();
+    await render();
+    complete("one");
+    complete("two");
+    await render();
+    expect(state.badge).toHaveBeenLastCalledWith(2);
+    const [removed, kept] = state.showNative.mock.calls.map(([n]) => n);
+    if (action === "deleted") {
+      state.shells.set("one", { status: "live", snapshot: Option.some({ threads: [] }) });
+    } else if (action === "archived") {
+      state.shells.set("one", shell({ archivedAt: "2026-09-13T08:05:00Z" }));
+    } else {
+      const { snapshot: oneSnapshot }: ReturnType<typeof shell> = state.shells.get("one");
+      const threads = Option.getOrThrow(oneSnapshot).threads.map((chat) => ({
+        ...chat,
+        snoozedUntil: DateTime.makeUnsafe(Date.now() + 60 * 60_000),
+      }));
+      state.shells.set("one", { status: "live", snapshot: Option.some({ threads }) });
+    }
+    await render();
+    expect(state.closeNative).toHaveBeenCalledWith(removed!.id);
+    expect(state.closeNative).not.toHaveBeenCalledWith(kept!.id);
+    expect(state.badge).toHaveBeenLastCalledWith(1);
+  },
+);
+
+it("does not alert for a completion already read on another device", async () => {
+  enableNative();
+  await render();
+  const completedAt = "2026-09-13T08:00:00Z";
+  const threads = Option.getOrThrow(
+    shell({ latestTurn: { turnId: "turn", state: "completed", completedAt } }).snapshot,
+  ).threads.map((chat: ReturnType<typeof toV2ThreadShell>) => ({
+    ...chat,
+    lastVisitedAt: DateTime.makeUnsafe("2026-09-13T08:00:05Z"),
+  }));
+  state.shells.set("one", { status: "live", snapshot: Option.some({ threads }) });
+  await render();
+  expect(state.showNative).not.toHaveBeenCalled();
+  expect(state.badge.mock.calls.every(([count]) => count === 0)).toBe(true);
 });

@@ -15,6 +15,7 @@ import {
   mergeThreadSearchResults,
   threadSearchContextTerms,
   threadSearchMatchKey,
+  withLoadedMoves,
 } from "./threadSearch.ts";
 
 const envA = EnvironmentId.make("env-a");
@@ -51,6 +52,111 @@ it("keeps an archived message hit above workspace and meaning rows in the web an
     fromMatch: (match) => match,
   });
   expect(merged).toEqual([hit, workspace, meaning]);
+});
+
+it("puts the live chat above the originals its moves left behind, and drops none", () => {
+  // Mac -> Tower -> Mac: two archived originals and the chat in use.
+  const chat = (environmentId: EnvironmentId, id: string) => ({
+    environmentId,
+    threadId: ThreadId.make(id),
+  });
+  const first = chat(envA, "first");
+  const second = chat(envB, "second");
+  const live = chat(envA, "live");
+  const other = chat(envA, "other");
+  const hit = (
+    ref: ReturnType<typeof chat>,
+    matchStrength: number,
+    movedTo?: ReturnType<typeof chat>,
+  ) => ({
+    ...ref,
+    projectId: ProjectId.make("project"),
+    source: "user" as const,
+    snippet: "needle",
+    messageCreatedAt: null,
+    about: false,
+    literal: true,
+    matchStrength,
+    ...(movedTo === undefined ? {} : { archived: true, movedTo }),
+  });
+  const search = (
+    matches: ReadonlyArray<ReturnType<typeof hit>>,
+    threads: ReadonlyArray<ReturnType<typeof chat> & { movedFrom?: typeof second }> = [
+      other,
+      { ...live, movedFrom: second },
+    ],
+  ) =>
+    mergeThreadSearchResults({
+      query: "needle",
+      threads,
+      matches,
+      keyOf: threadSearchMatchKey,
+      titleOf: () => "Report",
+      activityAt: () => null,
+      contextTerms: () => [],
+      movesOf: (thread) => thread,
+      fromMatch: (match) => match,
+    }).map(({ threadId }) => threadId);
+
+  expect(
+    search([hit(first, 4, second), hit(other, 3), hit(second, 2, live), hit(live, 1)]),
+  ).toEqual(["live", "first", "other", "second"]);
+  // The other computer is away: both chats still name the one between them.
+  expect(search([hit(first, 4, second), hit(other, 3), hit(live, 1)])).toEqual([
+    "live",
+    "first",
+    "other",
+  ]);
+  // A live chat already above its originals stays where it ranked.
+  expect(
+    search([hit(live, 4), hit(other, 3), hit(second, 2, live), hit(first, 1, second)]),
+  ).toEqual(["live", "other", "second", "first"]);
+  // The live chat was not found: the latest of its originals takes its place.
+  expect(search([hit(first, 4, second), hit(other, 3), hit(second, 2, live)], [other])).toEqual([
+    "second",
+    "first",
+    "other",
+  ]);
+  // Two answers to what a chat became: the chat itself knows best.
+  expect(
+    search(
+      [hit(first, 4, second), hit(second, 2), hit(live, 1)],
+      [other, { ...live, movedFrom: first }],
+    ),
+  ).toEqual(["second", "first", "live"]);
+  // Found only in the old copy, or known only to servers that do not say where a chat went.
+  expect(search([hit(second, 4, live), hit(other, 3)])).toEqual(["second", "other"]);
+  expect(search([hit(second, 4), hit(other, 3), hit(live, 1)])).toEqual([
+    "live",
+    "second",
+    "other",
+  ]);
+  // A damaged record that leads back to itself hides nothing.
+  expect(search([hit(first, 4, second), hit(second, 3, first)], [])).toEqual(["first", "second"]);
+});
+
+it("says what a found chat became when only the loaded chat knows", () => {
+  const live = { environmentId: envB, threadId: ThreadId.make("live") };
+  const found = (id: string, movedTo?: typeof live) => ({
+    environmentId: envA,
+    threadId: ThreadId.make(id),
+    projectId: ProjectId.make("project"),
+    source: "user" as const,
+    snippet: "needle",
+    messageCreatedAt: null,
+    ...(movedTo === undefined ? {} : { movedTo }),
+  });
+  const loaded = (id: string, movedTo?: typeof live) => ({
+    environmentId: envA,
+    id: ThreadId.make(id),
+    source: movedTo === undefined ? {} : { movedTo },
+  });
+  const other = { ...live, threadId: ThreadId.make("other") };
+  const matches = [found("original"), found("told", live), found("plain")];
+  expect(
+    withLoadedMoves(matches, [loaded("original", live), loaded("told", other), loaded("plain")]),
+  ).toEqual([found("original", live), found("told", live), found("plain")]);
+  expect(withLoadedMoves(matches, [loaded("plain")])).toBe(matches);
 });
 
 it("creates stable keys regardless of environment order", () => {

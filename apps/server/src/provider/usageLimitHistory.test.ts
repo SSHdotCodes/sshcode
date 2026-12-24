@@ -38,6 +38,21 @@ describe("usage limit history", () => {
     expect(pace(240, 30)).toBeUndefined();
   });
 
+  it("remembers a counter that started over early until its window ends", () => {
+    const early = (value: ReturnType<ReturnType<typeof makeUsageLimitHistory>["record"]>) =>
+      value.windows[0]?.restartedAt;
+    const history = makeUsageLimitHistory();
+    expect(early(history.record(instanceId, reading(0, 60)))).toBeUndefined();
+    const restarted = history.record(instanceId, reading(30, 1));
+    expect(early(restarted)).toBe(reading(30).checkedAt);
+    expect(early(history.record(instanceId, reading(60, 9)))).toBe(reading(30).checkedAt);
+    // A new process reads it back from the saved snapshot.
+    const later = makeUsageLimitHistory();
+    expect(early(later.record(instanceId, reading(90, 12), restarted))).toBe(reading(30).checkedAt);
+    const next = reading(24 * 60 + 5, 2, { resetsAt: "2026-11-18T12:00:00.000Z" });
+    expect(early(later.record(instanceId, next))).toBeUndefined();
+  });
+
   it("measures the recent rise using the span nearest an hour", () => {
     const history = makeUsageLimitHistory();
     history.record(instanceId, reading(0, 60));

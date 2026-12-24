@@ -159,11 +159,11 @@ describe("E2E outcomes map to the existing blocked and transient errors", () => 
       e2eConnectionError({ state: "blocked", reason: "client-metadata-invalid" }, "Studio")?.detail,
     ).toContain("Studio");
     const incompatible = e2eConnectionError(
-      { state: "blocked", reason: "protocol-incompatible", message: "Update T3 Code on Studio." },
+      { state: "blocked", reason: "protocol-incompatible", message: "Update SSHCode on Studio." },
       "Studio",
     );
     expect(incompatible).toMatchObject({ _tag: "ConnectionBlockedError", reason: "unsupported" });
-    expect(incompatible?.detail).toBe("Update T3 Code on Studio.");
+    expect(incompatible?.detail).toBe("Update SSHCode on Studio.");
   });
 
   it("transient reasons stay transient, with the §13.1 and §4.4 words", () => {

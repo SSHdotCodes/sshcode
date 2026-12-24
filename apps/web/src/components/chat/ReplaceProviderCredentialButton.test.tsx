@@ -180,6 +180,7 @@ it("saves before retrying with the failed model and existing turn modes, then cl
   expect(harness.start).toHaveBeenCalledExactlyOnceWith({
     environmentId: threadRef.environmentId,
     input: {
+      commandId: expect.any(String),
       threadId: threadRef.threadId,
       continueWorkOfRunId: runId,
       message: { messageId: expect.any(String), role: "user", text: "Continue.", attachments: [] },

@@ -72,30 +72,6 @@ function catalogIsComplete(
   );
 }
 
-/** Cached or missing snapshots cannot establish that a saved project no longer exists. */
-export function createAllEnvironmentProjectSnapshotsReadyAtom(input: {
-  readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
-  readonly shellStateValueAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
-  readonly requiresPrimaryEnvironment: boolean;
-}) {
-  return Atom.make((get) => {
-    const catalog = get(input.catalogValueAtom);
-    if (!catalogIsComplete(catalog, input.requiresPrimaryEnvironment)) return false;
-    for (const environmentId of enabledEnvironmentIds(catalog)) {
-      const shell = get(input.shellStateValueAtom(environmentId));
-      if (shell.status !== "live" || Option.isNone(shell.snapshot)) return false;
-    }
-    return true;
-  }).pipe(Atom.withLabel("web-all-environment-project-snapshots-ready"));
-}
-
-export const allEnvironmentProjectSnapshotsReadyAtom =
-  createAllEnvironmentProjectSnapshotsReadyAtom({
-    catalogValueAtom: environmentCatalog.catalogValueAtom,
-    shellStateValueAtom: environmentShell.stateValueAtom,
-    requiresPrimaryEnvironment: !isHostedStaticApp(),
-  });
-
 /**
  * Every enabled machine has sent its live projects or has settled offline. Prompt links wait for
  * it before they decide a repository is missing: one offline machine must not hold a link

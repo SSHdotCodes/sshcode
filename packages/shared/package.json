@@ -295,6 +295,10 @@
       "types": "./src/Struct.ts",
       "import": "./src/Struct.ts"
     },
+    "./sharedChoices": {
+      "types": "./src/sharedChoices.ts",
+      "import": "./src/sharedChoices.ts"
+    },
     "./serverSettings": {
       "types": "./src/serverSettings.ts",
       "import": "./src/serverSettings.ts"
@@ -575,6 +579,10 @@
       "types": "./src/environmentLabels.ts",
       "import": "./src/environmentLabels.ts"
     },
+    "./dayTime": {
+      "types": "./src/dayTime.ts",
+      "import": "./src/dayTime.ts"
+    },
     "./usageLimitForecast": {
       "types": "./src/usageLimitForecast.ts",
       "import": "./src/usageLimitForecast.ts"
@@ -634,6 +642,10 @@
     "./Array": {
       "types": "./src/Array.ts",
       "import": "./src/Array.ts"
+    },
+    "./logLine": {
+      "types": "./src/logLine.ts",
+      "import": "./src/logLine.ts"
     },
     "./orchestrationV2PendingBackgroundWork": {
       "types": "./src/orchestrationV2PendingBackgroundWork.ts",
@@ -774,6 +786,10 @@
     "./liveProgress": {
       "types": "./src/liveProgress.ts",
       "import": "./src/liveProgress.ts"
+    },
+    "./memoizeText": {
+      "types": "./src/memoizeText.ts",
+      "import": "./src/memoizeText.ts"
     },
     "./modelRankings": {
       "types": "./src/modelRankings.ts",

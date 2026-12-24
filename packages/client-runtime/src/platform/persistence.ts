@@ -110,6 +110,7 @@ export interface BootSyncCursor {
   readonly idleSubagentsOmitted?: boolean;
   readonly idleAppOwnedSubagentsOmitted?: boolean;
   readonly knownProjectIdentities?: string;
+  /** From `savedDigest`, so an updated app never claims what the one before it saved. */
   readonly serverConfigDigest?: string;
   readonly threads?: Readonly<Record<string, number>>;
 }

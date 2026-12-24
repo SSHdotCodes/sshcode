@@ -55,6 +55,10 @@
       "types": "./src/server/instanceIdentity.ts",
       "import": "./src/server/instanceIdentity.ts"
     },
+    "./server/HarnessNativeAddon": {
+      "types": "./src/server/HarnessNativeAddon.ts",
+      "import": "./src/server/HarnessNativeAddon.ts"
+    },
     "./server/HarnessNpmTrust": {
       "types": "./src/server/HarnessNpmTrust.ts",
       "import": "./src/server/HarnessNpmTrust.ts"
@@ -186,6 +190,10 @@
     "./server/threadTitleContext": {
       "types": "./src/server/threadTitleContext.ts",
       "import": "./src/server/threadTitleContext.ts"
+    },
+    "./server/toolOutput": {
+      "types": "./src/server/toolOutput.ts",
+      "import": "./src/server/toolOutput.ts"
     },
     "./server/usage": {
       "types": "./src/server/usage.ts",

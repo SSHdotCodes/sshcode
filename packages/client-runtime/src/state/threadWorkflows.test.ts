@@ -5,6 +5,7 @@ import {
   canDetachThreadProviderSession,
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
+  queueHoldExplanation,
   getUserQueuedThreadRuns,
   resolveLatestMergeBackRun,
   threadSupportsProviderHandoff,
@@ -59,7 +60,7 @@ describe("thread workflows", () => {
         activeProviderThreadId: "provider-thread",
         modelSelection: { instanceId: "cursor", model: "grok-4.7" },
       },
-      runs: [{ id: "run", status: "completed" }],
+      runs: [{ id: "run", status: "completed", providerThreadId: "provider-thread" }],
       providerSessions: [],
       providerThreads: [
         {
@@ -85,6 +86,30 @@ describe("thread workflows", () => {
         providerThreads: [{ ...projection.providerThreads[0]!, nativeThreadRef: null }],
       }),
     ).toBe(false);
+  });
+
+  it("lets a chat leave a provider that never managed to open it", () => {
+    // A signed-out or missing agent fails before it has a native thread. Without this the
+    // picker offered only that agent, so the chat could not continue anywhere.
+    const projection = {
+      thread: { id: "thread", activeProviderThreadId: "broken" },
+      runs: [
+        { id: "worked", status: "completed", providerThreadId: "earlier" },
+        { id: "failed", status: "failed", providerThreadId: "broken" },
+      ],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: "broken",
+          appThreadId: "thread",
+          providerInstanceId: "cursor",
+          providerSessionId: "never-opened",
+          nativeThreadRef: null,
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    expect(threadSupportsProviderHandoff(projection)).toBe(true);
   });
 
   it("keeps an idle thread switchable after another account was picked but not yet used", () => {
@@ -243,6 +268,19 @@ describe("thread workflows", () => {
         status === "queued" ? ["Saved message"] : [],
       );
     }
+  });
+
+  it("explains a hold only when nothing in it waits for the user", () => {
+    const held = (...reasons: Array<"background_work" | null>) =>
+      queueHoldExplanation({
+        isHeld: true,
+        queuedRuns: reasons.map((kind) => ({
+          run: { queueHeld: true, ...(kind ? { queueHoldReason: { kind } } : {}) },
+        })),
+      } as never);
+    expect(held("background_work")).toBe("Starts when the earlier background work finishes.");
+    expect(held("background_work", null)).toBeNull();
+    expect(queueHoldExplanation({ isHeld: false, queuedRuns: [] })).toBeNull();
   });
 
   it("hides automatic completion delivery from the visible queue", () => {

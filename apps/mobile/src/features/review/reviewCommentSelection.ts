@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from "react";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import {
+  COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS,
+  COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
+} from "@t3tools/contracts";
+import {
+  clampContextText,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
 
 import type { ReviewRenderableLineRow } from "./reviewModel";
 
@@ -148,7 +155,10 @@ function getDiffHunkRange(
   };
 }
 
-function formatReviewSelectedDiff(target: ReviewCommentTarget): string {
+/** Room for the line that names the range, so the same code is cut at the same place anywhere. */
+const HUNK_HEADER_MAX_CHARS = 64;
+
+export function formatReviewSelectedDiff(target: ReviewCommentTarget): string {
   const selectedLines = getSelectedReviewCommentLines(target);
   const oldRange = getDiffHunkRange(selectedLines, "oldLineNumber");
   const newRange = getDiffHunkRange(selectedLines, "newLineNumber");
@@ -158,7 +168,9 @@ function formatReviewSelectedDiff(target: ReviewCommentTarget): string {
 
   return [
     `@@ -${oldRange.start},${oldRange.count} +${newRange.start},${newRange.count} @@`,
-    diffBody.length > 0 ? diffBody : " ",
+    diffBody.length > 0
+      ? clampContextText(diffBody, COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS - HUNK_HEADER_MAX_CHARS)
+      : " ",
   ].join("\n");
 }
 
@@ -256,7 +268,7 @@ export function formatReviewCommentContext(target: ReviewCommentTarget, comment:
       ` rangeLabel="${escapeReviewCommentAttribute(rangeLabel)}"`,
       ">",
     ].join(""),
-    comment.trim(),
+    clampContextText(comment.trim(), COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS),
     `${fence}diff`,
     diff,
     fence,

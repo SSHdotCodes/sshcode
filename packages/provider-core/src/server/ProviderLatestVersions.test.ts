@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
@@ -131,6 +132,32 @@ describe("ProviderLatestVersions", () => {
       expect(yield* Fiber.join(owner)).toBe("2.0.0");
       expect(yield* latestVersions.cached("cli", lookup)).toBe("2.0.0");
       expect(lookups).toBe(1);
+    }),
+  );
+
+  it.effect("starts the one-minute retry wait when a slow missing lookup finishes", () =>
+    Effect.gen(function* () {
+      const latestVersions = yield* ProviderLatestVersions.make();
+      const responses: Array<string | null> = [null, "2.1.0"];
+      const release = yield* Deferred.make<void>();
+      let lookups = 0;
+      const lookup = Effect.suspend(() => {
+        const next = responses[lookups++] ?? null;
+        return next === null ? Deferred.await(release).pipe(Effect.as(next)) : Effect.succeed(next);
+      });
+
+      const slowNull = yield* Effect.forkChild(latestVersions.cached("@example/cli", lookup), {
+        startImmediately: true,
+      });
+      yield* TestClock.adjust("2 minutes");
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(slowNull)).toBeNull();
+      expect(yield* latestVersions.cached("@example/cli", lookup)).toBeNull();
+      expect(lookups).toBe(1);
+
+      yield* TestClock.adjust("1 minute");
+      expect(yield* latestVersions.cached("@example/cli", lookup)).toBe("2.1.0");
+      expect(lookups).toBe(2);
     }),
   );
 });

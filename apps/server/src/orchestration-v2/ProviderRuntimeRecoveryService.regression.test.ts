@@ -72,6 +72,7 @@ it("uses the thread provider for stale background work without provider threads"
           runRecoveryOnce: Effect.succeed(false),
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
         }),
       ),
@@ -167,6 +168,7 @@ it("recovers a running run and lost command even when its Claude session already
           },
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
+          unsettledSteers: () => Effect.succeed([]),
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           requeueFailedSteers: (input) =>
             Effect.sync(() => {

@@ -14,6 +14,7 @@ import {
   registerGradingEnabled,
   registerHeavyOptIn,
   registerRankedTaskKinds,
+  registerRouterActive,
   t3AcpPromptWithInstructions,
   t3AcpInstructionDigests,
   t3AcpInstructionState,
@@ -82,7 +83,7 @@ describe("T3 orchestration provider instructions", () => {
       "Give reviewers code/diff and acceptance criteria, not your conclusion",
       "verify other work yourself by running or inspecting it",
       "Use `council` when asked for multiple views or before a hard-to-reverse design choice",
-      "or your own running high, is no reason",
+      "or your own below ~97%, is no reason",
       "~97% used or limited",
       "Run background subagents through `delegate_task`, never a background `Agent`",
       "holds for the whole chat",
@@ -99,7 +100,9 @@ describe("T3 orchestration provider instructions", () => {
       "Make every brief self-contained",
       "if you can't write a clear brief, don't hand it off yet",
       "Once delegated, don't also do that work yourself",
-      "when only waiting remains, end your turn without narrating, polling",
+      "never poll or watch subagents or their files",
+      // Said once, where solo chats and subagents read it too.
+      "End your turn without narrating once only waiting remains",
       "after checking any claim",
       "message mid-run only if blocked or the plan changes",
       "shared file",
@@ -281,6 +284,36 @@ describe("T3 orchestration provider instructions", () => {
     assert.include(restored, "ACP fallback");
     assert.notInclude(restored, "interaction mode:");
     assert.notInclude(restored, "<runtime_info>");
+  });
+
+  it("points leads at auto only where a router picks, in no more text than naming a model", () => {
+    const levels = (["default", "low"] as const).flatMap((tokens) =>
+      (["default", "low", "high"] as const).map((subagents) => ({
+        ...DEFAULT_AGENT_BEHAVIOR,
+        tokens,
+        subagents,
+      })),
+    );
+    for (const level of levels) {
+      registerAgentBehavior(() => level);
+      const without = orchestrationInstructionsFor(undefined);
+      assert.notInclude(without, "leave `target` out");
+      assert.include(without, "`orchestrator_capabilities`");
+      registerRouterActive(() => true);
+      try {
+        const withRouter = orchestrationInstructionsFor(undefined);
+        assert.include(withRouter, "leave `target` out");
+        assert.isAtMost(withRouter.length, without.length);
+        // A subagent takes direction from its brief and starts none of its own.
+        assert.notInclude(
+          orchestrationInstructionsFor(undefined, () => true, true),
+          "leave `target` out",
+        );
+      } finally {
+        registerRouterActive(() => false);
+        registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+      }
+    }
   });
 
   it("refreshes changed grading policy without repeating mode, transport or runtime", () => {

@@ -58,9 +58,14 @@ function parseThreadSearchKey(key: string) {
   return decodeThreadSearchKey(key);
 }
 
-export function threadSearchMatchKey(
-  match: Pick<EnvironmentThreadSearchMatch, "environmentId" | "threadId">,
-): string {
+type ThreadSearchChat = Pick<EnvironmentThreadSearchMatch, "environmentId" | "threadId">;
+/** What a chat's shell says of its moves. */
+export interface ThreadSearchMoves {
+  readonly movedFrom?: ThreadSearchChat | undefined;
+  readonly movedTo?: ThreadSearchChat | undefined;
+}
+
+export function threadSearchMatchKey(match: ThreadSearchChat): string {
   return JSON.stringify([match.environmentId, match.threadId]);
 }
 
@@ -135,6 +140,70 @@ export function isThreadSearchMatchAbout(match: OrchestrationThreadSearchMatch):
   );
 }
 
+/**
+ * A chat that moved leaves an archived original behind with the same words in it. Where a search
+ * finds both, the live chat goes just above the best placed of its originals, or the latest of
+ * them where the live chat was not found. Rows arrive ranked; `movesOf` gives each its key and what
+ * is known of its moves: the chat it was, or became.
+ */
+export function placeLiveChatsFirst<T>(
+  rows: ReadonlyArray<T>,
+  movesOf: (row: T) => {
+    readonly key: string;
+    readonly movedFrom?: string | undefined;
+    readonly movedTo?: string | undefined;
+  },
+): ReadonlyArray<T> {
+  const moves = rows.map(movesOf);
+  const became = new Map<string, string>();
+  for (const { key, movedFrom } of moves) if (movedFrom !== undefined) became.set(movedFrom, key);
+  // The original knows best what it became.
+  for (const { key, movedTo } of moves) if (movedTo !== undefined) became.set(key, movedTo);
+  if (became.size === 0) return rows;
+  const indexes = new Map(moves.map(({ key }, index) => [key, index]));
+  const placed = new Set<number>();
+  for (const [index, { key }] of moves.entries()) {
+    let next = became.get(key);
+    if (next !== undefined) {
+      let latest = index;
+      // A chat can move many times; a damaged record could even lead back to itself.
+      const seen = new Set([key]);
+      while (next !== undefined && !seen.has(next)) {
+        seen.add(next);
+        latest = indexes.get(next) ?? latest;
+        next = became.get(next);
+      }
+      if (next === undefined) placed.add(latest);
+    }
+    placed.add(index);
+  }
+  return [...placed].map((index) => rows[index]!);
+}
+
+/** Fills in what a found chat became where its server did not say but the loaded chat does. */
+export function withLoadedMoves(
+  matches: ReadonlyArray<EnvironmentThreadSearchMatch>,
+  threads: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly id: EnvironmentThreadSearchMatch["threadId"];
+    readonly source: Pick<ThreadSearchMoves, "movedTo">;
+  }>,
+): ReadonlyArray<EnvironmentThreadSearchMatch> {
+  if (matches.every((match) => match.movedTo !== undefined)) return matches;
+  const moves = new Map(
+    threads.flatMap(({ environmentId, id, source: { movedTo } }) =>
+      movedTo === undefined
+        ? []
+        : [[threadSearchMatchKey({ environmentId, threadId: id }), movedTo] as const],
+    ),
+  );
+  if (moves.size === 0) return matches;
+  return matches.map((match) => {
+    const movedTo = match.movedTo ?? moves.get(threadSearchMatchKey(match));
+    return movedTo === undefined ? match : { ...match, movedTo };
+  });
+}
+
 export function mergeThreadSearchResults<T, R>(input: {
   readonly query: string;
   readonly threads: ReadonlyArray<T>;
@@ -143,23 +212,28 @@ export function mergeThreadSearchResults<T, R>(input: {
   readonly titleOf: (thread: T) => string;
   readonly activityAt: (thread: T) => string | null;
   readonly contextTerms: (thread: T) => ReadonlyArray<string>;
+  /** The chat's shell, which says where it moved from or to. */
+  readonly movesOf?: (thread: T) => ThreadSearchMoves | undefined;
   readonly fromMatch: (match: EnvironmentThreadSearchMatch) => R;
 }): Array<T | R> {
   const matchesContext = makeThreadSearchContextMatcher(input.query);
   const titleStrength = makeThreadSearchTitleStrength(input.query);
   const matches = new Map(input.matches.map((match) => [threadSearchMatchKey(match), match]));
-  const rows: Array<{
-    row: T | R;
-    key: string;
-    about: boolean;
-    literal: boolean;
-    matchStrength: number;
-    activityAt: string | null;
-  }> = [];
+  const rows: Array<
+    ThreadSearchMoves & {
+      row: T | R;
+      key: string;
+      about: boolean;
+      literal: boolean;
+      matchStrength: number;
+      activityAt: string | null;
+    }
+  > = [];
   for (const thread of input.threads) {
     const key = input.keyOf(thread);
     const title = input.titleOf(thread);
     const match = matches.get(key);
+    const moves = input.movesOf?.(thread);
     matches.delete(key);
     const about =
       input.contextTerms(thread).some(matchesContext) ||
@@ -174,6 +248,8 @@ export function mergeThreadSearchResults<T, R>(input: {
           ? Math.max(match?.matchStrength ?? 0, 1 + titleStrength(title))
           : (match?.matchStrength ?? 1),
         activityAt: input.activityAt(thread),
+        movedFrom: moves?.movedFrom,
+        movedTo: moves?.movedTo ?? match?.movedTo,
       });
   }
   for (const [key, match] of matches) {
@@ -188,13 +264,17 @@ export function mergeThreadSearchResults<T, R>(input: {
         ? Math.max(match.matchStrength ?? 0, 1 + titleStrength(match.title ?? ""))
         : (match.matchStrength ?? 1),
       activityAt: match.activityAt ?? match.messageCreatedAt,
+      movedTo: match.movedTo,
     });
   }
-  return rows
-    .sort(
-      (left, right) => compareThreadSearchOrder(left, right) || left.key.localeCompare(right.key),
-    )
-    .map(({ row }) => row);
+  rows.sort(
+    (left, right) => compareThreadSearchOrder(left, right) || left.key.localeCompare(right.key),
+  );
+  return placeLiveChatsFirst(rows, ({ key, movedFrom, movedTo }) => ({
+    key,
+    movedFrom: movedFrom && threadSearchMatchKey(movedFrom),
+    movedTo: movedTo && threadSearchMatchKey(movedTo),
+  })).map(({ row }) => row);
 }
 
 /**

@@ -5,6 +5,7 @@ import {
   serializeAssistantCitation,
   withAssistantCitationComment,
 } from "@t3tools/shared/assistantCitations";
+import type { Editor } from "@tiptap/core";
 import { act, createRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -120,4 +121,30 @@ it("keeps an unsaved citation comment when a question takes the composer", async
     `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "check this"))} `,
   );
   expect(container.querySelector('[aria-label="Edit citation comment"]')).not.toBeNull();
+});
+
+// upstream #55797: Chromium shares one undo stack across fields, so undoing past a comment
+// field's own edits reaches the composer and wiped the draft behind it.
+it("ignores undo aimed at it while another field has focus", async () => {
+  await act(async () =>
+    root.render(<Composer question={false} editorRef={createRef<ComposerPromptEditorHandle>()} />),
+  );
+  const editor = container.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!.editor;
+  await act(async () => {
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, "typed");
+  });
+  const typed = container.querySelector("output")?.dataset.prompt;
+  expect(typed).toContain("typed");
+
+  const undo = new InputEvent("beforeinput", {
+    inputType: "historyUndo",
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(async () => {
+    editor.view.dom.dispatchEvent(undo);
+  });
+
+  expect(undo.defaultPrevented).toBe(true);
+  expect(container.querySelector("output")?.dataset.prompt).toBe(typed);
 });

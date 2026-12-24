@@ -17,6 +17,8 @@ import {
   hasScheduledTaskDraftChanges,
   scheduleDraftForTask,
   scheduleFromDraft,
+  scheduledTaskInput,
+  parseTimeOfDay,
 } from "./scheduledTaskDraft";
 
 describe("scheduleDraftForTask", () => {
@@ -385,4 +387,84 @@ it("computes the default one-shot timestamp from the current time rather than mo
   } finally {
     clock.mockRestore();
   }
+});
+
+describe("scheduledTaskInput", () => {
+  const projectId = ProjectId.make("project");
+  const instanceId = ProviderInstanceId.make("codex");
+  const modelSelection = { instanceId, model: "model" };
+  const ready = {
+    ...createDraft(projectId, modelSelection),
+    title: " Nightly ",
+    prompt: "Check the build",
+  };
+  const now = { config: null, task: undefined, projects: [{ id: projectId }] };
+  const problem = (draft: Parameters<typeof scheduledTaskInput>[0], current = now) => {
+    const result = scheduledTaskInput(draft, current);
+    return "problem" in result ? result.problem.title : null;
+  };
+
+  it("builds a new task from a complete draft and names what is missing otherwise", () => {
+    expect(scheduledTaskInput(ready, now)).toMatchObject({
+      input: {
+        title: "Nightly",
+        enabled: true,
+        threadId: null,
+        schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1, 2, 3, 4, 5] },
+        workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+      },
+    });
+    expect(problem({ ...ready, prompt: " " })).toBe("Incomplete task");
+    expect(problem({ ...ready, workspace: "existing_worktree" })).toBe("Incomplete task");
+    expect(problem(ready, { ...now, projects: [] })).toBe("Project unavailable");
+    expect(problem({ ...ready, schedule: { ...ready.schedule, mode: "once" } })).toBe(
+      "Update required",
+    );
+    expect(
+      problem({
+        ...ready,
+        schedule: { ...ready.schedule, mode: "webhook", maxDeliveryAgeMinutes: "0" },
+      }),
+    ).toBe("Invalid age limit");
+  });
+
+  it("keeps an edited task's account pin only while it stays on that account", () => {
+    const task = {
+      id: ScheduledTaskId.make("task"),
+      title: "Nightly",
+      prompt: "Check the build",
+      projectId,
+      modelSelection,
+      accountPinned: true,
+      schedule: { type: "interval", everyMs: 60_000 },
+      workspaceStrategy: { type: "root" },
+      enabled: true,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      threadId: null,
+      creationSource: "web",
+    } as unknown as ScheduledTask;
+    const draft = editDraft(task);
+    expect(scheduledTaskInput(draft, now)).toMatchObject({
+      input: { id: "task", accountPinned: true, interactionMode: "plan", creationSource: "web" },
+    });
+    const other = { instanceId: ProviderInstanceId.make("codex-2"), model: "model" };
+    const moved = scheduledTaskInput({ ...draft, modelSelection: other }, now);
+    expect("input" in moved && moved.input.accountPinned).toBeUndefined();
+  });
+});
+
+it("reads a typed time in either clock and rejects what is not one", () => {
+  const read = ["9", "9:30 pm", "12 AM", "12pm", "21:05", "13 pm", "24:00", "9:75", "soon"];
+  expect(read.map(parseTimeOfDay)).toEqual([
+    "09:00",
+    "21:30",
+    "00:00",
+    "12:00",
+    "21:05",
+    null,
+    null,
+    null,
+    null,
+  ]);
 });

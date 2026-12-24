@@ -99,6 +99,7 @@ import {
 } from "../../state/queries";
 import { useEnvironmentQuery } from "../../state/query";
 import { workflowsState } from "../workflows/state";
+import { composerWorkflowDescription, matchComposerWorkflows } from "../workflows/workflowComposer";
 import type { ComposerCommandItem } from "./ComposerCommandPopover";
 import { matchesSlashSkillQuery } from "./composerSlashSkillSearch";
 import { threadTranscriptComposerAttachment } from "./threadTranscriptAttachment";
@@ -433,25 +434,16 @@ export function buildComposerWorkflowItems(
   workflows: ReadonlyArray<WorkflowDefinition>,
   query: string,
 ): ComposerCommandItem[] {
-  const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
-  if (words.length === 0) return [];
-  return (
-    workflows
-      .filter((workflow) => words.every((word) => workflow.name.toLowerCase().includes(word)))
-      // `filter` returned a new array; Hermes has no `toSorted`.
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(0, 5)
-      .map((workflow) => {
-        const agents = workflow.nodes.filter((node) => node.kind === "agent").length;
-        return {
-          id: `workflow:${workflow.id}`,
-          type: "workflow" as const,
-          workflow,
-          label: workflow.name,
-          description: `Workflow · ${agents} ${agents === 1 ? "agent" : "agents"}`,
-        };
-      })
-  );
+  if (!query.trim()) return [];
+  return matchComposerWorkflows(workflows, query)
+    .slice(0, 5)
+    .map((workflow) => ({
+      id: `workflow:${workflow.id}`,
+      type: "workflow",
+      workflow,
+      label: workflow.name,
+      description: composerWorkflowDescription(workflow),
+    }));
 }
 
 export function resolveComposerCommandSelection(input: {

@@ -64,7 +64,7 @@ export function WorkflowsPage() {
         </Badge>
         {environments.length > 1 ? (
           <select
-            aria-label="Workflows environment"
+            aria-label="Computer for workflows"
             className="ml-auto bg-background text-sm"
             value={environment?.environmentId}
             onChange={(event) => setSelected(event.target.value as EnvironmentId)}
@@ -86,8 +86,8 @@ export function WorkflowsPage() {
         <div className="flex min-h-0 flex-1 items-center justify-center p-6">
           <ListState
             align="center"
-            title="No connected environment"
-            description="Connect to an environment with Workflows enabled to draw and run multi-agent teams."
+            title="No connected computer"
+            description="Connect to a computer with Workflows enabled to draw and run multi-agent teams."
           />
         </div>
       )}

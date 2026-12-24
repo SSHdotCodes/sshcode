@@ -42,7 +42,12 @@ const setup = (nudge: Effect.Effect<void> = Effect.void) =>
           handler = registered;
         }),
     };
-    yield* queue.registerExtensions({ runtime } as unknown as AcpAdapterV2ExtensionContext);
+    const endedReplies: string[] = [];
+    yield* queue.registerExtensions({
+      runtime,
+      endReply: ({ sessionId }: { readonly sessionId: string }) =>
+        Effect.sync(() => void endedReplies.push(sessionId)),
+    } as unknown as AcpAdapterV2ExtensionContext);
     const settled = yield* Deferred.make<void>();
     const turnOver = { await: Deferred.await(settled), isDone: Deferred.isDone(settled) };
     const steer = (text: string) =>
@@ -57,13 +62,16 @@ const setup = (nudge: Effect.Effect<void> = Effect.void) =>
         turnOver,
       });
     const drain = () => handler!({ sessionId: "session" });
-    return { steer, drain, settled, nudges };
+    return { steer, drain, settled, nudges, endedReplies };
   });
 
 describe("ACP mid-turn queue", () => {
   it.effect("hands a steer to the agent's next drain after nudging it", () =>
     Effect.gen(function* () {
-      const { steer, drain, nudges } = yield* setup();
+      const { steer, drain, nudges, endedReplies } = yield* setup();
+      // A drain with nothing to hand over leaves the running reply alone.
+      yield* drain();
+      assert.deepEqual(endedReplies, []);
       const fiber = yield* steer("use tabs").pipe(Effect.forkChild);
       yield* Effect.yieldNow;
       assert.deepEqual(nudges, [MID_TURN_SEND_NOW_METHOD]);
@@ -72,6 +80,8 @@ describe("ACP mid-turn queue", () => {
         items: [{ content: [{ type: "text", text: "use tabs" }], displayText: "use tabs" }],
         hasQueuedPrompt: false,
       });
+      // The agent answers it in a new message.
+      assert.deepEqual(endedReplies, ["session"]);
       yield* Fiber.join(fiber);
       assert.deepEqual((yield* drain()).items, []);
     }),

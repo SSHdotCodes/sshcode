@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { ThreadId } from "@t3tools/contracts";
+import { ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { STATUS_CROSSFADE_EXIT_MS } from "../StatusCrossfade";
 import { ResearchCard, SubagentCard } from "./SubagentCard";
+import { SubagentTeamRow } from "./SubagentTeamRow";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -34,6 +35,49 @@ const baseProps = {
   onOpenThread: () => {},
   itemType: "subagent" as const,
 };
+
+it("shows a paused plan and local reset time without a working indicator or elapsed time", async () => {
+  const resetAt = new Date(2026, 11, 20, 3, 5).toISOString();
+  await act(async () => {
+    root.render(
+      <SubagentCard
+        {...baseProps}
+        status="running"
+        statusLabel="Running"
+        usageLimitPause={{ resetAt, planName: "Pro" }}
+      />,
+    );
+  });
+  expect(container.textContent?.replace(/\s/gu, " ")).toContain(
+    "Paused · Pro limit · resumes 3:05 AM",
+  );
+  expect(container.textContent).not.toContain("4s");
+  expect(container.textContent).not.toContain("Running");
+  expect(container.querySelector('[class*="animate-status-pulse"]')).toBeNull();
+});
+
+it("tags a model that Auto picked, on both kinds of card", async () => {
+  const words = () => [...container.querySelectorAll("span")].map((span) => span.textContent);
+  const card = { ...baseProps, status: "running", statusLabel: "Running" } as const;
+  await act(async () => root.render(<SubagentCard {...card} />));
+  expect(words()).not.toContain("Auto");
+  await act(async () => root.render(<SubagentCard {...card} autoPicked />));
+  expect(words()).toContain("Auto");
+  await act(async () =>
+    root.render(
+      <ResearchCard
+        {...card}
+        autoPicked
+        progress={null}
+        preview={null}
+        failure={null}
+        sources={{ sites: [], pages: 0 }}
+        onOpenSource={() => {}}
+      />,
+    ),
+  );
+  expect(words()).toContain("Auto");
+});
 
 describe("SubagentCard status crossfade", () => {
   it("does not crossfade on initial render, then crossfades live Running -> Completed and Failed transitions", async () => {
@@ -141,5 +185,92 @@ describe("ResearchCard", () => {
       ).click(),
     );
     expect(onOpenThread).toHaveBeenCalledWith("research-1");
+  });
+});
+
+describe("a harness's own subagent", () => {
+  it("opens in place to show its task and latest output, since it has no chat", async () => {
+    await act(async () => {
+      root.render(
+        <SubagentCard
+          {...baseProps}
+          title="general"
+          threadId={null}
+          status="running"
+          statusLabel="Running"
+          detail="scanning arXiv listings"
+          inline={{ prompt: "Research fresh preprints.", output: "scanning arXiv listings" }}
+        />,
+      );
+    });
+    const toggle = container.querySelector("button[aria-expanded]") as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).not.toContain("Research fresh preprints.");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.textContent).toContain("Task");
+    expect(container.textContent).toContain("Research fresh preprints.");
+    expect(container.textContent).toContain("Latest output");
+
+    await act(async () => {
+      root.render(
+        <SubagentCard
+          {...baseProps}
+          title="general"
+          threadId={null}
+          status="failed"
+          statusLabel="Failed"
+          detail="model overloaded"
+          inline={{ prompt: "Research fresh preprints.", output: "model overloaded" }}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Error");
+    expect(container.textContent).toContain("model overloaded");
+  });
+
+  it("opens in place from its line in a team too", async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTeamRow
+          title="general"
+          line={{ lead: null, tone: "plain", detail: "scanning arXiv listings" }}
+          status="running"
+          statusLabel="Running"
+          model={null}
+          driver={ProviderDriverKind.make("claudeAgent")}
+          provider={undefined}
+          facts=""
+          elapsed="4s"
+          threadId={null}
+          onOpenThread={() => {}}
+          inline={{ prompt: "Research fresh preprints.", output: "scanning arXiv listings" }}
+          trailing={null}
+        >
+          {null}
+        </SubagentTeamRow>,
+      );
+    });
+    const toggle = container.querySelector("button[aria-expanded]") as HTMLButtonElement;
+    expect(container.textContent).not.toContain("Research fresh preprints.");
+    await act(async () => toggle.click());
+    expect(container.textContent).toContain("Research fresh preprints.");
+    await act(async () => toggle.click());
+    expect(container.textContent).not.toContain("Research fresh preprints.");
+  });
+
+  it("stays a plain row when there is nothing to show", async () => {
+    await act(async () => {
+      root.render(
+        <SubagentCard
+          {...baseProps}
+          threadId={null}
+          status="running"
+          statusLabel="Running"
+          inline={{ prompt: null, output: null }}
+        />,
+      );
+    });
+    expect(container.querySelector("button")).toBeNull();
   });
 });

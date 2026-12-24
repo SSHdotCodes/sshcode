@@ -25,6 +25,15 @@ export function HighlightedSearchText(props: {
   );
 }
 
+/** A title-only match has no words to show under the chat's title. */
+export function threadSearchMatchHasExcerpt(match: {
+  readonly messageId?: string | null;
+  readonly matchedModel?: string;
+  readonly matchedHarness?: string;
+}): boolean {
+  return match.messageId !== null || Boolean(match.matchedModel) || Boolean(match.matchedHarness);
+}
+
 export function ThreadSearchMatchExcerpt(props: {
   readonly match: Pick<OrchestrationThreadSearchMatch, "source" | "snippet"> & {
     readonly query: string;
@@ -32,21 +41,33 @@ export function ThreadSearchMatchExcerpt(props: {
     readonly matchedModel?: string;
     readonly matchedHarness?: string;
   };
+  /** A sidebar row has room for a few words, so the match comes first. */
+  readonly compact?: boolean;
 }) {
-  const { matchedModel, matchedHarness, messageId, query, snippet, source } = props.match;
-  if (messageId === null && !matchedModel && !matchedHarness) return null;
+  const { matchedModel, matchedHarness, query, snippet, source } = props.match;
+  if (!threadSearchMatchHasExcerpt(props.match)) return null;
   const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
   return (
-    <span className="truncate text-xs text-muted-foreground/85">
+    <span className="truncate text-xs text-muted-foreground">
       {matchedHarness
         ? "Harness:"
         : matchedModel
           ? "Model:"
           : source === "user"
             ? "You:"
-            : "Agent:"}{" "}
+            : props.compact
+              ? null
+              : "Agent:"}{" "}
       <HighlightedSearchText
-        text={context || focusThreadSearchSnippet(snippet, query)}
+        text={
+          context ||
+          focusThreadSearchSnippet(
+            // A heading's marks say nothing in one line of plain text.
+            snippet.replace(/(^|\s)#{1,6}\s+/gu, "$1"),
+            query,
+            props.compact ? 6 : undefined,
+          )
+        }
         query={query}
       />
     </span>

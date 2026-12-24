@@ -272,7 +272,7 @@ it("refuses unsafe saves to older hosts even when they support rankings and gran
       rankings,
       unsaved: true,
       saving: false,
-      error: "Update this environment to save model family rankings safely across clients.",
+      error: "Update SSHCode on this computer to save model family rankings safely across clients.",
     });
   } finally {
     unmount();

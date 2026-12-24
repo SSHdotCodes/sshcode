@@ -1461,3 +1461,98 @@ it.live(
       }),
     ),
 );
+
+it.live(
+  "owner phone trust is bound to the handshake: early removal invalidates immediately and pre-trust sockets cannot mint preview grants",
+  () =>
+    withServer((server) =>
+      Effect.gen(function* () {
+        OwnerKeys.loadTrustedOwnerKeys(server.directory + "/owner-race.json");
+        yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+
+        // 1. Trusted at login, removed before `invalidated` is awaited: must resolve immediately
+        // instead of hanging forever on `Effect.never`.
+        const trustedPhone = yield* issueLogin(server, AuthOwnerConnectScopes, "cloud-connect");
+        const { code: code1 } = OwnerKeys.startOwnerPhonePairing();
+        expect(
+          OwnerKeys.claimOwnerPhonePairing(
+            trustedPhone.proofKeyThumbprint,
+            OwnerKeys.ownerPhonePairingProof(code1, trustedPhone.proofKeyThumbprint),
+          ),
+        ).toBe("trusted");
+        const handshake = Buffer.alloc(32, 7).toString("base64url");
+        const credential = trustedPhone.login(handshake);
+        const rawOuter = HttpServerRequest.fromWeb(
+          new Request(`http://127.0.0.1:${server.port}${E2E_SOCKET_PATH}`),
+        );
+        const outer = Object.create(rawOuter, {
+          headers: { value: { host: `127.0.0.1:${server.port}` } },
+        }) as HttpServerRequest.HttpServerRequest;
+        const login = yield* E2eSessionLogin.authenticate(credential, handshake).pipe(
+          Effect.provideService(EnvironmentAuth.EnvironmentAuth, server.auth),
+          Effect.provideService(SessionStore.SessionStore, server.sessions),
+          Effect.provideService(HttpServerRequest.HttpServerRequest, outer),
+        );
+        expect(login).toBeDefined();
+        expect(OwnerKeys.removeOwnerKey(trustedPhone.proofKeyThumbprint)).toBe(true);
+        const invalidatedEarly = yield* login!.invalidated.pipe(
+          Effect.as(true),
+          Effect.timeoutOrElse({ duration: "200 millis", orElse: () => Effect.succeed(false) }),
+        );
+        expect(invalidatedEarly).toBe(true);
+
+        // 2. Untrusted at login, then added while the socket stays open: must NOT be allowed to
+        // mint a preview grant on the pre-trust socket (whose `invalidated` does not watch key removal).
+        const latePhone = yield* issueLogin(server, AuthOwnerConnectScopes, "cloud-connect");
+        const run = runSharedClient(server.port, new Map(), latePhone.login);
+        yield* Effect.addFinalizer(() => Effect.sync(run.client.close));
+        yield* Effect.promise(() => run.open);
+        const openEvent = run.events.find((event) => event.type === "open")!;
+        const { code: code2 } = OwnerKeys.startOwnerPhonePairing();
+        expect(
+          OwnerKeys.claimOwnerPhonePairing(
+            latePhone.proofKeyThumbprint,
+            OwnerKeys.ownerPhonePairingProof(code2, latePhone.proofKeyThumbprint),
+          ),
+        ).toBe("trusted");
+        const view = new AbortController();
+        yield* Effect.addFinalizer(() => Effect.sync(() => view.abort()));
+        const minted = yield* Effect.tryPromise(() =>
+          openEvent.session.grantPreview!(
+            { threadId: "thread", tabId: "tab", interactive: false },
+            view.signal,
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+        expect(minted).toBe(false);
+      }),
+    ),
+);
+
+it.live("a phone whose login was checked just before its key is added is one to reconnect", () =>
+  withServer((server) =>
+    Effect.gen(function* () {
+      OwnerKeys.loadTrustedOwnerKeys(server.directory + "/owner-late-trust.json");
+      yield* Effect.addFinalizer(() => Effect.sync(OwnerKeys.resetTrustedOwnerKeysForTest));
+      const phone = yield* issueLogin(server, AuthOwnerConnectScopes, "cloud-connect");
+      const handshake = Buffer.alloc(32, 9).toString("base64url");
+      const outer = Object.create(
+        HttpServerRequest.fromWeb(new Request(`http://127.0.0.1:${server.port}${E2E_SOCKET_PATH}`)),
+        { headers: { value: { host: `127.0.0.1:${server.port}` } } },
+      ) as HttpServerRequest.HttpServerRequest;
+      const login = yield* E2eSessionLogin.authenticate(phone.login(handshake), handshake).pipe(
+        Effect.provideService(EnvironmentAuth.EnvironmentAuth, server.auth),
+        Effect.provideService(SessionStore.SessionStore, server.sessions),
+        Effect.provideService(HttpServerRequest.HttpServerRequest, outer),
+      );
+      expect(login?.trustedOwnerPhone).toBe(false);
+      // Added before this socket opened: only ending its session gives it owner rights.
+      expect(OwnerKeys.setOwnerPhoneFromMac(phone.proofKeyThumbprint)).toBe("changed");
+      expect(OwnerKeys.ownerKeySessions(phone.proofKeyThumbprint)).toEqual([
+        login!.session.sessionId,
+      ]);
+    }),
+  ),
+);

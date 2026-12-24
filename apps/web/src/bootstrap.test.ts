@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import type { DesktopServerTrouble } from "@t3tools/contracts";
+
 import { showBootError } from "./lib/bootError";
+import { showServerTroubleOnSplash } from "./lib/serverTrouble";
 
 class BootElement extends EventTarget {
   children: BootElement[] = [];
+  parentElement: BootElement | null = null;
   textContent = "";
 
   constructor(readonly tagName: string) {
@@ -13,10 +17,13 @@ class BootElement extends EventTarget {
   setAttribute() {}
 
   append(child: BootElement) {
+    child.parentElement = this;
     this.children.push(child);
   }
 
   replaceChildren(...children: BootElement[]) {
+    for (const child of this.children) child.parentElement = null;
+    for (const child of children) child.parentElement = this;
     this.children = children;
   }
 
@@ -89,5 +96,60 @@ describe("app startup failures", () => {
     showBootError(new Error("late failure"));
 
     expect(createElement).not.toHaveBeenCalled();
+  });
+
+  describe("while the app's own server can't start", () => {
+    const trouble: DesktopServerTrouble = {
+      kind: "not-starting",
+      title: "SSHCode's server can't start because the disk is full",
+      detail: "Free up some space.",
+    };
+    let tell: (trouble: DesktopServerTrouble | null) => void;
+    const restartServer = vi.fn(async () => undefined);
+
+    beforeEach(() => {
+      bootShell!.append(new BootElement("img"));
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          getServerTrouble: async () => trouble,
+          onServerTrouble: (listener: typeof tell) => {
+            tell = listener;
+            return () => undefined;
+          },
+          restartServer,
+        },
+      });
+    });
+
+    it("says why on the splash, with one button, until it is over", async () => {
+      showServerTroubleOnSplash();
+      await vi.waitFor(() => expect(bootShell?.text).toContain(trouble.title));
+      expect(bootShell?.text).toContain(trouble.detail);
+
+      const buttons = bootShell!.children[0]!.children.filter(
+        (child) => child.tagName === "button",
+      );
+      expect(buttons.map((button) => button.text)).toEqual(["Try again"]);
+      buttons[0]!.dispatchEvent(new Event("click"));
+      expect(restartServer).toHaveBeenCalledOnce();
+
+      tell(null);
+      expect(bootShell?.children.map((child) => child.tagName)).toEqual(["img"]);
+    });
+
+    it("does not hold up a page that loads from a working server on a full disk", async () => {
+      showServerTroubleOnSplash();
+      await vi.waitFor(() => expect(bootShell?.text).toContain(trouble.title));
+      tell({ kind: "disk-full", title: "The disk is full", detail: "Free up some space." });
+      expect(bootShell?.children.map((child) => child.tagName)).toEqual(["img"]);
+    });
+
+    it("leaves a page that could not load as it is", async () => {
+      showServerTroubleOnSplash();
+      await vi.waitFor(() => expect(bootShell?.text).toContain(trouble.title));
+      showBootError(new Error("chunk"));
+      tell(null);
+      expect(bootShell?.text).toContain("SSHCode could not load.");
+    });
   });
 });

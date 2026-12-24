@@ -7,6 +7,7 @@ export {
 
 export {
   createServerPairingCredential,
+  dismissPendingPairingToken,
   isPrimaryEnvironmentPairingCredentialRejectedError,
   peekPairingTokenFromUrl,
   PrimaryEnvironmentPairingCredentialRejectedError,
@@ -19,6 +20,8 @@ export {
   stripPairingTokenFromUrl,
   submitServerAuthCredential,
   takePairingTokenFromUrl,
+  type PendingUrlPairingState,
+  type ServerAuthGateState,
   type ServerClientSessionRecord,
   type ServerPairingLinkRecord,
   __resetServerAuthBootstrapForTests,

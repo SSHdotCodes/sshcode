@@ -242,7 +242,7 @@ const exec = Command.make("exec", {
         try: async () => (await import("./connectedTool.ts")).runConnectedTool(input, platform),
         catch: () =>
           new SecretRunError(
-            "Could not start this tool. Use prepare_api_key with connect and the exact executable and public arguments. The owner can approve it in Settings → API keys.",
+            "Could not start this tool. Use prepare_api_key with connect and the exact executable and public arguments. The owner can approve it in Settings › API keys.",
           ),
       }),
     ).pipe(

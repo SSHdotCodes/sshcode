@@ -30,6 +30,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -37,6 +38,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
@@ -55,6 +57,19 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 
 const driver = ProviderDriverKind.make("codex");
 
+/** Takes updates that arrive together one by one, for tests that look at each of them. */
+const ingestingEach = <
+  T extends Pick<ProviderEventIngestor.ProviderEventIngestorV2Shape, "ingestNormalized">,
+>(
+  ingestor: T,
+) => ({
+  ...ingestor,
+  ingestTogether: ((inputs) =>
+    Effect.forEach(inputs, (input) => ingestor.ingestNormalized(input), {
+      discard: true,
+    })) satisfies ProviderEventIngestor.ProviderEventIngestorV2Shape["ingestTogether"],
+});
+
 const layerRunExecutionTest = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -62,9 +77,11 @@ const layerRunExecutionTest = RunExecutionService.layer.pipe(
       Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
       Layer.mock(EventSink.EventSinkV2)({}),
       IdAllocator.layer,
-      Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-        ingestNormalized: () => Effect.succeed([]),
-      }),
+      Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+        ingestingEach({
+          ingestNormalized: () => Effect.succeed([]),
+        }),
+      ),
       ServerSettings.layerTest(),
     ),
   ),
@@ -74,6 +91,101 @@ it("keeps recoverable turn failures reusable and reserves error for broken threa
   assert.equal(RunExecutionService.finalProviderThreadStatus("reusable"), "idle");
   assert.equal(RunExecutionService.finalProviderThreadStatus("broken"), "error");
 });
+
+const messageEvent = (ids: BackgroundScenarioIds, index: number) =>
+  ({
+    type: "message.updated",
+    driver,
+    message: {
+      id: MessageId.make(`message:${ids.runId}:${index}`),
+      threadId: ids.threadId,
+      runId: ids.runId,
+      nodeId: ids.rootNodeId,
+      role: "user",
+      text: `${index}`,
+      streaming: false,
+    },
+  }) as ProviderAdapter.ProviderAdapterV2Event;
+
+it.effect("rows that arrive together are stored together, and the rest keeps its place", () =>
+  Effect.gen(function* () {
+    const stored: Array<string> = [];
+    yield* captureRootRunTermination({
+      key: "rows-together",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.fromIterable([
+          messageEvent(ids, 1),
+          backgroundTurnItemEvent(ids, "command_execution", "running", 1),
+          messageEvent(ids, 2),
+          subagentEvent(ids, "completed"),
+          messageEvent(ids, 3),
+          backgroundTurnItemEvent(ids, "command_execution", "completed", 1),
+          rootTerminalEvent(ids, "completed"),
+        ]),
+      ingestNormalized: ({ event }) =>
+        Effect.sync(() => {
+          stored.push(event.type);
+          return [];
+        }),
+      ingestTogether: (inputs) =>
+        Effect.sync(() => {
+          stored.push(inputs.map(({ event }) => event.type).join(" + "));
+        }),
+    });
+    assert.deepEqual(stored, [
+      "message.updated + turn_item.updated + message.updated",
+      "subagent.updated",
+      "message.updated + turn_item.updated",
+      "turn.terminal",
+    ]);
+  }),
+);
+
+it.effect("work a failed write still opened ends with its run", () =>
+  Effect.gen(function* () {
+    const { finalEvents } = yield* captureRootRunTermination({
+      key: "rows-together-failed",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.fromIterable([
+          childThreadCreatedEvent(ids),
+          {
+            type: "subagent.updated",
+            driver,
+            subagent: makeRunOwnedSubagentFixture({
+              ids,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              childThreadId: ids.childThreadId,
+              driver,
+              status: "running",
+            }),
+          },
+          childBackgroundTurnItemEvent(ids, "running", 1),
+          messageEvent(ids, 1),
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>),
+      // The first row is stored, the second one is refused.
+      ingestTogether: ([first], store) =>
+        Effect.andThen(
+          store(first!.event),
+          Effect.fail(
+            new ProviderEventIngestor.ProviderEventPublishError({
+              providerSessionId: first!.providerSessionId,
+              eventCount: 2,
+            }),
+          ),
+        ),
+    });
+    assert.deepEqual(
+      finalEvents.flatMap((event) =>
+        event.type === "turn-item.updated" && event.payload.type === "command_execution"
+          ? [event.payload.status]
+          : [],
+      ),
+      ["failed"],
+    );
+  }),
+);
 
 it.effect("routes shared-runtime events only to their owning root run", () =>
   Effect.gen(function* () {
@@ -937,9 +1049,11 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
             }),
             Layer.mock(EventSink.EventSinkV2)({}),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: () => Effect.succeed([]),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -969,9 +1083,11 @@ it.effect("fails the run when its ownership check cannot be read before calling 
               ),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: () => Effect.succeed([]),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -1294,9 +1410,11 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
               ]).pipe(Effect.as([])),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: () => Effect.succeed([]),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -1414,9 +1532,11 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
                 }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: () => Effect.succeed([]),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+            ),
             scenario === "start-guard"
               ? ServerSettings.layerTest()
               : Layer.mock(ServerSettings.ServerSettingsService)({
@@ -1572,9 +1692,11 @@ it.effect("releases the event consumer when interruption hits during app-context
           }),
           Layer.mock(EventSink.EventSinkV2)({}),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: () => Effect.succeed([]),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+          ),
           ServerSettings.layerTest(),
           Layer.succeed(RunFinalizationService.RunFinalizationObserver, {
             refresh: () => Effect.void,
@@ -1688,25 +1810,27 @@ it.effect("ingests new member threads of an owned child after the root turn term
             writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: (input) =>
-              Effect.gen(function* () {
-                if (
-                  input.event.type === "app_thread.created" &&
-                  input.event.appThread.id === memberThreadId
-                ) {
-                  yield* Ref.update(order, (current) => [...current, "member-thread"]);
-                }
-                if (
-                  input.event.type === "message.updated" &&
-                  input.event.message.threadId === memberThreadId
-                ) {
-                  yield* Ref.update(order, (current) => [...current, "child-message"]);
-                  yield* Deferred.succeed(childMessageIngested, undefined).pipe(Effect.ignore);
-                }
-                return [];
-              }),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: (input) =>
+                Effect.gen(function* () {
+                  if (
+                    input.event.type === "app_thread.created" &&
+                    input.event.appThread.id === memberThreadId
+                  ) {
+                    yield* Ref.update(order, (current) => [...current, "member-thread"]);
+                  }
+                  if (
+                    input.event.type === "message.updated" &&
+                    input.event.message.threadId === memberThreadId
+                  ) {
+                    yield* Ref.update(order, (current) => [...current, "child-message"]);
+                    yield* Deferred.succeed(childMessageIngested, undefined).pipe(Effect.ignore);
+                  }
+                  return [];
+                }),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -1912,9 +2036,11 @@ it.effect("ends a nested native subagent and its thread when the root run is int
               ),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: () => Effect.succeed([]),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -2292,41 +2418,44 @@ it.effect(
                 Effect.succeed({ committed: true, storedEvents: [] }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: (input) =>
-                Effect.gen(function* () {
-                  const event = input.event;
-                  const rosterLength =
-                    event.type === "provider_thread.updated"
-                      ? (event.providerThread.pendingBackgroundTasks?.length ?? 0)
-                      : null;
-                  yield* Ref.update(ingestCalls, (current) => [
-                    ...current,
-                    {
-                      activeAttemptId: input.writeIfProviderThreadOwner?.activeAttemptId ?? null,
-                      eventType: event.type,
-                      hasWriteIfRunCurrent: input.writeIfRunCurrent !== undefined,
-                      hasWriteIfProviderThreadOwner: input.writeIfProviderThreadOwner !== undefined,
-                      expectedLastRunOrdinal:
-                        input.writeIfProviderThreadOwner?.expectedLastRunOrdinal ?? null,
-                      runId: input.writeIfProviderThreadOwner?.runId ?? null,
-                      rosterLength,
-                    },
-                  ]);
-                  if (event.type === "provider_thread.updated" && rosterLength === 0) {
-                    yield* Ref.update(pendingByProviderThreadId, (current) => {
-                      const next = new Map(current);
-                      next.set(event.providerThread.id, false);
-                      return next;
-                    });
-                    yield* Ref.update(observed, (current) => [...current, "roster-cleared"]);
-                  }
-                  if (event.type === "turn.terminal") {
-                    yield* Ref.update(observed, (current) => [...current, "terminal"]);
-                  }
-                  return [];
-                }),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: (input) =>
+                  Effect.gen(function* () {
+                    const event = input.event;
+                    const rosterLength =
+                      event.type === "provider_thread.updated"
+                        ? (event.providerThread.pendingBackgroundTasks?.length ?? 0)
+                        : null;
+                    yield* Ref.update(ingestCalls, (current) => [
+                      ...current,
+                      {
+                        activeAttemptId: input.writeIfProviderThreadOwner?.activeAttemptId ?? null,
+                        eventType: event.type,
+                        hasWriteIfRunCurrent: input.writeIfRunCurrent !== undefined,
+                        hasWriteIfProviderThreadOwner:
+                          input.writeIfProviderThreadOwner !== undefined,
+                        expectedLastRunOrdinal:
+                          input.writeIfProviderThreadOwner?.expectedLastRunOrdinal ?? null,
+                        runId: input.writeIfProviderThreadOwner?.runId ?? null,
+                        rosterLength,
+                      },
+                    ]);
+                    if (event.type === "provider_thread.updated" && rosterLength === 0) {
+                      yield* Ref.update(pendingByProviderThreadId, (current) => {
+                        const next = new Map(current);
+                        next.set(event.providerThread.id, false);
+                        return next;
+                      });
+                      yield* Ref.update(observed, (current) => [...current, "roster-cleared"]);
+                    }
+                    if (event.type === "turn.terminal") {
+                      yield* Ref.update(observed, (current) => [...current, "terminal"]);
+                    }
+                    return [];
+                  }),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -2465,6 +2594,152 @@ it.effect(
     }),
 );
 
+it.effect("a report read after Stop ended the run still clears its background work", () =>
+  Effect.gen(function* () {
+    const key = "bg-roster-cleared-after-stop";
+    const ids = backgroundScenarioIds(key);
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const now = yield* DateTime.now;
+    const writes = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layerTest = RunExecutionService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          McpAppModelContext.layerEmpty,
+          Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
+          Layer.mock(EventSink.EventSinkV2)({
+            write: () => Effect.succeed([]),
+            writeWithEffects: () => Effect.succeed([]),
+            writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
+            writeIfProviderThreadOwner: () =>
+              Effect.succeed({ committed: false, storedEvents: [] }),
+          }),
+          IdAllocator.layer,
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              // Nothing is stored for a run that Stop already ended.
+              ingestNormalized: ({ event, writeIfProviderThreadOwner: owner }) =>
+                event.type !== "provider_thread.updated"
+                  ? Effect.succeed([])
+                  : Ref.update(writes, (current) => [
+                      ...current,
+                      [
+                        owner === undefined ? "while running" : owner.activeAttemptId,
+                        event.providerThread.status,
+                        event.providerThread.pendingBackgroundTasks?.length ?? 0,
+                      ].join(" "),
+                    ]).pipe(Effect.as([])),
+            }),
+          ),
+          ServerSettings.layerTest(),
+        ),
+      ),
+    );
+
+    const providerThreadBase = {
+      id: ids.providerThreadId,
+      driver,
+      providerInstanceId,
+      providerSessionId: ProviderSessionId.make(`session:${key}`),
+      appThreadId: ids.threadId,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "idle" as const,
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    yield* Effect.gen(function* () {
+      const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+      yield* runExecution.startRootRun({
+        commandId: CommandId.make(`command:${key}`),
+        appThread: { id: ids.threadId } as OrchestrationV2AppThread,
+        providerSessionId: ProviderSessionId.make(`session:${key}`),
+        session: {
+          events: Stream.empty,
+          hasPendingBackgroundWork: Effect.succeed(false),
+          hasPendingBackgroundWorkForThread: () => Effect.succeed(false),
+          subscribeEvents: Effect.succeed({
+            events: Stream.fromIterable([
+              {
+                type: "provider_thread.updated",
+                driver,
+                providerThread: {
+                  ...providerThreadBase,
+                  status: "active" as const,
+                  pendingBackgroundTasks: [
+                    { taskId: "bg-stale", description: "sleep 20", kind: "command" },
+                  ],
+                  updatedAt: now,
+                },
+              } as ProviderAdapter.ProviderAdapterV2Event,
+              {
+                type: "provider_thread.updated",
+                driver,
+                providerThread: {
+                  ...providerThreadBase,
+                  status: "active" as const,
+                  pendingBackgroundTasks: [],
+                },
+              } as ProviderAdapter.ProviderAdapterV2Event,
+              rootTerminalEvent(ids, "interrupted"),
+            ]),
+            close: Effect.void,
+          }),
+          startTurn: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        run: {
+          id: ids.runId,
+          threadId: ids.threadId,
+          ordinal: 1,
+          providerInstanceId,
+        } as OrchestrationV2Run,
+        rootNode: { id: ids.rootNodeId } as OrchestrationV2ExecutionNode,
+        checkpointScope: {
+          id: CheckpointScopeId.make(`checkpoint-scope:${key}`),
+        } as OrchestrationV2CheckpointScope,
+        providerThread: providerThreadBase as OrchestrationV2ProviderThread,
+        attempt: {
+          id: ids.attemptId,
+          providerTurnId: ids.rootProviderTurnId,
+        } as OrchestrationV2RunAttempt,
+        attemptId: ids.attemptId,
+        providerTurnOrdinal: 1,
+        message: {
+          messageId: MessageId.make(`message:${key}:user`),
+          text: "Background work that is stopped.",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+          approvalPolicy: "never",
+          sandboxPolicy: {
+            type: "readOnly",
+            access: { type: "fullAccess" },
+            networkAccess: false,
+          },
+        },
+      });
+    }).pipe(Effect.provide(layerTest));
+
+    yield* Effect.yieldNow;
+    assert.deepEqual(yield* Ref.get(writes), [
+      "while running active 1",
+      "while running active 0",
+      `${ids.attemptId} idle 0`,
+    ]);
+  }),
+);
+
 it.effect("drops late root provider-thread writes from a superseded attempt", () =>
   Effect.gen(function* () {
     const key = "bg-roster-attempt-owner-lost";
@@ -2508,43 +2783,45 @@ it.effect("drops late root provider-thread writes from a superseded attempt", ()
               Effect.succeed({ committed: false, storedEvents: [] }),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: (input) =>
-              Effect.gen(function* () {
-                const event = input.event;
-                const rosterLength =
-                  event.type === "provider_thread.updated"
-                    ? (event.providerThread.pendingBackgroundTasks?.length ?? 0)
-                    : null;
-                const ownerGate = input.writeIfProviderThreadOwner;
-                // Simulate the EventSink reject after a same-run replacement
-                // changes activeAttemptId without advancing lastRunOrdinal.
-                const rejectAsStaleOwner =
-                  ownerGate !== undefined && ownerGate.activeAttemptId !== replacementAttemptId;
-                yield* Ref.update(ingestCalls, (current) => [
-                  ...current,
-                  {
-                    activeAttemptId: ownerGate?.activeAttemptId ?? null,
-                    eventType: event.type,
-                    hasWriteIfProviderThreadOwner: ownerGate !== undefined,
-                    expectedLastRunOrdinal: ownerGate?.expectedLastRunOrdinal ?? null,
-                    rosterLength,
-                    committed: !rejectAsStaleOwner,
-                  },
-                ]);
-                if (event.type === "turn.terminal") {
-                  yield* Ref.update(observed, (current) => [...current, "terminal"]);
-                }
-                if (event.type === "provider_thread.updated" && rejectAsStaleOwner) {
-                  yield* Ref.update(observed, (current) => [...current, "stale-owner-rejected"]);
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: (input) =>
+                Effect.gen(function* () {
+                  const event = input.event;
+                  const rosterLength =
+                    event.type === "provider_thread.updated"
+                      ? (event.providerThread.pendingBackgroundTasks?.length ?? 0)
+                      : null;
+                  const ownerGate = input.writeIfProviderThreadOwner;
+                  // Simulate the EventSink reject after a same-run replacement
+                  // changes activeAttemptId without advancing lastRunOrdinal.
+                  const rejectAsStaleOwner =
+                    ownerGate !== undefined && ownerGate.activeAttemptId !== replacementAttemptId;
+                  yield* Ref.update(ingestCalls, (current) => [
+                    ...current,
+                    {
+                      activeAttemptId: ownerGate?.activeAttemptId ?? null,
+                      eventType: event.type,
+                      hasWriteIfProviderThreadOwner: ownerGate !== undefined,
+                      expectedLastRunOrdinal: ownerGate?.expectedLastRunOrdinal ?? null,
+                      rosterLength,
+                      committed: !rejectAsStaleOwner,
+                    },
+                  ]);
+                  if (event.type === "turn.terminal") {
+                    yield* Ref.update(observed, (current) => [...current, "terminal"]);
+                  }
+                  if (event.type === "provider_thread.updated" && rejectAsStaleOwner) {
+                    yield* Ref.update(observed, (current) => [...current, "stale-owner-rejected"]);
+                    return [];
+                  }
+                  if (event.type === "provider_thread.updated") {
+                    yield* Ref.update(observed, (current) => [...current, "roster-written"]);
+                  }
                   return [];
-                }
-                if (event.type === "provider_thread.updated") {
-                  yield* Ref.update(observed, (current) => [...current, "roster-written"]);
-                }
-                return [];
-              }),
-          }),
+                }),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -2715,29 +2992,34 @@ it.effect(
                 Effect.succeed({ committed: false, storedEvents: [] }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: (input) =>
-                Effect.gen(function* () {
-                  const event = input.event;
-                  if (event.type === "turn.terminal") {
-                    yield* Ref.update(observed, (current) => [...current, "terminal"]);
-                  }
-                  if (
-                    event.type === "provider_thread.updated" &&
-                    input.writeIfProviderThreadOwner !== undefined
-                  ) {
-                    yield* Ref.update(observed, (current) => [...current, "stale-owner-rejected"]);
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: (input) =>
+                  Effect.gen(function* () {
+                    const event = input.event;
+                    if (event.type === "turn.terminal") {
+                      yield* Ref.update(observed, (current) => [...current, "terminal"]);
+                    }
+                    if (
+                      event.type === "provider_thread.updated" &&
+                      input.writeIfProviderThreadOwner !== undefined
+                    ) {
+                      yield* Ref.update(observed, (current) => [
+                        ...current,
+                        "stale-owner-rejected",
+                      ]);
+                      return [];
+                    }
+                    if (event.type === "turn_item.updated") {
+                      yield* Ref.update(observed, (current) => [
+                        ...current,
+                        `turn_item:${event.turnItem.status}`,
+                      ]);
+                    }
                     return [];
-                  }
-                  if (event.type === "turn_item.updated") {
-                    yield* Ref.update(observed, (current) => [
-                      ...current,
-                      `turn_item:${event.turnItem.status}`,
-                    ]);
-                  }
-                  return [];
-                }),
-            }),
+                  }),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -2885,15 +3167,17 @@ it.effect(
               writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: (input) =>
-                Effect.gen(function* () {
-                  if (input.event.type === "turn.terminal") {
-                    yield* Ref.update(observed, (current) => [...current, "terminal"]);
-                  }
-                  return [];
-                }),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: (input) =>
+                  Effect.gen(function* () {
+                    if (input.event.type === "turn.terminal") {
+                      yield* Ref.update(observed, (current) => [...current, "terminal"]);
+                    }
+                    return [];
+                  }),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -3049,10 +3333,12 @@ it.effect(
               writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: (input) =>
-                Ref.update(ingested, (current) => [...current, input.event]).pipe(Effect.as([])),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: (input) =>
+                  Ref.update(ingested, (current) => [...current, input.event]).pipe(Effect.as([])),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -3490,9 +3776,11 @@ it.effect(
               writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
             }),
             IdAllocator.layer,
-            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-              ingestNormalized: () => Effect.succeed([]),
-            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+            ),
             ServerSettings.layerTest(),
           ),
         ),
@@ -4606,6 +4894,11 @@ function captureRootRunTermination(input: {
   readonly shouldStartProviderTurn?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["shouldStartProviderTurn"];
   readonly appContext?: ReturnType<McpAppModelContext.McpAppModelContext["Service"]["forThread"]>;
   readonly ingestNormalized?: ProviderEventIngestor.ProviderEventIngestorV2Shape["ingestNormalized"];
+  /** Gets the updates that arrive together, in place of `ingestNormalized` for each. */
+  readonly ingestTogether?: (
+    inputs: ReadonlyArray<ProviderEventIngestor.ProviderEventIngestInput>,
+    store: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<void>,
+  ) => ReturnType<ProviderEventIngestor.ProviderEventIngestorV2Shape["ingestTogether"]>;
   /** Changes the stored rows after the provider reported them, as a concurrent Stop does. */
   readonly settleStored?: (
     work: RunExecutionService.UnsettledWork,
@@ -4715,10 +5008,15 @@ function captureRootRunTermination(input: {
           }),
           IdAllocator.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: (request) =>
-              (input.ingestNormalized?.(request) ?? Effect.succeed([])).pipe(
-                Effect.tap(() => store(request.event)),
-              ),
+            ...ingestingEach({
+              ingestNormalized: (request) =>
+                (input.ingestNormalized?.(request) ?? Effect.succeed([])).pipe(
+                  Effect.tap(() => store(request.event)),
+                ),
+            }),
+            ...(input.ingestTogether === undefined
+              ? {}
+              : { ingestTogether: (inputs) => input.ingestTogether!(inputs, store) }),
           }),
           ServerSettings.layerTest(),
           Layer.succeed(RunFinalizationService.RunFinalizationObserver, {
@@ -5204,25 +5502,27 @@ function runBackgroundItemScenario(
             writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
           }),
           IdAllocator.layer,
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
-            ingestNormalized: (input) =>
-              Effect.gen(function* () {
-                const event = input.event;
-                if (event.type === "turn_item.updated") {
-                  yield* Ref.update(observed, (current) => [
-                    ...current,
-                    `turn_item:${event.turnItem.status}`,
-                  ]);
-                }
-                if (event.type === "subagent.updated") {
-                  yield* Ref.update(observed, (current) => [
-                    ...current,
-                    `subagent:${event.subagent.status}`,
-                  ]);
-                }
-                return [];
-              }),
-          }),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+            ingestingEach({
+              ingestNormalized: (input) =>
+                Effect.gen(function* () {
+                  const event = input.event;
+                  if (event.type === "turn_item.updated") {
+                    yield* Ref.update(observed, (current) => [
+                      ...current,
+                      `turn_item:${event.turnItem.status}`,
+                    ]);
+                  }
+                  if (event.type === "subagent.updated") {
+                    yield* Ref.update(observed, (current) => [
+                      ...current,
+                      `subagent:${event.subagent.status}`,
+                    ]);
+                  }
+                  return [];
+                }),
+            }),
+          ),
           ServerSettings.layerTest(),
         ),
       ),
@@ -5358,3 +5658,172 @@ it("does not enroll a foreign-parent child in a same-id local provider run", () 
   assert.isFalse(accepted);
   assert.isFalse(after.ownedThreadIds.has(ids.childThreadId));
 });
+
+it.effect(
+  "does not block the next send for 10s when Stop ended a run whose startTurn already returned without reporting a turn",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const threadId = ThreadId.make("thread:unreported-stop-send");
+      const providerThreadId = ProviderThreadId.make("provider-thread:unreported-stop-send");
+      const secondStarted = yield* Deferred.make<void>();
+      const secondDone = yield* Deferred.make<void>();
+      const secondEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+              writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
+            }),
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
+              ingestingEach({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+            ),
+            IdAllocator.layer,
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      const makeInput = (
+        ordinal: number,
+        session: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        shouldFinalizeRun: () => Effect.Effect<boolean>,
+      ) => ({
+        commandId: CommandId.make(`cmd:unreported:${ordinal}`),
+        appThread: {
+          id: threadId,
+          projectId: "project:unreported-stop-send",
+          lineage: { parentThreadId: null, rootThreadId: threadId, depth: 0 },
+        } as unknown as OrchestrationV2AppThread,
+        providerSessionId: ProviderSessionId.make("session:unreported-stop-send"),
+        session,
+        run: {
+          id: RunId.make(`run:unreported:${ordinal}`),
+          threadId,
+          ordinal,
+          providerInstanceId,
+        } as OrchestrationV2Run,
+        rootNode: {
+          id: NodeId.make(`node:unreported:${ordinal}`),
+          providerTurnId: null,
+        } as OrchestrationV2ExecutionNode,
+        checkpointScope: {
+          id: CheckpointScopeId.make("scope:unreported-stop-send"),
+        } as OrchestrationV2CheckpointScope,
+        providerThread: {
+          id: providerThreadId,
+          driver,
+          nativeThreadRef: { driver, nativeId: "native:unreported", strength: "strong" },
+        } as OrchestrationV2ProviderThread,
+        attempt: {
+          id: RunAttemptId.make(`attempt:unreported:${ordinal}`),
+          providerTurnId: null,
+        } as OrchestrationV2RunAttempt,
+        attemptId: RunAttemptId.make(`attempt:unreported:${ordinal}`),
+        providerTurnOrdinal: ordinal,
+        shouldFinalizeRun,
+        message: {
+          messageId: MessageId.make(`msg:unreported:${ordinal}`),
+          text: `message ${ordinal}`,
+          attachments: [],
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+        runtimePolicy: {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: process.cwd(),
+          approvalPolicy: "never" as const,
+          sandboxPolicy: {
+            type: "readOnly" as const,
+            access: { type: "fullAccess" as const },
+            networkAccess: false,
+          },
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* RunExecutionService.RunExecutionServiceV2;
+        // Run 1: startTurn returns immediately, provider never reports a turn, then user Stops it.
+        const firstSession = {
+          driver,
+          subscribeEvents: Effect.succeed({
+            events: Stream.never,
+            close: Effect.void,
+          }),
+          startTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        yield* service.startRootRun(makeInput(1, firstSession, () => Effect.succeed(false)));
+
+        // Run 2: user immediately sends a new message on the same provider thread.
+        const secondSession = {
+          driver,
+          subscribeEvents: Effect.succeed({
+            events: Stream.fromQueue(secondEvents),
+            close: Deferred.succeed(secondDone, undefined).pipe(Effect.asVoid),
+          }),
+          startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+            Deferred.succeed(secondStarted, undefined).pipe(
+              Effect.andThen(
+                Queue.offerAll(secondEvents, [
+                  {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: {
+                      id: ProviderTurnId.make("turn:unreported:2"),
+                      providerThreadId,
+                      runAttemptId: turnInput.attemptId,
+                      nodeId: turnInput.rootNodeId,
+                      nativeTurnRef: null,
+                      ordinal: turnInput.providerTurnOrdinal,
+                      status: "running",
+                      startedAt: DateTime.makeUnsafe(0),
+                      completedAt: null,
+                    },
+                  },
+                  {
+                    type: "turn.terminal",
+                    driver,
+                    providerThreadId,
+                    providerTurnId: ProviderTurnId.make("turn:unreported:2"),
+                    runOrdinal: turnInput.runOrdinal,
+                    status: "completed",
+                    failure: null,
+                    threadDisposition: "reusable",
+                  },
+                ]),
+              ),
+              Effect.asVoid,
+            ),
+          interruptTurn: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+        const startedWithinBudget = yield* service
+          .startRootRun(makeInput(2, secondSession, () => Effect.succeed(true)))
+          .pipe(
+            Effect.timeoutOption("1 second"),
+            Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          );
+        assert.isTrue(
+          Option.isSome(startedWithinBudget),
+          "next send must not block for 10s behind an unreported stopped run",
+        );
+        assert.isTrue(yield* Deferred.isDone(secondStarted));
+        yield* Deferred.await(secondDone).pipe(
+          Effect.timeoutOption("1 second"),
+          Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+        );
+      }).pipe(Effect.provide(layerTest));
+    }),
+);

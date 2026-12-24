@@ -1,9 +1,15 @@
 import type { ProviderApprovalOption } from "@t3tools/contracts";
 import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import type * as Acp from "effect-acp/compat";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import type * as Path from "effect/Path";
 import { isHermesAcpInstance } from "../settings.ts";
+import { followLogLines } from "./followLog.ts";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -34,6 +40,88 @@ const NON_SHELL_TOOLS = new Set([
   "text_to_speech",
 ]);
 const NON_FILE_READ_TOOLS = new Set(["skill_view", "skills_list", "vision_analyze"]);
+
+/**
+ * Hermes fails a turn with a bare `admitted_turn_failed` and explains it in the reply, where the
+ * provider's own words follow "Provider said:" or "Details:", or stand behind the HTTP status.
+ */
+export function hermesTurnFailureMessage(message: string, replyText: string | undefined) {
+  if (message !== "admitted_turn_failed") return undefined;
+  const reason =
+    /^(?:Provider said|Details): *(\S.*)$/mu.exec(replyText ?? "")?.[1] ??
+    /^.*\bHTTP [45]\d{2}: *\S.*$/mu.exec(replyText ?? "")?.[0];
+  return (
+    reason?.trim() ??
+    (replyText?.trim()
+      ? "Hermes could not finish this turn. Its last message says why."
+      : "Hermes could not finish this turn, so retry it.")
+  );
+}
+
+const HERMES_WAIT_REPORT_MILLIS = 5 * 60_000;
+
+/**
+ * Hermes (1.1) tells an ACP client nothing about a failed model request: not that it tries again
+ * for minutes, and not that it waits up to six hours for the network. It writes both to
+ * `logs/errors.log` in its home, one line each, tagged with the session.
+ */
+export function makeHermesRetryWatcher(input: {
+  readonly environment: NodeJS.ProcessEnv;
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+}): NonNullable<AcpAdapterV2Flavor["watchProviderRetries"]> {
+  const { environment, fileSystem: fs, path } = input;
+  const home =
+    environment.HERMES_HOME?.trim() ||
+    (environment.HOME ? path.join(environment.HOME, ".hermes") : undefined);
+  if (home === undefined) return () => Effect.succeed(Effect.undefined);
+  const file = path.join(home, "logs", "errors.log");
+
+  return Effect.fnUntraced(function* (sessionId: string) {
+    const newLines = yield* followLogLines(fs, Effect.succeed(file));
+    let attempt = 0;
+    let reason = "Connection error.";
+    let waitReportedAt: number | undefined;
+
+    return Effect.gen(function* () {
+      let retryDelayMs: number | undefined;
+      let retried = false;
+      for (const line of yield* newLines) {
+        if (!line.includes(` WARNING [${sessionId}] `)) continue;
+        const failed = /: API call failed \(attempt .*? summary=(.+)$/u.exec(line)?.[1];
+        const delay =
+          /: (?:Retrying API call in|Provider unavailable .*? retrying in) ([\d.]+)s\b/u.exec(line);
+        const waits = /: Network unreachable .*? waiting for connectivity\b/u.test(line);
+        if (failed !== undefined) reason = failed;
+        if (failed !== undefined || delay !== null) waitReportedAt = undefined;
+        if (delay === null && !waits) continue;
+        retried = true;
+        attempt += 1;
+        retryDelayMs = delay === null ? undefined : Math.round(Number(delay[1]) * 1000);
+        if (waits) waitReportedAt = 0;
+      }
+
+      const now = yield* Clock.currentTimeMillis;
+      if (waitReportedAt !== undefined) {
+        if (!retried && now - waitReportedAt < HERMES_WAIT_REPORT_MILLIS) return undefined;
+        waitReportedAt = now;
+      } else if (!retried) return undefined;
+      return {
+        attempt,
+        ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
+        failure:
+          waitReportedAt === undefined
+            ? makeProviderFailure({ message: reason, class: "provider_error", retryable: true })
+            : makeProviderFailure({
+                message:
+                  "No connection to the provider. Hermes continues by itself when it is back.",
+                class: "transport_error",
+                retryable: true,
+              }),
+      };
+    }).pipe(Effect.orElseSucceed(() => undefined));
+  });
+}
 
 /** Older Hermes releases encode shell results as a single ACP text block. */
 function hermesTerminalResult(text: string) {
@@ -286,10 +374,12 @@ function approvalOptions(
 
 export function hermesAcpPresentation(
   settings: Parameters<typeof isHermesAcpInstance>[0],
+  host: Parameters<typeof makeHermesRetryWatcher>[0],
 ) {
   if (!isHermesAcpInstance(settings)) return {};
   return {
     normalizeToolCall: normalizeHermesToolCall,
+    watchProviderRetries: makeHermesRetryWatcher(host),
     captureToolPermissionDetails: captureEditProposal,
     approvalOptions,
     approvalPrompt: ({ toolCall }) =>

@@ -235,6 +235,7 @@ export function useThreadNativeNotification() {
             id,
             tag,
             title,
+            ...(request === null ? {} : { subtitle: body }),
             body: request?.body ?? body,
             actions: request?.actions.map((action) => action.label) ?? [],
             hasReply: request?.hasReply ?? false,

@@ -45,6 +45,10 @@ import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.t
 const decodeSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
+const encodeModelSelectionJson = Schema.encodeEffect(Schema.fromJsonString(ModelSelection));
+const encodeProjectScriptsJson = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(ProjectScript)),
+);
 
 const layerServerSettings = () =>
   ServerSettingsModule.layer.pipe(
@@ -2767,10 +2771,8 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         runOnWorktreeCreate: false,
       };
       const model = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.5");
-      const modelJson = yield* Schema.encodeEffect(Schema.fromJsonString(ModelSelection))(model);
-      const scriptsJson = yield* Schema.encodeEffect(
-        Schema.fromJsonString(Schema.Array(ProjectScript)),
-      )([script]);
+      const modelJson = yield* encodeModelSelectionJson(model);
+      const scriptsJson = yield* encodeProjectScriptsJson([script]);
       for (const [projectId, modelColumn, envMode, autoPull, scripts] of [
         // The legacy project also carries aggregate scripts, but its stored
         // null override reset them; the fold must not bring them back.
@@ -2871,6 +2873,7 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
       { codex: { driver: "codex", config: { binaryPath: "/nova/codex" } } },
       {
         codex: { driver: "codex", displayName: "Work", config: { binaryPath: "/nova/codex" } },
+        codex_work: { driver: "codex", backupFor: "codex" },
         pi: { driver: "pi" },
       },
       {},
@@ -2885,6 +2888,7 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
       const next = Option.getOrThrow(yield* Fiber.join(observed));
       assert.deepEqual(next.providerInstances, providers);
       assert.deepEqual((yield* service.getSettings).providerInstances, providers);
+      assert.deepEqual((yield* service.getProviderPolicy).providerInstances, providers);
     }
     yield* fs.writeFileString(filePath, "{broken");
     yield* TestClock.adjust("5 seconds");
@@ -2989,3 +2993,60 @@ it.effect("loads MCP snippets and persists reference names through a settings pa
     Effect.scoped,
   );
 });
+
+it.effect(
+  "caches materialized settings secrets across getSettings calls and invalidates on updates or secret mutations",
+  () =>
+    Effect.gen(function* () {
+      const baseSecrets = yield* ServerSecretStore.ServerSecretStore;
+      let secretGets = 0;
+      let secretName = "";
+      const countingSecrets = ServerSecretStore.ServerSecretStore.of({
+        ...baseSecrets,
+        get: (name, options) => {
+          secretGets += 1;
+          secretName = name;
+          return baseSecrets.get(name, options);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        yield* service.updateSettings({
+          sharedKeys: {
+            openai: { label: "OpenAI", value: "sk-initial-value" },
+          },
+        });
+        const readsAfterUpdate = secretGets;
+        assert.isAbove(readsAfterUpdate, 0);
+
+        // Repeated getSettings calls hit the materialized cache with zero secret reads.
+        const first = yield* service.getSettings;
+        const second = yield* service.getSettings;
+        assert.equal(first.sharedKeys.openai?.value, "sk-initial-value");
+        assert.equal(second.sharedKeys.openai?.value, "sk-initial-value");
+        assert.equal(secretGets, readsAfterUpdate);
+
+        // Direct secret store writes invalidate via store version / directory stamp.
+        yield* baseSecrets.set(secretName, new TextEncoder().encode("sk-rotated-value"));
+        const rotated = yield* service.getSettings;
+        assert.equal(rotated.sharedKeys.openai?.value, "sk-rotated-value");
+        assert.equal(secretGets, readsAfterUpdate + 1);
+
+        // Removing the secret also invalidates immediately.
+        yield* baseSecrets.remove(secretName);
+        const cleared = yield* service.getSettings;
+        assert.equal(cleared.sharedKeys.openai?.value, "");
+        assert.equal(secretGets, readsAfterUpdate + 2);
+      }).pipe(
+        Effect.provide(
+          Layer.fresh(ServerSettingsModule.layer).pipe(
+            Layer.provide(Layer.succeed(ServerSecretStore.ServerSecretStore, countingSecrets)),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(layerServerSettingsWithSecrets().pipe(Layer.provideMerge(NodeServices.layer))),
+      Effect.scoped,
+    ),
+);

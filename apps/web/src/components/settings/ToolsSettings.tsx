@@ -78,13 +78,12 @@ function providerToolSource(policy: AgentToolPolicy, tool: string, provider: Pro
   const setting = resolveAgentToolSetting(policy, tool, provider);
   switch (setting.source) {
     case "provider-tool":
-      return `Custom for this provider. The global default is ${resolveAgentToolSetting(policy, tool).enabled ? "on" : "off"}.`;
+      return `Chosen for this provider. ${resolveAgentToolSetting(policy, tool).enabled ? "On" : "Off"} for all providers.`;
     case "provider-default":
-      return `Uses this provider's ${setting.enabled ? "on" : "off"} default. Reset the provider to inherit global settings.`;
+      return `${setting.enabled ? "On" : "Off"} for this whole provider.`;
     case "global-tool":
-      return `Inherited from the global ${setting.enabled ? "on" : "off"} setting.`;
     case "global-default":
-      return `Inherited from the global ${setting.enabled ? "on" : "off"} default.`;
+      return `${setting.enabled ? "On" : "Off"} for all providers.`;
   }
 }
 
@@ -105,11 +104,11 @@ export function ToolsSettingsPanel() {
         <SettingsSection title="Tools">
           <ListState
             size="compact"
-            title="No environment connected"
+            title="No computer connected"
             description={
               scope.kind === "environment"
                 ? `Reconnect ${scope.label} to manage its tools.`
-                : "Connect an environment to manage its tools."
+                : "Connect a computer to manage its tools."
             }
           />
         </SettingsSection>
@@ -242,7 +241,7 @@ function ToolsEnvironmentSettings({
         {skills}
         <SettingsSection {...searchableSetting("tools")}>
           <ListState
-            title="Update this environment to manage tools"
+            title="Update SSHCode on this computer to manage tools"
             description="This host does not support SSHCode tool settings yet. No request was sent to the older host."
           />
         </SettingsSection>
@@ -255,8 +254,8 @@ function ToolsEnvironmentSettings({
       {skills}
       <div className="space-y-3 px-3 sm:px-4">
         <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
-          Control tools provided by SSHCode. Provider-native CLI tools and external plugin tools are
-          not affected. Provider choices override global defaults.
+          Turn SSHCode's own tools on or off. Tools that come with an agent or a plugin are not
+          affected. A choice for one provider wins over the one for all providers.
         </p>
         <div className="flex flex-wrap gap-2">
           <Select
@@ -265,13 +264,11 @@ function ToolsEnvironmentSettings({
           >
             <SelectTrigger className="w-full sm:w-72" aria-label="Tool settings provider">
               <SelectValue>
-                {selectedProvider?.displayName ??
-                  selectedProvider?.driver ??
-                  "All providers · Global defaults"}
+                {selectedProvider?.displayName ?? selectedProvider?.driver ?? "All providers"}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              <SelectItem value="">All providers · Global defaults</SelectItem>
+              <SelectItem value="">All providers</SelectItem>
               {providers.map((provider) => (
                 <SelectItem key={provider.instanceId} value={provider.instanceId}>
                   {provider.displayName ?? provider.driver}
@@ -335,7 +332,7 @@ function ToolsEnvironmentSettings({
                   <SettingsRow
                     key={group}
                     title={group.slice(0, 1).toUpperCase() + group.slice(1)}
-                    description={`${enabledCount} of ${tools.length} enabled. ${selectedProvider ? "Applies to this provider." : "Global defaults; provider overrides still apply."}`}
+                    description={`${enabledCount} of ${tools.length} on`}
                     control={
                       <BulkToolActions
                         label={`${group} tools`}
@@ -367,10 +364,10 @@ function ToolsEnvironmentSettings({
               })}
           </SettingsSection>
           {selectedProvider === undefined ? (
-            <SettingsSection title="Global defaults">
+            <SettingsSection title="All providers">
               <SettingsRow
                 title="All SSHCode tools"
-                description="Set every global default and clear all provider overrides. Individual global changes keep provider overrides."
+                description="Turns every tool on or off for all providers, and clears what you chose for a single provider."
                 control={
                   <BulkToolActions
                     label="SSHCode tools globally"
@@ -396,13 +393,13 @@ function ToolsEnvironmentSettings({
                         {tool.group}
                         {tool.readonly ? " · Read only" : ""}
                         {overrideCount > 0
-                          ? ` · ${overrideCount} provider ${overrideCount === 1 ? "override" : "overrides"} take precedence`
-                          : " · No provider overrides"}
+                          ? ` · ${overrideCount} ${overrideCount === 1 ? "provider has its" : "providers have their"} own choice`
+                          : ""}
                       </>
                     }
                     control={
                       <Switch
-                        aria-label={`Global default: ${tool.title}`}
+                        aria-label={`All providers: ${tool.title}`}
                         checked={setting.enabled}
                         disabled={disabled}
                         onCheckedChange={(enabled) =>
@@ -435,13 +432,13 @@ function ToolsEnvironmentSettings({
                         void save(resetProviderAgentTools(policy, provider.instanceId))
                       }
                     >
-                      Reset to global
+                      Use the choices for all providers
                     </Button>
                   }
                 >
                   <SettingsRow
                     title={`All tools for ${providerName}`}
-                    description="Set one default for this provider and clear its individual tool choices. Reset to global removes the provider default too."
+                    description="Turns every tool on or off for this provider only."
                     control={
                       <BulkToolActions
                         label={`tools for ${providerName}`}

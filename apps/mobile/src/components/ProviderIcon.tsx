@@ -5,6 +5,7 @@ import {
   GEMINI_SPARK,
   isDevinRegistryIcon,
   isGeminiRegistryIcon,
+  registryIconMakerLogo,
   resolveModelIcon,
   type ModelIconSource,
   type ModelMakerLogo,
@@ -50,6 +51,19 @@ function AcpRegistryProviderIcon(props: {
 
   // Gemini's registry spark is flat too; Google's mark keeps Google's colours.
   if (isGeminiRegistryIcon(iconUrl)) return <AntigravityProviderIcon size={props.size} />;
+  // A glyph that is only a letter (MiniMax Code's "M") gives way to the maker's own logo.
+  const makerLogo = registryIconMakerLogo(iconUrl);
+  if (makerLogo) {
+    return (
+      <Svg width={props.size} height={props.size} viewBox={makerLogo.viewBox}>
+        <Path
+          d={makerLogo.path}
+          fill={props.color}
+          fillRule={makerLogo.evenOdd ? "evenodd" : "nonzero"}
+        />
+      </Svg>
+    );
+  }
   // Devin's registry glyph is one flat colour; it wears its own coloured mark instead.
   if (isDevinRegistryIcon(iconUrl)) {
     return (

@@ -240,6 +240,63 @@ live(
   true,
 );
 
+live(
+  "keeps the linked chat's address for the next prompt when the provider starts the turn itself",
+  (fixture) =>
+    Effect.gen(function* () {
+      const { orchestrator, create, hostLink } = yield* actions(fixture.cwd);
+      yield* create(ids.a);
+      const linkId = yield* hostLink(ids.a);
+      const say = (id: string, message: object) =>
+        Effect.gen(function* () {
+          const sent = yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId: ids.a,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+            ...message,
+          });
+          yield* orchestrator
+            .streamStoredEventsFrom({
+              threadId: ids.a,
+              afterSequence: sent.sequence,
+              eventType: "run.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" && isTerminalRunStatus(event.payload.status),
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+        });
+      yield* say("command-finished", {
+        createdBy: "agent",
+        creationSource: "provider",
+        dispatchMode: { type: "queue_after_active" },
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "Command finished",
+        },
+      });
+      yield* say("debate-them", {});
+      yield* say("and-again", {});
+      const texts = (yield* Ref.get(fixture.captured)).map((turn) => turn.text);
+      assert.equal(texts[0], "command-finished");
+      assert.include(texts[1], `[link:${linkId}]`);
+      assert.equal(texts[2], "and-again");
+    }),
+  true,
+);
+
 live("a remote message cannot answer a card: it waits behind a pending question", (fixture) =>
   Effect.gen(function* () {
     const { orchestrator, sink, create, hostLink, msg, remote } = yield* actions(fixture.cwd);

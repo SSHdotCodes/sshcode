@@ -1961,6 +1961,37 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect("guards popups and navigation from the moment a guest attaches", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        // A tab opened straight to a URL starts loading on attach, so its page
+        // can script window.open and navigations before any tab registers it.
+        const guest = makeAttachingGuest(50);
+        yield* manager.prepareWebview(guest.wc);
+
+        const setWindowOpenHandler = vi.mocked(guest.wc.setWindowOpenHandler);
+        const openHandler = setWindowOpenHandler.mock.lastCall?.[0];
+        expect(openHandler).toBeDefined();
+        for (const url of ["https://accounts.example/login", "file:///etc/passwd"]) {
+          expect(
+            openHandler!({ url, disposition: "new-window" } as Electron.HandlerDetails),
+          ).toEqual({ action: "deny" });
+        }
+
+        const on = vi.mocked(guest.wc.on);
+        for (const event of ["will-navigate", "will-redirect"]) {
+          const listener = on.mock.calls.find(([name]) => name === event)?.[1] as
+            | ((details: { url: string; isMainFrame: boolean; preventDefault: () => void }) => void)
+            | undefined;
+          expect(listener).toBeDefined();
+          const preventDefault = vi.fn();
+          listener!({ url: "file:///etc/passwd", isMainFrame: true, preventDefault });
+          expect(preventDefault).toHaveBeenCalledTimes(1);
+        }
+      }),
+    ),
+  );
+
   effectIt.effect("reattaches a debugger that Chromium dropped on its own", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -2968,6 +2999,7 @@ describe("PreviewManager", () => {
         Stream.runForEach((line) => Queue.offer(lines, new TextDecoder().decode(line))),
         Effect.forkScoped,
       );
+      yield* Effect.yieldNow; // The listener subscribes in its own fiber.
       const nextType = Queue.take(lines).pipe(
         Effect.map((line) => /"type":"(\w+)"/.exec(line)?.[1]),
       );
@@ -2984,6 +3016,8 @@ describe("PreviewManager", () => {
       );
       const manager = yield* PreviewManager.PreviewManager;
       yield* manager.createTab("tab_1", { serverTab });
+      // Heard before any webview exists, so the server knows to wait for one.
+      expect(yield* nextType).toBe("mounting");
       yield* manager.registerWebview("tab_1", 42);
       // The debugger attaches in the background; the server hears it here.
       expect(yield* nextType).toBe("attached");
@@ -3001,6 +3035,7 @@ describe("PreviewManager", () => {
         Stream.runForEach((line) => Queue.offer(lines, new TextDecoder().decode(line))),
         Effect.forkScoped,
       );
+      yield* Effect.yieldNow; // The listener subscribes in its own fiber.
       const screenshot = Promise.withResolvers<{ data: string }>();
       const guest = Object.assign(
         makeTestPreviewWebContents(async () => {
@@ -3019,6 +3054,7 @@ describe("PreviewManager", () => {
       );
       yield* manager.createTab("tab_1", { serverTab });
       yield* manager.registerWebview("tab_1", 42);
+      yield* Queue.take(lines); // mounting
       yield* Queue.take(lines); // attached
       yield* host.handleCommandLine(
         JSON.stringify({
@@ -4516,6 +4552,7 @@ describe("PreviewManager", () => {
         const goBack = vi.fn();
         const goForward = vi.fn();
         let canGoBack = true;
+        let firstEntryUrl = "http://localhost:5173/";
         fromId.mockReturnValue({
           id: 42,
           isDestroyed: () => false,
@@ -4539,6 +4576,8 @@ describe("PreviewManager", () => {
           navigationHistory: {
             canGoBack: () => canGoBack,
             canGoForward: () => true,
+            getActiveIndex: () => 1,
+            getEntryAtIndex: (index: number) => (index === 0 ? { url: firstEntryUrl } : undefined),
             goBack,
             goForward,
           },
@@ -4565,8 +4604,14 @@ describe("PreviewManager", () => {
         yield* Effect.yieldNow;
         expect(goForward).toHaveBeenCalledOnce();
 
-        // Ignores unknown payloads and never navigates when history is exhausted.
+        // Ignores unknown payloads, initial about:blank entries, and exhausted history.
         mouseNavigate?.({}, { direction: "sideways" });
+        firstEntryUrl = "about:blank";
+        mouseNavigate?.({}, { direction: "back" });
+        yield* Effect.yieldNow;
+        expect(goBack).toHaveBeenCalledOnce();
+
+        firstEntryUrl = "http://localhost:5173/";
         canGoBack = false;
         mouseNavigate?.({}, { direction: "back" });
         yield* Effect.yieldNow;

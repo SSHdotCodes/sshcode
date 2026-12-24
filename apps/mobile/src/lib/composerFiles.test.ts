@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { audioInputLabel } from "@t3tools/shared/audioInput";
 import {
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts";
@@ -548,9 +549,9 @@ describe("composer file attachments", () => {
       {
         reason: "server advertises more than the contract limit",
         reported: 42,
-        stored: 63 * 1024 * 1024,
-        limit: 80 * 1024 * 1024,
-        error: "'clip.mov' is 63 MB; the limit is 50 MB.",
+        stored: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES + 1024 ** 3,
+        limit: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES * 2,
+        error: "'clip.mov' is 3 GB; the limit is 2 GB.",
       },
     ])(
       "rejects a video when $reason while retaining the selected photo",
@@ -923,7 +924,7 @@ describe("composer file attachments", () => {
     expect(mocks.copy).not.toHaveBeenCalled();
   });
 
-  it("never accepts files above the 50 MB contract limit", async () => {
+  it("never accepts files above the contract limit, whatever the server offers", async () => {
     mocks.pickFile.mockResolvedValue({
       canceled: false,
       assets: [
@@ -931,16 +932,19 @@ describe("composer file attachments", () => {
           uri: "file:///downloads/archive.zip",
           name: "archive.zip",
           mimeType: "application/zip",
-          size: 51 * 1024 * 1024,
+          size: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES + 1,
         },
       ],
     });
 
     await expect(
-      pickComposerFiles({ existingCount: 0, maxBytes: 80 * 1024 * 1024 }),
+      pickComposerFiles({
+        existingCount: 0,
+        maxBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES * 2,
+      }),
     ).resolves.toEqual({
       files: [],
-      error: "'archive.zip' exceeds the 50 MB attachment limit.",
+      error: "'archive.zip' exceeds the 2 GB attachment limit.",
     });
   });
 

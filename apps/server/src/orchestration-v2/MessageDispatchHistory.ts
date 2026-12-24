@@ -5,7 +5,7 @@
  * They stay fresh in two ways only: `ProjectionStore.apply` tells them about every
  * projection write it makes, and SQLite's `PRAGMA data_version` shows a commit made
  * by another connection. A commit by the writer connection itself never moves
- * `data_version`. So every write to the run, turn-item and provider-turn projection
+ * `data_version`. So every write to the run and turn-item projection
  * tables must go through `apply`: a direct UPDATE or DELETE from server code leaves
  * these summaries stale without any error.
  *
@@ -58,73 +58,16 @@ function makeHistory(sql: SqlClient.SqlClient) {
   const dataVersion = sql<{ data_version: number }>`PRAGMA data_version`.pipe(
     Effect.map((rows) => rows[0]!.data_version),
   );
-  type AttemptTurns = {
-    version: number;
-    seen: Uint32Array;
-    recent: Map<RunAttemptId | null, Set<ProviderTurnId>>;
-  };
-  const turns = new Map<ThreadId, AttemptTurns>();
-  const rememberTurn = (entry: AttemptTurns, attempt: RunAttemptId | null, id: ProviderTurnId) => {
-    const ids = entry.recent.get(attempt);
-    if (ids) {
-      ids.add(id);
-      if (ids.size > 32) entry.recent.delete(attempt);
-    } else if (!contains(entry.seen, attempt ?? "")) {
-      if (entry.recent.size >= 32) entry.recent.delete(entry.recent.keys().next().value!);
-      entry.recent.set(attempt, new Set([id]));
-    }
-    remember(entry.seen, attempt ?? "");
-  };
-  const providerTurnIds = (
-    threadId: ThreadId,
-    attempts: readonly (RunAttemptId | null)[],
-    version: number | undefined,
-  ) =>
-    Effect.gen(function* () {
-      if (!attempts.length) return [];
-      let entry = turns.get(threadId);
-      if (version !== undefined && entry?.version !== version) {
-        entry = { version, seen: new Uint32Array(2048), recent: new Map() };
-        const rows = yield* sql<{
-          provider_turn_id: ProviderTurnId;
-          run_attempt_id: RunAttemptId | null;
-        }>`
-          SELECT provider_turn_id, run_attempt_id FROM orchestration_v2_projection_provider_turns
-          WHERE thread_id = ${threadId} ORDER BY rowid`;
-        for (const row of rows) rememberTurn(entry, row.run_attempt_id, row.provider_turn_id);
-        if (!turns.has(threadId) && turns.size >= CACHE_THREADS)
-          turns.delete(turns.keys().next().value!);
-        turns.set(threadId, entry);
-      }
-      const ids = new Set<ProviderTurnId>();
-      const missing = attempts.filter((attempt) => {
-        if (!entry || version === undefined) return true;
-        const known = entry.recent.get(attempt);
-        if (!known) return contains(entry.seen, attempt ?? "");
-        for (const id of known) ids.add(id);
-        return false;
-      });
-      if (missing.length > 0) {
-        const rows = yield* sql<{
-          provider_turn_id: ProviderTurnId;
-          run_attempt_id: RunAttemptId | null;
-        }>`
-          SELECT provider_turn_id, run_attempt_id FROM orchestration_v2_projection_provider_turns
-          WHERE thread_id = ${threadId} AND (run_attempt_id IN (SELECT value FROM json_each(${encodeAttempts(missing)})) OR (${missing.includes(null) ? 1 : 0} AND run_attempt_id IS NULL))`;
-        for (const row of rows) ids.add(row.provider_turn_id);
-        if (entry && version !== undefined) {
-          for (const attempt of missing) {
-            const matches = rows
-              .filter((row) => row.run_attempt_id === attempt)
-              .map((row) => row.provider_turn_id);
-            if (matches.length > 32) continue;
-            if (entry.recent.size >= 32) entry.recent.delete(entry.recent.keys().next().value!);
-            entry.recent.set(attempt, new Set(matches));
-          }
-        }
-      }
-      return [...ids];
-    });
+  const providerTurnIds = (threadId: ThreadId, attempts: readonly (RunAttemptId | null)[]) =>
+    attempts.length === 0
+      ? Effect.succeed([])
+      : sql<{ provider_turn_id: ProviderTurnId }>`
+          SELECT turn.provider_turn_id FROM json_each(${encodeAttempts([...new Set(attempts)])}) AS wanted
+          CROSS JOIN orchestration_v2_projection_provider_turns AS turn
+            INDEXED BY orchestration_v2_projection_provider_turns_attempt_idx
+            ON turn.run_attempt_id IS wanted.value AND turn.thread_id = ${threadId}`.pipe(
+          Effect.map((rows) => rows.map((row) => row.provider_turn_id)),
+        );
   // A negative membership test avoids searching every user message when a
   // fresh send queues. A collision, update or rolled-back insertion can only
   // cause an extra lookup. SQLite decides the actual legacy item and order.
@@ -165,13 +108,6 @@ function makeHistory(sql: SqlClient.SqlClient) {
     if (event.type === "thread.created") {
       dispatchPrefixes.delete(event.threadId);
       messageBuckets.delete(event.threadId);
-      turns.delete(event.threadId);
-    }
-    if (event.type === "provider-turn.updated") {
-      const cached = turns.get(event.threadId);
-      // Final SQL checks the attempt again, so stale positive IDs are safe.
-      // Include new turns even if this write is subsequently rolled back.
-      if (cached) rememberTurn(cached, event.payload.runAttemptId, event.payload.id);
     }
     if (event.type === "turn-item.updated" && event.payload.type === "user_message") {
       const cached = messageBuckets.get(event.payload.threadId);

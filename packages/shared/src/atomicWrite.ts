@@ -8,9 +8,11 @@ import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
  * target is resolved first so the link survives and its destination is
  * rewritten, since renaming over the link itself would swap it for a regular file.
  */
-export const writeFileStringAtomically = (input: {
+export const writeFileStringAtomically = <E = never, R = never>(input: {
   readonly filePath: string;
   readonly contents: string;
+  /** Runs once the new contents are on disk; a failure leaves the target untouched. */
+  readonly beforeRename?: Effect.Effect<void, E, R>;
 }) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -33,6 +35,7 @@ export const writeFileStringAtomically = (input: {
       const tempPath = path.join(tempDirectory, "contents.tmp");
 
       yield* fs.writeFileString(tempPath, input.contents);
+      if (input.beforeRename !== undefined) yield* input.beforeRename;
       yield* fs.rename(tempPath, targetPath);
     }),
   );

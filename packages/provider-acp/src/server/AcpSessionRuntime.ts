@@ -1285,6 +1285,11 @@ export class AcpSessionRuntime extends Context.Service<
     readonly start: () => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
     /** Stream of parsed root-session events and connection failures. */
     readonly getEvents: () => Stream.Stream<AcpSessionRuntimeEvent, never>;
+    /**
+     * For a consumer of `getEvents` that only answers barriers: updates are then no longer parsed,
+     * tracked and queued for it. Mode and configuration state stays current.
+     */
+    readonly skipEvents?: Effect.Effect<void>;
     /** Waits for queued events to be processed, or for the runtime scope to close. */
     readonly drainEvents: Effect.Effect<void>;
     /** Latest mode state observed from session setup and `session/update` notifications. */
@@ -1932,13 +1937,21 @@ export const make = (
       Effect.forkIn(runtimeScope),
     );
 
-    const protocolChild = ChildProcessSpawner.makeHandle({
-      ...child,
-      stdout: child.stdout.pipe(Stream.interruptWhen(Deferred.await(stdoutDrainExpired))),
-    });
+    // A transform may hold text back until its input ends, so there the end must come first.
+    const protocolChild =
+      options.transformStdout === undefined
+        ? child
+        : ChildProcessSpawner.makeHandle({
+            ...child,
+            stdout: child.stdout.pipe(Stream.interruptWhen(Deferred.await(stdoutDrainExpired))),
+          });
     const acpContext = yield* Layer.build(
       EffectAcpClient.layerChildProcess(protocolChild, {
-        ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
+        ...(options.transformStdout
+          ? { transformStdout: options.transformStdout }
+          : { inputEnd: Deferred.await(stdoutDrainExpired) }),
+        // This runtime never hands out the client's raw notifications.
+        bufferIncoming: false,
         ...(options.transformSessionUpdate
           ? { transformSessionUpdate: options.transformSessionUpdate }
           : {}),
@@ -1966,90 +1979,101 @@ export const make = (
 
     const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
 
+    let eventsSkipped = false;
     const processSessionUpdate = (notification: EffectAcpSchema.SessionNotification) =>
-      handleSessionUpdate({
-        queue: eventQueue,
-        modeStateRef,
-        configOptionsRef,
-        toolCallsRef,
-        shownToolCallIds,
-        assistantSegmentRef,
-        assistantItemRuntimeId,
-        params: notification,
-      });
+      eventsSkipped &&
+      notification.update.sessionUpdate !== "config_option_update" &&
+      notification.update.sessionUpdate !== "current_mode_update"
+        ? Effect.void
+        : handleSessionUpdate({
+            queue: eventQueue,
+            modeStateRef,
+            configOptionsRef,
+            toolCallsRef,
+            shownToolCallIds,
+            assistantSegmentRef,
+            assistantItemRuntimeId,
+            params: notification,
+          });
 
-    yield* acp.handleSessionUpdate((notification) =>
-      notificationSemaphore.withPermit(
-        Effect.gen(function* () {
-          if (Option.isSome(yield* Ref.get(terminationErrorRef))) {
-            return;
-          }
-          const gate = yield* Ref.get(sessionLoadGateRef);
-          // A different session can still have an in-flight prompt while this
-          // load replays history, so quarantine only the loading session.
-          const loadingThisSession =
-            Option.isSome(gate) &&
-            gate.value.active &&
-            notification.sessionId === gate.value.sessionId;
-          if (
-            loadingThisSession &&
-            sessionUpdateCountsAsLoadReplayActivity(notification, gate.value.sessionId)
-          ) {
-            const lastActivityAtMillis = yield* Clock.currentTimeMillis;
-            yield* Ref.set(
-              sessionLoadGateRef,
-              Option.some({
-                ...gate.value,
-                lastActivityAtMillis,
-              }),
+    const forwardSessionUpdate = (
+      notification: EffectAcpSchema.SessionNotification,
+      startState: AcpStartState,
+    ) =>
+      // One runtime projects one root ACP session. Child-session updates need
+      // explicit lineage routing and must never be flattened into this stream.
+      startState._tag !== "Started" ||
+      notification.sessionId !== startState.result.sessionId ||
+      (!Ref.getUnsafe(assistantUpdatesOpenRef) &&
+        (notification.update.sessionUpdate === "agent_message_chunk" ||
+          notification.update.sessionUpdate === "agent_thought_chunk"))
+        ? Effect.void
+        : processSessionUpdate(notification);
+    const handleUpdateAroundStart = (notification: EffectAcpSchema.SessionNotification) =>
+      Effect.gen(function* () {
+        const gate = Ref.getUnsafe(sessionLoadGateRef);
+        // A different session can still have an in-flight prompt while this
+        // load replays history, so quarantine only the loading session.
+        const loadingThisSession =
+          Option.isSome(gate) &&
+          gate.value.active &&
+          notification.sessionId === gate.value.sessionId;
+        if (
+          loadingThisSession &&
+          sessionUpdateCountsAsLoadReplayActivity(notification, gate.value.sessionId)
+        ) {
+          const lastActivityAtMillis = yield* Clock.currentTimeMillis;
+          yield* Ref.set(
+            sessionLoadGateRef,
+            Option.some({
+              ...gate.value,
+              lastActivityAtMillis,
+            }),
+          );
+        }
+        if (sessionUpdateIsReplay(notification)) {
+          return;
+        }
+        const startState = Ref.getUnsafe(startStateRef);
+        if (startState._tag === "Starting") {
+          if (isStartupMetadataUpdate(notification)) {
+            yield* Ref.update(startupMetadataRef, (current) =>
+              [
+                ...current.filter(
+                  (previous) =>
+                    previous.sessionId !== notification.sessionId ||
+                    previous.update.sessionUpdate !== notification.update.sessionUpdate,
+                ),
+                notification,
+              ].slice(-maxStartupMetadataUpdates),
             );
           }
-          if (sessionUpdateIsReplay(notification)) {
-            return;
+          return;
+        }
+        if (loadingThisSession) {
+          if (notification.update.sessionUpdate === "config_option_update") {
+            const candidateConfigOptions = notification.update.configOptions;
+            yield* Ref.update(sessionLoadGateRef, (current) =>
+              Option.isSome(current)
+                ? Option.some({ ...current.value, candidateConfigOptions })
+                : current,
+            );
           }
-          const startState = yield* Ref.get(startStateRef);
-          if (startState._tag === "Starting") {
-            if (isStartupMetadataUpdate(notification)) {
-              yield* Ref.update(startupMetadataRef, (current) =>
-                [
-                  ...current.filter(
-                    (previous) =>
-                      previous.sessionId !== notification.sessionId ||
-                      previous.update.sessionUpdate !== notification.update.sessionUpdate,
-                  ),
-                  notification,
-                ].slice(-maxStartupMetadataUpdates),
-              );
-            }
-            return;
-          }
-          if (loadingThisSession) {
-            if (notification.update.sessionUpdate === "config_option_update") {
-              const candidateConfigOptions = notification.update.configOptions;
-              yield* Ref.update(sessionLoadGateRef, (current) =>
-                Option.isSome(current)
-                  ? Option.some({ ...current.value, candidateConfigOptions })
-                  : current,
-              );
-            }
-            return;
-          }
-          // One runtime projects one root ACP session. Child-session updates need
-          // explicit lineage routing and must never be flattened into this stream.
-          if (
-            startState._tag !== "Started" ||
-            notification.sessionId !== startState.result.sessionId
-          ) {
-            return;
-          }
-          if (
-            !(yield* Ref.get(assistantUpdatesOpenRef)) &&
-            (notification.update.sessionUpdate === "agent_message_chunk" ||
-              notification.update.sessionUpdate === "agent_thought_chunk")
-          ) {
-            return;
-          }
-          yield* processSessionUpdate(notification);
+          return;
+        }
+        yield* forwardSessionUpdate(notification, startState);
+      });
+    yield* acp.handleSessionUpdate((notification) =>
+      notificationSemaphore.withPermit(
+        Effect.suspend(() => {
+          if (Option.isSome(Ref.getUnsafe(terminationErrorRef))) return Effect.void;
+          const startState = Ref.getUnsafe(startStateRef);
+          // Nearly every update belongs to a started session that loads no history.
+          return startState._tag === "Started" && Option.isNone(Ref.getUnsafe(sessionLoadGateRef))
+            ? sessionUpdateIsReplay(notification)
+              ? Effect.void
+              : forwardSessionUpdate(notification, startState)
+            : handleUpdateAroundStart(notification);
         }),
       ),
     );
@@ -2749,6 +2773,9 @@ export const make = (
         ),
       start: () => start,
       getEvents: () => Stream.fromQueue(eventQueue),
+      skipEvents: Effect.sync(() => {
+        eventsSkipped = true;
+      }),
       drainEvents,
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: Ref.get(configOptionsRef),

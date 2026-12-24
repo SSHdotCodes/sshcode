@@ -76,5 +76,8 @@ describe("workflow lead line", () => {
       "Workflow NeurIPS repro: 1 of 4 agents done, 1 need you, 1 working",
     );
     expect(workflowLeadLabel({ ...summary, agents: [] })).toBe("Workflow NeurIPS repro, planning");
+    expect(workflowLeadLabel({ ...summary, agents: [], status: "cancelled" })).toBe(
+      "Workflow NeurIPS repro, cancelled",
+    );
   });
 });

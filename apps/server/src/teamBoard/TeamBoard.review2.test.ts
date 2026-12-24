@@ -34,6 +34,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Git from "../vcs/GitVcsDriver.ts";
 import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
+import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
 import type { BoardMember, BoardTeam } from "./model.ts";
@@ -390,7 +391,7 @@ it.effect(
       expect(steered.some((text) => text.includes("Stop and rebase now"))).toBe(true);
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
           Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provideMerge(fixture),
         ),
@@ -444,7 +445,7 @@ it.effect("applies DispatchModeLimit to idle wait wakes from a lower-privilege s
     });
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+      Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
         Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
         Layer.provideMerge(fixture),
       ),
@@ -623,7 +624,7 @@ it.effect("interleaves runtime dispatch and wait recovery, seed 991728", () =>
         }
       }).pipe(
         Effect.scoped,
-        Effect.provide(Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer)),
+        Effect.provide(Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer)),
       );
     }
   }).pipe(

@@ -5,5 +5,5 @@
     "types": ["node"],
     "lib": ["ESNext", "esnext.disposable"]
   },
-  "include": ["**/*.ts", "../vite.config.ts"]
+  "include": ["**/*.ts", "../vite.config.ts", "../scripts/lib/vitest-*.ts"]
 }

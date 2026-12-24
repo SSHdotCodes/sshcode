@@ -99,6 +99,7 @@ export function hasPendingBackgroundSubagent(
 
 type CompletionHoldingWork = Pick<PendingBackgroundWorkTask, "kind"> & {
   readonly wakesAgent?: true | undefined;
+  readonly usageLimitPause?: OrchestrationV2Subagent["usageLimitPause"];
 };
 
 /** Delays settlement and completion alerts while the provider is expected to resume. */
@@ -109,7 +110,9 @@ export function backgroundWorkHoldsCompletion(
 }
 
 export function backgroundWorkTaskHoldsCompletion(task: CompletionHoldingWork): boolean {
-  return task.kind !== "command" || task.wakesAgent === true;
+  return (
+    task.usageLimitPause === undefined && (task.kind !== "command" || task.wakesAgent === true)
+  );
 }
 
 /**
@@ -307,7 +310,28 @@ export type PendingBackgroundWorkSubagent = Pick<
   readonly runId?: OrchestrationV2Run["id"] | string | null;
   readonly startedAt?: OrchestrationV2Subagent["startedAt"];
   readonly childActivity?: { readonly status: OrchestrationV2Subagent["status"] } | undefined;
+  readonly usageLimitPause?: OrchestrationV2Subagent["usageLimitPause"];
+  readonly completionDelivery?:
+    | Pick<NonNullable<OrchestrationV2Subagent["completionDelivery"]>, "state" | "withNextTurn">
+    | undefined;
 };
+
+/** A batch of results can outlive its children and precede the run that reads it. */
+export const DELEGATED_COMPLETION_TASK_ID = "t3:delegated-completion";
+
+function awaitsCompletionWake(task: PendingBackgroundWorkSubagent) {
+  const delivery = task.completionDelivery;
+  return (
+    task.origin === "app_owned" &&
+    (delivery?.state === "pending" || delivery?.state === "claimed") &&
+    !delivery.withNextTurn &&
+    task.usageLimitPause === undefined &&
+    (task.status === "completed" ||
+      task.status === "failed" ||
+      task.status === "cancelled" ||
+      task.status === "interrupted")
+  );
+}
 
 /**
  * An app-owned subagent runs in its own chat. The lead keeps working while it
@@ -469,8 +493,8 @@ export function pendingBackgroundTurnItems<Item extends PendingBackgroundWorkTur
  * Grok persistent monitors (`dynamic_tool` input with `persistent: true`).
  * Excludes turn items whose run resolves to `rolled_back` (abandoned work);
  * items with a null or absent run id stay eligible (matches SQL shell path).
- * Subagent rows only decide whether an app-owned child chat still runs: its
- * card is listed, or named from the row when no card is loaded, once per child.
+ * List each running child once. A pending result holds completion separately
+ * so it never counts as another running child or grants subagent controls.
  */
 function activeProviderThreadWaitingOnBackgroundWork(input: {
   readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
@@ -532,11 +556,26 @@ export function derivePendingBackgroundWork(input: {
   if (input.latestRun == null) {
     return pullRequestWatchTasks(input.pullRequests);
   }
-  if (!isLatestRunSettledForBackgroundWait(input.latestRun)) {
-    return [];
+  const settled = isLatestRunSettledForBackgroundWait(input.latestRun);
+  if (!settled && input.latestRun.status !== "queued") return [];
+  const work = settled ? collectPendingBackgroundWork(input, new Set()) : [];
+  if (
+    input.subagents?.some(
+      (task) =>
+        awaitsCompletionWake(task) &&
+        !input.runs?.some((run) => run.id === task.runId && run.status === "rolled_back"),
+    )
+  ) {
+    return [
+      ...work,
+      {
+        taskId: DELEGATED_COMPLETION_TASK_ID,
+        kind: "background_task",
+        description: "Delivering subagent results",
+      },
+    ];
   }
-
-  return collectPendingBackgroundWork(input, new Set());
+  return work;
 }
 
 /** The executed run Stop targets for work still attached to a settled thread. */
@@ -587,10 +626,32 @@ export function deriveBackgroundWorkDuringRun(input: {
   return collectPendingBackgroundWork(input, activeRunIds);
 }
 
+const EMPTY_LONG_RUNNING_WORK = {
+  monitorCount: 0,
+  backgroundTaskCount: 0,
+  runningSubagentCount: 0,
+} as const;
+const EMPTY_BACKGROUND_TASKS: ReadonlyArray<PendingBackgroundWorkTask> = [];
+
+function hasAnyBackgroundWorkInputs(input: {
+  readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
+  readonly turnItems: ReadonlyArray<PendingBackgroundWorkTurnItem>;
+  readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
+  readonly subagents?: ReadonlyArray<PendingBackgroundWorkSubagent>;
+}) {
+  return (
+    input.providerThreads.length > 0 ||
+    input.turnItems.length > 0 ||
+    (input.pullRequests?.length ?? 0) > 0 ||
+    (input.subagents?.length ?? 0) > 0
+  );
+}
+
 /** Compact counts for list membership, from the same bounded roster and pending items. */
 export function longRunningWorkForShell(
   input: Parameters<typeof deriveBackgroundWorkDuringRun>[0],
 ) {
+  if (!hasAnyBackgroundWorkInputs(input)) return EMPTY_LONG_RUNNING_WORK;
   const background = deriveBackgroundWorkDuringRun(input);
   // A subagent counts even when its parent is still in the foreground run.
   const all = collectPendingBackgroundWork(input, new Set());
@@ -599,8 +660,10 @@ export function longRunningWorkForShell(
     backgroundTaskCount: background.filter(
       (task) => task.kind !== "monitor" && task.kind !== "subagent",
     ).length,
-    runningSubagentCount: all.filter((task) => task.kind === "subagent" && task.held === undefined)
-      .length,
+    runningSubagentCount: all.filter(
+      (task) =>
+        task.kind === "subagent" && task.held === undefined && task.usageLimitPause === undefined,
+    ).length,
   };
 }
 
@@ -616,6 +679,7 @@ function collectPendingBackgroundWork(
   },
   excludedRunIds: ReadonlySet<string>,
 ): ReadonlyArray<PendingBackgroundWorkTask> {
+  if (!hasAnyBackgroundWorkInputs(input)) return EMPTY_BACKGROUND_TASKS;
   const byTaskId = new Map<string, PendingBackgroundWorkTask>();
 
   const providerThreads =
@@ -661,7 +725,8 @@ function collectPendingBackgroundWork(
     if (
       subagent.origin === "app_owned" &&
       subagent.childThreadId !== null &&
-      isOrchestrationV2WorkActive(subagent.childActivity?.status ?? subagent.status) &&
+      (subagent.usageLimitPause !== undefined ||
+        isOrchestrationV2WorkActive(subagent.childActivity?.status ?? subagent.status)) &&
       !(subagent.runId != null && rolledBackRunIds.has(String(subagent.runId)))
     )
       liveChildren.set(subagent.childThreadId, subagent);
@@ -687,7 +752,12 @@ function collectPendingBackgroundWork(
       continue;
     }
 
-    const task = pendingTaskFromTurnItem(taskId, item);
+    const originalTask = pendingTaskFromTurnItem(taskId, item);
+    const pause =
+      originalTask.kind === "subagent" && originalTask.childThreadId !== undefined
+        ? liveChildren.get(originalTask.childThreadId)?.usageLimitPause
+        : undefined;
+    const task = pause === undefined ? originalTask : { ...originalTask, usageLimitPause: pause };
     if (task.kind === "subagent" && task.childThreadId !== undefined) {
       const previous = subagentTaskByChild.get(task.childThreadId);
       if (previous !== undefined) byTaskId.delete(previous);
@@ -717,6 +787,9 @@ function collectPendingBackgroundWork(
       kind: "subagent",
       ...(description.length === 0 ? {} : { description }),
       childThreadId,
+      ...(subagent.usageLimitPause === undefined
+        ? {}
+        : { usageLimitPause: subagent.usageLimitPause }),
       ...(subagent.startedAt == null ? {} : { startedAt: DateTime.formatIso(subagent.startedAt) }),
       ...(heldRun !== undefined && heldRun.threadId === childThreadId
         ? { held: { runId: heldRun.id, since: DateTime.formatIso(heldRun.requestedAt) } }

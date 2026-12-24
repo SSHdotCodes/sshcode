@@ -43,7 +43,14 @@ describe("deliverThreadSendCompletion", () => {
             const threads = yield* ThreadManagementService.ThreadManagementService.pipe(
               Effect.provide(
                 Layer.mock(ThreadManagementService.ThreadManagementService)({
-                  getThreadShell: (id) => Effect.succeed(id === sender.id ? sender : null),
+                  getThreadShell: (id) =>
+                    Effect.succeed(
+                      id === sender.id
+                        ? sender
+                        : id === targetId
+                          ? { ...liveThreadShell(targetId), title: "Fix the login page" }
+                          : null,
+                    ),
                   getThreadRecords: (_id, fields) =>
                     Effect.succeed(
                       (fields as ReadonlyArray<string>).includes("runs")
@@ -110,6 +117,7 @@ describe("deliverThreadSendCompletion", () => {
                 messageId: msgId,
                 senderThreadId: sender.id,
               },
+              () => Effect.succeed(true),
               fs,
             );
             return dispatched;
@@ -154,7 +162,12 @@ describe("deliverThreadSendCompletion", () => {
           ...liveThreadShell(ThreadId.make("thread:root-user-chat")),
           worktreePath: missingDir,
         };
-        assert.equal((yield* runCase(missingRootChat)).length, 1);
+        const wakes = yield* runCase(missingRootChat);
+        assert.equal(wakes.length, 1);
+        // The row in the chat names the other chat; the agent's own text keeps the id it needs.
+        const wake = wakes[0] as Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
+        assert.equal(wake.notification?.summary, "“Fix the login page” completed");
+        assert.equal(wake.text, `Thread ${targetId} run 1 completed\nAll good.`);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

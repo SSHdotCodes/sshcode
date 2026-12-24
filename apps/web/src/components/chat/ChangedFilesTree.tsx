@@ -1,5 +1,14 @@
 import { type RunId } from "@t3tools/contracts";
-import { type MouseEvent, memo, useCallback, useMemo, useState } from "react";
+import { flushSync } from "react-dom";
+import {
+  type MouseEvent,
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { type TurnDiffFileChange } from "../../types";
 import {
   buildTurnDiffTree,
@@ -8,6 +17,7 @@ import {
 } from "../../lib/turnDiffTree";
 import { ChevronRightIcon, FileDiffIcon } from "lucide-react";
 import { ChevronsDownUp, ChevronsUpDown, Folder, FolderClosed } from "lucide";
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { DiffStatLabel, hasNonZeroStat } from "./DiffStatLabel";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -169,44 +179,47 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
     [allDirectoriesExpanded, expansionStateKey],
   );
 
-  const renderTreeNode = (node: TurnDiffTreeNode, depth: number) => {
+  const rows = useMemo(
+    () => listShownRows(treeNodes, expandedDirectories, allDirectoriesExpanded),
+    [allDirectoriesExpanded, expandedDirectories, treeNodes],
+  );
+  const listRef = useRef<HTMLDivElement>(null);
+  const shown = useRowsNearView(listRef, rows.length);
+
+  const renderRow = ({ node, depth }: ShownRow) => {
     const leftPadding = 8 + depth * 14;
     if (node.kind === "directory") {
       const isExpanded = expandedDirectories[node.path] ?? allDirectoriesExpanded;
       return (
-        <div key={`dir:${node.path}`}>
-          <button
-            type="button"
-            data-scroll-anchor-ignore
-            aria-expanded={isExpanded}
-            className="group flex w-full items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
-            style={{ paddingLeft: `${leftPadding}px` }}
-            onClick={() => toggleDirectory(node.path)}
-          >
-            <ChevronRightIcon
-              aria-hidden="true"
-              className={cn(
-                "size-3.5 shrink-0 text-muted-foreground/70 transition-transform group-hover:text-foreground/80",
-                isExpanded && "rotate-90",
-              )}
-            />
-            <MorphIcon
-              className="size-3.5 shrink-0 text-muted-foreground/75"
-              icon={isExpanded ? Folder : FolderClosed}
-            />
-            <span className="truncate font-mono text-2xs text-muted-foreground/90 group-hover:text-foreground/90">
-              {node.name}
-            </span>
-            {hasNonZeroStat(node.stat) && (
-              <span className="ml-auto shrink-0 font-mono text-3xs tabular-nums">
-                <DiffStatLabel additions={node.stat.additions} deletions={node.stat.deletions} />
-              </span>
+        <button
+          key={`dir:${node.path}`}
+          type="button"
+          data-scroll-anchor-ignore
+          aria-expanded={isExpanded}
+          className="group flex w-full items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
+          style={{ paddingLeft: `${leftPadding}px` }}
+          onClick={() => toggleDirectory(node.path)}
+        >
+          <ChevronRightIcon
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground/70 transition-transform group-hover:text-foreground/80",
+              isExpanded && "rotate-90",
             )}
-          </button>
-          {isExpanded && (
-            <div>{node.children.map((childNode) => renderTreeNode(childNode, depth + 1))}</div>
+          />
+          <MorphIcon
+            className="size-3.5 shrink-0 text-muted-foreground/75"
+            icon={isExpanded ? Folder : FolderClosed}
+          />
+          <span className="truncate font-mono text-2xs text-muted-foreground/90 group-hover:text-foreground/90">
+            {node.name}
+          </span>
+          {hasNonZeroStat(node.stat) && (
+            <span className="ml-auto shrink-0 font-mono text-3xs tabular-nums">
+              <DiffStatLabel additions={node.stat.additions} deletions={node.stat.deletions} />
+            </span>
           )}
-        </div>
+        </button>
       );
     }
 
@@ -247,8 +260,111 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
     );
   };
 
-  return <div className="p-2">{treeNodes.map((node) => renderTreeNode(node, 0))}</div>;
+  return (
+    <div ref={listRef} className="p-2">
+      {shown.before > 0 ? <div aria-hidden style={{ height: shown.before }} /> : null}
+      {rows.slice(shown.first, shown.last).map(renderRow)}
+      {shown.after > 0 ? <div aria-hidden style={{ height: shown.after }} /> : null}
+    </div>
+  );
 });
+
+interface ShownRow {
+  readonly node: TurnDiffTreeNode;
+  readonly depth: number;
+}
+
+/** The tree's rows from top to bottom, without what closed folders hold. */
+function listShownRows(
+  nodes: ReadonlyArray<TurnDiffTreeNode>,
+  expanded: Readonly<Record<string, boolean>>,
+  expandedByDefault: boolean,
+): ReadonlyArray<ShownRow> {
+  const rows: ShownRow[] = [];
+  const add = (siblings: ReadonlyArray<TurnDiffTreeNode>, depth: number) => {
+    for (const node of siblings) {
+      rows.push({ node, depth });
+      if (node.kind === "directory" && (expanded[node.path] ?? expandedByDefault)) {
+        add(node.children, depth + 1);
+      }
+    }
+  };
+  add(nodes, 0);
+  return rows;
+}
+
+/** Up to this many rows are all drawn; a turn that touched a whole repository has thousands. */
+const DRAW_ALL_ROWS = 200;
+/** Folder and file rows are equally high; the drawn ones tell the real height, with any zoom. */
+const ROW_HEIGHT = 28;
+/** Rows drawn beyond the view on both sides, so a quick scroll shows no gap. */
+const ROWS_AROUND_VIEW = 40;
+
+function scrollerOf(element: HTMLElement): HTMLElement | null {
+  let parent = element.parentElement;
+  while (parent !== null && !/auto|scroll/.test(getComputedStyle(parent).overflowY)) {
+    parent = parent.parentElement;
+  }
+  return parent;
+}
+
+/** Which rows of a long list to draw while it scrolls with the chat around it. */
+function useRowsNearView(listRef: { readonly current: HTMLElement | null }, count: number) {
+  const long = count > DRAW_ALL_ROWS;
+  const [view, setView] = useState({ top: 0, height: 0, rowHeight: ROW_HEIGHT });
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!long || list === null) return;
+    const scroller = scrollerOf(list);
+    if (scroller === null) return;
+    const update = () => {
+      const row = list.querySelector<HTMLElement>(":scope > button");
+      const height = scroller.clientHeight;
+      if (row === null || row.offsetHeight === 0 || height === 0) return;
+      const rowHeight = row.offsetHeight;
+      const padding = Number.parseFloat(getComputedStyle(list).paddingTop) || 0;
+      const top = scroller.getBoundingClientRect().top - list.getBoundingClientRect().top - padding;
+      setView((current) =>
+        // The rows around the view cover the steps between.
+        current.height === height &&
+        current.rowHeight === rowHeight &&
+        Math.abs(current.top - top) < (rowHeight * ROWS_AROUND_VIEW) / 4
+          ? current
+          : { top, height, rowHeight },
+      );
+    };
+    update();
+    // Scroll events come before the frame they belong to, so a far jump shows its rows at once.
+    const onScroll = () => flushSync(update);
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const stop = observeResize([scroller, list], update);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      stop();
+    };
+  }, [count, listRef, long]);
+  if (!long) return { first: 0, last: count, before: 0, after: 0 };
+  return evenRowWindow({ count, ...view });
+}
+
+/** The rows to draw of a list of equally high ones, and the room the others take. */
+export function evenRowWindow(input: {
+  readonly count: number;
+  readonly rowHeight: number;
+  /** How far the view's top edge is below the first row's. */
+  readonly top: number;
+  readonly height: number;
+}) {
+  const { count, rowHeight } = input;
+  const clamp = (row: number) => Math.min(count, Math.max(0, row));
+  const drawn = Math.ceil(input.height / rowHeight) + 2 * ROWS_AROUND_VIEW;
+  const first = Math.min(
+    clamp(Math.floor(input.top / rowHeight) - ROWS_AROUND_VIEW),
+    clamp(count - drawn),
+  );
+  const last = clamp(first + drawn);
+  return { first, last, before: first * rowHeight, after: (count - last) * rowHeight };
+}
 
 function collectDirectoryPaths(nodes: ReadonlyArray<TurnDiffTreeNode>): string[] {
   const paths: string[] = [];

@@ -253,10 +253,12 @@ function listsProvider(settings: OpenCodeSettings, providerID: string): boolean 
 function flattenOpenCodeModels(
   input: OpenCodeRuntime.OpenCodeInventory,
   settings: OpenCodeSettings,
+  outputLimits?: Map<string, number>,
 ): ReadonlyArray<ServerProviderModel> {
   const connected = new Set(input.providerList.connected);
   const models: Array<ServerProviderModel> = [];
 
+  outputLimits?.clear();
   for (const provider of input.providerList.all) {
     if (!connected.has(provider.id) || !listsProvider(settings, provider.id)) {
       continue;
@@ -269,8 +271,23 @@ function flattenOpenCodeModels(
       }
 
       const subProvider = nonEmptyTrimmed(provider.name);
+      const slug = `${provider.id}/${model.id}`;
+      // 1.x reserves the entire output limit for compaction unless the
+      // provider reports a separate input limit. Never exhaust the window.
+      const limit = model.limit;
+      if (
+        outputLimits &&
+        limit &&
+        Number.isSafeInteger(limit.output) &&
+        limit.output > 0 &&
+        Number.isSafeInteger(limit.context) &&
+        limit.output < limit.context &&
+        limit.output <= limit.context - (limit.input ?? 0)
+      ) {
+        outputLimits.set(slug, limit.output);
+      }
       models.push({
-        slug: `${provider.id}/${model.id}`,
+        slug,
         name,
         ...(subProvider ? { subProvider } : {}),
         isCustom: false,
@@ -471,6 +488,7 @@ const LAST_LOADED_KEYS = 8;
  * instead of reporting an old list as just checked. `key` names the instance
  * the list belongs to.
  */
+/** Short, as a new model changes nothing on this disk. */
 export const OPENCODE_2_CATALOG_CACHE_MAX_AGE_MS = PROVIDER_STAT_CACHE_MAX_AGE_MS;
 
 export const makeOpenCode2ModelLoader = <E>(
@@ -774,6 +792,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
   cwd: string,
   probeRuntime: Effect.Effect<ProbedOpenCode, OpenCodeRuntime.OpenCodeRuntimeError>,
   loadOpenCode2Models: Effect.Effect<OpenCode2ModelList, OpenCodeRuntime.OpenCodeRuntimeError>,
+  outputLimits?: Map<string, number>,
 ): Effect.fn.Return<
   ServerProviderDraft,
   never,
@@ -790,6 +809,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
     version: string | null = null,
     phase: "version" | "inventory" = "version",
   ) => {
+    outputLimits?.clear();
     const failure = formatOpenCodeProbeError({
       cause,
       isExternalServer,
@@ -843,6 +863,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
   if (probedExit._tag === "Failure") return fallback(Cause.squash(probedExit.cause));
   const probed = probedExit.value;
   if (probed.generation === "v2") {
+    outputLimits?.clear();
     return yield* checkOpenCode2(openCodeSettings, probed.version, checkedAt, loadOpenCode2Models);
   }
   let version: string | null = probed.version;
@@ -905,7 +926,11 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
 
   version = inventoryExit.value.version;
 
-  const inventoryModels = flattenOpenCodeModels(inventoryExit.value.inventory, openCodeSettings);
+  const inventoryModels = flattenOpenCodeModels(
+    inventoryExit.value.inventory,
+    openCodeSettings,
+    outputLimits,
+  );
   const models = providerModelsFromSettings(
     inventoryModels,
     customModels,

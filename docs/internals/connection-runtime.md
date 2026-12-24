@@ -16,6 +16,18 @@ client of a restarted server reconnects in the same second; with a short cap, a
 client that can never connect retries all day. Offline states and authentication
 failures wait for a wakeup instead of spending attempts on unchanged conditions.
 
+A phone has to wait long for a slow link, yet a request sent while a computer was
+away can hang just as long after it is back. So an attempt that hears nothing is
+kept, and every address is dialed again beside it until one of them answers.
+
+The five minutes only bound what a computer that stays off costs. The window asks its
+direct addresses every few seconds of such a wait, without credentials, and retries as
+soon as one answers. T3 Connect is not asked: every client would keep its relay busy.
+
+When T3 Connect itself fails, every client loses it at once, so those retries keep the
+long, spread-out waits. When it answers that only the computer behind it is away, just
+that computer's clients wait, and they retry in step with the outage.
+
 Foregrounding, an explicit retry, and an offline report probe the established
 session, and only a failed probe reconnects. Offline reports are often wrong, for
 example for a loopback server. A long mobile background suspension is the one
@@ -30,6 +42,11 @@ connections by environment. An involuntary disconnect retains the registration
 and cached data. Explicit removal closes the scope and clears credentials,
 projections, and platform-owned state such as drafts. Cloud-account changes apply
 to relay registrations; they must not discard directly paired environments.
+
+The desktop app registers its own server under the identity of the last launch, before the
+server answers, so its saved chats show at once. Removing that registration deletes what the
+window saved for it. So another identity on the same port is only accepted once the app's own
+folder names it too; until then it is some other program.
 
 ## HTTP authorization
 
@@ -66,8 +83,10 @@ on which data is current.
 Servers that advertise `shellThreadFamilies` can omit idle subagent children from shell snapshots.
 Live and queued runs, pending requests, and background work stay in the shell. The
 [thread family](../../packages/client-runtime/src/state/threadFamilies.ts) fills a missing ancestor
-when a nested child wakes. Subagent rosters and queued operations mount the family when they need
-it. An ordinary parent transcript reads specific linked shells as its rows need them. Code that
+when a nested child wakes. A lead can own thousands of finished subagents, so a view of one chat
+mounts only its `newest` part, which names the older ones by id; the whole family is read when
+someone opens that list, or for a queued operation. An ordinary parent transcript reads specific
+linked shells as its rows need them. Code that
 deletes data or a worktree checks the family or the server when a shell row is absent. A disk-cache
 resume requires the same omission selection, and its completion marker unlocks the family
 generation.

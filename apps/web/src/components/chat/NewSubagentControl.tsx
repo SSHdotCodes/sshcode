@@ -16,6 +16,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { LoaderCircleIcon, PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { useKeptText } from "../../hooks/useKeptText";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -54,7 +55,7 @@ export function NewSubagentControl(props: NewSubagentProps) {
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const [open, setOpen] = useState(false);
   // What was typed outlives the popover: closing it by a stray click loses nothing.
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKeptText(`new-subagent:${props.environmentId}:${props.threadId}`);
   const [picked, setPicked] = useState<PickedModel | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

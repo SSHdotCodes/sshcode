@@ -84,6 +84,7 @@ import type { ReviewCommentContext } from "~/reviewCommentContext";
 import { useProjects, useServerConfigs } from "~/state/entities";
 import { useEnvironments } from "~/state/environments";
 import { useEnvironmentQuery } from "~/state/query";
+import { sendOnce } from "~/state/sendOnce";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import {
@@ -1075,10 +1076,9 @@ export function PullRequestDetailPanel({
   const performCommentAction = async (body: string, action: "close" | "reopen") => {
     if (!canWriteSourceControl || pendingAction !== null) return { commentPosted: false };
     setPendingAction(action);
-    const commentResult = await postComment({
-      environmentId,
-      input: { ...reference, body },
-    });
+    const commentResult = await sendOnce([environmentId, reference, body], (clientRequestId) =>
+      postComment({ environmentId, input: { ...reference, clientRequestId, body } }),
+    );
     if (commentResult._tag === "Failure") {
       setPendingAction(null);
       toastManager.add({ type: "error", title: "Could not post the comment" });
@@ -1579,7 +1579,7 @@ export function PullRequestDetailPanel({
   // A host that cannot produce a patch has no Code tab to open. While detail is loading the ghost
   // uses this optimistic tab set to reserve the same chrome; a host without a patch removes Code
   // when its capabilities arrive.
-  // The Guide tab is a beta the pull request's server opts into in Settings → Source Control.
+  // The Guide tab is a beta the pull request's server opts into in Settings › Source Control.
   const reviewGuidesEnabled = useEnvironmentSettings(
     environmentId,
     (settings) => settings.reviewGuidesEnabled,
@@ -2550,7 +2550,7 @@ export function PullRequestDetailPanel({
                     </span>
                   </span>
                   <span aria-hidden className="h-3 w-px shrink-0 bg-border/70" />
-                  <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-2xs text-muted-foreground/65">
+                  <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-2xs text-muted-foreground">
                     {/* An out-of-date base wears the warning on the branch name itself, so the
                         name is amber and pointing at either the name or the mark opens the way
                         out. Up to date, the name keeps its plain tooltip. */}

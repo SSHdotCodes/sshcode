@@ -15,7 +15,7 @@
  * device is what require mode needs.
  *
  * Nothing here reads an address to grant anything: the peer address only picks
- * which half-open table (and enroll limiter) a socket counts against (§9.1).
+ * which half-open table a socket counts against (§9.1).
  *
  * @module E2eSocket
  */
@@ -70,6 +70,7 @@ import { E2eRequestSession } from "../auth/E2eRequestSession.ts";
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as OutsideAgents from "../auth/OutsideAgents.ts";
 import * as SessionInvalidation from "../auth/SessionInvalidation.ts";
+import { noteOwnerPhoneEncryptedConnection } from "../auth/TrustedOwnerKeys.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import * as Enrollment from "./E2eEnrollment.ts";
@@ -282,6 +283,11 @@ export interface SessionLogin {
   readonly session: EnvironmentAuth.AuthenticatedSession;
   /** Resolves when the login is revoked or expires. */
   readonly invalidated: Effect.Effect<void>;
+  /**
+   * Whether a `cloud-connect` login was already trusted as the owner's phone at handshake time.
+   * Binding trust to handshake time ensures `directOwner` and `invalidated` never disagree.
+   */
+  readonly trustedOwnerPhone?: boolean;
 }
 const ReconnectPayload = Schema.Struct({
   v: Schema.Literals([1, 2]),
@@ -306,6 +312,7 @@ export interface E2eSessionContext {
   readonly device?: Devices.Device;
   /** Session mode: the login this socket carries, with its own scopes and revocation. */
   readonly session?: EnvironmentAuth.AuthenticatedSession;
+  readonly trustedOwnerPhone?: boolean;
   readonly socketId: string;
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
@@ -1066,6 +1073,11 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         const overloaded = dropSocket;
         let inner: ReturnType<typeof innerRpcSocket> | undefined;
         let innerHttp: ReturnType<typeof makeInnerHttp> | undefined;
+        let acceptingInput = true;
+        const stopInput = () => {
+          acceptingInput = false;
+          deliver = () => {};
+        };
         const channelGrant = authorized.kind === "channel" ? authorized.grant : undefined;
         // Only the phone's preview channel has a viewer. Other grants retain their
         // existing behavior. Never route an upgrade through main-session HTTP.
@@ -1120,22 +1132,27 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                 Deferred.doneUnsafe(sessionClosed, Effect.succeed(event.reason));
                 return;
               case "rpc":
+                if (!acceptingInput) return;
                 if (inner && !inner.push(event.message)) overloaded();
                 return;
               case "control":
+                if (!acceptingInput) return;
                 if (++pendingControls > MAX_PENDING_CONTROL) return overloaded();
                 Queue.offerUnsafe(controls, event.message);
                 return;
               case "request":
+                if (!acceptingInput) return;
                 // HTTP inside a main session (§8); a channel's one stream (A-E15a.2).
                 if (channelGrant) checkChannelRequest(event.stream, event.head);
                 else if (innerHttp) innerHttp.request(event.stream, event.head, event.fin);
                 else void event.stream.respond({ s: 404 }, true).catch(() => undefined);
                 return;
               case "body":
+                if (!acceptingInput) return;
                 innerHttp?.body(event.stream, event.bytes, event.fin);
                 return;
               case "message":
+                if (!acceptingInput) return;
                 if (preview && !Queue.offerUnsafe(preview.messages, event)) overloaded();
                 return;
               case "stream-end":
@@ -1159,8 +1176,13 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         const control = (message: ControlMessage) =>
           Effect.tryPromise(() => session.sendControl(message)).pipe(Effect.ignore);
         // Bounded: a peer that stopped reading must not hold a removal open (M3).
-        const refuse = (reason: CloseReason) =>
-          control(closeMessage(reason)).pipe(
+        const refuse = (reason: CloseReason) => {
+          stopInput();
+          if (raw.writableLength > SOCKET_BUFFER_LIMIT) {
+            dropSocket();
+            return Effect.void;
+          }
+          return control(closeMessage(reason)).pipe(
             Effect.timeoutOption(REFUSE_MS),
             Effect.andThen(
               Effect.sync(() => {
@@ -1169,6 +1191,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
               }),
             ),
           );
+        };
         if (authorized.kind === "refuse") return yield* refuse(authorized.reason);
         slot.release();
 
@@ -1183,6 +1206,9 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                 deviceId: authorized.login.session.sessionId,
                 devicePublicKey: authorized.key,
                 session: authorized.login.session,
+                ...(authorized.login.trustedOwnerPhone !== undefined
+                  ? { trustedOwnerPhone: authorized.login.trustedOwnerPhone }
+                  : {}),
                 socketId,
                 subject: authorized.login.session.subject,
                 scopes: channelGrant?.scopes ?? authorized.login.session.scopes,
@@ -1258,6 +1284,14 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         if (closed || !wire.ready) return closeSocket(1002);
 
         // --- OPEN ------------------------------------------------------------
+        if (authorized.kind === "session" && authorized.login.trustedOwnerPhone === true) {
+          noteOwnerPhoneEncryptedConnection(authorized.login.session.proofKeyThumbprint);
+        } else if (authorized.kind === "main") {
+          // Beside the session: it writes to disk, and the client is waiting for its first answer.
+          yield* Effect.forkScoped(
+            Effect.uninterruptible(store.noteDeviceEncryptedConnection(authorized.device.id)),
+          );
+        }
         // The only record of which connections run encrypted, and how: a client that falls
         // back to the plain socket leaves no line here.
         const surface = authorized.client.surface;
@@ -1301,6 +1335,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
           Effect.forever(
             Effect.flatMap(Queue.take(controls), (message) => {
               pendingControls--;
+              if (!acceptingInput) return Effect.void;
               if (authorized.kind === "channel") {
                 // The stream layer lets only ping and pong through on channels.
                 if (message.t === "pong" && message.n === liveness.n) liveness.answered = true;
@@ -1387,21 +1422,32 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
           Deferred.await(sessionClosed).pipe(Effect.as(undefined)),
           Deferred.await(gone).pipe(Effect.as(undefined)),
           work,
-          invalidated,
-          Deferred.await(originRemoved),
-          Deferred.await(livenessLost).pipe(Effect.as(undefined)),
+          invalidated.pipe(Effect.tap(() => Effect.sync(stopInput))),
+          Deferred.await(originRemoved).pipe(Effect.tap(() => Effect.sync(stopInput))),
+          Deferred.await(livenessLost).pipe(
+            Effect.tap(() => Effect.sync(stopInput)),
+            Effect.as(undefined),
+          ),
           authorized.kind === "channel"
-            ? authorized.grant.revoked.pipe(Effect.as("grant-expired" as const))
+            ? authorized.grant.revoked.pipe(
+                Effect.tap(() => Effect.sync(stopInput)),
+                Effect.as("grant-expired" as const),
+              )
             : Effect.never,
         ]).pipe(
           Effect.onInterrupt(() =>
             Effect.sync(() => {
+              stopInput();
               // Server shutdown: say so, best effort, before the socket goes.
-              if (!closed)
-                void session.sendControl(closeMessage("shutdown")).catch(() => undefined);
+              if (!closed) {
+                if (raw.writableLength > SOCKET_BUFFER_LIMIT) dropSocket();
+                else void session.sendControl(closeMessage("shutdown")).catch(() => undefined);
+              }
             }),
           ),
         );
+        stopInput();
+        inner?.end();
         if (closed) return;
         // A handler may see the removal first and end the RPC session; still say why.
         // A login has no device to look up: its end arrives through `invalidated`.

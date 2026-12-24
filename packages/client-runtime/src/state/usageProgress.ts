@@ -91,7 +91,7 @@ export function usageProgress(
           ? "Updating…"
           : waiting.length === 1
             ? `Updating ${waiting[0]!.label}…`
-            : `Updating ${waiting.length} environments…`,
+            : `Updating ${waiting.length} computers…`,
   };
 }
 

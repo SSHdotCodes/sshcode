@@ -1,21 +1,29 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type AttachmentCreateUploadUrlInput,
   type AttachmentCreateUploadUrlResult,
   type AttachmentDeleteInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
+import { EnvironmentFetchError, type EnvironmentFetch } from "../e2e/fetch.ts";
 import type { AtomCommand } from "./runtime.ts";
 import {
   clampFileAttachmentUploadBytes,
+  encryptedAttachmentTransfer,
   fileAttachmentTooLargeMessage,
   formatAttachmentSize,
   runAttachmentUploadCycle,
+  sendAttachmentBytes,
+  streamedFileUploadBytes,
   verifyPersistedAttachmentUpload,
+  videoPreviewLoadsByItself,
 } from "./attachments.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -126,6 +134,222 @@ describe("runAttachmentUploadCycle", () => {
   });
 });
 
+/** A server that keeps the bytes of a broken upload, behind a connection the test can break. */
+function uploadServer(options: {
+  /** For each POST, how many bytes arrive before the connection breaks; undefined lets it finish. */
+  readonly breakAfter: (post: number) => number | undefined;
+  readonly resumable?: boolean;
+  readonly loseAnswer?: (post: number) => boolean;
+}) {
+  const state = {
+    held: new Uint8Array(0),
+    offsets: [] as number[],
+    stored: [] as Uint8Array<ArrayBuffer>[],
+    status: undefined as number | undefined,
+    offline: false,
+  };
+  const broken = () => new EnvironmentFetchError("The encrypted connection closed.");
+  const fetch: EnvironmentFetch = async (input, init) => {
+    if (state.offline) throw broken();
+    const url = new URL(String(input));
+    if (init?.method !== "POST") {
+      return options.resumable === false
+        ? new Response("Not Found", { status: 404 })
+        : Response.json({ receivedBytes: state.stored[0]?.length ?? state.held.length });
+    }
+    const post = state.offsets.length;
+    const offset = Number(url.searchParams.get("offset"));
+    state.offsets.push(offset);
+    if (state.status !== undefined) return new Response(null, { status: state.status });
+    let limit = options.breakAfter(post) ?? Number.POSITIVE_INFINITY;
+    const chunks: Uint8Array[] = [state.held.subarray(0, offset)];
+    let sent = 0;
+    for await (const chunk of init.body as ReadableStream<Uint8Array>) {
+      sent += chunk.length;
+      init.onUploadProgress?.(sent);
+      // The client counts bytes the connection never delivered.
+      chunks.push(chunk.subarray(0, Math.max(0, limit)));
+      limit -= chunk.length;
+      if (limit < 0) break;
+    }
+    state.held = new Uint8Array(await new Blob(chunks as Uint8Array<ArrayBuffer>[]).arrayBuffer());
+    if (limit < 0) throw broken();
+    expect(new Headers(init.headers).get("content-length")).toBe(String(sent));
+    state.stored.push(state.held);
+    if (options.loseAnswer?.(post)) throw broken();
+    return new Response(null, { status: 204 });
+  };
+  return { state, fetch };
+}
+
+const uploadBytes = Uint8Array.from({ length: 3_000_000 }, (_, index) => (index * 31) % 251);
+const sameBytes = (stored: Uint8Array) =>
+  stored.length === uploadBytes.length &&
+  stored.every((byte, index) => byte === uploadBytes[index]);
+const transferOf = (
+  fetch: EnvironmentFetch,
+  read = async (offset: number, maxBytes: number) => uploadBytes.slice(offset, offset + maxBytes),
+  onProgress?: (fraction: number) => void,
+) =>
+  encryptedAttachmentTransfer({
+    url: "https://mac.e2e.invalid/api/attachments/upload/token",
+    sizeBytes: uploadBytes.length,
+    mimeType: "video/mp4",
+    fetch,
+    read,
+    onProgress,
+  });
+
+describe("sendAttachmentBytes", () => {
+  it.effect(
+    "finishes one upload through 20 dropped connections, sending only what is missing",
+    () =>
+      Effect.gen(function* () {
+        const server = uploadServer({
+          breakAfter: (post) => (post < 20 ? 100_000 + post * 1_777 : undefined),
+        });
+        let readBytes = 0;
+        const progress: number[] = [];
+        yield* sendAttachmentBytes(
+          transferOf(
+            server.fetch,
+            async (offset, maxBytes) => {
+              const bytes = uploadBytes.slice(offset, offset + maxBytes);
+              readBytes += bytes.length;
+              return bytes;
+            },
+            (fraction) => progress.push(fraction),
+          ),
+        );
+        expect(server.state.offsets).toHaveLength(21);
+        expect(server.state.stored).toHaveLength(1);
+        expect(sameBytes(server.state.stored[0]!)).toBe(true);
+        // Each drop costs at most the chunks in flight, not the whole file again.
+        expect(readBytes).toBeLessThan(uploadBytes.length + 21 * 256 * 1024);
+        expect(progress.at(-1)).toBe(1);
+      }),
+  );
+
+  it.effect("starts over on a server that cannot say how much arrived", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        resumable: false,
+        breakAfter: (post) => (post === 0 ? 700_000 : undefined),
+      });
+      const upload = yield* sendAttachmentBytes(transferOf(server.fetch)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(upload);
+      expect(server.state.offsets).toEqual([0, 0]);
+      expect(sameBytes(server.state.stored[0]!)).toBe(true);
+    }),
+  );
+
+  it.effect("does not send the file twice when only the answer was lost", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({ breakAfter: () => undefined, loseAnswer: () => true });
+      yield* sendAttachmentBytes(transferOf(server.fetch));
+      expect(server.state.stored).toHaveLength(1);
+    }),
+  );
+
+  it.effect("waits out an outage and gives up when none of it ends", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        breakAfter: (post) => (post === 0 ? 1_000_000 : undefined),
+      });
+      const transfer = transferOf(server.fetch);
+      const send = transfer.send;
+      const dropped = {
+        ...transfer,
+        send: (offset: number, signal: AbortSignal) =>
+          send(offset, signal).finally(() => {
+            server.state.offline = server.state.offsets.length === 1;
+          }),
+      };
+      const upload = yield* sendAttachmentBytes(dropped).pipe(Effect.forkChild);
+      yield* TestClock.adjust("60 seconds");
+      server.state.offline = false;
+      yield* TestClock.adjust("15 seconds");
+      yield* Fiber.join(upload);
+      expect(server.state.offsets.at(-1)).toBe(1_000_000);
+
+      server.state.offline = true;
+      const lost = yield* sendAttachmentBytes(transfer).pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("3 minutes");
+      expect(yield* Fiber.join(lost)).toMatchObject({
+        message: "The connection was lost during the upload.",
+      });
+    }),
+  );
+
+  it.effect("reports a refused or unreadable file at once", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({ breakAfter: () => undefined });
+      server.state.status = 507;
+      expect(yield* sendAttachmentBytes(transferOf(server.fetch)).pipe(Effect.flip)).toMatchObject({
+        status: 507,
+        message: "The computer does not have enough free disk space for this file.",
+      });
+      server.state.status = undefined;
+      const gone = transferOf(server.fetch, () => Promise.reject(new Error("ENOENT /private")));
+      expect(yield* sendAttachmentBytes(gone).pipe(Effect.flip)).toMatchObject({
+        message: "The attachment changed or can no longer be read.",
+      });
+      expect(server.state.stored).toEqual([]);
+    }),
+  );
+
+  it.effect("refuses to join a changed file onto bytes already uploaded before a drop", () =>
+    Effect.gen(function* () {
+      const server = uploadServer({
+        breakAfter: (post) => (post === 0 ? 600_000 : undefined),
+      });
+      const current = new Uint8Array(uploadBytes);
+      let firstAttempt = true;
+      const transfer = transferOf(server.fetch, async (offset, maxBytes) => {
+        if (!firstAttempt && offset === 600_000) {
+          // Mutate the file in place with the same length before the resumed read.
+          current[0] = (current[0]! + 1) & 0xff;
+          current[600_000] = (current[600_000]! + 1) & 0xff;
+        }
+        if (offset >= 600_000) firstAttempt = false;
+        return current.slice(offset, offset + maxBytes);
+      });
+      // Flip bytes right after the first drop before resume starts.
+      const originalReceived = transfer.received;
+      const wrapped = {
+        ...transfer,
+        received: async (signal: AbortSignal) => {
+          current[0] = (current[0]! + 1) & 0xff;
+          current[599_999] = (current[599_999]! + 1) & 0xff;
+          return originalReceived(signal);
+        },
+      };
+      const error = yield* sendAttachmentBytes(wrapped).pipe(Effect.flip);
+      expect(error.message).toContain("changed");
+      expect(server.state.stored).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "rejects out-of-range receivedBytes from the server instead of issuing negative lengths",
+    () =>
+      Effect.gen(function* () {
+        const offsets: number[] = [];
+        const error = yield* sendAttachmentBytes({
+          sizeBytes: 100,
+          send: async (offset) => {
+            offsets.push(offset);
+            throw new Error("dropped");
+          },
+          received: async () => 150,
+        }).pipe(Effect.flip);
+        expect(error._tag).toBe("AttachmentTransferError");
+        expect(offsets).toEqual([0]);
+      }),
+  );
+});
+
 describe("verifyPersistedAttachmentUpload", () => {
   it("hits the server on every verification instead of reusing a cached failure", async () => {
     // Mirrors the app's asset URL query atom: SWR-cached with a long stale
@@ -172,6 +396,9 @@ describe("file attachment limits", () => {
     expect(fileAttachmentTooLargeMessage("IMG_2434.mov", maxBytes, maxBytes + 1)).toBe(
       "'IMG_2434.mov' is 52428801 bytes; the limit is 50 MB.",
     );
+    expect(fileAttachmentTooLargeMessage("IMG_2434.mov", 2 * 1024 ** 3, 3 * 1024 ** 3)).toBe(
+      "'IMG_2434.mov' is 3 GB; the limit is 2 GB.",
+    );
   });
 
   it("clamps the advertised limit to the turn contract cap", () => {
@@ -181,12 +408,22 @@ describe("file attachment limits", () => {
     );
   });
 
+  it("lets a client that streams from disk take a larger offer", () => {
+    expect(streamedFileUploadBytes(PROVIDER_SEND_TURN_MAX_FILE_BYTES)).toBe(
+      PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+    );
+    expect(streamedFileUploadBytes(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES * 2)).toBe(
+      PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+    );
+  });
+
   it("formats attachment row sizes", () => {
     expect(formatAttachmentSize(3 * 1024 * 1024)).toBe("3.0 MB");
     expect(formatAttachmentSize(0)).toBe("0 bytes");
     expect(formatAttachmentSize(1)).toBe("1 KB");
     expect(formatAttachmentSize(1_047_552)).toBe("1023 KB");
     expect(formatAttachmentSize(1_047_553)).toBe("1.0 MB");
+    expect(formatAttachmentSize(1.4 * 1024 ** 3)).toBe("1.4 GB");
   });
 
   it("formats small upload limits without rounding them to zero MB", () => {
@@ -212,4 +449,11 @@ describe("file attachment limits", () => {
       "'big.zip' exceeds the 50 MB attachment limit.",
     );
   });
+});
+
+it("leaves a large video for a tap only where its preview would download all of it", () => {
+  const large = 101 * 1024 * 1024;
+  expect(videoPreviewLoadsByItself(large, "https://mac.e2e.invalid/")).toBe(false);
+  expect(videoPreviewLoadsByItself(large, "http://192.168.1.5:3773/")).toBe(true);
+  expect(videoPreviewLoadsByItself(6 * 1024 * 1024, "https://mac.e2e.invalid/")).toBe(true);
 });

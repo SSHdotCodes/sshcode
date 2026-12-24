@@ -25,6 +25,13 @@ import {
 } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionResolver from "./resolver.ts";
+import * as E2eClient from "../e2e/client.ts";
+import {
+  FAKE_ENROLLED_AT,
+  fakeMacPrimitives,
+  memoryTrust,
+  realClock,
+} from "../e2e/fakeMac.test-fixtures.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import { RecentEnvironmentDescriptors } from "../environment/descriptor.ts";
 import * as Persistence from "../platform/persistence.ts";
@@ -1363,59 +1370,178 @@ describe("connectOverRoutes", () => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect("evicts a blackholed keep-alive descriptor check at 500ms and succeeds on retry", () =>
-    Effect.gen(function* () {
-      let attempt = 0;
-      const tailnetUrl = "https://mac.tailnet.ts.net:3773";
-      const driver = yield* ConnectionDriver.make.pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
-              authorizeBearer: () => Effect.die("unused"),
-              authorizeDpop: () => Effect.die("unused"),
-              authorizeDpopHttp: () => Effect.die("unused"),
-              renewDpopBeforeExpiry: () => Effect.die("unused"),
-            }),
-            Layer.succeed(ConnectionResolver.ConnectionResolver, {
-              prepare: () => Effect.die("unused"),
-              prepareForUpdate: () => Effect.die("unused"),
-            }),
-            Layer.succeed(RpcSession.RpcSessionFactory, {
-              connect: () => Effect.die("unused"),
-            }),
-            RpcHttp.layerRemoteHttpClient(async () => {
-              attempt += 1;
-              if (attempt === 1) {
-                return await new Promise<Response>(() => {});
-              }
-              return Response.json({
-                environmentId: "desk",
-                label: "Desk",
-                platform: { os: "darwin", arch: "arm64" },
-                serverVersion: "0.0.0-test",
-                capabilities: { repositoryIdentity: true },
-              });
+  it.effect(
+    "dials a remembered HTTPS direct route without a descriptor preflight when upgrade headers are enabled, while still checking plain HTTP LAN",
+    () =>
+      Effect.gen(function* () {
+        const lanUrl = "http://192.168.1.20:3773/";
+        const tailnetUrl = "https://mac.tailnet.ts.net:3773/";
+        const descriptorFetches: string[] = [];
+        const multiRouteEntry: ConnectionCatalogEntry = {
+          target: new BearerConnectionTarget({
+            environmentId: entry.target.environmentId,
+            label: "Desk",
+            connectionId: "lan",
+          }),
+          profile: Option.some(
+            new BearerConnectionProfile({
+              connectionId: "lan",
+              environmentId: entry.target.environmentId,
+              label: "Desk",
+              httpBaseUrl: lanUrl,
+              wsBaseUrl: "ws://192.168.1.20:3773/",
             }),
           ),
-        ),
-      );
-      const tailnetRoute: ConnectionRoute = {
-        target: routes[1]!.target,
-        profile: Option.some(
-          new BearerConnectionProfile({
-            connectionId: "tailnet",
-            environmentId: EnvironmentId.make("desk"),
-            label: "Desk",
-            httpBaseUrl: tailnetUrl,
-            wsBaseUrl: "wss://mac.tailnet.ts.net:3773",
-          }),
-        ),
-      };
-      const fiber = yield* driver.checkRoute(entry, tailnetRoute).pipe(Effect.forkChild);
-      yield* TestClock.adjust("500 millis");
-      expect(yield* Fiber.join(fiber)).toBe("answered");
-      expect(attempt).toBe(2);
-    }).pipe(Effect.scoped),
+          alternateRoutes: [
+            {
+              target: new BearerConnectionTarget({
+                environmentId: entry.target.environmentId,
+                label: "Desk",
+                connectionId: "tailnet",
+              }),
+              profile: Option.some(
+                new BearerConnectionProfile({
+                  connectionId: "tailnet",
+                  environmentId: entry.target.environmentId,
+                  label: "Desk",
+                  httpBaseUrl: tailnetUrl,
+                  wsBaseUrl: "wss://mac.tailnet.ts.net:3773/",
+                }),
+              ),
+            },
+          ],
+          enabled: true,
+        };
+        const driver = yield* ConnectionDriver.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(RpcSession.WebSocketUpgradeHeaders, true),
+              Layer.succeed(Persistence.EnvironmentCacheStore, {
+                loadShell: () => Effect.succeed(Option.none()),
+                saveShell: () => Effect.void,
+                loadThread: () => Effect.succeed(Option.none()),
+                saveThread: () => Effect.void,
+                removeThread: () => Effect.void,
+                loadServerConfig: () => Effect.succeed(Option.none()),
+                saveServerConfig: () => Effect.void,
+                loadVcsRefs: () => Effect.succeed(Option.none()),
+                saveVcsRefs: () => Effect.void,
+                removeVcsRefs: () => Effect.void,
+                clearVcsRefs: () => Effect.void,
+                loadLastRoute: () => Effect.succeed(Option.some("tailnet")),
+                saveLastRoute: () => Effect.void,
+                clear: () => Effect.void,
+              }),
+              Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+                authorizeBearer: () => Effect.die("unused"),
+                authorizeDpop: () => Effect.die("unused"),
+                authorizeDpopHttp: () => Effect.die("unused"),
+                renewDpopBeforeExpiry: () => Effect.die("unused"),
+              }),
+              Layer.succeed(ConnectionResolver.ConnectionResolver, {
+                prepare: (route) =>
+                  Effect.succeed({
+                    target: route.target,
+                    environmentId: route.target.environmentId,
+                    label: route.target.label,
+                    httpBaseUrl: routeId(route) === "lan" ? lanUrl : tailnetUrl,
+                    socketUrl:
+                      routeId(route) === "lan"
+                        ? "ws://192.168.1.20:3773/ws"
+                        : "wss://mac.tailnet.ts.net:3773/ws",
+                    httpAuthorization: null,
+                  } satisfies PreparedConnection),
+                prepareForUpdate: () => Effect.die("unused"),
+              }),
+              Layer.succeed(RpcSession.RpcSessionFactory, {
+                connect: () =>
+                  Effect.succeed({
+                    client: {} as WsRpcProtocolClient,
+                    initialConfig: Effect.never,
+                    subscribeServerConfig: () => Stream.never,
+                    probe: Effect.void,
+                    closed: Effect.never,
+                    ready: Effect.void,
+                  }),
+              }),
+              RpcHttp.layerRemoteHttpClient(async (input) => {
+                const url = typeof input === "string" ? input : input.toString();
+                descriptorFetches.push(url);
+                // Both HTTP descriptors stall (e.g., dead LAN and blackholed keep-alive on tailnet).
+                return await new Promise<Response>(() => {});
+              }),
+            ),
+          ),
+        );
+
+        const lease = yield* driver.connect(multiRouteEntry, () => Effect.void);
+        expect(routeId({ target: lease.prepared.target, profile: Option.none() })).toBe("tailnet");
+        // Plain HTTP LAN was checked, but HTTPS tailnet dialed immediately without a descriptor fetch.
+        expect(descriptorFetches.some((url) => url.startsWith(lanUrl))).toBe(true);
+        expect(descriptorFetches.some((url) => url.startsWith(tailnetUrl))).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["dead", "slow"] as const)(
+    "checks an address whose first request is %s",
+    (first) =>
+      Effect.gen(function* () {
+        let attempt = 0;
+        const slowAnswers: Array<() => void> = [];
+        const tailnetUrl = "https://mac.tailnet.ts.net:3773";
+        const driver = yield* ConnectionDriver.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+                authorizeBearer: () => Effect.die("unused"),
+                authorizeDpop: () => Effect.die("unused"),
+                authorizeDpopHttp: () => Effect.die("unused"),
+                renewDpopBeforeExpiry: () => Effect.die("unused"),
+              }),
+              Layer.succeed(ConnectionResolver.ConnectionResolver, {
+                prepare: () => Effect.die("unused"),
+                prepareForUpdate: () => Effect.die("unused"),
+              }),
+              Layer.succeed(RpcSession.RpcSessionFactory, {
+                connect: () => Effect.die("unused"),
+              }),
+              RpcHttp.layerRemoteHttpClient(async () => {
+                attempt += 1;
+                if (first === "slow") {
+                  await new Promise<void>((resolve) => slowAnswers.push(resolve));
+                } else if (attempt === 1) {
+                  return await new Promise<Response>(() => {});
+                }
+                return Response.json({
+                  environmentId: "desk",
+                  label: "Desk",
+                  platform: { os: "darwin", arch: "arm64" },
+                  serverVersion: "0.0.0-test",
+                  capabilities: { repositoryIdentity: true },
+                });
+              }),
+            ),
+          ),
+        );
+        const tailnetRoute: ConnectionRoute = {
+          target: routes[1]!.target,
+          profile: Option.some(
+            new BearerConnectionProfile({
+              connectionId: "tailnet",
+              environmentId: EnvironmentId.make("desk"),
+              label: "Desk",
+              httpBaseUrl: tailnetUrl,
+              wsBaseUrl: "wss://mac.tailnet.ts.net:3773",
+            }),
+          ),
+        };
+        const fiber = yield* driver.checkRoute(entry, tailnetRoute).pipe(Effect.forkChild);
+        yield* TestClock.adjust("500 millis");
+        // The second request opened a new connection; an answer to the first still counts.
+        slowAnswers[0]?.();
+        expect(yield* Fiber.join(fiber)).toBe("answered");
+        expect(attempt).toBe(2);
+      }).pipe(Effect.scoped),
   );
 
   it.effect(
@@ -2043,5 +2169,511 @@ it.effect(
       yield* TestClock.adjust("10 seconds");
       expect(yield* Deferred.isDone(mismatchDirectStarted)).toBe(false);
       yield* Fiber.interrupt(mismatchConn);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect.each([
+  {
+    label: "loopback",
+    httpBaseUrl: "http://127.0.0.1:3774/",
+    wsBaseUrl: "ws://127.0.0.1:3774/",
+  },
+  {
+    label: "IP-literal HTTPS",
+    httpBaseUrl: "https://100.127.204.68:3774/",
+    wsBaseUrl: "wss://100.127.204.68:3774/",
+  },
+  {
+    label: "plain HTTP LAN",
+    httpBaseUrl: "http://192.168.1.50:3774/",
+    wsBaseUrl: "ws://192.168.1.50:3774/",
+  },
+])(
+  "re-checks descriptor and falls back to relay when $label occupant changes after preflight even with upgrade headers",
+  ({ httpBaseUrl, wsBaseUrl }) =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const directTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Tower",
+        connectionId: `learned:${environmentId}:${httpBaseUrl}`,
+      });
+      const directRoute: ConnectionRoute = {
+        target: directTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: directTarget.connectionId,
+            environmentId,
+            label: "Tower",
+            httpBaseUrl,
+            wsBaseUrl,
+            learned: true,
+          }),
+        ),
+      };
+      const relayRoute: ConnectionRoute = {
+        target: new RelayConnectionTarget({ environmentId, label: "Tower" }),
+        profile: Option.none(),
+      };
+      const twoRouteEntry: ConnectionCatalogEntry = {
+        ...directRoute,
+        enabled: true,
+        alternateRoutes: [relayRoute],
+      };
+      let descriptorRequests = 0;
+      let descriptorEnvironment = environmentId;
+      const openedTargets: string[] = [];
+      const prepared: PreparedConnection = {
+        environmentId,
+        label: "Tower",
+        httpBaseUrl,
+        socketUrl: `${wsBaseUrl}ws`,
+        httpAuthorization: { _tag: "Bearer", token: "tok" },
+        target: directTarget,
+      };
+      const fakeSession: RpcSession.RpcSession = {
+        client: {} as WsRpcProtocolClient,
+        initialConfig: Effect.succeed({
+          environment: { environmentId, label: "Tower", capabilities: {} },
+        } as never),
+        subscribeServerConfig: () => Stream.empty,
+        ready: Effect.void,
+        probe: Effect.void,
+        closed: Effect.never,
+      };
+      const fakeFetch: typeof globalThis.fetch = async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/.well-known/t3/environment")) {
+          descriptorRequests += 1;
+          return Response.json({
+            environmentId: descriptorEnvironment,
+            label: "Tower",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(fakeFetch),
+            Layer.succeed(RpcSession.WebSocketUpgradeHeaders, true),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.succeed(
+                  route.target._tag === "RelayConnectionTarget"
+                    ? { ...prepared, target: route.target, httpAuthorization: null }
+                    : prepared,
+                ),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: (connection) =>
+                Effect.sync(() => {
+                  openedTargets.push(connection.target._tag);
+                  return fakeSession;
+                }),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      expect(yield* driver.preflight(twoRouteEntry, directRoute)).toBe(true);
+      expect(descriptorRequests).toBe(1);
+
+      descriptorEnvironment = EnvironmentId.make("new-network-other-host");
+      const connected = yield* driver.connect(twoRouteEntry, () => Effect.void);
+      expect(descriptorRequests).toBe(2);
+      expect(openedTargets).toEqual(["RelayConnectionTarget"]);
+      expect(connected.prepared.target).toEqual(relayRoute.target);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "never reuses a cached preflight or prepare-ahead authorization for an HTTPS DNS route that skips checkRoute",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const tailnetUrl = "https://route.test:3774/";
+      const tailnetTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Tower",
+        connectionId: `learned:${environmentId}:https://route.test:3774`,
+      });
+      const tailnetRoute: ConnectionRoute = {
+        target: tailnetTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: tailnetTarget.connectionId,
+            environmentId,
+            label: "Tower",
+            httpBaseUrl: tailnetUrl,
+            wsBaseUrl: "wss://route.test:3774/",
+            learned: true,
+          }),
+        ),
+      };
+      const twoRouteEntry: ConnectionCatalogEntry = {
+        ...tailnetRoute,
+        enabled: true,
+        alternateRoutes: [
+          {
+            target: new RelayConnectionTarget({ environmentId, label: "Tower" }),
+            profile: Option.none(),
+          },
+        ],
+      };
+      let descriptorRequests = 0;
+      let prepareCalls = 0;
+      const fakeSession: RpcSession.RpcSession = {
+        client: {} as WsRpcProtocolClient,
+        initialConfig: Effect.succeed({
+          environment: { environmentId, label: "Tower", capabilities: {} },
+        } as never),
+        subscribeServerConfig: () => Stream.empty,
+        ready: Effect.void,
+        probe: Effect.void,
+        closed: Effect.never,
+      };
+      const fakeFetch: typeof globalThis.fetch = async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/.well-known/t3/environment")) {
+          descriptorRequests += 1;
+          return Response.json({
+            environmentId,
+            label: "Tower",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(fakeFetch),
+            Layer.succeed(RpcSession.WebSocketUpgradeHeaders, true),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.sync(() => {
+                  prepareCalls += 1;
+                  return {
+                    environmentId,
+                    label: `Tower-${prepareCalls}`,
+                    httpBaseUrl: tailnetUrl,
+                    socketUrl: "wss://route.test:3774/ws",
+                    httpAuthorization: { _tag: "Bearer", token: `tok-${prepareCalls}` },
+                    target: route.target,
+                  } satisfies PreparedConnection;
+                }),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () => Effect.succeed(fakeSession),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      // Preflight caches a prepared authorization; connect must still skip checkRoute AND prepare fresh.
+      expect(yield* driver.preflight(twoRouteEntry, tailnetRoute)).toBe(true);
+      expect(descriptorRequests).toBe(1);
+      expect(prepareCalls).toBe(1);
+
+      const fromPreflight = yield* driver.connect(twoRouteEntry, () => Effect.void);
+      expect(descriptorRequests).toBe(1);
+      expect(prepareCalls).toBe(2);
+      expect(fromPreflight.prepared.label).toBe("Tower-2");
+
+      // prepareAhead caches a prepared authorization; connect must still prepare fresh.
+      yield* driver.prepareAhead!(twoRouteEntry, tailnetRoute);
+      yield* Effect.yieldNow;
+      expect(prepareCalls).toBe(3);
+
+      const fromPrepareAhead = yield* driver.connect(twoRouteEntry, () => Effect.void);
+      expect(descriptorRequests).toBe(1);
+      expect(prepareCalls).toBe(4);
+      expect(fromPrepareAhead.prepared.label).toBe("Tower-4");
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "skips descriptor preflight for a direct E2E session-mode route even when upgrade headers are disabled (D3)",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const tailnetUrl = "https://mac.tailnet.ts.net:3773/";
+      const directTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Mac",
+        connectionId: "tailnet-e2e",
+      });
+      const directRoute: ConnectionRoute = {
+        target: directTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: "tailnet-e2e",
+            environmentId,
+            label: "Mac",
+            httpBaseUrl: tailnetUrl,
+            wsBaseUrl: "wss://mac.tailnet.ts.net:3773/",
+            authorization: "t3-connect",
+            learned: true,
+          }),
+        ),
+      };
+      const twoRouteEntry: ConnectionCatalogEntry = {
+        ...directRoute,
+        enabled: true,
+        alternateRoutes: [
+          {
+            target: new RelayConnectionTarget({ environmentId, label: "Mac" }),
+            profile: Option.none(),
+          },
+        ],
+      };
+      const descriptorFetches: string[] = [];
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(async (input) => {
+              descriptorFetches.push(typeof input === "string" ? input : input.toString());
+              return await new Promise<Response>(() => {});
+            }),
+            Layer.succeed(RpcSession.WebSocketUpgradeHeaders, false),
+            E2eClient.layer(
+              {
+                primitives: fakeMacPrimitives,
+                trust: memoryTrust().trust,
+                clock: realClock,
+                enrolledAt: () => FAKE_ENROLLED_AT,
+                openSocket: () => {
+                  throw new Error("unused");
+                },
+                client: { surface: "web", appVersion: "0.0.0-test", os: "macos" },
+              },
+              fetch,
+            ),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.succeed({
+                  environmentId,
+                  label: "Mac",
+                  httpBaseUrl: tailnetUrl,
+                  socketUrl: "wss://mac.tailnet.ts.net:3773/ws",
+                  httpAuthorization: null,
+                  target: route.target,
+                } satisfies PreparedConnection),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () =>
+                Effect.succeed({
+                  client: {} as WsRpcProtocolClient,
+                  initialConfig: Effect.succeed({
+                    environment: { environmentId, label: "Mac", capabilities: {} },
+                  } as never),
+                  subscribeServerConfig: () => Stream.empty,
+                  ready: Effect.void,
+                  probe: Effect.void,
+                  closed: Effect.never,
+                }),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      const connected = yield* driver.connect(twoRouteEntry, () => Effect.void);
+      expect(connected.prepared.target).toEqual(directTarget);
+      expect(descriptorFetches).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "enforces orchestration protocol compatibility in openRoute when skipDescriptor is preserved",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const tailnetTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Mac",
+        connectionId: "tailnet",
+      });
+      const singleEntry: ConnectionCatalogEntry = {
+        target: tailnetTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: "tailnet",
+            environmentId,
+            label: "Mac",
+            httpBaseUrl: "https://mac.tailnet.ts.net:3773/",
+            wsBaseUrl: "wss://mac.tailnet.ts.net:3773/",
+          }),
+        ),
+        enabled: true,
+      };
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(fetch),
+            Layer.succeed(RpcSession.WebSocketUpgradeHeaders, true),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.succeed({
+                  environmentId,
+                  label: "Mac",
+                  httpBaseUrl: "https://mac.tailnet.ts.net:3773/",
+                  socketUrl: "wss://mac.tailnet.ts.net:3773/ws",
+                  httpAuthorization: { _tag: "Bearer", token: "tok" },
+                  target: route.target,
+                  skipDescriptor: true,
+                } satisfies PreparedConnection),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () =>
+                Effect.succeed({
+                  client: {} as WsRpcProtocolClient,
+                  initialConfig: Effect.succeed({
+                    environment: {
+                      environmentId,
+                      label: "Mac",
+                      orchestrationProtocolVersion: 1,
+                      capabilities: {},
+                    },
+                  } as never),
+                  subscribeServerConfig: () => Stream.empty,
+                  ready: Effect.void,
+                  probe: Effect.void,
+                  closed: Effect.never,
+                }),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      const failure = yield* Effect.flip(driver.connect(singleEntry, () => Effect.void));
+      expect(failure._tag).toBe("ConnectionBlockedError");
+      expect(failure.reason).toBe("unsupported");
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "interrupts an in-flight prepare-ahead fiber when connecting over a route that skips checkRoute (D4)",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const tailnetUrl = "https://route.test:3774/";
+      const tailnetTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Tower",
+        connectionId: `learned:${environmentId}:https://route.test:3774`,
+      });
+      const tailnetRoute: ConnectionRoute = {
+        target: tailnetTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: tailnetTarget.connectionId,
+            environmentId,
+            label: "Tower",
+            httpBaseUrl: tailnetUrl,
+            wsBaseUrl: "wss://route.test:3774/",
+            learned: true,
+          }),
+        ),
+      };
+      const singleEntry: ConnectionCatalogEntry = {
+        ...tailnetRoute,
+        enabled: true,
+      };
+      const aheadStarted = yield* Deferred.make<void>();
+      const aheadInterrupted = yield* Deferred.make<void>();
+      let prepareCalls = 0;
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(fetch),
+            Layer.succeed(RpcSession.WebSocketUpgradeHeaders, true),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.suspend(() => {
+                  prepareCalls += 1;
+                  if (prepareCalls === 1) {
+                    return Deferred.succeed(aheadStarted, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() =>
+                        Deferred.succeed(aheadInterrupted, undefined).pipe(Effect.asVoid),
+                      ),
+                    );
+                  }
+                  return Effect.succeed({
+                    environmentId,
+                    label: "Tower",
+                    httpBaseUrl: tailnetUrl,
+                    socketUrl: "wss://route.test:3774/ws",
+                    httpAuthorization: { _tag: "Bearer", token: "fresh" },
+                    target: route.target,
+                  } satisfies PreparedConnection);
+                }),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () =>
+                Effect.succeed({
+                  client: {} as WsRpcProtocolClient,
+                  initialConfig: Effect.succeed({
+                    environment: { environmentId, label: "Tower", capabilities: {} },
+                  } as never),
+                  subscribeServerConfig: () => Stream.empty,
+                  ready: Effect.void,
+                  probe: Effect.void,
+                  closed: Effect.never,
+                }),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      yield* driver.prepareAhead!(singleEntry, tailnetRoute);
+      yield* Deferred.await(aheadStarted);
+
+      yield* driver.connect(singleEntry, () => Effect.void);
+      yield* Deferred.await(aheadInterrupted);
+      expect(prepareCalls).toBe(2);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
 );

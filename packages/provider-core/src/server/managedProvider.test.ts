@@ -108,6 +108,7 @@ const refreshedSnapshotSecond: ServerProvider = {
 /** A host whose settings never change and whose background demand is fixed. */
 function layerProviderHost(input: {
   readonly runBackgroundWork: boolean;
+  readonly initialProbeReady?: Effect.Effect<void>;
   readonly settings?: Pick<ProviderHost.ProviderHost["Service"], "settings">["settings"];
 }) {
   return Layer.succeed(
@@ -126,6 +127,7 @@ function layerProviderHost(input: {
         changes: Stream.empty,
         subscribe: Effect.succeed(Stream.empty),
       },
+      ...(input.initialProbeReady ? { initialProbeReady: input.initialProbeReady } : {}),
       shouldRunBackgroundWork: () => Effect.succeed(input.runBackgroundWork),
       resolveAttachmentPath: () => null,
       credentials: () => Effect.die("unused"),
@@ -422,6 +424,52 @@ describe("makeManagedServerProvider", () => {
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerAlwaysRunTest, TestClock.layer()))),
   );
+  it.effect("a check asked for while the first one is held back is not made twice", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const checks = yield* Ref.make(0);
+      const provider = yield* makeManagedServerProvider<TestSettings>({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        checkProvider: Ref.update(checks, (count) => count + 1).pipe(Effect.as(refreshedSnapshot)),
+        refreshInterval: "1 hour",
+      }).pipe(
+        Effect.provide(
+          layerProviderHost({ runBackgroundWork: true, initialProbeReady: Deferred.await(ready) }),
+        ),
+      );
+      assert.deepStrictEqual(yield* provider.refresh, refreshedSnapshot);
+      yield* Deferred.succeed(ready, undefined);
+      yield* TestClock.adjust("1 minute");
+      assert.strictEqual(yield* Ref.get(checks), 1);
+    }).pipe(Effect.scoped),
+  );
+  it.effect("a check asked for while the first one is held back is not made twice", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const checks = yield* Ref.make(0);
+      const provider = yield* makeManagedServerProvider<TestSettings>({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        checkProvider: Ref.update(checks, (count) => count + 1).pipe(Effect.as(refreshedSnapshot)),
+        refreshInterval: "1 hour",
+      }).pipe(
+        Effect.provide(
+          layerProviderHost({ runBackgroundWork: true, initialProbeReady: Deferred.await(ready) }),
+        ),
+      );
+      assert.deepStrictEqual(yield* provider.refresh, refreshedSnapshot);
+      yield* Deferred.succeed(ready, undefined);
+      yield* TestClock.adjust("1 minute");
+      assert.strictEqual(yield* Ref.get(checks), 1);
+    }).pipe(Effect.scoped),
+  );
   it.effect(
     "runs the initial provider check in the background and streams the refreshed snapshot",
     () =>
@@ -694,14 +742,26 @@ describe("makeManagedServerProvider", () => {
           yield* pass("10 seconds");
           assert.strictEqual(yield* calls, 8);
 
-          // Quiet again (a 20 s wait). A manual refresh restarts the plain interval.
+          // Quiet again (a 20 s wait). A live usage-limits tick must not reset
+          // unchanged backoff and force periodic CLI probes back to the plain interval.
+          yield* pass("5 seconds");
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 12 }],
+          });
+          yield* pass("14 seconds");
+          assert.strictEqual(yield* calls, 8);
+          yield* pass("1 second");
+          assert.strictEqual(yield* calls, 9);
+
+          // A manual refresh restarts the plain interval.
           yield* pass("5 seconds");
           yield* provider.refresh;
-          assert.strictEqual(yield* calls, 9);
-          yield* pass("9 seconds");
-          assert.strictEqual(yield* calls, 9);
-          yield* pass("1 second");
           assert.strictEqual(yield* calls, 10);
+          yield* pass("9 seconds");
+          assert.strictEqual(yield* calls, 10);
+          yield* pass("1 second");
+          assert.strictEqual(yield* calls, 11);
         }),
       ).pipe(Effect.provide(TestClock.layer())),
   );
@@ -1790,5 +1850,246 @@ describe("makeManagedServerProvider", () => {
           "3 recheck ran waits=0",
         ]);
       }),
+  );
+
+  it.effect("runs onSignInFilesChanged before refreshing when a watched sign-in file changes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const signInFile = yield* Ref.make<WatchedSignInFile>({ size: 9, mtimeMs: 1_000 });
+        const fileSystem = FileSystem.makeNoop({
+          stat: () => Ref.get(signInFile).pipe(Effect.map(signInFileInfo)),
+        });
+
+        const hookCalls = yield* Ref.make(0);
+        const checkCalls = yield* Ref.make(0);
+        const initialDone = yield* Deferred.make<void>();
+        const secondDone = yield* Deferred.make<void>();
+        yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checkCalls, (n) => n + 1).pipe(
+            Effect.tap((n) =>
+              n === 1
+                ? Deferred.succeed(initialDone, undefined)
+                : n === 2
+                  ? Deferred.succeed(secondDone, undefined)
+                  : Effect.void,
+            ),
+            Effect.as(refreshedSnapshot),
+          ),
+          refreshInterval: "1 hour",
+          signInFiles: ["/tmp/devin/credentials.toml"],
+          onSignInFilesChanged: Ref.update(hookCalls, (n) => n + 1),
+        }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+
+        yield* Deferred.await(initialDone);
+        // Baseline poll with unchanged file does not trigger hook or refresh.
+        yield* TestClock.adjust("30 seconds");
+        yield* Effect.yieldNow;
+        assert.strictEqual(yield* Ref.get(hookCalls), 0);
+        assert.strictEqual(yield* Ref.get(checkCalls), 1);
+
+        // Mutating the watched sign-in file runs the hook once before refreshing.
+        yield* Ref.set(signInFile, { size: 17, mtimeMs: 2_000 });
+        yield* TestClock.adjust("30 seconds");
+        yield* Deferred.await(secondDone);
+        assert.strictEqual(yield* Ref.get(hookCalls), 1);
+        assert.strictEqual(yield* Ref.get(checkCalls), 2);
+      }),
+    ).pipe(Effect.provide(layerAlwaysRunTest), Effect.provideService(HostProcess.Environment, {})),
+  );
+
+  it.effect(
+    "limits background checks with withBackgroundProbePermit while explicit refreshes bypass it",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const permitStarted = yield* Deferred.make<void>();
+          const releasePermit = yield* Deferred.make<void>();
+          const explicitDone = yield* Deferred.make<void>();
+          let backgroundCalls = 0;
+          let explicitCalls = 0;
+          const host = ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: process.cwd(),
+              baseDir: "/t3",
+              stateDir: "/t3/state",
+              providerStatusCacheDir: "/t3/state/providers",
+              attachmentsDir: "/t3/state/attachments",
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            withBackgroundProbePermit: (effect) =>
+              Deferred.succeed(permitStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePermit)),
+                Effect.andThen(effect),
+              ),
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+          });
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.sync(() => {
+              if (backgroundCalls === 0) {
+                backgroundCalls += 1;
+                return refreshedSnapshot;
+              }
+              explicitCalls += 1;
+              return refreshedSnapshotSecond;
+            }),
+            refreshInterval: "1 hour",
+          }).pipe(Effect.provideService(ProviderHost.ProviderHost, host));
+
+          // Startup background check is blocked inside withBackgroundProbePermit.
+          yield* Deferred.await(permitStarted);
+          assert.strictEqual(backgroundCalls, 0);
+
+          // An explicit refresh runs straight through (waiting only on the already-started
+          // startup check to release the permit once unblocked, so test a second provider
+          // whose explicit check runs independently while the first is gated).
+          const providerB = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.sync(() => {
+              explicitCalls += 1;
+              return refreshedSnapshotSecond;
+            }).pipe(Effect.tap(() => Deferred.succeed(explicitDone, undefined))),
+            refreshInterval: "1 hour",
+          }).pipe(
+            Effect.provideService(
+              ProviderHost.ProviderHost,
+              ProviderHost.ProviderHost.of({
+                ...host,
+                initialProbeReady: Effect.never,
+              }),
+            ),
+          );
+          const manualFiber = yield* providerB.refresh.pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(explicitDone);
+          assert.deepStrictEqual(yield* Fiber.join(manualFiber), refreshedSnapshotSecond);
+          assert.strictEqual(explicitCalls, 1);
+
+          yield* Deferred.succeed(releasePermit, undefined);
+          yield* Effect.yieldNow;
+          assert.deepStrictEqual(yield* provider.getSnapshot, refreshedSnapshot);
+          assert.strictEqual(backgroundCalls, 1);
+        }),
+      ).pipe(Effect.provide(TestClock.layer()), Effect.provideService(HostProcess.Environment, {})),
+  );
+
+  it.effect(
+    "keeps an in-flight enrichment running on an unchanged background check, but restarts it on explicit refresh",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const enrichStarts = yield* Ref.make(0);
+          const enrichInterrupted = yield* Ref.make(0);
+          const firstStarted = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed(refreshedSnapshot),
+            enrichSnapshot: ({ background, runProbe }) => {
+              const body = Effect.gen(function* () {
+                const n = yield* Ref.updateAndGet(enrichStarts, (c) => c + 1);
+                if (n === 1) {
+                  assert.strictEqual(background, true);
+                  yield* Deferred.succeed(firstStarted, undefined);
+                  yield* Deferred.await(releaseFirst);
+                } else {
+                  assert.strictEqual(background, false);
+                }
+              }).pipe(Effect.onInterrupt(() => Ref.update(enrichInterrupted, (c) => c + 1)));
+              return runProbe ? runProbe(body) : body;
+            },
+            refreshInterval: "1 hour",
+          }).pipe(Effect.provide(layerProviderHost({ runBackgroundWork: true })));
+
+          yield* Deferred.await(firstStarted);
+          // A second background check returning identical base findings does not kill enrichment.
+          yield* provider.refreshBackground!;
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(enrichStarts), 1);
+          assert.strictEqual(yield* Ref.get(enrichInterrupted), 0);
+
+          // An explicit refresh still interrupts and restarts enrichment immediately.
+          yield* provider.refresh;
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(enrichInterrupted), 1);
+          assert.strictEqual(yield* Ref.get(enrichStarts), 2);
+          yield* Deferred.succeed(releaseFirst, undefined);
+        }),
+      ).pipe(Effect.provide(TestClock.layer()), Effect.provideService(HostProcess.Environment, {})),
+  );
+
+  it.effect("applies nextPeriodicProbeOffsetFraction once to stagger periodic checks", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checks = yield* Ref.make(0);
+        const host = ProviderHost.ProviderHost.of({
+          paths: {
+            cwd: process.cwd(),
+            baseDir: "/t3",
+            stateDir: "/t3/state",
+            providerStatusCacheDir: "/t3/state/providers",
+            attachmentsDir: "/t3/state/attachments",
+          },
+          settings: {
+            get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+            changes: Stream.empty,
+            subscribe: Effect.succeed(Stream.empty),
+          },
+          nextPeriodicProbeOffsetFraction: () => 0.5,
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+          resolveAttachmentPath: () => null,
+          credentials: () => Effect.die("unused"),
+        });
+        yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.update(checks, (n) => n + 1).pipe(Effect.as(refreshedSnapshot)),
+          refreshInterval: Duration.seconds(10),
+        }).pipe(Effect.provideService(ProviderHost.ProviderHost, host));
+
+        yield* Effect.yieldNow;
+        assert.strictEqual(yield* Ref.get(checks), 1);
+        // Half of the 0.5 offset sooner than the plain 10 s, once. An unchanged check doubles the wait.
+        for (const [seconds, expected] of [
+          [7, 1],
+          [1, 2],
+          [19, 2],
+          [1, 3],
+        ] as const) {
+          yield* TestClock.adjust(`${seconds} seconds`);
+          yield* Effect.yieldNow;
+          assert.strictEqual(yield* Ref.get(checks), expected);
+        }
+      }),
+    ).pipe(Effect.provide(TestClock.layer()), Effect.provideService(HostProcess.Environment, {})),
   );
 });

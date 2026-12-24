@@ -19,9 +19,9 @@ import { cn } from "~/lib/utils";
 const platformName = (platform: DevicePlatform) => (platform === "ios" ? "iOS" : "Android");
 
 export const deviceHubDescription =
-  "Enable this environment to open simulators and emulators, whether they run here or on a remote device host.";
+  "Enable this computer to open simulators and emulators, whether they run here or on a remote device host.";
 export const agentDeviceDescription =
-  "Allow new agent sessions in this environment to start and control local and remote devices, with required tools set up automatically.";
+  "Let agents on this computer start and control local and remote devices, with required tools set up automatically.";
 
 export function platformSetupStatus(state: DeviceServiceState, platform: DevicePlatform) {
   const availability = state.hosts
@@ -41,7 +41,7 @@ export function platformSetupStatus(state: DeviceServiceState, platform: DeviceP
       ready: false,
       message:
         platform === "ios"
-          ? "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components."
+          ? "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings › Components."
           : "The Android SDK is installed, but no virtual device exists. Create one in Android Studio → Device Manager.",
     };
   }
@@ -88,7 +88,7 @@ export function DeviceSetup(props: {
     <>
       <WizardHeader
         title="Set up devices"
-        description="Review what runs on this environment before using simulators and emulators."
+        description="Review what runs on this computer before using simulators and emulators."
       >
         <WizardSteps
           steps={["Device hub", "Simulators", "Agent access"]}
@@ -303,7 +303,7 @@ export function PlatformStatus(props: {
       <MorphIcon
         className={cn(
           "mt-0.5 size-4 shrink-0",
-          props.status.ready ? "text-success" : "text-muted-foreground",
+          props.status.ready ? "text-success-foreground" : "text-muted-foreground",
         )}
         icon={props.status.ready ? CheckGlyph : CircleAlert}
       />

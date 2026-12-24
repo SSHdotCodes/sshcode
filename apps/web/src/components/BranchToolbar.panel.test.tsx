@@ -27,11 +27,8 @@ vi.mock("../composerDraftStore", () => ({
     select({ getDraftThreadByRef: () => null, setDraftThreadContext: vi.fn() }),
 }));
 vi.mock("../state/entities", () => ({
-  useThreadShell: () => ({
-    environmentId: "local",
-    projectId: "project",
-    worktreePath: state.worktreePath,
-  }),
+  useThreadShellPart: (_ref: unknown, select: (shell: unknown) => unknown) =>
+    select({ environmentId: "local", projectId: "project", worktreePath: state.worktreePath }),
   useProject: () => ({ workspaceRoot: "/tmp/project" }),
   useThreadShellsForProjectRefs: () => [],
 }));

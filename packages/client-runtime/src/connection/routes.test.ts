@@ -10,6 +10,7 @@ import {
 import { gitHubRoutingConnectionKey } from "./githubRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  addressAuthenticatesByTlsDnsName,
   addressKeepsItsHost,
   connectionRouteId,
   connectionRouteKind,
@@ -21,6 +22,7 @@ import {
   mergeLearnedRoutes,
   removedWithRelay,
   routeHttpBaseUrl,
+  routeAuthenticatesByTlsDnsName,
   routeKeepsItsHost,
   routesAfterRemoving,
   sessionTrusted,
@@ -734,5 +736,31 @@ describe("learned routes", () => {
     expect(routeKeepsItsHost(direct("tailnet", "https://mac.tailnet.ts.net:3773"))).toBe(true);
     expect(routeKeepsItsHost(direct("loopback", "http://127.0.0.1:3773"))).toBe(true);
     expect(routeKeepsItsHost(direct("lan", "http://192.168.1.10:3773"))).toBe(false);
+  });
+
+  it("authenticates host by TLS DNS name only for non-loopback non-IP https/wss URLs", () => {
+    expect(addressAuthenticatesByTlsDnsName("https://mac.tailnet.ts.net:3773")).toBe(true);
+    expect(addressAuthenticatesByTlsDnsName("wss://mac.tailnet.ts.net:3773/ws")).toBe(true);
+    expect(addressAuthenticatesByTlsDnsName("https://route.test:3774/")).toBe(true);
+    // Loopback, IP literals (IPv4/IPv6/numeric), and plain HTTP must all verify the descriptor.
+    expect(addressAuthenticatesByTlsDnsName("http://127.0.0.1:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://127.0.0.1:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://localhost:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://app.localhost:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://[::1]:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://100.127.204.68:3774")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://[fd7a:115c:a1e0::1]:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("https://2130706433:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("http://mac.tailnet.ts.net:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("http://192.168.1.10:3773")).toBe(false);
+    expect(addressAuthenticatesByTlsDnsName("not a url")).toBe(false);
+
+    expect(routeAuthenticatesByTlsDnsName(RELAY)).toBe(false);
+    expect(routeAuthenticatesByTlsDnsName(direct("tailnet", "https://mac.tailnet.ts.net:3773"))).toBe(
+      true,
+    );
+    expect(routeAuthenticatesByTlsDnsName(direct("ip", "https://100.127.204.68:3774"))).toBe(false);
+    expect(routeAuthenticatesByTlsDnsName(direct("loopback", "http://127.0.0.1:3773"))).toBe(false);
+    expect(routeAuthenticatesByTlsDnsName(direct("lan", "http://192.168.1.10:3773"))).toBe(false);
   });
 });

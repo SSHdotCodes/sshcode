@@ -19,6 +19,8 @@ import type * as AcpCompat from "effect-acp/compat";
 
 import { QA_MODELS, qaConfigOptions } from "./qaFixture.ts";
 
+import { qaJobRequest, qaTeamRequest, qaTeamTasks } from "./qaTeam.ts";
+
 import { beginAcpMockPrompt, makeQaDelays } from "./acpMockCancellationState.ts";
 
 const omitInitializeModelState = process.env.T3_ACP_OMIT_INITIALIZE_MODEL_STATE === "1";
@@ -68,6 +70,11 @@ const emitInterleavedAssistantToolCalls =
 const emitV2Fidelity = process.env.T3_ACP_EMIT_V2_FIDELITY === "1";
 const emitNotice = process.env.T3_ACP_EMIT_NOTICE === "1";
 const vibeRetryOutcome = process.env.T3_ACP_VIBE_RETRY_OUTCOME;
+/** Grok session updates to send, as JSON, before the prompt ends with `T3_ACP_XAI_STOP_REASON`. */
+const xaiSessionUpdates = process.env.T3_ACP_XAI_SESSION_UPDATES;
+const decodeXaiSessionUpdates = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
+);
 const emitGenericToolPlaceholders = process.env.T3_ACP_EMIT_GENERIC_TOOL_PLACEHOLDERS === "1";
 const emitPostSettleMonitorFlow = process.env.T3_ACP_EMIT_POST_SETTLE_MONITOR_FLOW === "1";
 const emitInTurnTaskOutputThenLateDuplicate =
@@ -148,6 +155,8 @@ const emitStaleXAiPromptCompleteBeforeSecondHang =
 const emitOverlappingXAiPromptCompleteOutOfOrder =
   process.env.T3_ACP_EMIT_OVERLAPPING_XAI_PROMPT_COMPLETE_OUT_OF_ORDER === "1";
 const failPrompt = process.env.T3_ACP_FAIL_PROMPT === "1";
+/** Hermes explains a failed turn in this reply, then fails the prompt without a reason. */
+const hermesFailedReply = process.env.T3_ACP_HERMES_FAILED_REPLY;
 // JSON for the `data` of an "Internal error" response to `session/new`, as
 // Antigravity sends when its runtime cannot reach its local harness.
 const newSessionErrorData =
@@ -267,6 +276,13 @@ function promptMentions(prompt: AcpSchema.PromptRequest["prompt"], word: string)
     (part) => part.type === "text" && typeof part.text === "string" && part.text.includes(word),
   );
 }
+
+const promptText = (prompt: AcpSchema.PromptRequest["prompt"]) =>
+  prompt.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+
+/** "qa:say <text>": the rest of the line as the reply, for a look at any Markdown. */
+const qaSaid = (prompt: AcpSchema.PromptRequest["prompt"]) =>
+  /qa:say (.+)/.exec(promptText(prompt))?.[1];
 
 function qaDelegateOptions(prompt: AcpSchema.PromptRequest["prompt"]) {
   for (const part of prompt) {
@@ -1332,6 +1348,24 @@ const program = Effect.gen(function* () {
         }
       }
 
+      if (xaiSessionUpdates !== undefined) {
+        const updates = decodeXaiSessionUpdates(xaiSessionUpdates);
+        for (const update of updates) {
+          yield* Effect.sync(() =>
+            writeJsonRpcNotification(
+              update.sessionUpdate === "agent_message_chunk"
+                ? "session/update"
+                : "_x.ai/session_notification",
+              { sessionId: requestedSessionId, update },
+            ),
+          );
+        }
+        return yield* finishPrompt(
+          requestedSessionId,
+          process.env.T3_ACP_XAI_STOP_REASON === "cancelled" ? "cancelled" : "end_turn",
+        );
+      }
+
       if (vibeRetryOutcome !== undefined) {
         if (vibeRetryOutcome === "recovered") {
           yield* Effect.sync(() =>
@@ -1897,6 +1931,19 @@ const program = Effect.gen(function* () {
         }
       }
 
+      if (hermesFailedReply !== undefined) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: hermesFailedReply },
+          },
+        });
+        return yield* AcpError.AcpRequestError.internalError("Internal error", {
+          details: "admitted_turn_failed",
+        });
+      }
+
       if (failPrompt || promptCount === failPromptOrdinal) {
         return yield* AcpError.AcpRequestError.internalError("Mock prompt failure");
       }
@@ -1947,6 +1994,170 @@ const program = Effect.gen(function* () {
             },
           },
         });
+        return yield* finishPrompt(requestedSessionId, "end_turn");
+      }
+
+      // QA: "qa:team:18" starts 18 subagents with real-looking briefs that work for half an hour;
+      // in every dozen one asks the owner, one fails and three report back within a minute or so.
+      const qaTeam = qaFixture ? qaTeamRequest(promptText(request.prompt)) : null;
+      if (qaTeam !== null) {
+        if (qaMcpServerId === undefined)
+          return yield* AcpError.AcpRequestError.internalError("QA MCP server unavailable");
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: `qa-team-${promptCount}-plan`,
+            content: {
+              type: "text",
+              text: `Splitting this into ${qaTeam.count} areas, one subagent each.`,
+            },
+          },
+        });
+        const { connectionId } = yield* agent.client.connectMcp({ serverId: qaMcpServerId });
+        yield* agent.client.messageMcp({
+          connectionId,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "qa-team", version: "1" },
+          },
+        });
+        yield* agent.client.notifyMcp({ connectionId, method: "notifications/initialized" });
+        const tasks = qaTeamTasks({ ...qaTeam, models: QA_MODELS.map((model) => model.value) });
+        for (const [index, { title, role, task, model }] of tasks.entries()) {
+          const toolCallId = `qa-team-${promptCount}-${index}`;
+          const callArguments = {
+            title,
+            role,
+            task,
+            clientRequestId: `qa-team-${promptCount}-${index}`,
+            ...(model === undefined
+              ? {}
+              : {
+                  target: { providerInstanceId: "acpRegistry_qa", model },
+                  // Without one, a model Auto would not pick is turned down.
+                  modelReason: "The fixture shows every model.",
+                }),
+          };
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              title: "delegate_task",
+              kind: "other",
+              status: "in_progress",
+              rawInput: { server: "t3-code", tool: "delegate_task", arguments: callArguments },
+              _meta: { is_mcp_tool_call: true },
+            },
+          });
+          const outcome = yield* agent.client
+            .messageMcp({
+              connectionId,
+              method: "tools/call",
+              params: { name: "delegate_task", arguments: callArguments },
+            })
+            .pipe(Effect.result);
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              status: outcome._tag === "Success" ? "completed" : "failed",
+            },
+          });
+        }
+        yield* agent.client.disconnectMcp({ connectionId }).pipe(Effect.ignore);
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: `qa-team-${promptCount}-started`,
+            content: {
+              type: "text",
+              text: `All ${qaTeam.count} are working. I'll check each report as it comes in and merge what holds up.`,
+            },
+          },
+        });
+        return yield* finishPrompt(requestedSessionId, "end_turn");
+      }
+
+      // QA: a team member's part, from the "qa:job" line in its brief: a step every few seconds,
+      // then a question, an error or a report.
+      const qaJob = qaFixture ? qaJobRequest(promptText(request.prompt)) : null;
+      if (qaJob !== null) {
+        const say = (id: string, text: string) =>
+          agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `qa-job-${promptCount}-${id}`,
+              content: { type: "text", text },
+            },
+          });
+        const startedAt = yield* Clock.currentTimeMillis;
+        for (
+          let index = 0;
+          (yield* Clock.currentTimeMillis) - startedAt < qaJob.seconds * 1000;
+          index += 1
+        ) {
+          if (index % 4 === 0) yield* say(`say-${index}`, qaJob.saying(index / 4));
+          const step = qaJob.step(index);
+          const toolCallId = `qa-job-${promptCount}-${index}`;
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              title: step.title,
+              kind: step.kind,
+              status: "in_progress",
+              rawInput: step.input,
+            },
+          });
+          // Uneven on purpose, so a big team never updates in one beat.
+          const wait = 3000 + ((process.pid * 7 + index * 1733) % 6000);
+          if (yield* qaDelays.cancelledDuring(requestedSessionId, `${wait} millis`))
+            return yield* finishPrompt(requestedSessionId, "cancelled");
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed" },
+          });
+        }
+        if (qaJob.outcome === "fail")
+          return yield* AcpError.AcpRequestError.internalError(qaJob.error);
+        if (qaJob.outcome === "ask" && qaMcpServerId !== undefined) {
+          const { connectionId } = yield* agent.client.connectMcp({ serverId: qaMcpServerId });
+          yield* agent.client.messageMcp({
+            connectionId,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "qa-job", version: "1" },
+            },
+          });
+          yield* agent.client.notifyMcp({ connectionId, method: "notifications/initialized" });
+          yield* agent.client.messageMcp({
+            connectionId,
+            method: "tools/call",
+            params: {
+              // The lead answers a subagent's plain question; a key is the owner's to give.
+              name: "request_secret",
+              arguments: {
+                label: "Preview test token",
+                reason: "One of the four tests signs in to the preview tab.",
+                clientRequestId: `qa-job-ask-${promptCount}`,
+              },
+            },
+          });
+          yield* agent.client.disconnectMcp({ connectionId }).pipe(Effect.ignore);
+          // Long enough to see a team where one member waits on the owner.
+          yield* Effect.sleep("4 minutes");
+        }
+        yield* say("report", qaJob.report);
         return yield* finishPrompt(requestedSessionId, "end_turn");
       }
 
@@ -2817,7 +3028,9 @@ const program = Effect.gen(function* () {
 
       // QA: "qa:stream" streams a long reply in small chunks for about 30 seconds, the way
       // a model writes, so a profile can see what each streamed chunk costs the UI.
+      // "qa:stream-fast" writes many paragraphs per chunk, faster than the chat view scrolls.
       if (qaFixture && promptMentions(request.prompt, "qa:stream")) {
+        const paragraphs = promptMentions(request.prompt, "qa:stream-fast") ? 12 : 0;
         for (let chunk = 0; chunk < 600; chunk += 1) {
           // Stop ends the stream at once, as a real model does.
           if (cancelledSessions.has(requestedSessionId))
@@ -2832,7 +3045,7 @@ const program = Effect.gen(function* () {
                 text:
                   chunk % 40 === 39
                     ? `\n\n## Part ${(chunk + 1) / 40}\n\n`
-                    : `word${chunk} with \`code\` and **bold** text, `,
+                    : `word${chunk} with \`code\` and **bold** text, ${"\n\nAnother short paragraph.".repeat(paragraphs)}`,
               },
             },
           });
@@ -4153,7 +4366,8 @@ const program = Effect.gen(function* () {
         (qaFixture
           ? promptMentions(request.prompt, "qa:markdown")
             ? QA_MARKDOWN_REPLY
-            : "QA sandbox ready. This is a canned reply from the local fixture."
+            : (qaSaid(request.prompt) ??
+              "QA sandbox ready. This is a canned reply from the local fixture.")
           : "hello from mock");
       if (process.env.T3_ACP_RECITE_INSTRUCTIONS === "1") {
         const firstBlock = request.prompt.find((block) => block.type === "text");

@@ -929,6 +929,127 @@ describe("platform startup isolation", { concurrent: false }, () => {
   );
 });
 
+describe("the desktop app's own server at launch", { concurrent: false }, () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** A launch whose server answers with `answer` once `up`, after one that saw `environment-mine`. */
+  const launch = (input: { readonly hostId: () => string; readonly answer: string }) => {
+    const saved = new Map([
+      [
+        "t3code:desktop-primary-identity",
+        JSON.stringify({ environmentId: "environment-mine", label: "This Mac" }),
+      ],
+    ]);
+    const world = { up: false, saved };
+    vi.stubGlobal("window", {
+      location: { href: "t3code://app/", origin: "t3code://app" },
+      localStorage: {
+        getItem: (key: string) => saved.get(key) ?? null,
+        setItem: (key: string, value: string) => void saved.set(key, value),
+      },
+      desktopBridge: {
+        getClientPlatform: () => "darwin",
+        getHostEnvironmentId: async () => input.hostId(),
+        getLocalEnvironmentBootstraps: () => [
+          {
+            id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+            label: "This Mac",
+            httpBaseUrl: "http://127.0.0.1:42123/",
+            wsBaseUrl: "ws://127.0.0.1:42123/",
+          },
+        ],
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        if (!world.up) throw new TypeError("connection refused");
+        return Response.json({
+          environmentId: input.answer,
+          label: "Renamed Mac",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "0.0.0-test",
+          capabilities: { repositoryIdentity: true },
+        });
+      }),
+    );
+    const seen: string[][] = [];
+    const follow = Effect.gen(function* () {
+      const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+      yield* source.registrations.pipe(
+        Stream.runForEach((entries) =>
+          Effect.sync(() => {
+            seen.push(entries.map(({ target }) => `${target.environmentId} ${target.label}`));
+          }),
+        ),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("2 seconds");
+    });
+    const provide = <A, E>(
+      effect: Effect.Effect<A, E, PlatformConnectionSource.PlatformConnectionSource>,
+    ) =>
+      effect.pipe(
+        Effect.provide(layerPlatformConnectionSource),
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      );
+    return { world, seen, follow, provide };
+  };
+
+  it.effect("is known from the last launch before it answers", () => {
+    const { world, seen, follow, provide } = launch({
+      hostId: () => "environment-mine",
+      answer: "environment-mine",
+    });
+    return provide(
+      Effect.gen(function* () {
+        yield* follow;
+        expect(seen).toEqual([["environment-mine This Mac"]]);
+        world.up = true;
+        yield* TestClock.adjust("4 seconds");
+        expect(seen.at(-1)).toEqual(["environment-mine Renamed Mac"]);
+        expect(world.saved.get("t3code:desktop-primary-identity")).toContain("Renamed Mac");
+      }),
+    );
+  });
+
+  it.effect("is not guessed when the app's folder names another one", () => {
+    const { world, seen, follow, provide } = launch({
+      hostId: () => "environment-new",
+      answer: "environment-new",
+    });
+    return provide(
+      Effect.gen(function* () {
+        yield* follow;
+        expect(seen).toEqual([]);
+        world.up = true;
+        yield* TestClock.adjust("4 seconds");
+        expect(seen).toEqual([["environment-new Renamed Mac"]]);
+      }),
+    );
+  });
+
+  it.effect("is not replaced by a stranger on its port, but by a new folder's server", () => {
+    let hostId = "environment-mine";
+    const { world, seen, follow, provide } = launch({
+      hostId: () => hostId,
+      answer: "environment-other",
+    });
+    return provide(
+      Effect.gen(function* () {
+        world.up = true;
+        yield* follow;
+        // Dropping it would delete its saved chats and the drafts typed for it.
+        yield* TestClock.adjust("1 minute");
+        expect(seen).toEqual([["environment-mine This Mac"]]);
+        hostId = "environment-other";
+        yield* TestClock.adjust("4 seconds");
+        expect(seen.at(-1)).toEqual(["environment-other Renamed Mac"]);
+      }),
+    );
+  });
+});
+
 describe("desktop and visibility wakeups", () => {
   it("maps OS resume, screen unlock, and network changes to fast supervisor wakeups", () => {
     expect(mapDesktopConnectionWakeup("resume")).toBe("application-active-reconnect");

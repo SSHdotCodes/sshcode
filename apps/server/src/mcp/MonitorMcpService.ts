@@ -50,6 +50,22 @@ const monitorFailure = (error: MonitorError) =>
     message: error.message,
   });
 
+/** `(?i)` before a pattern is how most languages ignore case; JavaScript wants a group. */
+const readWakePattern = (pattern: string) => {
+  const source = pattern.startsWith("(?i)") ? `(?i:${pattern.slice(4)})` : pattern;
+  return Effect.try({
+    try: () => {
+      void new RegExp(source);
+      return source;
+    },
+    catch: (cause) =>
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `wakeOn is not a valid JavaScript regex: ${cause instanceof Error ? cause.message : String(cause)}`,
+      }),
+  });
+};
+
 const make = Effect.gen(function* () {
   const monitors = yield* MonitorService.MonitorService;
   const projects = yield* ProjectService.ProjectService;
@@ -58,29 +74,31 @@ const make = Effect.gen(function* () {
 
   const withCaller = <A>(
     scope: McpInvocationContext.McpInvocationScope,
-    operation: string,
+    operation: "monitor_start" | "monitor_stop" | "monitor_list",
     run: (
       thread: NonNullable<import("./threadAccess.ts").Caller["caller"]>,
     ) => Effect.Effect<A, OrchestratorMcpFailure>,
   ) =>
     Effect.gen(function* () {
       const threadScope = yield* McpInvocationContext.requireThreadScope(scope, operation);
-      return yield* executor.withLock(
-        threadScope.thread.threadId,
-        Effect.gen(function* () {
-          const caller = yield* readCaller();
-          yield* assertLiveCaller(caller);
-          if (operation === "monitor_start")
-            yield* assertFullAccess(
-              caller,
-              "Starting shell monitors requires a full-access/default thread.",
-            );
-          return yield* run(caller.caller!);
-        }).pipe(
-          Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-        ),
+      const checked = Effect.gen(function* () {
+        const caller = yield* readCaller();
+        yield* assertLiveCaller(caller);
+        if (operation === "monitor_start")
+          yield* assertFullAccess(
+            caller,
+            "Starting shell monitors requires a full-access/default thread.",
+          );
+        return yield* run(caller.caller!);
+      }).pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       );
+      // Only a start must not cross a Stop of the chat. A stop can wait ten seconds for a job to
+      // save its work: under this lock the user's messages and every other stop would wait too.
+      return yield* operation === "monitor_start"
+        ? executor.withLock(threadScope.thread.threadId, checked)
+        : checked;
     });
 
   const repeatListChecks = makeRepeatChecks();
@@ -96,11 +114,30 @@ const make = Effect.gen(function* () {
             thread.worktreePath ??
             (project._tag === "Some" ? project.value.workspaceRoot : undefined);
           if (cwd === undefined) return yield* unavailable();
+          const { restartable, silenceMs, ...options } = input;
+          // A durable job outlives restarts by itself and has no silence timer.
+          const ignored = input.durable
+            ? [restartable && "restartable", silenceMs !== undefined && "silenceMs"].filter(Boolean)
+            : [];
           const started = yield* monitors
-            .start({ ...input, threadId: thread.id, cwd, requestNamespace: scope.requestNamespace })
+            .start({
+              ...(input.durable ? options : input),
+              ...(typeof input.wakeOn === "string"
+                ? { wakeOn: yield* readWakePattern(input.wakeOn) }
+                : {}),
+              threadId: thread.id,
+              cwd,
+              requestNamespace: scope.requestNamespace,
+            })
             .pipe(Effect.mapError(monitorFailure));
           // Shell is too flexible to refuse on a guess: start it and say why it may stay silent.
-          const warning = monitorBufferingProblem(input.command);
+          const warning =
+            [
+              ignored.length > 0 ? `Durable monitors ignore ${ignored.join(" and ")}.` : undefined,
+              monitorBufferingProblem(input.command),
+            ]
+              .filter(Boolean)
+              .join(" ") || undefined;
           const wakePolicy =
             typeof input.wakeOn === "string"
               ? "Matches + exit"

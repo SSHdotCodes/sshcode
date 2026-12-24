@@ -129,6 +129,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
   it.effect.each([
     ["memory allocation of 65536 bytes failed", "out_of_memory"],
     ["thread panicked: sign-in expired", "sign_in_expired"],
+    ["error: unexpected argument '--listen' found", "rejected_launch"],
     ["thread panicked", undefined],
   ] as const)("only reports a safe classification for %s", ([line, diagnosis]) =>
     Effect.gen(function* () {

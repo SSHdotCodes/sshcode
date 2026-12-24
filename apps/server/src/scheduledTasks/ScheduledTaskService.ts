@@ -50,6 +50,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as OwnerSession from "../auth/OwnerSession.ts";
+import type { AutoModel } from "../modelRouting/AutoModel.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -59,8 +60,19 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTaskState from "./ScheduledTaskState.ts";
+import {
+  pauseQuestionOf,
+  QuietRuns,
+  quietStateAfterEdit,
+  quietStateFromQuestion,
+} from "./QuietRuns.ts";
 import * as ScheduledTaskShells from "./ScheduledTaskShells.ts";
-import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
+import {
+  isMissedFixedTimeRun,
+  isSameSchedule,
+  nextScheduledRunAt,
+  runAtAfterClockSetBack,
+} from "./Schedule.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -199,9 +211,20 @@ const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
 );
 const decodeModelSelectionJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeModelSelection = Schema.decodeUnknownEffect(ScheduledTask.fields.modelSelection);
-const decodeAccountPin = Schema.decodeUnknownEffect(
-  Schema.Struct({ accountPinned: ScheduledTask.fields.accountPinned }),
+/** How the model was chosen, saved beside the selection it belongs to. */
+const decodeModelChoice = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    accountPinned: ScheduledTask.fields.accountPinned,
+    autoModel: ScheduledTask.fields.autoModel,
+  }),
 );
+const modelChoice = (task: {
+  readonly accountPinned?: boolean | undefined;
+  readonly autoModel?: boolean | undefined;
+}) => ({
+  ...(task.accountPinned === true ? { accountPinned: true } : {}),
+  ...(task.autoModel === true ? { autoModel: true } : {}),
+});
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
@@ -232,6 +255,7 @@ interface ScheduledTaskRow {
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  readonly quiet_runs_json: string | null;
 }
 
 interface WebhookDeliveryRow {
@@ -251,9 +275,13 @@ interface WebhookDeliveryRow {
   readonly error: string | null;
 }
 
+type PickForNewChat = AutoModel["Service"]["pickForNewChat"];
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
+    /** The router starts after this service and hands over how a task on Auto picks its model. */
+    readonly useAutoModel: (pickForNewChat: PickForNewChat) => Effect.Effect<void>;
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly listRuns: (
       input: ScheduledTaskListRunsInput,
@@ -310,6 +338,23 @@ function iso(value: DateTime.DateTime): string {
 }
 
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
+
+const INTERRUPTED_RUN = "Run was interrupted by a server restart.";
+
+/** Names one occurrence of a repeating task, so sending it again after a restart adds no second message. */
+const occurrenceKey = (task: Pick<ScheduledTask, "id" | "nextRunAt">) =>
+  `${task.id}:${task.nextRunAt}:scheduled`;
+
+/** Whether a repeating task still owes the occurrence that a server stop or crash cut. */
+function owesCutOccurrence(task: ScheduledTask, now: DateTime.DateTime): boolean {
+  if (!task.enabled || task.schedule.type === "once") return false;
+  const dueAt = Option.getOrUndefined(DateTime.make(task.nextRunAt ?? ""));
+  return (
+    dueAt !== undefined &&
+    DateTime.toEpochMillis(dueAt) <= DateTime.toEpochMillis(now) &&
+    !isMissedFixedTimeRun(task.schedule, dueAt, now)
+  );
+}
 
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
@@ -406,7 +451,8 @@ const decodeRow = (row: ScheduledTaskRow, origin: WebhookOrigin | null = null) =
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const storedSelection = yield* decodeModelSelectionJson(row.model_selection_json);
     const modelSelection = yield* decodeModelSelection(storedSelection);
-    const { accountPinned } = yield* decodeAccountPin(storedSelection);
+    const choice = yield* decodeModelChoice(storedSelection);
+    const pauseQuestion = pauseQuestionOf(row.quiet_runs_json);
     return yield* decodeTask({
       // The stored id decodes through the task schema so a corrupt value fails
       // as a typed parse error, not a `ScheduledTaskId.make` defect.
@@ -419,7 +465,7 @@ const decodeRow = (row: ScheduledTaskRow, origin: WebhookOrigin | null = null) =
       threadId: row.thread_id,
       workspaceStrategy,
       modelSelection,
-      ...(accountPinned === true ? { accountPinned: true } : {}),
+      ...modelChoice(choice),
       runtimeMode: row.runtime_mode,
       interactionMode: row.interaction_mode,
       createdBy: row.created_by,
@@ -432,6 +478,7 @@ const decodeRow = (row: ScheduledTaskRow, origin: WebhookOrigin | null = null) =
       lastRunError: row.last_run_error,
       runCount: row.run_count,
       ...(webhook === undefined ? {} : { webhook }),
+      ...(pauseQuestion === undefined ? {} : { pauseQuestion }),
     });
   }).pipe(
     Effect.mapError((cause) => {
@@ -455,7 +502,7 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
     WHERE enabled = 1 AND next_run_at IS NOT NULL
       AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
     ORDER BY next_run_at ASC, task_id ASC
-  `.pipe(NodeSqliteClient.readOnly);
+  `.pipe(NodeSqliteClient.backgroundRead);
   const tasks: ScheduledTask[] = [];
   for (const row of rows) {
     const decoded = yield* Effect.result(decodeRow(row));
@@ -488,6 +535,7 @@ export const layer = Layer.effect(
     const crypto = yield* Crypto.Crypto;
     const devices = yield* E2eDeviceStore.E2eDeviceStore;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
+    const pickForNewChat = yield* Ref.make<PickForNewChat | null>(null);
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const secretRequests = yield* SecretRequests.SecretRequests;
     const scheduler = yield* Scheduler.Scheduler;
@@ -526,6 +574,12 @@ export const layer = Layer.effect(
       if (Option.isSome(shellSchedules)) yield* shellSchedules.value.refresh;
       yield* PubSub.publish(changesPubSub, undefined);
     });
+    const quietRuns = yield* Effect.serviceOption(QuietRuns);
+    if (Option.isSome(quietRuns))
+      yield* quietRuns.value.changes.pipe(
+        Stream.runForEach(() => PubSub.publish(changesPubSub, undefined)),
+        Effect.forkScoped,
+      );
 
     const { webhooks } = durableState;
     // Move legacy plaintext before serving any reads. The private writes
@@ -535,20 +589,21 @@ export const layer = Layer.effect(
         Pick<ScheduledTaskRow, "task_id" | "webhook_token" | "webhook_secret">
       >`
         SELECT task_id, webhook_token, webhook_secret FROM scheduled_tasks
-        WHERE (webhook_token IS NOT NULL AND webhook_token NOT GLOB 'hook:v1:*')
-           OR (webhook_secret IS NOT NULL AND webhook_secret NOT GLOB 'hook:v1:*')
+        WHERE webhook_token IS NOT NULL OR webhook_secret IS NOT NULL
       `;
       for (const row of rows) {
-        const token = row.webhook_token?.startsWith("hook:v1:")
-          ? row.webhook_token
-          : yield* webhooks.protect(row.task_id, "token", row.webhook_token);
-        const secret = row.webhook_secret?.startsWith("hook:v1:")
-          ? row.webhook_secret
-          : yield* webhooks.protect(row.task_id, "signature", row.webhook_secret);
+        const token = yield* webhooks.migrate(row.task_id, "token", row.webhook_token);
+        const secret = yield* webhooks.migrate(row.task_id, "signature", row.webhook_secret);
+        if (token === row.webhook_token && secret === row.webhook_secret) continue;
         yield* sql`UPDATE scheduled_tasks SET webhook_token=${token}, webhook_secret=${secret} WHERE task_id=${row.task_id}`;
       }
     });
-    yield* sql.withTransaction(migrateHooks);
+    yield* sql.withTransaction(migrateHooks).pipe(
+      Effect.catchTags({
+        ScheduledTaskError: () =>
+          Effect.logWarning("Could not migrate legacy webhook credentials. Will retry on restart."),
+      }),
+    );
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
@@ -573,7 +628,8 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        quiet_runs_json
       FROM scheduled_tasks
       ORDER BY updated_at DESC, task_id ASC
     `.pipe(Effect.flatMap(webhooks.read<ScheduledTaskRow>));
@@ -609,7 +665,8 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        quiet_runs_json
       FROM scheduled_tasks
       WHERE task_id = ${id}
     `.pipe(Effect.flatMap(webhooks.read<ScheduledTaskRow>));
@@ -693,6 +750,7 @@ export const layer = Layer.effect(
         /** False when the save carried no new secret, so a concurrent change survives. */
         readonly secretChanged: boolean;
       },
+      quietState: string | null,
     ) =>
       Effect.gen(function* () {
         const token = yield* webhooks.protect(task.id, "token", webhook.token);
@@ -720,7 +778,8 @@ export const layer = Layer.effect(
           last_run_error,
           run_count,
           webhook_token,
-          webhook_secret
+          webhook_secret,
+          quiet_runs_json
         )
         SELECT
           ${task.id},
@@ -731,7 +790,7 @@ export const layer = Layer.effect(
           ${task.projectId},
           ${task.threadId},
           ${encodeTaskColumn(task.workspaceStrategy)},
-          ${encodeTaskColumn(task.accountPinned ? { ...task.modelSelection, accountPinned: true } : task.modelSelection)},
+          ${encodeTaskColumn({ ...task.modelSelection, ...modelChoice(task) })},
           ${task.runtimeMode},
           ${task.interactionMode},
           ${task.createdBy},
@@ -744,7 +803,8 @@ export const layer = Layer.effect(
           ${task.lastRunError},
           ${task.runCount},
           ${token},
-          ${secret}
+          ${secret},
+          ${quietState}
         WHERE ${requireExisting ? 0 : 1} = 1
            OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
@@ -767,6 +827,7 @@ export const layer = Layer.effect(
           creation_source = excluded.creation_source,
           updated_at = excluded.updated_at,
           next_run_at = excluded.next_run_at,
+          quiet_runs_json = excluded.quiet_runs_json,
           -- Only rotate changes a live token, so a save racing a rotation
           -- cannot bring the old URL back.
           webhook_token = CASE
@@ -872,9 +933,10 @@ export const layer = Layer.effect(
     // Best-effort escape hatch: if anything fails between markRunning and
     // markCompleted, write a full terminal record so runDueTasks neither skips
     // the task forever (it filters out 'running' rows) nor re-fires it
-    // immediately for recurring work. One-shot messages instead retry their
-    // stable dispatch identity, which can safely replay an accepted command.
-    const releaseStuckRun = (task: ScheduledTask, message: string) =>
+    // immediately for recurring work. One-shot messages and runs the server's
+    // stop cut instead retry their stable dispatch identity, which can safely
+    // replay an accepted command.
+    const releaseStuckRun = (task: ScheduledTask, message: string, cut: boolean) =>
       Effect.gen(function* () {
         const now = yield* localNow;
         // Compute the next occurrence from the current row so a schedule
@@ -883,13 +945,14 @@ export const layer = Layer.effect(
         const reread = yield* Effect.result(findTask(task.id));
         if (Result.isSuccess(reread) && reread.success === null) return; // deleted — nothing to release
         const source = Result.isSuccess(reread) && reread.success !== null ? reread.success : task;
+        const again = cut && owesCutOccurrence(source, now);
         yield* sql`
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
               last_run_error = ${message},
-              next_run_at = ${nextRunAt(source, now, source.nextRunAt)},
+              next_run_at = ${again ? source.nextRunAt : nextRunAt(source, now, source.nextRunAt)},
               updated_at = ${iso(now)},
-              run_count = run_count + ${task.schedule.type === "once" ? 0 : 1}
+              run_count = run_count + ${again || task.schedule.type === "once" ? 0 : 1}
           WHERE task_id = ${task.id} AND last_run_status = 'running'
         `;
         yield* notifyChanged;
@@ -923,18 +986,20 @@ export const layer = Layer.effect(
         .pipe(Effect.asVoid);
 
     const hasQueuedOccurrence = Effect.fn("ScheduledTaskService.hasQueuedOccurrence")(function* (
-      taskId: ScheduledTaskId,
+      task: ScheduledTask,
       threadId: ThreadId,
     ) {
       const { runs } = yield* threadManagement.getThreadRecords(threadId, ["runs"]);
+      // This occurrence can already wait there itself when a restart cut its dispatch.
+      const own = `scheduled-task-message:${occurrenceKey(task)}`;
       const messageIds = runs
-        .filter((run) => run.status === "queued")
+        .filter((run) => run.status === "queued" && run.userMessageId !== own)
         .map((run) => run.userMessageId);
       if (messageIds.length === 0) return false;
       const { messages } = yield* threadManagement.getThreadRecords(threadId, ["messages"], {
         messageIds,
       });
-      return messages.some((message) => message.scheduledTaskId === taskId);
+      return messages.some((message) => message.scheduledTaskId === task.id);
     });
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
@@ -985,7 +1050,7 @@ export const layer = Layer.effect(
           active.schedule.type !== "once" &&
           active.threadId !== null
         ) {
-          const queued = yield* hasQueuedOccurrence(active.id, ThreadId.make(active.threadId)).pipe(
+          const queued = yield* hasQueuedOccurrence(active, ThreadId.make(active.threadId)).pipe(
             Effect.orElseSucceed(() => false),
           );
           if (queued) {
@@ -1033,7 +1098,7 @@ export const layer = Layer.effect(
                 `${active.id}:once:${onceRunAt}`
               : trigger === "manual"
                 ? `${active.id}:manual:${yield* crypto.randomUUIDv4().pipe(Effect.mapError((cause) => taskError("Could not generate run id.", { cause })))}`
-                : `${active.id}:${active.nextRunAt}:${trigger}`
+                : occurrenceKey(active)
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
@@ -1142,6 +1207,7 @@ export const layer = Layer.effect(
             if (targetThreadId !== null && !prepareTarget) {
               return yield* sendToTarget();
             }
+            const pick = active.autoModel === true ? yield* Ref.get(pickForNewChat) : null;
             return yield* threadLaunch
               .launch({
                 commandId,
@@ -1153,6 +1219,18 @@ export const layer = Layer.effect(
                 modelSelection: active.modelSelection,
                 // Unpinned tasks use the account with room; a named choice stays exact.
                 preferAccountWithRoom: !active.accountPinned,
+                ...(pick === null
+                  ? {}
+                  : {
+                      pickModel: pick({
+                        projectId: active.projectId,
+                        text: prompt,
+                        attachments: [],
+                        fallback: active.modelSelection,
+                        runtimeMode: active.runtimeMode,
+                        interactionMode: active.interactionMode,
+                      }),
+                    }),
                 runtimeMode: active.runtimeMode,
                 interactionMode: active.interactionMode,
                 workspaceStrategy: yield* runnableWorkspaceStrategy(
@@ -1260,7 +1338,14 @@ export const layer = Layer.effect(
         if (webhook !== undefined && missingTarget !== null)
           return yield* new WebhookDeliverySkipped({ reason: missingTarget });
         return { ...completed, runCount };
-      }).pipe(Effect.onError((cause) => releaseStuckRun(task, errorMessage(cause))));
+      }).pipe(
+        Effect.onError((cause) => {
+          const cut = Cause.hasInterruptsOnly(cause);
+          // Only the server's stop interrupts a scheduled run; its message says so in words.
+          const message = cut && trigger === "scheduled" ? INTERRUPTED_RUN : errorMessage(cause);
+          return releaseStuckRun(task, message, cut);
+        }),
+      );
       // Acquisition and cleanup must remain attached even if dispatch is interrupted.
       return yield* Effect.acquireUseRelease(
         Ref.modify(activeRuns, (active) => {
@@ -1312,7 +1397,7 @@ export const layer = Layer.effect(
       // Only advance the exact row that was due when this poll loaded it.
       if (updated.length === 0) return;
       yield* saveRun({
-        id: CommandId.make(`scheduled-task:${task.id}:${task.nextRunAt}:scheduled`),
+        id: CommandId.make(`scheduled-task:${occurrenceKey(task)}`),
         taskId: task.id,
         projectId: task.projectId,
         scheduledAt: task.nextRunAt!,
@@ -1321,7 +1406,7 @@ export const layer = Layer.effect(
         dispatchedAt: null,
         error: reason,
         threadId: task.threadId,
-        messageId: MessageId.make(`scheduled-task-message:${task.id}:${task.nextRunAt}:scheduled`),
+        messageId: MessageId.make(`scheduled-task-message:${occurrenceKey(task)}`),
         runId: null,
         runStatus: null,
         finishedAt: null,
@@ -1335,8 +1420,44 @@ export const layer = Layer.effect(
       yield* notifyChanged;
     });
 
+    /** Tasks saved later than now date from before the computer's clock was set back. */
+    const realignAfterClockSetBack = Effect.fn("ScheduledTaskService.realignAfterClockSetBack")(
+      function* (now: DateTime.DateTime) {
+        const rows = yield* sql<ScheduledTaskRow>`
+          SELECT * FROM scheduled_tasks
+          WHERE enabled = 1 AND next_run_at > ${iso(now)} AND updated_at > ${iso(now)}
+            AND last_run_status <> 'running'
+        `.pipe(NodeSqliteClient.backgroundRead);
+        let moved = false;
+        for (const row of rows) {
+          const decoded = yield* Effect.result(decodeRow(row));
+          const dueAt = Option.getOrUndefined(DateTime.make(row.next_run_at ?? ""));
+          if (Result.isFailure(decoded) || dueAt === undefined) continue;
+          const next = runAtAfterClockSetBack(decoded.success.schedule, dueAt, now);
+          if (next === null) continue;
+          const updated = yield* sql<{ task_id: string }>`
+            UPDATE scheduled_tasks
+            SET next_run_at = ${iso(next)}, updated_at = ${iso(now)}
+            WHERE task_id = ${row.task_id} AND updated_at = ${row.updated_at}
+              AND next_run_at = ${row.next_run_at} AND enabled = 1
+              AND last_run_status <> 'running'
+            RETURNING task_id
+          `;
+          moved ||= updated.length > 0;
+        }
+        if (moved) yield* notifyChanged;
+      },
+    );
+
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
       const now = yield* localNow;
+      yield* realignAfterClockSetBack(now).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not move schedule tasks after the clock was set back", {
+            cause,
+          }),
+        ),
+      );
       const tasks = yield* listDueTasks(now).pipe(
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
       );
@@ -1364,10 +1485,10 @@ export const layer = Layer.effect(
 
     // Recover from a crash or hard shutdown mid-run: rows stuck in 'running'
     // would otherwise be skipped by the due-task filter forever. The dispatch
-    // may already have gone out before the crash. Recurring work advances and
-    // counts the attempt. One-shot messages keep the occurrence and replay its
-    // stable command identity, so an interrupted delivery is neither lost nor
-    // accepted twice. Schedules are JSON, so recovery runs per row.
+    // may already have gone out before the crash. The occurrence is kept and
+    // replays its stable command identity, so an interrupted delivery is neither
+    // lost nor accepted twice. Recurring work whose time has long passed advances
+    // and counts the attempt. Schedules are JSON, so recovery runs per row.
     yield* Effect.gen(function* () {
       const rows = yield* selectAllRows();
       const stuck = rows.filter((row) => row.last_run_status === "running");
@@ -1379,13 +1500,15 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const decoded = yield* Effect.result(decodeRow(row));
             if (Result.isSuccess(decoded)) {
+              const task = decoded.success;
+              const again = owesCutOccurrence(task, now);
               yield* sql`
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
-                    last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAt(decoded.success, now, decoded.success.nextRunAt)},
+                    last_run_error = ${INTERRUPTED_RUN},
+                    next_run_at = ${again ? task.nextRunAt : nextRunAt(task, now, task.nextRunAt)},
                     updated_at = ${iso(now)},
-                    run_count = run_count + ${decoded.success.schedule.type === "once" ? 0 : 1}
+                    run_count = run_count + ${again || task.schedule.type === "once" ? 0 : 1}
                 WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
               `;
               return;
@@ -1400,7 +1523,7 @@ export const layer = Layer.effect(
             yield* sql`
               UPDATE scheduled_tasks
               SET last_run_status = 'failed',
-                  last_run_error = 'Run was interrupted by a server restart.',
+                  last_run_error = ${INTERRUPTED_RUN},
                   updated_at = ${iso(now)},
                   run_count = run_count + 1
               WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
@@ -1565,7 +1688,14 @@ export const layer = Layer.effect(
             input.workspaceStrategy,
           ),
           modelSelection: input.modelSelection,
-          ...(input.accountPinned === true ? { accountPinned: true } : {}),
+          ...modelChoice({
+            accountPinned: input.accountPinned,
+            autoModel:
+              input.autoModel ??
+              (existingTask?.autoModel === true &&
+                existingTask.modelSelection.instanceId === input.modelSelection.instanceId &&
+                existingTask.modelSelection.model === input.modelSelection.model),
+          }),
           runtimeMode: input.runtimeMode,
           interactionMode: input.interactionMode,
           createdBy: existingTask?.createdBy ?? input.createdBy ?? "user",
@@ -1585,7 +1715,13 @@ export const layer = Layer.effect(
         const newOnceOccurrence =
           schedule.type === "once" &&
           (existingTask === null || !isSameSchedule(existingTask.schedule, schedule));
-        yield* saveTask(task, input.requireExisting === true, newOnceOccurrence, webhook);
+        yield* saveTask(
+          task,
+          input.requireExisting === true,
+          newOnceOccurrence,
+          webhook,
+          quietStateAfterEdit(task.updatedAt),
+        );
         yield* notifyChanged;
         return { task: (yield* findTask(id)) ?? task };
       });
@@ -1596,8 +1732,26 @@ export const layer = Layer.effect(
         ? createLock.withLock(input.commandId, saveDefinition(input))
         : saveDefinition(input);
 
+    /** "Keep running": no answer to give when it was already answered, withdrawn or edited away. */
+    const keepRunning = (id: ScheduledTaskId, questionId: string) =>
+      sql`
+        UPDATE scheduled_tasks
+        SET quiet_runs_json = json_set(quiet_runs_json, '$.keepsRunning', json('true'))
+        WHERE task_id = ${id} AND enabled = 1
+          AND json_extract(quiet_runs_json, '$.questionId') = ${questionId}
+      `.pipe(
+        Effect.mapError((cause) =>
+          taskError("Could not update schedule task.", { taskId: id, cause }),
+        ),
+        Effect.andThen(notifyChanged),
+        Effect.andThen(loadTask(id)),
+        Effect.map((task) => ({ task })),
+      );
+
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = (input) =>
       Effect.gen(function* () {
+        const answers = input.pauseQuestionId ?? null;
+        if (input.enabled && answers !== null) return yield* keepRunning(input.id, answers);
         const existing = yield* loadTask(input.id);
         if (existing.enabled === input.enabled) return { task: existing };
         const now = yield* localNow;
@@ -1606,26 +1760,29 @@ export const layer = Layer.effect(
             ? null
             : nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
         // RETURNING so a task deleted between the load and this UPDATE is a
-        // visible not-found error, not a false success.
-        const updated = yield* sql<{ task_id: string }>`
+        // visible not-found error, not a false success. Resuming starts the count of quiet runs
+        // over; only an edit takes back "Keep running", and a Pause that came after it is too late.
+        yield* sql`
           UPDATE scheduled_tasks
           SET enabled = ${input.enabled ? 1 : 0},
               next_run_at = ${next},
-              updated_at = ${iso(now)}
+              updated_at = ${iso(now)},
+              quiet_runs_json = CASE
+                WHEN ${input.enabled ? 1 : 0} = 1
+                  AND json_extract(quiet_runs_json, '$.keepsRunning') IS NOT 1
+                THEN ${quietStateAfterEdit(iso(now))}
+                ELSE quiet_runs_json
+              END
           WHERE task_id = ${input.id}
-          RETURNING task_id
+            AND (json_extract(quiet_runs_json, '$.keepsRunning') IS NOT 1
+              OR json_extract(quiet_runs_json, '$.questionId') IS NOT ${answers})
         `.pipe(
           Effect.mapError((cause) =>
             taskError("Could not update schedule task.", { taskId: input.id, cause }),
           ),
         );
-        if (updated.length === 0) {
-          return yield* taskError("Schedule task not found.", { taskId: input.id });
-        }
         yield* notifyChanged;
-        return {
-          task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
-        };
+        return { task: yield* loadTask(input.id) };
       });
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
@@ -2611,6 +2768,7 @@ export const layer = Layer.effect(
       recoverDeliveries.pipe(Effect.andThen(runDueTasks())),
     );
     return ScheduledTaskService.of({
+      useAutoModel: (pick) => Ref.set(pickForNewChat, pick),
       list,
       listRuns,
       previewWebhook,

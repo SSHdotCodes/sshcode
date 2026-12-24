@@ -3,7 +3,7 @@ import { FileTree, useFileTree, useFileTreeSelector } from "@pierre/trees/react"
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { cn } from "~/lib/utils";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
 import { PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle } from "~/pierre-tree-theme";
@@ -54,7 +54,7 @@ export function DiffFileTree({
   footer,
   className,
 }: DiffFileTreeProps) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const paths = useMemo(() => entries.map((entry) => entry.path), [entries]);
   const directoryPaths = useMemo(() => collectDirectoryPaths(paths), [paths]);
   const positions = useMemo(() => diffFileTreePositions(paths), [paths]);

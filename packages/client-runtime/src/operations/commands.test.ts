@@ -34,6 +34,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
@@ -59,6 +60,7 @@ import {
   forkThreadFromRun,
   interruptThreadTurn,
   mergeThreadBack,
+  PreparedThreadTurn,
   prepareThreadTurn,
   promoteQueuedRun,
   reorderActiveThread,
@@ -68,6 +70,7 @@ import {
   revertThreadCheckpoint,
   settleThread,
   startThreadTurn,
+  submitPreparedThreadTurn,
   unsettleThread,
   updateProject,
   updateThreadMetadata,
@@ -435,6 +438,49 @@ describe("V2 environment commands", () => {
         expect(launches[0]?.modelSelection).not.toHaveProperty("modelPick");
         expect(JSON.stringify(launches[0])).not.toContain("Debug workflow:");
       }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("asks the server to pick the model, and names nothing as picked, with Auto", () =>
+    Effect.gen(function* () {
+      const launches: OrchestrationV2ThreadLaunchInput[] = [];
+      const supervisor = yield* makeSupervisor({ commands: [], projects: [], launches });
+      const { modelSelection, projectId } = v2Projection.thread;
+      const start = (id: string, choice: { readonly autoModel?: boolean }) =>
+        prepareThreadTurn({
+          commandId: CommandId.make(id),
+          threadId: v2ThreadId,
+          message: { messageId: MessageId.make(id), role: "user", text: "Fix it", attachments: [] },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId,
+              title: "Fix it",
+              modelSelection,
+              modelPick: { model: modelSelection.model, modelPickedAt: 12 },
+              ...choice,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-12-22T00:00:00.000Z",
+            },
+          },
+        }).pipe(
+          // A send made offline waits in the phone's outbox as JSON before it is submitted.
+          Effect.flatMap(Schema.encodeEffect(Schema.fromJsonString(PreparedThreadTurn))),
+          Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(PreparedThreadTurn))),
+          Effect.flatMap(submitPreparedThreadTurn),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        );
+      yield* start("auto", { autoModel: true });
+      yield* start("model", {});
+
+      expect(launches[0]).toMatchObject({ autoModel: true, modelSelection });
+      expect(launches[0]).not.toHaveProperty("modelPick");
+      expect(launches[1]).not.toHaveProperty("autoModel");
+      expect(launches[1]).toHaveProperty("modelPick");
+    }).pipe(Effect.provide(layerTestCrypto)),
   );
 
   it.effect("expands debug when editing a queued message", () =>
@@ -870,13 +916,27 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect.each(["failed", "cancelled"] as const)(
-    "web thread-only Stop dispatches cancellation for a %s pending retry",
+  it.effect.each(["failed", "cancelled", "paused"] as const)(
+    "web thread-only Stop dispatches cancellation for a %s run with recovery pending",
     (status) =>
       Effect.gen(function* () {
         const runId = RunId.make("pending-provider-retry");
+        const resetAt = "2026-06-20T00:00:05.000Z";
         const projection: OrchestrationV2ThreadProjection = {
           ...v2Projection,
+          thread: {
+            ...v2Projection.thread,
+            ...(status === "paused"
+              ? {
+                  limitRecovery: {
+                    runId,
+                    resetAt,
+                    autoResume: true,
+                    delegated: { resetAt, planName: "Pro" },
+                  },
+                }
+              : {}),
+          },
           runs: [
             {
               id: runId,
@@ -888,17 +948,21 @@ describe("V2 environment commands", () => {
               userMessageId: MessageId.make("pending-provider-retry"),
               rootNodeId: null,
               activeAttemptId: null,
-              status,
+              status: status === "paused" ? "failed" : status,
               requestedAt: v2Now,
               startedAt: v2Now,
               completedAt: v2Now,
               checkpointId: null,
               contextHandoffId: null,
-              automaticProviderRetry: {
-                attempt: 1,
-                status: "scheduled",
-                scheduledAt: "2026-06-20T00:00:05.000Z",
-              },
+              ...(status === "paused"
+                ? {}
+                : {
+                    automaticProviderRetry: {
+                      attempt: 1,
+                      status: "scheduled",
+                      scheduledAt: resetAt,
+                    },
+                  }),
             },
           ],
         };
@@ -1631,12 +1695,34 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect.each(["answer", "edit"] as const)(
+  it.effect.each(["answer", "edit", "rewind"] as const)(
     "replays a lost %s receipt once with exactly the same payload",
     (kind) =>
       Effect.gen(function* () {
         const commands: OrchestrationV2Command[] = [];
-        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          projection: {
+            ...v2Projection,
+            checkpoints: [
+              {
+                id: CheckpointId.make("start"),
+                threadId: v2ThreadId,
+                scopeId: CheckpointScopeId.make("scope"),
+                runId: null,
+                nodeId: NodeId.make("node"),
+                parentCheckpointId: null,
+                ordinalWithinScope: 0,
+                appRunOrdinal: null,
+                ref: CheckpointRef.make("refs/t3/start"),
+                status: "ready",
+                files: [],
+                capturedAt: v2Now,
+              },
+            ],
+          },
+        });
         const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
         yield* SubscriptionRef.set(
           supervisor.session,
@@ -1653,18 +1739,23 @@ describe("V2 environment commands", () => {
             },
           }),
         );
-        const send =
-          kind === "answer"
-            ? respondToThreadUserInput({
-                threadId: v2ThreadId,
-                requestId: RuntimeRequestId.make("request"),
-                answers: { question: "yes" },
-                resendAfterSocketLoss: true,
-              })
-            : editQueuedRun({ threadId: v2ThreadId, runId: RunId.make("run"), text: "edited" });
-        yield* send.pipe(
-          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-        );
+        yield* Effect.gen(function* () {
+          if (kind === "answer")
+            yield* respondToThreadUserInput({
+              threadId: v2ThreadId,
+              requestId: RuntimeRequestId.make("request"),
+              answers: { question: "yes" },
+              resendAfterSocketLoss: true,
+            });
+          else if (kind === "rewind")
+            yield* revertThreadCheckpoint({ threadId: v2ThreadId, turnCount: 0 });
+          else
+            yield* editQueuedRun({
+              threadId: v2ThreadId,
+              runId: RunId.make("run"),
+              text: "edited",
+            });
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
         expect(commands).toHaveLength(2);
         expect(commands[1]).toEqual(commands[0]);
       }).pipe(Effect.provide(layerTestCrypto)),

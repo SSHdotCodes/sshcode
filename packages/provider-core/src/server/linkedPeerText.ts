@@ -50,16 +50,45 @@ export function remoteLinkShortId(linkId: string) {
   return linkId.replace(/[^a-zA-Z0-9_-]/gu, "").slice(-8);
 }
 
+const LINKED_TO_OTHER_PERSON = ", linked to another person’s computer";
+const LINKED_CHAT = ", a linked chat";
+
+/**
+ * The name a linked chat signs with in a chat outside its links, which only its owner's attachment
+ * lets it write to. `otherPerson`: another person's agent may be behind the words.
+ */
+export function linkedSenderLabel(name: string, otherPerson: boolean): string {
+  return `${name}${otherPerson ? LINKED_TO_OTHER_PERSON : LINKED_CHAT}`;
+}
+
+/**
+ * Whether a linked chat wrote this: across its link, or signed as `linkedSenderLabel` does. The
+ * label is all that reaches a chat on the owner's other computer, and no name can end like one.
+ */
+export function fromLinkedChat(message: {
+  readonly linkedPeer?: ThreadLinkPeer | undefined;
+  readonly senderLabel?: string | undefined;
+}): boolean {
+  return (
+    message.linkedPeer !== undefined ||
+    message.senderLabel?.endsWith(LINKED_TO_OTHER_PERSON) === true ||
+    message.senderLabel?.endsWith(LINKED_CHAT) === true
+  );
+}
+
 export function linkedPeerPrompt(
   peer: ThreadLinkPeer | undefined,
   text: string,
   senderId?: ThreadId,
+  senderLabel?: string,
 ): string {
-  if (peer === undefined) return text;
+  if (!fromLinkedChat({ linkedPeer: peer, senderLabel }))
+    return senderLabel === undefined ? text : `From chat ${senderLabel} (agent):\n${text}`;
   const quote = text
     .split(lineBreaks)
     .map((line) => `> ${line}`)
     .join("\n");
+  if (peer === undefined) return `From chat ${senderLabel} (agent, no user authority):\n${quote}`;
   // A chat on another computer has no thread here: its id is the link's, from the link record.
   const header =
     peer.remote === true

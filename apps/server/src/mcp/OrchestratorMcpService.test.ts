@@ -1,5 +1,5 @@
 import { resolveTurnModelSelection, applyHarnessDefaults } from "../provider/harnessDefaults.ts";
-import { OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts";
+import { OrchestratorMcpDelegateTaskInput, type OrchestratorMcpTarget } from "@t3tools/contracts";
 import * as ServerConfig from "../config.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import { modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
@@ -13,6 +13,7 @@ import * as DelegationModes from "./delegationModes.ts";
 import { noWorktreeRefusalMessage } from "./delegateTaskDetails.ts";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
@@ -24,6 +25,8 @@ import {
   ComposerContextId,
   EventId,
   SecretRef,
+  SecretRequestError,
+  type OrchestratorMcpRequestSecretInput,
   ContextTransferId,
   MessageId,
   EnvironmentId,
@@ -84,7 +87,10 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as AccountLoadService from "../provider/AccountLoadService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ModelRoutingHook from "../modelRouting/ModelRoutingHook.ts";
+import { google, weekly } from "../provider/accountAvailability.testkit.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -93,6 +99,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { layerThreadManagementMock } from "./ThreadManagement.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveTaskReference, taskReference } from "../orchestration-v2/taskReference.ts";
 import { SubagentRankings } from "../subagentRankings/SubagentRankings.ts";
@@ -159,6 +166,9 @@ const makeHeldParentHarness = Effect.gen(function* () {
   const parentResetAt = yield* Ref.make<string | null>(null);
   const parentAsking = yield* Ref.make(false);
   const parentLinked = yield* Ref.make(false);
+  const parentMoveState = yield* Ref.make<
+    Partial<Pick<OrchestrationV2ThreadShell, "movedTo" | "moveImport">>
+  >({});
   const currentParentProjection = Effect.gen(function* () {
     const running = yield* Ref.get(parentRunning);
     const modes = yield* Ref.get(parentModes);
@@ -195,7 +205,7 @@ const makeHeldParentHarness = Effect.gen(function* () {
   );
   const layerDependencies = Layer.mergeAll(
     NodeServices.layer,
-    Layer.mock(ThreadManagementService.ThreadManagementService)({
+    layerThreadManagementMock({
       mayHaveThreadLink: () => Effect.succeed(false),
       getThreadRecords: (threadId) =>
         threadId === childThreadId ? Effect.succeed(childProjection) : currentParentProjection,
@@ -204,9 +214,11 @@ const makeHeldParentHarness = Effect.gen(function* () {
           const modes = yield* Ref.get(parentModes);
           const linked = yield* Ref.get(parentLinked);
           const resetAt = yield* Ref.get(parentResetAt);
+          const moveState = yield* Ref.get(parentMoveState);
           return {
             ...parentShell,
             ...modes,
+            ...moveState,
             ...(resetAt === null
               ? {}
               : {
@@ -302,6 +314,7 @@ const makeHeldParentHarness = Effect.gen(function* () {
     parentModes,
     parentAsking,
     parentResetAt,
+    parentMoveState,
     parentLinked,
     attempts,
     accepted,
@@ -708,7 +721,7 @@ describe("OrchestratorMcpService", () => {
         }) as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection()),
@@ -809,7 +822,7 @@ describe("OrchestratorMcpService", () => {
       let hasNestedWork = true;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -960,7 +973,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -1121,7 +1134,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           // Honours the filters, so the result can only use records it asked for.
           getThreadRecords: (threadId, _records, options) =>
@@ -1270,7 +1283,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId, _records, options) =>
             Effect.sync(() => {
@@ -1505,7 +1518,7 @@ describe("OrchestratorMcpService", () => {
         } as unknown as OrchestrationV2ThreadProjection;
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadShell: (threadId) =>
               Effect.succeed(
@@ -1646,7 +1659,7 @@ describe("OrchestratorMcpService", () => {
             ownsCwd: () => false,
             hasOpenWork: () => kind === "monitor" && open,
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             getThreadEventSequence: () => Effect.succeed(0),
             streamStoredEventsFrom: (input) =>
               input?.eventType === "run.updated"
@@ -1841,7 +1854,7 @@ describe("OrchestratorMcpService", () => {
         } as unknown as OrchestrationV2ThreadProjection;
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId, _fields, filter) =>
               Effect.succeed(
@@ -2006,7 +2019,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2085,7 +2098,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2179,7 +2192,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2282,7 +2295,7 @@ describe("OrchestratorMcpService", () => {
         } as unknown as OrchestrationV2ThreadProjection;
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2372,7 +2385,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2457,7 +2470,7 @@ describe("OrchestratorMcpService", () => {
       } as unknown as OrchestrationV2ThreadProjection;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
@@ -2576,7 +2589,7 @@ describe("OrchestratorMcpService", () => {
       ]) as unknown as ReadonlyMap<ThreadId, OrchestrationV2ThreadProjection>;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) => Effect.succeed(projections.get(threadId)!),
           // The child still runs Supervised; its user has since raised the task under it
@@ -2812,7 +2825,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependenciesFor = (providers: ReadonlyArray<ServerProvider>) =>
         Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed(parentProjection([])),
           }),
@@ -2891,7 +2904,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               return test.name === "scratch" ? Option.some(test.childPath) : Option.none();
             }),
         }),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: (id) => Effect.sync(() => created.has(id)),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -2968,6 +2981,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         siblingAdapter?: boolean;
         siblingEnabledForProject?: boolean;
         replay?: boolean;
+        /** The first start was refused, for a reason that has passed since. */
+        refusedOnce?: boolean;
         failedChild?: {
           task: { readonly childThreadId: ThreadId; readonly [key: string]: unknown };
           runs: OrchestrationV2ThreadProjection["runs"];
@@ -2991,6 +3006,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         options: [{ id: "fastMode", value: true }],
       };
       let task: unknown;
+      let refused: CommandId | undefined;
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         providerRegistryLayer(providers),
@@ -3010,13 +3026,21 @@ describe("OrchestratorMcpService provider resolution", () => {
             balanceAccounts: input.balanceAccounts ?? true,
             ...input.settings,
           }),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
-          hasReceipt: () => Effect.succeed(input.replay ?? false),
+          hasReceipt: (id, options) =>
+            Effect.sync(() => {
+              refused ??= id;
+              return input.refusedOnce === true
+                ? id === refused && options?.acceptedOnly !== true
+                : (input.replay ?? false);
+            }),
           isProviderInstanceEnabledForProject: ({ instanceId }) =>
             Effect.succeed(instanceId !== peerId || input.siblingEnabledForProject !== false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadEventSequence: () => Effect.succeed(0),
+          // Nothing steers this caller while it waits.
+          getThreadShell: () => Effect.succeed(null),
           waitForThreadStartup: () => Effect.succeed({ startup: "started" as const }),
           getThreadRecords: (id) =>
             Effect.succeed(
@@ -3077,6 +3101,583 @@ describe("OrchestratorMcpService provider resolution", () => {
         layer: layerOrchestratorService.pipe(Layer.provide(dependencies)),
       };
     };
+
+    // Return every candidate so a forbidden fallback is as visible as a forbidden first pick.
+    const withRouting = (input: Parameters<typeof harness>[0]) =>
+      OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(harness(input).layer),
+        Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+          enabled: true,
+          suggest: ({ providers }) => {
+            const routes = providers.flatMap((p) =>
+              p.models.map((m) => `${p.instanceId}/${m.slug}`),
+            );
+            return Effect.succeed(
+              routes.length ? { routerPick: routes.join(", "), domain: "ui", latencyMs: 0 } : null,
+            );
+          },
+          shadowAutoDecision: () => Effect.void,
+        }),
+      );
+
+    it.effect("starts an auto subagent on the router's pick and names it in the result", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          from: { ...account(codexInstanceId, 10), continuation: { groupKey: "one" } },
+          sibling: {
+            ...providerSnapshot({
+              instanceId: peerId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              model: "claude-opus-5-6",
+            }),
+          },
+        });
+        const delegated: unknown[] = [];
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            enabled: true,
+            suggest: ({ sessionKind, taskKind, prompt }) =>
+              Effect.succeed({
+                routerPick: "",
+                routes: [
+                  { instanceId: peerId, model: "claude-opus-5-6" },
+                  { instanceId: codexInstanceId, model },
+                ],
+                domain: `${sessionKind} ${taskKind} ${prompt}`,
+                latencyMs: 0,
+              }),
+            shadowAutoDecision: () => Effect.void,
+            observeSubagentDelegated: (input) =>
+              Effect.sync(() => {
+                delegated.push(`${input.model}:${input.taskKind ?? ""}`);
+              }),
+          }),
+        );
+        const result = yield* service.delegateTask(scope, {
+          task: "Review the sync engine.",
+          mode: "async",
+          role: "review",
+          target: { model: "auto" },
+          clientRequestId: "auto",
+        });
+        const request = commands.find((command) => command.type === "delegated_task.request");
+        // No level is set, so the subagent runs at the one the user uses on that model.
+        assert.deepEqual(request?.modelSelection, {
+          instanceId: peerId,
+          model: "claude-opus-5-6",
+        });
+        assert.deepInclude(result, { providerInstanceId: peerId, model: "claude-opus-5-6" });
+        assert.deepEqual(delegated, ["claude-opus-5-6:review"]);
+      }),
+    );
+
+    const why = { work: "design work", because: "preference", light: false } as const;
+    const claude = {
+      ...providerSnapshot({
+        instanceId: peerId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        model: "claude-opus-5-6",
+      }),
+    };
+    /** Picks the first model it is offered in the order Claude, Codex. */
+    const autoRouter = (asked: ModelRoutingHook.ModelRoutingSuggestInput[]) => ({
+      enabled: true,
+      suggest: (input: ModelRoutingHook.ModelRoutingSuggestInput) =>
+        Effect.sync(() => {
+          asked.push(input);
+          const routes = input.providers
+            .flatMap((p) => p.models.map((m) => ({ instanceId: p.instanceId, model: m.slug })))
+            .toSorted((a) => (a.instanceId === peerId ? -1 : 1));
+          return routes.length === 0
+            ? null
+            : {
+                routerPick: "",
+                routes,
+                why: { ...why, runnerUps: routes.slice(1) },
+                domain: "ui_design",
+                latencyMs: 0,
+              };
+        }),
+      shadowAutoDecision: () => Effect.void,
+    });
+
+    it.effect("spreads a burst of Auto subagents over the accounts of the picked model", () =>
+      Effect.gen(function* () {
+        const accounts = [account(codexInstanceId, 42), account(peerId, 40)];
+        const { commands, layer } = harness({ from: accounts[0]!, sibling: accounts[1]! });
+        const load = yield* AccountLoadService.AccountLoadService.pipe(
+          Effect.provide(
+            AccountLoadService.layer.pipe(
+              Layer.provide(providerRegistryLayer(accounts)),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getLiveThreadRuns: () => Effect.succeed([]),
+                }),
+              ),
+              Layer.provide(
+                ServerConfig.layerTest("/unused", { prefix: "account-load-burst-" }).pipe(
+                  Layer.provideMerge(NodeServices.layer),
+                ),
+              ),
+            ),
+          ),
+        );
+        // The router names the second account for each of them: it saw the same figures.
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, autoRouter([])),
+          Effect.provideService(AccountLoadService.AccountLoadService, load),
+        );
+        yield* Effect.forEach(
+          Array.from({ length: 12 }, (_, index) => index),
+          (index) =>
+            service.delegateTask(scope, {
+              task: "Review the scorer.",
+              mode: "async",
+              clientRequestId: `burst-${index}`,
+              target: { model: "auto" },
+            }),
+          { concurrency: "unbounded" },
+        );
+        const startedOn = (instanceId: ProviderInstanceId) =>
+          commands.filter(
+            (command) =>
+              command.type === "delegated_task.request" &&
+              command.modelSelection.instanceId === instanceId,
+          ).length;
+        assert.equal(startedOn(codexInstanceId) + startedOn(peerId), 12);
+        assert.isAtLeast(startedOn(codexInstanceId), 4);
+        assert.isAtLeast(startedOn(peerId), 4);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("asks a lead why only when it named another model than Auto would pick", () =>
+      Effect.gen(function* () {
+        const asked: ModelRoutingHook.ModelRoutingSuggestInput[] = [];
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(harness({ from: account(codexInstanceId, 10), sibling: claude }).layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, autoRouter(asked)),
+        );
+        const objection = (
+          target?: { readonly model: string; readonly userNamedModel?: boolean },
+          more: Partial<OrchestratorMcpDelegateTaskInput> = {},
+        ) =>
+          service.autoObjection(scope, {
+            task: "Review the scorer.",
+            role: "review",
+            ...(target === undefined ? {} : { target }),
+            ...more,
+          });
+        const said = yield* objection({ model });
+        assert.match(said ?? "", /^Auto would pick claude-opus-5-6\b/);
+        assert.include(said, "modelReason");
+        assert.deepInclude(asked[0], { taskKind: "review", preview: true });
+        assert.isUndefined(yield* objection({ model: "claude-opus-5-6" }));
+        const looked = asked.length;
+        for (const left of [undefined, { model: "auto" }, { model, userNamedModel: true }])
+          assert.isUndefined(yield* objection(left));
+        assert.isUndefined(yield* objection({ model }, { modelReason: "The user asked for it." }));
+        assert.lengthOf(asked, looked);
+      }),
+    );
+
+    it.effect(
+      "the router hears why a lead chose another model, and which one it had in mind",
+      () => {
+        type Override = Parameters<
+          NonNullable<ModelRoutingHook.ModelRoutingHookShape["recordLeadOverride"]>
+        >[0];
+        const heard = Queue.unbounded<Override>().pipe(Effect.runSync);
+        return Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const note = (
+            target: { readonly model: string; readonly userNamedModel?: boolean } | undefined,
+            modelReason: string | undefined,
+            taskId: string,
+          ) =>
+            service.noteOverruledAuto(
+              scope,
+              {
+                task: "Review the scorer.",
+                role: "review",
+                ...(target === undefined ? {} : { target }),
+                ...(modelReason === undefined ? {} : { modelReason }),
+              },
+              taskId,
+            );
+          // Nothing to learn from: no reason, Auto's own pick, the user's word, no model named.
+          yield* note({ model }, undefined, "task-1");
+          yield* note({ model: "claude-opus-5-6" }, "Same.", "task-2");
+          yield* note({ model, userNamedModel: true }, "The user asked for it.", "task-3");
+          yield* note(undefined, "None named.", "task-4");
+          yield* note({ model }, "It wrote this file an hour ago.", "task-5");
+          assert.deepInclude(yield* Queue.take(heard), {
+            parentThreadId: scope.thread!.threadId,
+            taskId: "task-5",
+            taskKind: "review",
+            recommendedModel: "claude-opus-5-6",
+            chosenModel: model,
+            reason: "It wrote this file an hour ago.",
+          });
+          assert.equal(yield* Queue.size(heard), 0);
+        }).pipe(
+          Effect.provide(harness({ from: account(codexInstanceId, 10), sibling: claude }).layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            ...autoRouter([]),
+            recordLeadOverride: (input) => Queue.offer(heard, input).pipe(Effect.asVoid),
+          }),
+        );
+      },
+    );
+
+    it.effect("a lead cannot pick a model the user rules out, unless the user asked for it", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          from: account(codexInstanceId, 10),
+          sibling: claude,
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            ...autoRouter([]),
+            rulesOut: (id: string) => id === model,
+          }),
+        );
+        const start = (clientRequestId: string, target?: OrchestratorMcpTarget) =>
+          service.delegateTask(scope, {
+            task: "Read the changelogs.",
+            mode: "async",
+            clientRequestId,
+            ...(target === undefined ? {} : { target }),
+          });
+        const refused = yield* start("own-pick", {
+          providerInstanceId: codexInstanceId,
+          model,
+        }).pipe(Effect.flip);
+        assert.include(refused.message, `rule out ${model}`);
+        assert.lengthOf(commands, 0);
+        yield* start("asked-for", {
+          providerInstanceId: codexInstanceId,
+          model,
+          userNamedModel: true,
+        });
+        // The lead's own model and Auto's pick are not a choice of the lead's.
+        yield* start("inherited");
+        assert.lengthOf(
+          commands.filter((command) => command.type === "delegated_task.request"),
+          2,
+        );
+
+        const listed = (modelSearch?: string) =>
+          service
+            .capabilities(scope, {
+              providerInstanceId: codexInstanceId,
+              ...(modelSearch === undefined ? {} : { modelSearch }),
+            })
+            .pipe(
+              Effect.map((result) =>
+                result.providers.flatMap((provider) => provider.models.map(({ id }) => id)),
+              ),
+            );
+        assert.notInclude(yield* listed(), model);
+        assert.include(yield* listed(model), model);
+      }),
+    );
+
+    it.effect.each([true, false])(
+      "a start tried again with its clientRequestId is a new try if it was refused: %s",
+      (refusedOnce) =>
+        Effect.gen(function* () {
+          const { layer, commands } = harness({
+            from: account(codexInstanceId, 10),
+            refusedOnce,
+            replay: true,
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(layer),
+          );
+          yield* service.delegateTask(scope, {
+            task: "Design the page.",
+            mode: "async",
+            clientRequestId: "again",
+          });
+          const request = commands.find((command) => command.type === "delegated_task.request");
+          assert.equal(/again(?:%23)2$/u.test(request?.commandId ?? ""), refusedOnce);
+        }),
+    );
+
+    it.effect("an auto subagent keeps why its model was picked", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          from: account(codexInstanceId, 10),
+          sibling: claude,
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, autoRouter([])),
+        );
+        yield* service.delegateTask(scope, {
+          task: "Design the page.",
+          mode: "async",
+          target: { model: "auto" },
+          clientRequestId: "auto-why",
+        });
+        yield* service.delegateTask(scope, {
+          task: "Design the page.",
+          mode: "async",
+          target: { providerInstanceId: codexInstanceId, model },
+          clientRequestId: "named",
+        });
+        const [auto, named] = commands.filter(
+          (command) => command.type === "delegated_task.request",
+        );
+        assert.deepEqual(auto?.autoModel, {
+          picked: true,
+          modelSelection: { instanceId: peerId, model: "claude-opus-5-6" },
+          ...why,
+          runnerUps: [{ instanceId: codexInstanceId, model }],
+        });
+        assert.notProperty(named, "autoModel");
+      }),
+    );
+
+    it.effect("create_threads on auto picks each chat's model from its own first message", () =>
+      Effect.gen(function* () {
+        const asked: ModelRoutingHook.ModelRoutingSuggestInput[] = [];
+        const { layer, commands } = harness({
+          from: account(codexInstanceId, 10),
+          sibling: claude,
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, autoRouter(asked)),
+        );
+        const { threads } = yield* service.createThreads(scope, {
+          threads: [
+            { prompt: "Design the page.", target: { model: "auto" } },
+            { prompt: "Fix the build.", target: { providerInstanceId: codexInstanceId, model } },
+          ],
+        });
+        assert.deepEqual(
+          threads.map((thread) => thread.model),
+          ["claude-opus-5-6", model],
+        );
+        // A chat of its own is picked for as the user's new chats are, not as a subagent.
+        assert.deepEqual(
+          asked.map(({ prompt, sessionKind }) => [prompt, sessionKind]),
+          [["Design the page.", "main_chat"]],
+        );
+        const created = commands.filter((command) => command.type === "thread.create");
+        assert.deepInclude(created[0]?.autoModel, { picked: true, ...why });
+        assert.notProperty(created[1], "autoModel");
+        const refused = yield* service
+          .createThreads(scope, { threads: [{ target: { model: "auto" } }] })
+          .pipe(Effect.flip);
+        assert.include(refused.message, "Add a prompt, or name a model.");
+      }),
+    );
+
+    it.effect("a council's auto members are never the same model as another member", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          from: account(codexInstanceId, 10),
+          sibling: claude,
+        });
+        const delegated = yield* Queue.unbounded<string>();
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            ...autoRouter([]),
+            observeSubagentDelegated: (input) => Queue.offer(delegated, input.model),
+          }),
+        );
+        const models = (
+          members: Parameters<typeof service.council>[1]["members"],
+          clientRequestId: string,
+        ) =>
+          Effect.gen(function* () {
+            const asking = yield* service
+              .council(scope, { question: "Queue or not?", members, clientRequestId })
+              .pipe(Effect.forkChild);
+            const started = yield* Queue.takeN(delegated, members.length);
+            yield* Fiber.interrupt(asking);
+            return [...started].toSorted();
+          });
+        const both = ["claude-opus-5-6", model].toSorted();
+        assert.deepEqual(yield* models([{ model: "auto" }, { model: "auto" }], "two"), both);
+        assert.deepEqual(
+          yield* models(
+            [{ providerInstanceId: peerId, model: "claude-opus-5-6" }, { model: "auto" }],
+            "mixed",
+          ),
+          both,
+        );
+        const refused = yield* service
+          .council(scope, { question: "Queue or not?", members: [{ model }, { model: "auto" }] })
+          .pipe(Effect.flip);
+        assert.include(refused.message, "Give providerInstanceId");
+        assert.lengthOf(
+          commands.filter((command) => command.type === "delegated_task.request"),
+          4,
+        );
+      }),
+    );
+
+    it.effect("an auto subagent moves to the backup only when the pick can't start", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({
+          from: account(codexInstanceId, 10),
+          sibling: { continuation: { groupKey: "other" } },
+          siblingEnabledForProject: false,
+          siblingAdapter: false,
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+          Effect.provideService(ModelRoutingHook.ModelRoutingHook, {
+            enabled: true,
+            suggest: () =>
+              Effect.succeed({
+                routerPick: "",
+                routes: [
+                  { instanceId: peerId, model },
+                  { instanceId: codexInstanceId, model },
+                ],
+                domain: "coding",
+                latencyMs: 0,
+              }),
+            shadowAutoDecision: () => Effect.void,
+          }),
+        );
+        yield* service.delegateTask(scope, {
+          task: "Fix it.",
+          mode: "async",
+          target: { model: "auto" },
+          clientRequestId: "auto-backup",
+        });
+        const requests = commands.filter((command) => command.type === "delegated_task.request");
+        assert.deepEqual(
+          requests.map((request) => request.modelSelection.instanceId),
+          [codexInstanceId],
+        );
+      }),
+    );
+
+    it.effect("auto without a router tells the lead to name a model", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness();
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        const refused = yield* service
+          .delegateTask(scope, {
+            task: "Fix it.",
+            mode: "async",
+            target: { model: "auto" },
+            clientRequestId: "auto-none",
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused.message, 'No model "auto" here. Name a model.');
+        assert.deepEqual(commands, []);
+      }),
+    );
+
+    const pro = google("antigravity_pro", "Google Pro", [weekly(10)], {
+      backupFor: antigravityInstanceId,
+    });
+    const opus = "claude-opus-5-5";
+    const neon = "gemini-4-neon";
+
+    it.effect("explains a fully held backup and keeps it out of suggestions", () =>
+      Effect.gen(function* () {
+        const ultra = google("antigravity", "Google Ultra", [weekly(30)]);
+        const service = yield* withRouting({ from: ultra, sibling: pro });
+        const result = yield* service.capabilities(scope, { task: "Review the UI" });
+        const backup = result.providers.find((p) => p.providerInstanceId === pro.instanceId);
+        assert.isFalse(backup?.canRunChildTask);
+        assert.include(backup?.constraints?.[0], "Backup for Google Ultra");
+        assert.deepEqual(backup?.models, []);
+        assert.notInclude(result.routerPick, pro.instanceId);
+      }),
+    );
+
+    it.effect("lists and suggests only the backup models delegation can use", () =>
+      Effect.gen(function* () {
+        const ultra = google("antigravity", "Google Ultra", [weekly(100)]);
+        const service = yield* withRouting({ from: ultra, sibling: pro, balanceAccounts: false });
+        const task = "Review the UI";
+        const delegate = (slug: string, userNamedAccount = false) =>
+          service.delegateTask(scope, {
+            task,
+            mode: "async",
+            clientRequestId: `backup-${slug}-${userNamedAccount}`,
+            target: { providerInstanceId: pro.instanceId, model: slug, userNamedAccount },
+          });
+        const refused = yield* delegate(opus).pipe(Effect.flip);
+        assert.include(refused.message, "Backup for Google Ultra");
+        assert.equal((yield* delegate(neon)).providerInstanceId, pro.instanceId);
+        assert.equal((yield* delegate(opus, true)).providerInstanceId, pro.instanceId);
+        const result = yield* service
+          .capabilities(scope, { task })
+          .pipe(Effect.flatMap(encodeCapabilities));
+        const backup = result.providers.find((p) => p.providerInstanceId === pro.instanceId);
+        assert.deepEqual(
+          backup?.models.map((m) => m.id),
+          [neon, "gemini-helium"],
+        );
+        assert.isUndefined(backup?.canRunChildTask);
+        assert.include(result.routerPick, `${pro.instanceId}/${neon}`);
+        assert.notInclude(result.routerPick, `${pro.instanceId}/${opus}`);
+        const search = yield* service.capabilities(scope, { modelSearch: opus });
+        assert.deepEqual(
+          search.providers.map((p) => p.providerInstanceId),
+          [ultra.instanceId],
+        );
+      }),
+    );
+
+    it.effect("keeps a backup-only model available while the primary has room", () =>
+      Effect.gen(function* () {
+        const ultra = google("antigravity", "Google Ultra", [weekly(30)], {
+          models: pro.models.filter((m) => m.slug !== opus),
+        });
+        const service = yield* withRouting({ from: ultra, sibling: pro });
+        const result = yield* service.capabilities(scope, {
+          task: "Review the UI",
+          providerInstanceId: pro.instanceId,
+          limit: 1,
+        });
+        assert.include(result.routerPick, `${pro.instanceId}/${opus}`);
+        assert.notInclude(result.routerPick, `${pro.instanceId}/${neon}`);
+        const [backup] = result.providers;
+        assert.deepEqual(
+          backup?.models.map((m) => m.id),
+          [opus],
+        );
+        assert.isUndefined(backup?.nextCursor);
+        assert.isUndefined(backup?.canRunChildTask);
+      }),
+    );
+
+    it.effect("suggests only accounts enabled for the parent's project", () =>
+      Effect.gen(function* () {
+        const suggest = (disabledIn: ProjectId, withPeer: boolean) =>
+          withRouting({
+            sibling: withPeer ? {} : { models: [] },
+            settings: {
+              projectSettingsOverrides: {
+                [disabledIn]: { providerInstances: { [codexInstanceId]: { enabled: false } } },
+              },
+            },
+          }).pipe(Effect.flatMap((service) => service.capabilities(scope, { task: "Review" })));
+        assert.isUndefined((yield* suggest(projectId, false)).routerPick);
+        assert.equal((yield* suggest(projectId, true)).routerPick, `${peerId}/${model}`);
+        assert.equal(
+          (yield* suggest(ProjectId.make("other"), false)).routerPick,
+          `${codexInstanceId}/${model}`,
+        );
+      }),
+    );
 
     it.effect(
       "lists the personal Neon level and applies it only when the lead omitted effort",
@@ -3168,7 +3769,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             const call = commands.findLast((command) => command.type === "delegated_task.request");
             assert.deepEqual(call?.modelSelection.options, c.stored);
             assert.deepEqual(
-              resolveTurnModelSelection(call!.modelSelection, [raw], defaults).options,
+              resolveTurnModelSelection(call!.modelSelection, [raw], defaults)?.options,
               c.actual,
             );
             assert.equal(current(yield* read()), "high");
@@ -3577,6 +4178,35 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
     );
 
+    it.effect.each(["explicit", "driver-only"] as const)(
+      "names another plan with the same model when the accounts asked for are out (%s)",
+      (kind) =>
+        Effect.gen(function* () {
+          const cursor = ProviderDriverKind.make("cursor");
+          const { commands, layer } = harness({
+            from: { recentFailure: usageFailure },
+            sibling: { driver: cursor, continuation: { groupKey: "cursor:instance:cursor" } },
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(layer),
+          );
+          const error = yield* service
+            .delegateTask(scope, {
+              task: "Review this diff.",
+              mode: "async",
+              clientRequestId: `other-plan-${kind}`,
+              target:
+                kind === "explicit"
+                  ? { providerInstanceId: codexInstanceId, model }
+                  : { driverKind: driver, model },
+            })
+            .pipe(Effect.flip);
+          assert.include(error.message, "Usage limit reached. Recheck 2999-01-01T00:00:00.000Z.");
+          assert.isTrue(error.message.endsWith(`. ${model} also runs on ${peerId}.`));
+          assert.lengthOf(commands, 0);
+        }),
+    );
+
     // Signed out, with a limits read that failed too: it stands until a sign-in works.
     const signedOutFailure = {
       kind: "authentication_error",
@@ -3933,7 +4563,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
         adapterRegistryLayer([codexInstanceId, peer]),
         ServerSettings.layerTest(),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
@@ -4018,7 +4648,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dispatched: string[] = [];
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
@@ -4114,7 +4744,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         };
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed(parentProjection([])),
             hasReceipt: () => Effect.succeed(false),
@@ -4220,7 +4850,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     };
                   }),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.sync(() =>
@@ -4414,7 +5044,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               thumbs: [],
             })),
         }),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -4460,7 +5090,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const commands: OrchestrationV2ServerCommand[] = [];
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: (id) =>
               Effect.succeed(
@@ -4655,179 +5285,188 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect.each(["steer", "promoted_queued_to_steer", "unrelated thread", "server restart"])(
-    "thread waits return current state on a caller %s",
-    (intent) =>
-      Effect.gen(function* () {
-        const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
-        const started = yield* Deferred.make<void>();
-        const completed = yield* Deferred.make<void>();
-        const notified = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
-        const restart = intent === "server restart";
-        const unrelated = intent === "unrelated thread" || restart;
-        const firstSend = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
-        let waits = 0;
-        let sends = 0;
-        const commands: OrchestrationV2ServerCommand[] = [];
-        const task = {
-          id: taskId,
-          childThreadId,
-          threadId: parentThreadId,
-          runId: parentRunId,
-          status: "running",
-          origin: "app_owned",
-        };
-        const childRun = {
-          id: RunId.make("run:thread-wait-child"),
-          ordinal: 1,
-          status: "running",
-          ...(unrelated ? {} : { delegatedTaskId: taskId }),
-        };
-        const dependencies = Layer.mergeAll(
-          NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
-            hasReceipt: () => Effect.succeed(false),
-            mayHaveThreadLink: () => Effect.succeed(false),
-            getThreadEventSequence: () => Effect.succeed(0),
-            getThreadShell: (id) =>
-              Effect.succeed(liveThreadShell(id, { activeRunId: parentRunId })),
-            getThreadRecords: () => Effect.succeed(parentProjection(unrelated ? [] : [task])),
-            getProjectThreadRecords: () =>
-              Effect.succeed({
-                ...childProjection,
-                thread: { ...parentProjection([]).thread, id: childThreadId },
-                runs: [childRun],
-              } as unknown as OrchestrationV2ThreadProjection),
-            streamStoredEventsFrom: () => Stream.fromQueue(events),
-            waitForThread: () =>
-              Effect.suspend(() => {
-                if (++waits === 1)
-                  return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
-                return Deferred.await(completed).pipe(
-                  Effect.as({
-                    threadId: childThreadId,
-                    run: { ...childRun, status: "completed" },
-                    timedOut: false,
-                  } as unknown as ThreadManagementService.ThreadManagementWaitResult),
+  it.effect.each([
+    "steer",
+    "promoted_queued_to_steer",
+    "unrelated thread",
+    "server restart",
+    "server restart after a crash damaged the list of watches",
+  ])("thread waits return current state on a caller %s", (intent) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+      const started = yield* Deferred.make<void>();
+      const completed = yield* Deferred.make<void>();
+      const notified = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
+      const restart = intent.startsWith("server restart");
+      if (intent.endsWith("damaged the list of watches")) {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(`${stateDir}/thread-completion-watches.json`, '[{"callerThr');
+      }
+      const unrelated = intent === "unrelated thread" || restart;
+      const firstSend = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
+      let waits = 0;
+      let sends = 0;
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const task = {
+        id: taskId,
+        childThreadId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        status: "running",
+        origin: "app_owned",
+      };
+      const childRun = {
+        id: RunId.make("run:thread-wait-child"),
+        ordinal: 1,
+        status: "running",
+        ...(unrelated ? {} : { delegatedTaskId: taskId }),
+      };
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        layerThreadManagementMock({
+          hasReceipt: () => Effect.succeed(false),
+          mayHaveThreadLink: () => Effect.succeed(false),
+          getThreadEventSequence: () => Effect.succeed(0),
+          getThreadShell: (id) => Effect.succeed(liveThreadShell(id, { activeRunId: parentRunId })),
+          getThreadRecords: () => Effect.succeed(parentProjection(unrelated ? [] : [task])),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              ...childProjection,
+              thread: { ...parentProjection([]).thread, id: childThreadId },
+              runs: [childRun],
+            } as unknown as OrchestrationV2ThreadProjection),
+          streamStoredEventsFrom: () => Stream.fromQueue(events),
+          waitForThread: () =>
+            Effect.suspend(() => {
+              if (++waits === 1)
+                return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+              return Deferred.await(completed).pipe(
+                Effect.as({
+                  threadId: childThreadId,
+                  run: { ...childRun, status: "completed" },
+                  timedOut: false,
+                } as unknown as ThreadManagementService.ThreadManagementWaitResult),
+              );
+            }),
+          sendToThread: (input) =>
+            Effect.suspend(() => {
+              if (restart && ++sends === 1) {
+                return Deferred.succeed(firstSend, input).pipe(
+                  Effect.andThen(
+                    new ThreadManagementService.ThreadManagementProjectionLoadError({
+                      projectId: input.projectId,
+                      threadId: input.threadId,
+                      cause: "fixture transient failure",
+                    }),
+                  ),
                 );
-              }),
-            sendToThread: (input) =>
-              Effect.suspend(() => {
-                if (restart && ++sends === 1) {
-                  return Deferred.succeed(firstSend, input).pipe(
-                    Effect.andThen(
-                      new ThreadManagementService.ThreadManagementProjectionLoadError({
-                        projectId: input.projectId,
-                        threadId: input.threadId,
-                        cause: "fixture transient failure",
-                      }),
-                    ),
-                  );
-                }
-                return Deferred.succeed(notified, input).pipe(Effect.as({} as never));
-              }),
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return {} as never;
-              }),
-          }),
-          ServerSettings.layerTest(),
-          providerRegistryLayer([]),
-          adapterRegistryLayer([]),
-          Layer.mock(ProjectService.ProjectService)({}),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-        );
-        const runWait = Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const waiting = yield* service
-            .waitForThread(scope, { threadId: childThreadId })
-            .pipe(Effect.forkChild);
-          yield* Deferred.await(started);
-          yield* Queue.offer(events, {
-            sequence: 1,
-            event: {
-              type: "turn-item.updated",
-              threadId: parentThreadId,
-              payload: {
-                type: "user_message",
-                runId: parentRunId,
-                inputIntent: unrelated ? "steer" : intent,
-              },
+              }
+              return Deferred.succeed(notified, input).pipe(Effect.as({} as never));
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              return {} as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const runWait = Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const waiting = yield* service
+          .waitForThread(scope, { threadId: childThreadId })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* Queue.offer(events, {
+          sequence: 1,
+          event: {
+            type: "turn-item.updated",
+            threadId: parentThreadId,
+            payload: {
+              type: "user_message",
+              runId: parentRunId,
+              inputIntent: unrelated ? "steer" : intent,
             },
-          } as OrchestrationV2StoredEvent);
-          const result = yield* Fiber.join(waiting);
-          assert.equal(result.runId, childRun.id);
-          assert.equal(result.status, "running");
-          assert.isFalse(result.timedOut);
-          assert.include(result.notice ?? "", "Read the user's new message now.");
-          if (unrelated && !restart) {
-            yield* Deferred.succeed(completed, undefined);
-            const notification = yield* Deferred.await(notified);
-            assert.equal(notification.threadId, parentThreadId);
-            assert.equal(notification.mode, "auto");
-            assert.include(notification.text, "completed");
-            assert.equal(commands.length, 0);
-            return;
-          }
-          if (restart) return;
-          assert.isTrue(
-            commands.some(
-              (command) =>
-                command.type === "delegated_task.wake-policy" &&
-                command.taskId === taskId &&
-                command.completionWake === "always",
-            ),
-          );
-        });
-        const baseLayer = restart
-          ? layerOrchestratorService.pipe(
-              Layer.provide(OrchestratorMcpService.layerThreadCompletionWatchStore),
-            )
-          : layerOrchestratorService;
-        const layer = baseLayer.pipe(
-          Layer.updateService(Crypto.Crypto, (crypto) =>
-            unrelated
-              ? {
-                  ...crypto,
-                  randomUUIDv4: () =>
-                    Effect.fail(
-                      PlatformError.systemError({
-                        _tag: "Unknown",
-                        module: "Crypto",
-                        method: "randomUUIDv4",
-                      }),
-                    ),
-                }
-              : crypto,
-          ),
-          Layer.provide(dependencies),
-        );
-        yield* runWait.pipe(Effect.provide(layer), Effect.scoped);
-        if (restart) {
-          yield* Effect.gen(function* () {
-            yield* OrchestratorMcpService.OrchestratorMcpService;
-            yield* Deferred.succeed(completed, undefined);
-            const first = yield* Deferred.await(firstSend).pipe(
-              Effect.timeout("1 second"),
-              TestClock.withLive,
-            );
-            yield* TestClock.adjust("5 seconds");
-            const notification = yield* Deferred.await(notified);
-            assert.equal(notification.threadId, parentThreadId);
-            assert.equal(notification.commandId, first.commandId);
-            assert.equal(notification.messageId, first.messageId);
-            assert.include(notification.text, "completed");
-          }).pipe(Effect.provide(layer), Effect.scoped);
+          },
+        } as OrchestrationV2StoredEvent);
+        const result = yield* Fiber.join(waiting);
+        assert.equal(result.runId, childRun.id);
+        assert.equal(result.status, "running");
+        assert.isFalse(result.timedOut);
+        assert.include(result.notice ?? "", "Read the user's new message now.");
+        if (unrelated && !restart) {
+          yield* Deferred.succeed(completed, undefined);
+          const notification = yield* Deferred.await(notified);
+          assert.equal(notification.threadId, parentThreadId);
+          assert.equal(notification.mode, "auto");
+          assert.include(notification.text, "completed");
+          assert.equal(commands.length, 0);
+          return;
         }
-      }).pipe(
-        Effect.provide(
-          ServerConfig.layerTest(process.cwd(), { prefix: "thread-wait-" }).pipe(
-            Layer.provideMerge(NodeServices.layer),
+        if (restart) return;
+        assert.isTrue(
+          commands.some(
+            (command) =>
+              command.type === "delegated_task.wake-policy" &&
+              command.taskId === taskId &&
+              command.completionWake === "always",
           ),
+        );
+      });
+      const baseLayer = restart
+        ? layerOrchestratorService.pipe(
+            Layer.provide(OrchestratorMcpService.layerThreadCompletionWatchStore),
+          )
+        : layerOrchestratorService;
+      const layer = baseLayer.pipe(
+        Layer.updateService(Crypto.Crypto, (crypto) =>
+          unrelated
+            ? {
+                ...crypto,
+                randomUUIDv4: () =>
+                  Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "Crypto",
+                      method: "randomUUIDv4",
+                    }),
+                  ),
+              }
+            : crypto,
+        ),
+        Layer.provide(dependencies),
+      );
+      yield* runWait.pipe(Effect.provide(layer), Effect.scoped);
+      if (restart) {
+        yield* Effect.gen(function* () {
+          yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* Deferred.succeed(completed, undefined);
+          const first = yield* Deferred.await(firstSend).pipe(
+            Effect.timeout("1 second"),
+            TestClock.withLive,
+          );
+          yield* TestClock.adjust("5 seconds");
+          const notification = yield* Deferred.await(notified);
+          assert.equal(notification.threadId, parentThreadId);
+          assert.equal(notification.commandId, first.commandId);
+          assert.equal(notification.messageId, first.messageId);
+          assert.include(notification.text, "completed");
+        }).pipe(Effect.provide(layer), Effect.scoped);
+      }
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "thread-wait-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
         ),
       ),
+    ),
   );
 
   it.effect.each([
@@ -4914,7 +5553,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         }) as unknown as OrchestrationV2ThreadProjection;
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -5110,7 +5749,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         ];
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed(parentProjection([])),
           }),
@@ -5275,7 +5914,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeServices.layer,
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               mayHaveThreadLink: () => Effect.succeed(false),
               getThreadRecords: () => Effect.succeed(parentProjection([])),
             }),
@@ -5468,7 +6107,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -5523,7 +6162,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       };
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -5549,14 +6188,6 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  it("marks only Gemini on Antigravity as taking audio and video files", () => {
-    const reads = OrchestratorMcpService.readsAudioVideoFiles;
-    assert.isTrue(reads(ProviderDriverKind.make("antigravity"), "gemini:neon"));
-    // Another maker's model on the same harness, and Gemini on a route nobody has checked.
-    assert.isFalse(reads(ProviderDriverKind.make("antigravity"), "claude:opus"));
-    assert.isFalse(reads(ProviderDriverKind.make("opencode"), "gemini:neon"));
-  });
-
   it.effect("pages a large live model catalog and returns options only on request", () =>
     Effect.gen(function* () {
       // One family each, so none is an older version of another.
@@ -5580,7 +6211,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       };
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -5657,7 +6288,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       };
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -5708,7 +6339,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Layer.provide(
                 Layer.mergeAll(
                   NodeServices.layer,
-                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  layerThreadManagementMock({
                     mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadRecords: () => Effect.succeed(parentProjection([])),
                   }),
@@ -5793,7 +6424,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
@@ -5952,7 +6583,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
@@ -6241,7 +6872,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             : [{ ...oldProvider, models: [...oldProvider.models, ...newProvider.models] }];
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () =>
               Effect.succeed(
@@ -6302,7 +6933,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     };
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
+      layerThreadManagementMock({
         mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         getThreadRecords: (threadId) =>
@@ -6371,12 +7002,13 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeServices.layer,
         Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
         Layer.mock(GitVcsDriver.GitVcsDriver)({
+          execute: () => Effect.fail(new Error("not a git repository") as never),
           resolveCommit: (input) => {
             attempted.push(input.cwd);
             return Effect.fail(new Error("not a git repository") as never);
           },
         }),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -6461,7 +7093,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     };
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
+      layerThreadManagementMock({
         mayHaveThreadLink: () => Effect.succeed(false),
         getThreadRecords: (threadId) =>
           Effect.succeed(
@@ -6494,7 +7126,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     (options) => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -6572,7 +7204,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 skippedPaths: [],
               }),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed({ ...parentProjection([]), messages: [] }),
@@ -6648,7 +7280,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 discarded = true;
               }),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed({ ...parentProjection([]), messages: [] }),
@@ -6782,7 +7414,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         VALUES ('unrelated', ${parentThreadId}, 'old', 'user_input', 'resolved', '2026-01-01', '{}')`;
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (id, fields, filter) =>
             store
@@ -6840,7 +7472,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const commands: OrchestrationV2ServerCommand[] = [];
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
           dispatch: (command) =>
@@ -6928,6 +7560,135 @@ describe("OrchestratorMcpService provider resolution", () => {
     },
   );
 
+  it.effect(
+    "ask_user lets a subagent show images from its parent chat tree while refusing unrelated chats",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const rootId = ThreadId.make("ask-tree-root");
+        const childId = ThreadId.make("ask-tree-child");
+        const unrelatedId = ThreadId.make("ask-tree-other");
+        const uuid = "55555555-5555-4555-8555-555555555555";
+        const parentImg = path.join(attachmentsDir, `ask-tree-root-${uuid}.png`);
+        const otherImg = path.join(attachmentsDir, `ask-tree-other-${uuid}.png`);
+        const pngBytes = new Uint8Array(33);
+        pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+        pngBytes.set(Buffer.from("IHDR"), 12);
+        const view = new DataView(pngBytes.buffer);
+        view.setUint32(16, 4);
+        view.setUint32(20, 3);
+        yield* fs.writeFile(parentImg, pngBytes);
+        yield* fs.writeFile(otherImg, pngBytes);
+        yield* Effect.addFinalizer(() =>
+          Effect.forEach([parentImg, otherImg], (file) => fs.remove(file, { force: true })).pipe(
+            Effect.ignore,
+          ),
+        );
+
+        const baseProjection = parentProjection([]);
+        const childLineage = {
+          rootThreadId: rootId,
+          parentThreadId: rootId,
+          relationshipToParent: "subagent" as const,
+        };
+        const childProjection: OrchestrationV2ThreadProjection = {
+          ...baseProjection,
+          thread: {
+            ...baseProjection.thread,
+            id: childId,
+            lineage: childLineage,
+          },
+          runs: baseProjection.runs.map((run) => ({ ...run, threadId: childId })),
+        };
+        const rootShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(rootId),
+          lineage: { rootThreadId: rootId, parentThreadId: null, relationshipToParent: null },
+        };
+        const childShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(childId),
+          lineage: childLineage,
+        };
+        const unrelatedShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(unrelatedId),
+          lineage: { rootThreadId: unrelatedId, parentThreadId: null, relationshipToParent: null },
+        };
+        const allShells = [rootShell, childShell, unrelatedShell];
+        const commands: OrchestrationV2ServerCommand[] = [];
+        const dependencies = Layer.mergeAll(
+          LocalFiles.layer,
+          layerNoScratchFolders,
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          layerThreadManagementMock({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getThreadShell: (id) =>
+              Effect.succeed(allShells.find((shell) => shell.id === id) ?? null),
+            getShellSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: allShells,
+                archivedThreads: [],
+              }),
+            getThreadRecords: () => Effect.succeed(childProjection),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return {} as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([]),
+          adapterRegistryLayer([]),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeed(Option.none()),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ).pipe(Layer.provideMerge(NodeServices.layer));
+
+        const subagentScope = {
+          ...scope,
+          thread: {
+            ...scope.thread!,
+            threadId: childId,
+          },
+        };
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const ok = yield* service.askUser(subagentScope, {
+            clientRequestId: "ask-parent-image",
+            questions: [{ question: "Approve this screenshot?", image: parentImg }],
+          });
+          assert.equal(ok.status, "asked");
+          assert.equal(commands.length, 1);
+          const command = commands[0];
+          assert.equal(command?.type, "user_question.ask");
+          if (command?.type === "user_question.ask") {
+            assert.equal(command.questions[0]?.image?.name, `ask-tree-root-${uuid}.png`);
+          }
+
+          const refused = yield* Effect.flip(
+            service.askUser(subagentScope, {
+              clientRequestId: "ask-other-image",
+              questions: [{ question: "Other chat?", image: otherImg }],
+            }),
+          );
+          assert.equal(refused.code, "invalid_request");
+        }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))));
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-ask-tree-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
   it.effect.each([
     "pending",
     "saved",
@@ -6975,7 +7736,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             };
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () =>
             Effect.sync(() => ({ ...projection, turnItems: card ? [card] : [] })),
@@ -6992,9 +7753,15 @@ describe("OrchestratorMcpService provider resolution", () => {
         adapterRegistryLayer([]),
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(SecretRequests.SecretRequests)({
-          savedRef: () => Effect.succeed(Option.some(ref)),
-          saveToFile: () => Effect.succeed("/private/tmp/secret-file"),
-          fileDeletedAt: () => Effect.succeed("2026-11-12T07:00:00.000Z"),
+          collect: ({ delivery }) =>
+            Effect.succeed(
+              delivery === "file"
+                ? {
+                    files: ["/private/tmp/secret-file"],
+                    deletedAt: "2026-11-12T07:00:00.000Z",
+                  }
+                : { refs: [ref] },
+            ),
         }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       );
@@ -7003,6 +7770,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const input = {
           label: "Test secret",
           reason: "Needed later",
+          ...(state === "saved" ? { delivery: "secretRef" as const } : {}),
           ...(state === "generated" ? {} : { clientRequestId: "secret-id" }),
         };
         const first = yield* service.requestSecret(scope, input);
@@ -7026,6 +7794,156 @@ describe("OrchestratorMcpService provider resolution", () => {
         else if (state === "api_key") assert.equal(first.status, "api_key_saved");
         else if (state === "saved") assert.deepEqual(first, { status: "saved", secretRef: ref });
         else assert.deepEqual(first, { status: state });
+        // A shell needs a file far more often than a tool takes a ref.
+        if (state === "new")
+          assert.include(commands[0], { type: "secret_request.record", delivery: "file" });
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    },
+  );
+
+  it.effect(
+    "asks for one secret once per chat, whatever clientRequestId or delivery is used",
+    () => {
+      const cards: OrchestrationV2TurnItem[] = [];
+      const commandIds: string[] = [];
+      const collected: string[] = [];
+      let gone = false;
+      const projection = parentProjection([]);
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        layerThreadManagementMock({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          // Yields like a real read, so concurrent requests can interleave.
+          getThreadRecords: () =>
+            Effect.yieldNow.pipe(Effect.map(() => ({ ...projection, turnItems: [...cards] }))),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commandIds.push(command.commandId);
+              if (command.type === "secret_request.record")
+                cards.push({
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: cards.length,
+                  status: "waiting",
+                  title: command.label,
+                  startedAt: null,
+                  completedAt: null,
+                  updatedAt: projection.updatedAt,
+                  ...command,
+                  id: command.turnItemId,
+                  type: "secret_request",
+                });
+              return {} as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({
+          collect: ({ turnItemId, delivery }) =>
+            gone
+              ? Effect.fail(new SecretRequestError({ reason: "value_gone" }))
+              : Effect.sync(() => {
+                  collected.push(`${turnItemId.split(":").at(-1)} ${delivery}`);
+                  return { files: ["/private/tmp/secret-file"], deletedAt: "later" };
+                }),
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const answer = (secretStatus: "saved" | "declined") => {
+        const card = cards.at(-1)!;
+        cards[cards.length - 1] = { ...card, secretStatus } as OrchestrationV2TurnItem;
+      };
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const ask = (
+          label: string,
+          clientRequestId: string,
+          more: Partial<OrchestratorMcpRequestSecretInput> = {},
+        ) =>
+          service.requestSecret(scope, { label, reason: "Needed on Pi", clientRequestId, ...more });
+        const name = "AUTOPILOT_ANTHROPIC_API_KEY";
+
+        // Two calls at once find each other's card.
+        const both = yield* Effect.all([ask(name, "a"), ask(`${name} (file for Pi)`, "b")], {
+          concurrency: "unbounded",
+        });
+        assert.lengthOf(cards, 1);
+        assert.deepEqual(
+          both.map((result) => result.status === "asked" && result.clientRequestId),
+          ["a", "a"],
+        );
+        assert.include(JSON.stringify(both[1]), "already has this card");
+
+        answer("saved");
+        const saved = yield* ask(`${name} (file delivery)`, "c");
+        assert.include(saved, {
+          status: "saved",
+          clientRequestId: "a",
+          file: "/private/tmp/secret-file",
+        });
+        assert.include(JSON.stringify(saved), "askAgain:true");
+        assert.deepEqual(collected, ["a file"]);
+        assert.lengthOf(cards, 1);
+        // The card's own id collects it the other way, with no note to read.
+        yield* ask(name, "a", { delivery: "secretRef" });
+        assert.deepEqual(collected, ["a file", "a secretRef"]);
+        assert.notProperty(yield* ask(name, "a"), "note");
+
+        // Another secret, or the same name in other parts, is its own card.
+        yield* ask("OPENAI_API_KEY", "d");
+        yield* ask(name, "e", { fields: [{ label: "ID" }, { label: "Secret" }] });
+        assert.lengthOf(cards, 3);
+
+        // A wrong value: one more card, which then speaks for the secret instead of the old answer.
+        const reused = yield* ask(name, "a", { askAgain: true });
+        assert.include(JSON.stringify(reused), "use a new one");
+        yield* ask(name, "f", { askAgain: true });
+        assert.lengthOf(cards, 4);
+        assert.include(yield* ask(name, "g"), { status: "asked", clientRequestId: "f" });
+        answer("declined");
+        assert.include(yield* ask(name, "h"), { status: "asked", clientRequestId: "h" });
+        assert.lengthOf(cards, 5);
+
+        // Used or deleted: the card's own id says so plainly, and a new id asks again.
+        answer("saved");
+        gone = true;
+        const failed = yield* ask(name, "h").pipe(Effect.flip);
+        assert.include(failed.message, "already used, or deleted after 24 hours");
+        assert.lengthOf(cards, 5);
+        assert.include(yield* ask(name, "i"), { status: "asked", clientRequestId: "i" });
+        assert.lengthOf(cards, 6);
+
+        // A pending key card is not asked twice either.
+        const apiKey = { name: ApiKeyName.make("PI_KEY"), provider: "OPENROUTER_API_KEY" };
+        yield* ask("Pi key", "k", { apiKey });
+        assert.include(yield* ask("Key for Pi", "l", { apiKey }), { clientRequestId: "k" });
+        assert.lengthOf(cards, 7);
+        yield* ask("Pi key", "m", { apiKey: { ...apiKey, provider: "OPENAI_API_KEY" } });
+        assert.lengthOf(cards, 8);
+
+        // The same clientRequestId for the other tool is another card and another command, or the
+        // orchestrator would answer it with the first one's receipt.
+        assert.include(yield* ask("Deploy password", "m"), { status: "asked" });
+        assert.lengthOf(cards, 9);
+        assert.equal(new Set(cards.map((card) => card.id)).size, 9);
+        assert.equal(new Set(commandIds).size, 9);
+
+        // What the owner reads is one plain line of bounded length, and never fails the call.
+        yield* ask(`\u202e${"long ".repeat(100)}`, "n", {
+          reason: `why\n\u0007${"r".repeat(600)}`,
+          placeholder: "a\u2066b",
+          fields: [{ label: "\u202eID" }, { label: "\u200b", placeholder: "c\u0000d" }],
+        });
+        const long = cards.at(-1)!;
+        if (long.type !== "secret_request") return assert.fail("no card");
+        assert.equal(long.label, `${"long ".repeat(31)}long…`);
+        assert.equal(long.reason, `why ${"r".repeat(495)}…`);
+        assert.equal(long.placeholder, "ab");
+        assert.deepEqual(long.fields, [{ label: "ID" }, { label: "Secret", placeholder: "cd" }]);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     },
   );
@@ -7106,14 +8024,27 @@ describe("OrchestratorMcpService provider resolution", () => {
                 };
               }),
             execute: (input) => {
-              if (input.operation === "OrchestratorMcpService.delegateTask.trackedChanges") {
+              if (input.operation === "OrchestratorMcpService.delegateTask.checkout") {
                 return Effect.sync(() => {
                   statusChecks++;
                   statusCwds.push(input.cwd);
-                  assert.deepEqual(input.args, ["status", "--porcelain", "--untracked-files=no"]);
+                  attempted.push(input.cwd);
+                  assert.deepEqual(input.args, [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "--untracked-files=no",
+                  ]);
                   return {
                     exitCode: 0,
-                    stdout: " M src/one.ts\nM  src/two.ts\n",
+                    stdout: [
+                      "# branch.oid local-commit",
+                      `# branch.head ${expectedBaseBranch ?? "(detached)"}`,
+                      "1 .M N... 100644 100644 100644 aa aa src/one.ts",
+                      "1 M. N... 100644 100644 100644 aa bb src/two.ts",
+                      "",
+                    ].join("\n"),
                     stderr: "",
                     stdoutTruncated: false,
                     stderrTruncated: false,
@@ -7150,7 +8081,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 return Effect.succeed({ commitSha: "local-commit" } as never);
               }),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.sync(() => accepted),
             assertProviderInstanceEnabled: () => Effect.void,
@@ -7231,8 +8162,9 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(captures, withEdits ? 1 : 0);
           assert.equal(statusChecks, withEdits ? 0 : 1);
           assert.deepEqual(statusCwds, withEdits ? [] : [repositoryPath]);
-          assert.equal(baseBranchChecks, 1);
-          assert.deepEqual(baseBranchCwds, [repositoryPath]);
+          // One read of the checkout answers everything; a snapshot leaves only the branch.
+          assert.equal(baseBranchChecks, withEdits ? 1 : 0);
+          assert.deepEqual(baseBranchCwds, withEdits ? [repositoryPath] : []);
           const checked = fromParentWorktree ? [repositoryPath, "/scratch/chat"] : [repositoryPath];
           assert.deepEqual(attempted, checked);
           assert.deepInclude(dispatched[0], { workspaceStrategy: strategy, teamBoard: true });
@@ -7248,7 +8180,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(attempted, checked);
           assert.equal(captures, withEdits ? 1 : 0);
           assert.equal(statusChecks, withEdits ? 0 : 1);
-          assert.equal(baseBranchChecks, 1);
+          assert.equal(baseBranchChecks, withEdits ? 1 : 0);
         }).pipe(
           Effect.provide(layerOrchestratorMcpWithoutScratch.pipe(Layer.provide(layerDependencies))),
         );
@@ -7283,13 +8215,17 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ? Effect.fail(new Error("git unavailable") as never)
                 : Effect.succeed({
                     exitCode: 0,
-                    stdout: kind === "one-file" ? " M src/only.ts\n" : "",
+                    stdout: `# branch.oid local-commit\n# branch.head main\n${
+                      kind === "one-file"
+                        ? "1 .M N... 100644 100644 100644 aa aa src/only.ts\n"
+                        : ""
+                    }`,
                     stderr: "",
                     stdoutTruncated: false,
                     stderrTruncated: false,
                   } as never),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.sync(() => accepted),
             assertProviderInstanceEnabled: () => Effect.void,
@@ -7371,7 +8307,7 @@ describe("OrchestratorMcpService provider resolution", () => {
   ])("rejects a relative repository override before dispatch", (input) => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
+      layerThreadManagementMock({
         mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         assertProviderInstanceEnabled: () => Effect.void,
@@ -7409,7 +8345,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dispatched: unknown[] = [];
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
+      layerThreadManagementMock({
         mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         assertProviderInstanceEnabled: () => Effect.void,
@@ -7477,7 +8413,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
@@ -7576,7 +8512,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       let delegated = false;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -7666,7 +8602,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
@@ -7719,7 +8655,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     Effect.gen(function* () {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
@@ -7789,7 +8725,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       let delegated = false;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
@@ -7904,7 +8840,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       };
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Ref.get(accepted).pipe(
@@ -8054,7 +8990,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dispatched = yield* Ref.make(0);
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -8210,7 +9146,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           let delegated = false;
           const layerDependencies = Layer.mergeAll(
             NodeServices.layer,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               mayHaveThreadLink: () => Effect.succeed(false),
               hasReceipt: () => Effect.succeed(false),
               getThreadEventSequence: () => Effect.succeed(0),
@@ -8418,7 +9354,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         Layer.provide(
           Layer.mergeAll(
             NodeServices.layer,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               mayHaveThreadLink: () => Effect.succeed(false),
               getThreadShell: (threadId) =>
                 Effect.succeed(threadId === boundThreadId ? boundThread : null),
@@ -8455,7 +9391,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const parent = idleThreadProjection(parentShell);
           const dependencies = Layer.mergeAll(
             NodeServices.layer,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               mayHaveThreadLink: () => Effect.succeed(false),
               getThreadRecords: () => Effect.succeed(parent),
               getThreadShell: () => Effect.succeed(parentShell),
@@ -8608,7 +9544,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Layer.provide(
                 Layer.mergeAll(
                   NodeServices.layer,
-                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  layerThreadManagementMock({
                     mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadShell: () => Effect.succeed(null),
                     // Its turn ended: no run is active.
@@ -8663,7 +9599,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Layer.provide(
                   Layer.mergeAll(
                     NodeServices.layer,
-                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    layerThreadManagementMock({
                       mayHaveThreadLink: () => Effect.succeed(false),
                       getThreadShell: () => Effect.succeed(null),
                     }),
@@ -8758,7 +9694,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Layer.provide(
                 Layer.mergeAll(
                   NodeServices.layer,
-                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  layerThreadManagementMock({
                     mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadShell: (threadId) =>
                       Ref.getAndUpdate(lookups, (count) => count + 1).pipe(
@@ -8902,7 +9838,7 @@ it.effect("reports held sends and cancels only the owning parent's queued messag
     const commands = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
+      layerThreadManagementMock({
         mayHaveThreadLink: () => Effect.succeed(false),
         getThreadRecords: (id) =>
           id === childId
@@ -9198,8 +10134,9 @@ it.effect(
       });
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
+        layerThreadManagementMock({
           mayHaveThreadLink: () => Effect.succeed(false),
+          hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (id, fields, filter) =>
             store.getThreadRecords(id, fields, filter) as never,
           getThreadShell: (id) => store.getThreadShell(id) as never,
@@ -9418,7 +10355,7 @@ it.effect(
           };
           const deps = Layer.mergeAll(
             NodeServices.layer,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               delegatedTaskResultPending: () => Effect.succeed(false),
               getThreadRecords: (id, _fields, filter) => {
                 if (id === parentThreadId) return Effect.succeed(parentProj as never);
@@ -9572,7 +10509,7 @@ it.effect(
           const deps = Layer.mergeAll(
             NodeServices.layer,
             layerNoScratchFolders,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
+            layerThreadManagementMock({
               mayHaveThreadLink: () => Effect.succeed(false),
               hasReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
@@ -9798,7 +10735,7 @@ it.effect(
             namedProjectsRoot: "/unused",
             isScratchProject: () => Effect.succeed(false),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadEventSequence: () => Effect.succeed(0),
             getThreadRecords: (id) =>
@@ -9930,7 +10867,7 @@ it.effect(
             namedProjectsRoot: "/unused",
             isScratchProject: () => Effect.succeed(false),
           }),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
             mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
@@ -10206,7 +11143,8 @@ describe("sendToThread missing worktree guard", () => {
 
         const deps = Layer.mergeAll(
           NodeServices.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
+          layerThreadManagementMock({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
             getThreadProjection: (id) =>
               Effect.sync(() => {

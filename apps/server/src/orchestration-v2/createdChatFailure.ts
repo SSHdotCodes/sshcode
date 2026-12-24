@@ -21,16 +21,17 @@ export function isFirstCreatedChatFailure(
   );
 }
 
+export const CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX = "message:created-chat-failure:";
+
 export function createdChatFailureCommand(
   childThreadId: ThreadId,
   request: Extract<OrchestrationEffectRequestV2, { type: "created-chat.failure" }>,
 ) {
-  const identity = `created-chat-failure:${childThreadId}`;
   const text = `The chat you created, "${request.title}", failed: ${request.error}`;
   return {
     type: "message.dispatch" as const,
-    commandId: CommandId.make(`server:${identity}`),
-    messageId: MessageId.make(`message:${identity}`),
+    commandId: CommandId.make(`server:created-chat-failure:${childThreadId}`),
+    messageId: MessageId.make(`${CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX}${childThreadId}`),
     threadId: request.creatorThreadId,
     text,
     notification: {

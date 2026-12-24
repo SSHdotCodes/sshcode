@@ -9,6 +9,8 @@
  * @module provider-grok/server/xSearch
  */
 import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import { acpRequestErrorMessage, makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -17,13 +19,19 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import type * as EffectAcpErrors from "effect-acp/errors";
 
-import { readXAiMcpOutput, xAiRateLimitedErrorCode } from "./xaiAcpExtension.ts";
+import {
+  readXAiMcpOutput,
+  XAiPromptFailureText,
+  xAiRateLimitedErrorCode,
+} from "./xaiAcpExtension.ts";
 import type { GrokSettings } from "../settings.ts";
 import {
   applyGrokAcpModelSelection,
@@ -32,17 +40,25 @@ import {
   makeGrokAcpRuntime,
 } from "./acpSupport.ts";
 
-export const GROK_X_SEARCH_TIMEOUT = Duration.minutes(4);
+/** 11 of 1,900 answered searches took longer (measured 12-24); a stuck one never answers. */
+export const GROK_X_SEARCH_TIMEOUT = Duration.minutes(2);
 /** Grok keeps a transcript per session (about 200 KB); older search ones are removed. */
 export const GROK_X_SEARCH_KEPT_SESSIONS = 20;
 export const GROK_X_SEARCH_MAX_CHARS = 30_000;
+const GROK_X_SEARCH_MAX_LINKS = 25;
+const GROK_X_POST_LINK =
+  /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})\b/giu;
 /** Searching needs little thinking, and the user's default is often the highest effort. */
 const GROK_X_SEARCH_REASONING_EFFORT = "low";
 const GROK_X_SEARCH_LAUNCH_FLAGS = ["--disable-web-search"] as const;
 const GROK_X_SEARCH_CONCURRENCY = 2;
+/** How long an account that cannot search is left alone, unless its sign-in changes first. */
+const GROK_X_SEARCH_BLOCK_MS = 2 * 60_000;
 
 export class GrokXSearchError extends Schema.TaggedError<GrokXSearchError>()("GrokXSearchError", {
   detail: Schema.String,
+  /** The account itself cannot search (signed out, out of credits), so a retry fails the same way. */
+  blocked: Schema.optional(Schema.Boolean),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -51,6 +67,8 @@ export class GrokXSearchError extends Schema.TaggedError<GrokXSearchError>()("Gr
 }
 
 const X_SEARCH_CREDITS_DEPLETED = "X search credits are used up on Grok's side (HTTP 402).";
+const X_SEARCH_SIGNED_OUT =
+  "Grok is signed out on this computer. Sign in again in Settings > Providers.";
 const decodeCreditProblem = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -144,6 +162,75 @@ export function grokXSearchAnswer(text: string): string {
   return trimmed.length <= GROK_X_SEARCH_MAX_CHARS
     ? trimmed
     : `${trimmed.slice(0, GROK_X_SEARCH_MAX_CHARS)}\n[cut: ask for fewer posts]`;
+}
+
+/** Why a search failed, in Grok's own (redacted) words where it gave any. */
+export function grokXSearchFailure(
+  cause: GrokXSearchError | EffectAcpErrors.AcpError | PlatformError,
+): GrokXSearchError {
+  switch (cause._tag) {
+    case "GrokXSearchError":
+      return cause;
+    case "AcpProcessExitedError":
+      return new GrokXSearchError({
+        detail: /sandbox could not be applied|hook write-deny/i.test(cause.stderr ?? "")
+          ? "Grok could not start its strict sandbox. Check for linked configuration files in the account folder."
+          : `The Grok search process exited${cause.code === undefined ? "" : ` with code ${cause.code}`}.`,
+        cause,
+      });
+    case "AcpSpawnError":
+      return new GrokXSearchError({
+        detail: "The configured Grok executable could not start.",
+        cause,
+      });
+    case "PlatformError":
+      return new GrokXSearchError({
+        detail: "The Grok search folder could not be created.",
+        cause,
+      });
+    case "AcpTransportError":
+      // Grok lists its saved sign-in as a way to authenticate only while it has one.
+      return cause.detail?.includes("did not advertise configured authentication method")
+        ? new GrokXSearchError({ detail: X_SEARCH_SIGNED_OUT, blocked: true, cause })
+        : new GrokXSearchError({ detail: "The connection to Grok failed.", cause });
+    case "AcpRequestError": {
+      const failure = makeProviderFailure({
+        cause,
+        // A rejected sign-in or a spent plan arrives as a bare -32603 with Grok's text as its cause.
+        message:
+          cause.cause instanceof XAiPromptFailureText
+            ? cause.cause.message
+            : acpRequestErrorMessage(cause),
+        code: String(cause.code),
+        class:
+          cause.code === -32000
+            ? "authentication_error"
+            : cause.code === xAiRateLimitedErrorCode
+              ? "usage_limit"
+              : "provider_error",
+      });
+      switch (failure.class) {
+        case "authentication_error":
+          return new GrokXSearchError({ detail: X_SEARCH_SIGNED_OUT, blocked: true, cause });
+        case "usage_limit":
+        case "billing_error":
+        case "subscription_error":
+        case "permission_error":
+          return new GrokXSearchError({
+            detail: `Grok refused the search: ${failure.message.slice(0, 300)}`,
+            blocked: true,
+            cause,
+          });
+        default:
+          return new GrokXSearchError({
+            detail: `Grok failed the search: ${failure.message.slice(0, 300)}`,
+            cause,
+          });
+      }
+    }
+    default:
+      return new GrokXSearchError({ detail: "The connection to Grok failed.", cause });
+  }
 }
 
 /** Where Grok stores the sessions started from `cwd`. */
@@ -255,7 +342,7 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
             if (depleted)
               return Deferred.fail(
                 billingFailure,
-                new GrokXSearchError({ detail: X_SEARCH_CREDITS_DEPLETED }),
+                new GrokXSearchError({ detail: X_SEARCH_CREDITS_DEPLETED, blocked: true }),
               ).pipe(Effect.asVoid);
           }
           return update.sessionUpdate === "tool_call" ? Ref.set(answerRef, "") : Effect.void;
@@ -293,16 +380,19 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
         });
       }
       if (answer === "NO_MATCHES") return "No matching posts on X.";
-      if (
-        !/https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:\w+|i\/web)\/status\/\d+/iu.test(
-          answer,
-        )
-      ) {
+      const links = new Map<string, string>();
+      for (const [url, id] of answer.matchAll(GROK_X_POST_LINK)) {
+        if (id !== undefined && !links.has(id)) {
+          links.set(id, url);
+          if (links.size >= GROK_X_SEARCH_MAX_LINKS) break;
+        }
+      }
+      if (links.size === 0) {
         return yield* new GrokXSearchError({
           detail: "Grok could not retrieve posts with its X search tools.",
         });
       }
-      return answer;
+      return [...links.values()].join("\n");
     }).pipe(
       Effect.scoped,
       Effect.timeoutOption(GROK_X_SEARCH_TIMEOUT),
@@ -312,50 +402,48 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
           onSome: (answer) => Effect.succeed(answer),
         }),
       ),
-      Effect.mapError((cause) => {
-        switch (cause._tag) {
-          case "GrokXSearchError":
-            return cause;
-          case "AcpProcessExitedError":
-            return new GrokXSearchError({
-              detail: /sandbox could not be applied|hook write-deny/i.test(cause.stderr ?? "")
-                ? "Grok could not start its strict sandbox. Check for linked configuration files in the account folder."
-                : `The Grok search process exited${cause.code === undefined ? "" : ` with code ${cause.code}`}.`,
-              cause,
-            });
-          case "AcpSpawnError":
-            return new GrokXSearchError({
-              detail: "The configured Grok executable could not start.",
-              cause,
-            });
-          case "PlatformError":
-            return new GrokXSearchError({
-              detail: "The Grok search folder could not be created.",
-              cause,
-            });
-          case "AcpRequestError":
-            return new GrokXSearchError({
-              detail:
-                cause.code === xAiRateLimitedErrorCode
-                  ? "Grok reported that the account has reached its usage limit."
-                  : `Grok refused the X search request (ACP ${cause.code}).`,
-              cause,
-            });
-          default:
-            return new GrokXSearchError({
-              detail: "The Grok ACP connection failed before the search completed.",
-              cause,
-            });
-        }
-      }),
+      Effect.mapError(grokXSearchFailure),
       Effect.ensuring(
         pruneSearchSessions(sessionsDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         ),
       ),
-      permits.withPermits(1),
     );
+
+  // The sign-in file's time, never its content: a new sign-in ends the wait at once.
+  const signInFile = path.join(
+    environment.GROK_HOME?.trim() || path.join(input.homeDirectory, ".grok"),
+    "auth.json",
+  );
+  const signInTime = fileSystem.stat(signInFile).pipe(
+    Effect.map((info) => Option.getOrUndefined(info.mtime)?.getTime()),
+    Effect.orElseSucceed(() => undefined),
+  );
+  let blocked:
+    | { readonly at: number; readonly signIn: number | undefined; readonly error: GrokXSearchError }
+    | undefined;
+  /** Checked again once a permit is free, so searches queued behind a refusal don't each repeat it. */
+  const searchUnlessBlocked = (query: string) =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      if (
+        blocked !== undefined &&
+        now - blocked.at < GROK_X_SEARCH_BLOCK_MS &&
+        blocked.signIn === (yield* signInTime)
+      )
+        return yield* blocked.error;
+      blocked = undefined;
+      return yield* search(query).pipe(
+        Effect.tapError((error) =>
+          error.blocked === true
+            ? Effect.gen(function* () {
+                blocked = { at: yield* Clock.currentTimeMillis, signIn: yield* signInTime, error };
+              })
+            : Effect.void,
+        ),
+      );
+    }).pipe(permits.withPermits(1));
 
   return (query: string) =>
     Effect.gen(function* () {
@@ -378,6 +466,6 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
           detail: `Account is at its ${window.label.toLowerCase()} limit${until}.`,
         });
       }
-      return yield* search(query);
+      return yield* searchUnlessBlocked(query);
     });
 });

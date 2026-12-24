@@ -3,8 +3,11 @@ import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
 import {
   apiKeyProviderLabel,
+  savedKeyAction,
+  savedKeyOffers,
+  secretRequestApproval,
   secretRequestInputs,
-  accessDetails,
+  takesSavedKey,
   type AccessScope,
   secretRequestPrivacyNote,
   secretRequestAnswerInput,
@@ -22,6 +25,7 @@ import { Pressable, View, type ColorValue, type TextInputInstance } from "react-
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/AppText";
+import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -69,6 +73,39 @@ export function SecretRequestCard(props: {
   );
 }
 
+function SavedKeyOffers(props: {
+  readonly offers: ReturnType<typeof savedKeyOffers>;
+  readonly action: ReturnType<typeof savedKeyAction>;
+  readonly disabled: boolean;
+  readonly onUse: (keyId: string) => void;
+}) {
+  return (
+    <View className="gap-1">
+      <Text className="font-sans text-xs text-foreground-muted">Use a saved key</Text>
+      {props.action.note ? (
+        <Text className="font-sans text-xs text-foreground-muted">{props.action.note}</Text>
+      ) : null}
+      {props.offers.map((key) => (
+        <Pressable
+          key={key.id}
+          accessibilityRole="button"
+          accessibilityLabel={`${props.action.label} ${key.label}, ${key.detail}`}
+          disabled={props.disabled}
+          className="min-h-11 flex-row items-center gap-3 active:opacity-60 disabled:opacity-50"
+          onPress={() => props.onUse(key.id)}
+        >
+          <View className="flex-1 gap-0.5">
+            <Text className="font-t3-medium text-sm text-foreground">{key.label}</Text>
+            <Text className="text-xs text-foreground-muted">{key.detail}</Text>
+          </View>
+          <Text className="text-sm text-foreground-muted">{props.action.label}</Text>
+        </Pressable>
+      ))}
+      <Text className="font-sans text-xs text-foreground-muted">or paste one</Text>
+    </View>
+  );
+}
+
 function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
@@ -96,6 +133,16 @@ function PendingSecretRequestForm(props: {
   const [accessChoice, setChoice] = useState<{ card: string; scope: AccessScope } | null>(null);
   const accessScope = accessChoice?.card === item.id ? accessChoice.scope : "chat";
   const [openedAt] = useState(Date.now);
+  // Names and expiries only, and only an owner connection is told them.
+  const savedKeys = useEnvironmentQuery(
+    allowed && takesSavedKey(item)
+      ? serverEnvironment.apiKeys({
+          environmentId: props.environmentId,
+          input: { action: "list" },
+        })
+      : null,
+  );
+  const offers = savedKeyOffers(item, savedKeys.data ?? [], openedAt);
   const [revealed, setRevealed] = useState(false);
   const [scope, setScope] = useState<ApiKeyScope>(item.apiKey?.suggestedScope ?? "all");
   const [expiresAt, setExpiresAt] = useState<number | null>(
@@ -111,6 +158,7 @@ function PendingSecretRequestForm(props: {
     reply:
       | { readonly type: "save" }
       | { readonly type: "decline" }
+      | { readonly type: "use-saved"; readonly keyId: string }
       | { readonly type: "approve-project"; readonly scope: AccessScope },
   ) => {
     const input = secretRequestAnswerInput(
@@ -149,10 +197,16 @@ function PendingSecretRequestForm(props: {
     }
   };
 
-  if (item.apiKey?.access) {
-    const info = accessDetails(item.apiKey.access, accessScope);
+  const info = secretRequestApproval(item, accessScope);
+  if (info) {
     const disabled = !allowed || submitting;
-    const approve = () => void send({ type: "approve-project", scope: accessScope });
+    const savedId = item.apiKey?.savedId;
+    const approve = () =>
+      void send(
+        savedId === undefined
+          ? { type: "approve-project", scope: accessScope }
+          : { type: "use-saved", keyId: savedId },
+      );
     const decline = () => void send({ type: "decline" });
     const choose = (scope: AccessScope) => setChoice({ card: item.id, scope });
     return (
@@ -194,7 +248,7 @@ function PendingSecretRequestForm(props: {
               : null}
           </View>
         ) : null}
-        {[info.summary, info.onceNote, info.notice].map((text) =>
+        {[info.summary, info.notice].map((text) =>
           text ? (
             <Text key={text} className="text-sm leading-5 text-foreground-muted">
               {text}
@@ -257,6 +311,14 @@ function PendingSecretRequestForm(props: {
   return (
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
       {heading}
+      {offers.length > 0 ? (
+        <SavedKeyOffers
+          offers={offers}
+          action={savedKeyAction(item)}
+          disabled={submitting || !allowed}
+          onUse={(keyId) => void send({ type: "use-saved", keyId })}
+        />
+      ) : null}
       {inputs.map((input, index) => {
         const last = index === inputs.length - 1;
         return (

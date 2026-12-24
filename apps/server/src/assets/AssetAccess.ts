@@ -74,9 +74,11 @@ import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import { extractIcnsPng } from "./icns.ts";
 import {
   findUniqueNestedImage,
+  lstatFilePath,
   openMediaFile,
   realPathWithoutNativeResolver,
   readMediaFileHeader,
+  statFilePath,
   type OpenMediaFile,
 } from "./MediaFile.ts";
 import { viewedImageCopyPath } from "./viewedImageCopies.ts";
@@ -470,24 +472,125 @@ const readImageDimensionsFromOpenFile = (filePath: string, file: OpenMediaFile) 
     Effect.orElseSucceed((): ImageDimensions | null => null),
   );
 
-const mediaRevision = ({ info }: OpenMediaFile) =>
-  `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+const mediaRevisionFromStats = (info: {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+
+const mediaRevision = ({ info }: OpenMediaFile) => mediaRevisionFromStats(info);
+
+// Require at least 1s since mtime before trusting stat-based cache hits so equal-length overwrites
+// within the same filesystem timestamp tick still re-read headers/content.
+const RACY_CLEAN_WINDOW_MS = 1_000;
+const isRacyCleanStats = (info: { readonly mtimeMs: bigint }, nowMs: number) =>
+  nowMs - Number(info.mtimeMs) >= RACY_CLEAN_WINDOW_MS;
+
+const IMAGE_METADATA_CACHE_MAX = 2_048;
+const ATTACHMENT_PATH_CACHE_MAX = 2_048;
+const FAVICON_REVISION_CACHE_MAX = 512;
+
+interface CachedImageMetadata {
+  readonly fileRevision: string;
+  readonly device: string;
+  readonly inode: string;
+  readonly dimensions: ImageDimensions | null;
+  readonly hasDimensions: boolean;
+}
+
+const imageMetadataCache = new Map<string, CachedImageMetadata>();
+const attachmentPathCache = new Map<string, string>();
+const faviconRevisionCache = new Map<
+  string,
+  { readonly fileRevision: string; readonly revision: string }
+>();
+
+const lruGet = <V>(cache: Map<string, V>, key: string): V | undefined => {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+};
+
+const lruSet = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void => {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+};
 
 // An image needs a fresh revision even when we cannot read its dimensions.
 // Use the same non-blocking handle for both so a FIFO swap cannot hang the request.
-const inspectImage = (filePath: string, readDimensions: boolean) =>
-  openMediaFile(filePath).pipe(
-    Effect.flatMap((file) =>
-      file === null
-        ? Effect.succeed(null)
-        : Effect.map(
-            readDimensions ? readImageDimensionsFromOpenFile(filePath, file) : Effect.succeed(null),
-            (dimensions) => ({ dimensions, fileRevision: mediaRevision(file) }),
-          ),
-    ),
-    Effect.scoped,
-    Effect.orElseSucceed(() => null),
-  );
+const inspectImage = (
+  filePath: string,
+  readDimensions: boolean,
+  knownLstat?: {
+    readonly isFile: () => boolean;
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly size: bigint;
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly mtimeMs: bigint;
+  } | null,
+) =>
+  Effect.gen(function* () {
+    const cached = lruGet(imageMetadataCache, filePath);
+    if (cached !== undefined && (!readDimensions || cached.hasDimensions)) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const info =
+        knownLstat !== undefined
+          ? knownLstat
+          : yield* lstatFilePath(filePath).pipe(Effect.orElseSucceed(() => null));
+      if (
+        info !== null &&
+        info.isFile() &&
+        info.ino !== 0n &&
+        mediaRevisionFromStats(info) === cached.fileRevision &&
+        isRacyCleanStats(info, nowMs)
+      ) {
+        return {
+          dimensions: readDimensions ? cached.dimensions : null,
+          fileRevision: cached.fileRevision,
+        };
+      }
+      imageMetadataCache.delete(filePath);
+    }
+    return yield* openMediaFile(filePath).pipe(
+      Effect.flatMap((file) =>
+        file === null
+          ? Effect.succeed(null)
+          : Effect.map(
+              readDimensions
+                ? readImageDimensionsFromOpenFile(filePath, file)
+                : Effect.succeed(null),
+              (dimensions) => {
+                const fileRevision = mediaRevision(file);
+                lruSet(
+                  imageMetadataCache,
+                  filePath,
+                  {
+                    fileRevision,
+                    device: file.info.dev.toString(),
+                    inode: file.info.ino.toString(),
+                    dimensions,
+                    hasDimensions: readDimensions,
+                  },
+                  IMAGE_METADATA_CACHE_MAX,
+                );
+                return { dimensions, fileRevision };
+              },
+            ),
+      ),
+      Effect.scoped,
+      Effect.orElseSucceed(() => null),
+    );
+  });
 
 const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMediaFileAsset")(
   function* (input: {
@@ -514,26 +617,68 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
       return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
     }
     const wantsDimensions = HEADER_IMAGE_EXTENSIONS.has(path.extname(canonicalFile).toLowerCase());
-    const opened = yield* openMediaFile(canonicalFile).pipe(
-      Effect.flatMap((file) =>
-        file === null
-          ? Effect.succeed(null)
-          : Effect.map(
-              wantsDimensions
-                ? readImageDimensionsFromOpenFile(canonicalFile, file)
-                : Effect.succeed(null),
-              (dimensions) => ({
-                fileRevision: mediaRevision(file),
-                identity: { device: file.info.dev.toString(), inode: file.info.ino.toString() },
-                dimensions,
-              }),
-            ),
-      ),
-      Effect.scoped,
-      Effect.mapError(
-        (cause) => new AssetWorkspaceAssetInspectionError({ resource: input.resource, cause }),
-      ),
-    );
+    let opened: {
+      readonly fileRevision: string;
+      readonly identity: { readonly device: string; readonly inode: string };
+      readonly dimensions: ImageDimensions | null;
+    } | null = null;
+    const cachedMeta = lruGet(imageMetadataCache, canonicalFile);
+    if (cachedMeta !== undefined && (!wantsDimensions || cachedMeta.hasDimensions)) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const info = yield* lstatFilePath(canonicalFile).pipe(Effect.orElseSucceed(() => null));
+      if (
+        info !== null &&
+        info.isFile() &&
+        info.ino !== 0n &&
+        mediaRevisionFromStats(info) === cachedMeta.fileRevision &&
+        isRacyCleanStats(info, nowMs)
+      ) {
+        opened = {
+          fileRevision: cachedMeta.fileRevision,
+          identity: { device: cachedMeta.device, inode: cachedMeta.inode },
+          dimensions: wantsDimensions ? cachedMeta.dimensions : null,
+        };
+      } else {
+        imageMetadataCache.delete(canonicalFile);
+      }
+    }
+    if (opened === null) {
+      opened = yield* openMediaFile(canonicalFile).pipe(
+        Effect.flatMap((file) =>
+          file === null
+            ? Effect.succeed(null)
+            : Effect.map(
+                wantsDimensions
+                  ? readImageDimensionsFromOpenFile(canonicalFile, file)
+                  : Effect.succeed(null),
+                (dimensions) => {
+                  const fileRevision = mediaRevision(file);
+                  const identity = {
+                    device: file.info.dev.toString(),
+                    inode: file.info.ino.toString(),
+                  };
+                  lruSet(
+                    imageMetadataCache,
+                    canonicalFile,
+                    {
+                      fileRevision,
+                      device: identity.device,
+                      inode: identity.inode,
+                      dimensions,
+                      hasDimensions: wantsDimensions,
+                    },
+                    IMAGE_METADATA_CACHE_MAX,
+                  );
+                  return { fileRevision, identity, dimensions };
+                },
+              ),
+        ),
+        Effect.scoped,
+        Effect.mapError(
+          (cause) => new AssetWorkspaceAssetInspectionError({ resource: input.resource, cause }),
+        ),
+      );
+    }
     if (!opened) {
       return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
     }
@@ -801,10 +946,44 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       const resolvePath = input.resource.original
         ? resolveAttachmentOriginalPathById
         : resolveAttachmentPathById;
-      const attachmentPath = resolvePath({
-        attachmentsDir: config.attachmentsDir,
-        attachmentId: input.resource.attachmentId,
-      });
+      const attachmentCacheKey = `${config.attachmentsDir}\0${input.resource.original ? "1" : "0"}\0${input.resource.attachmentId}`;
+      let attachmentPath: string | null = null;
+      const cachedPath = lruGet(attachmentPathCache, attachmentCacheKey);
+      let verifiedLstat:
+        | {
+            readonly isFile: () => boolean;
+            readonly dev: bigint;
+            readonly ino: bigint;
+            readonly size: bigint;
+            readonly mtimeNs: bigint;
+            readonly ctimeNs: bigint;
+            readonly mtimeMs: bigint;
+          }
+        | undefined;
+      if (cachedPath !== undefined) {
+        const info = yield* lstatFilePath(cachedPath).pipe(Effect.orElseSucceed(() => null));
+        if (info !== null && info.isFile() && info.ino !== 0n) {
+          attachmentPath = cachedPath;
+          verifiedLstat = info;
+        } else {
+          attachmentPathCache.delete(attachmentCacheKey);
+          imageMetadataCache.delete(cachedPath);
+        }
+      }
+      if (attachmentPath === null) {
+        attachmentPath = resolvePath({
+          attachmentsDir: config.attachmentsDir,
+          attachmentId: input.resource.attachmentId,
+        });
+        if (attachmentPath !== null) {
+          lruSet(
+            attachmentPathCache,
+            attachmentCacheKey,
+            attachmentPath,
+            ATTACHMENT_PATH_CACHE_MAX,
+          );
+        }
+      }
       if (!attachmentPath) {
         return yield* new AssetAttachmentNotFoundError({
           resource: input.resource,
@@ -827,7 +1006,8 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           ? inlinePreviewMimeTypeForExtension(extension)
           : undefined;
       if (!isGenericFile) {
-        imageDimensions = (yield* inspectImage(attachmentPath, true))?.dimensions ?? null;
+        imageDimensions =
+          (yield* inspectImage(attachmentPath, true, verifiedLstat))?.dimensions ?? null;
       }
       const download = isGenericFile && !isVideo && inlinePreviewMimeType === undefined;
       // A client-named type is kept only where it cannot make the bytes render as a document.
@@ -935,26 +1115,51 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
               expiresAt,
             };
       if (sourceFaviconPath && canonicalFaviconPath) {
-        const crypto = yield* Crypto.Crypto;
-        const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new AssetProjectFaviconInspectionError({
-                resource: input.resource,
-                cause,
-              }),
-          ),
+        const nowMs = yield* Clock.currentTimeMillis;
+        const faviconStat = yield* statFilePath(canonicalFaviconPath).pipe(
+          Effect.orElseSucceed(() => null),
         );
-        const revision = yield* crypto.digest("SHA-256", faviconBytes).pipe(
-          Effect.map(Hex.encode),
-          Effect.mapError(
-            (cause) =>
-              new AssetProjectFaviconInspectionError({
-                resource: input.resource,
-                cause,
-              }),
-          ),
-        );
+        const faviconFileRevision =
+          faviconStat !== null && faviconStat.isFile() ? mediaRevisionFromStats(faviconStat) : null;
+        const cachedFavicon = lruGet(faviconRevisionCache, canonicalFaviconPath);
+        let revision: string;
+        if (
+          cachedFavicon !== undefined &&
+          faviconStat !== null &&
+          faviconFileRevision === cachedFavicon.fileRevision &&
+          isRacyCleanStats(faviconStat, nowMs)
+        ) {
+          revision = cachedFavicon.revision;
+        } else {
+          const crypto = yield* Crypto.Crypto;
+          const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetProjectFaviconInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+          revision = yield* crypto.digest("SHA-256", faviconBytes).pipe(
+            Effect.map(Hex.encode),
+            Effect.mapError(
+              (cause) =>
+                new AssetProjectFaviconInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+          if (faviconFileRevision !== null) {
+            lruSet(
+              faviconRevisionCache,
+              canonicalFaviconPath,
+              { fileRevision: faviconFileRevision, revision },
+              FAVICON_REVISION_CACHE_MAX,
+            );
+          }
+        }
         fileName = `${PROJECT_FAVICON_VERSION_PREFIX}${revision}-${path.basename(sourceFaviconPath)}`;
       } else {
         fileName = PROJECT_FAVICON_FALLBACK_MARKER;

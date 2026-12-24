@@ -4,6 +4,7 @@ import { aesGcmNonce, EMPTY, MAX_NOISE_MESSAGE_BYTES } from "./constants.ts";
 import { KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_KEY_BYTES, type KemKeyPair } from "./kem.ts";
 import {
   checkX25519Secret,
+  copyBytes,
   disposeAeadKey,
   importOwnedAeadKey,
   KEY_BYTES,
@@ -26,7 +27,7 @@ export class NoiseIdentity {
 
   constructor(primitives: NoisePrimitives, privateKey: Uint8Array) {
     this.#primitives = primitives;
-    const raw = Uint8Array.from(privateKey);
+    const raw = copyBytes(privateKey);
     try {
       checkX25519Secret(primitives.equal, raw);
       this.#publicKey = primitives.publicKey(raw);
@@ -38,7 +39,7 @@ export class NoiseIdentity {
   }
 
   publicKey(): Uint8Array {
-    return Uint8Array.from(this.#publicKey);
+    return copyBytes(this.#publicKey);
   }
 
   dh(peer: Uint8Array): Uint8Array {
@@ -189,12 +190,12 @@ export function createNoiseHandshake(
   );
   let hash = name.length > KEY_BYTES ? primitives.hash(name) : new Uint8Array(KEY_BYTES);
   if (name.length <= KEY_BYTES) hash.set(name);
-  let chainingKey = Uint8Array.from(hash);
+  let chainingKey = copyBytes(hash);
   mixHash(options.prologue);
   const expectedRemote =
-    options.expectedRemoteStaticKey && Uint8Array.from(options.expectedRemoteStaticKey);
+    options.expectedRemoteStaticKey && copyBytes(options.expectedRemoteStaticKey);
   const awaitingConfirmation = hasPsk && role === "initiator" && expectedRemote === undefined;
-  const psk = options.psk && Uint8Array.from(options.psk);
+  const psk = options.psk && copyBytes(options.psk);
   let ephemeralPrivateKey: Uint8Array | undefined;
   let remoteEphemeral: Uint8Array | undefined;
   let remoteStatic: Uint8Array | undefined;
@@ -237,9 +238,9 @@ export function createNoiseHandshake(
     try {
       if (output.length !== length) throw new Error("Invalid Noise HKDF output");
       chainingKey.fill(0);
-      chainingKey = Uint8Array.from(output.subarray(0, KEY_BYTES));
+      chainingKey = copyBytes(output, 0, KEY_BYTES);
       if (alsoHash) mixHash(output.subarray(KEY_BYTES, 2 * KEY_BYTES));
-      importing = importOwnedAeadKey(primitives, Uint8Array.from(output.subarray(-KEY_BYTES)));
+      importing = importOwnedAeadKey(primitives, copyBytes(output, output.length - KEY_BYTES));
     } finally {
       output.fill(0);
     }
@@ -267,7 +268,7 @@ export function createNoiseHandshake(
     if (closed) throw new Error("Noise handshake closed");
     if (!cipherKey) {
       mixHash(bytes);
-      return Uint8Array.from(bytes);
+      return copyBytes(bytes);
     }
     const iv = aesGcmNonce(nonce);
     const result = await (writing
@@ -312,7 +313,7 @@ export function createNoiseHandshake(
       )
         throw new Error("Invalid Noise message size");
 
-      bytes = Uint8Array.from(input);
+      bytes = copyBytes(input);
       let offset = 0;
       for (const token of tokens) {
         switch (token) {
@@ -404,7 +405,7 @@ export function createNoiseHandshake(
         ((expectedRemote !== undefined && !primitives.equal(expectedRemote, remoteStatic)) ||
           (step === 2 &&
             authorizeRemoteStaticKey !== undefined &&
-            authorizeRemoteStaticKey(Uint8Array.from(remoteStatic)) !== true));
+            authorizeRemoteStaticKey(copyBytes(remoteStatic)) !== true));
       if (closed || staticMismatch) throw new Error("Noise peer rejected");
       step++;
       if (writing) return concatBytes(...fields, payload);
@@ -429,11 +430,11 @@ export function createNoiseHandshake(
     readMessage: (bytes) => message(false, bytes),
     remoteStaticKey: () =>
       !awaitingConfirmation && !closed && !busy && remoteStatic
-        ? Uint8Array.from(remoteStatic)
+        ? copyBytes(remoteStatic)
         : undefined,
     handshakeHash() {
       if (closed || busy) throw new Error("Noise handshake hash is not available");
-      return Uint8Array.from(hash);
+      return copyBytes(hash);
     },
     async finish() {
       if (closed || busy || step !== steps.length || !remoteStatic) {
@@ -461,8 +462,8 @@ export function createNoiseHandshake(
           throw new Error("Noise handshake closed");
         }
         const result: NoiseHandshakeResult = {
-          handshakeHash: Uint8Array.from(hash),
-          remoteStaticKey: Uint8Array.from(remoteStatic),
+          handshakeHash: copyBytes(hash),
+          remoteStaticKey: copyBytes(remoteStatic),
           transport,
         };
         if (!awaitingConfirmation) return { state: "ready", result };

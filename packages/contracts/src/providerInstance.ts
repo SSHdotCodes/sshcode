@@ -153,6 +153,12 @@ export const ProviderInstanceConfig = Schema.Struct({
    * chooses to show it. The Usage page still lists its limits.
    */
   hideLimitRing: Schema.optionalKey(Schema.Boolean),
+  /**
+   * A smaller plan kept for when another account runs out: subagents get this account
+   * only once that account's weekly limit is used up or it can't take work. Picking it
+   * by hand still works.
+   */
+  backupFor: Schema.optionalKey(ProviderInstanceId),
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
   enabled: Schema.optionalKey(Schema.Boolean),
   config: Schema.optionalKey(Schema.Unknown),

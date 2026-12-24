@@ -29,8 +29,8 @@ export function isReasoningOptionId(id: string): boolean {
   return REASONING_SELECT_IDS.has(id);
 }
 
-const THINKING_LEVELS = [
-  "off",
+/** Codex modes outside this depth scale (such as Persistent) require an explicit pick. */
+export const RANKED_REASONING_EFFORTS: ReadonlySet<string> = new Set([
   "none",
   "minimal",
   "low",
@@ -39,7 +39,9 @@ const THINKING_LEVELS = [
   "xhigh",
   "max",
   "ultra",
-];
+]);
+
+const THINKING_LEVELS = ["off", ...RANKED_REASONING_EFFORTS];
 
 export function isThinkingLevel(value: string): boolean {
   return THINKING_LEVELS.includes(value);
@@ -348,9 +350,9 @@ export function getProviderOptionCurrentValue(
   const projectedEffort =
     descriptor.type === "select" &&
     (descriptor.effortSource !== undefined ||
-      descriptor.id === "reasoningEffort" ||
-      descriptor.id === "effort") &&
-    (descriptor.nativeValue !== undefined || descriptor.options.some((choice) => choice.isDefault));
+      ((descriptor.id === "reasoningEffort" || descriptor.id === "effort") &&
+        (descriptor.nativeValue !== undefined ||
+          descriptor.options.some((choice) => choice.isDefault))));
   const reportedValue = projectedEffort
     ? undefined
     : getReportedOptionValue(descriptor.id, selection, reportedSelection);

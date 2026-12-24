@@ -75,6 +75,8 @@ interface TraceDiagnosticsErrorSummary {
 const DEFAULT_SLOW_SPAN_THRESHOLD_MS = 1_000;
 const TOP_LIMIT = 10;
 const RECENT_LIMIT = 20;
+// Keep exact counts for admitted groups and signal when new groups were dropped.
+const GROUP_LIMIT = 4_096;
 
 /** The trace file and its rotated backups, oldest first. */
 export function toRotatedTracePaths(
@@ -217,6 +219,7 @@ export function makeTraceDiagnosticsAggregator(
   let failureCount = 0;
   let interruptionCount = 0;
   let slowSpanCount = 0;
+  let groupLimitReached = false;
   let firstSpanAt: DateTime.Utc | null = null;
   let lastSpanAt: DateTime.Utc | null = null;
 
@@ -287,17 +290,19 @@ export function makeTraceDiagnosticsAggregator(
     if (isFailure) failureCount += 1;
     if (isInterrupted) interruptionCount += 1;
 
-    const spanSummary = spansByName.get(name) ?? {
-      count: 0,
-      failureCount: 0,
-      totalDurationMs: 0,
-      maxDurationMs: 0,
-    };
-    spanSummary.count += 1;
-    spanSummary.totalDurationMs += durationMs;
-    spanSummary.maxDurationMs = Math.max(spanSummary.maxDurationMs, durationMs);
-    if (isFailure) spanSummary.failureCount += 1;
-    spansByName.set(name, spanSummary);
+    let spanSummary = spansByName.get(name);
+    if (spanSummary === undefined && spansByName.size < GROUP_LIMIT) {
+      spanSummary = { count: 0, failureCount: 0, totalDurationMs: 0, maxDurationMs: 0 };
+      spansByName.set(name, spanSummary);
+    }
+    if (spanSummary === undefined) {
+      groupLimitReached = true;
+    } else {
+      spanSummary.count += 1;
+      spanSummary.totalDurationMs += durationMs;
+      spanSummary.maxDurationMs = Math.max(spanSummary.maxDurationMs, durationMs);
+      if (isFailure) spanSummary.failureCount += 1;
+    }
 
     const spanItem = { name, durationMs, endedAt, traceId, spanId };
     if (durationMs >= slowSpanThresholdMs) {
@@ -311,15 +316,19 @@ export function makeTraceDiagnosticsAggregator(
 
       const failureKey = `${name}\0${cause}`;
       const existing = failuresByKey.get(failureKey);
-      const isLatestFailure = !existing || DateTime.isGreaterThan(endedAt, existing.lastSeenAt);
-      failuresByKey.set(failureKey, {
-        name,
-        cause,
-        count: (existing?.count ?? 0) + 1,
-        lastSeenAt: isLatestFailure ? endedAt : existing!.lastSeenAt,
-        traceId: isLatestFailure ? traceId : existing!.traceId,
-        spanId: isLatestFailure ? spanId : existing!.spanId,
-      });
+      if (existing === undefined && failuresByKey.size >= GROUP_LIMIT) {
+        groupLimitReached = true;
+      } else {
+        const isLatestFailure = !existing || DateTime.isGreaterThan(endedAt, existing.lastSeenAt);
+        failuresByKey.set(failureKey, {
+          name,
+          cause,
+          count: (existing?.count ?? 0) + 1,
+          lastSeenAt: isLatestFailure ? endedAt : existing!.lastSeenAt,
+          traceId: isLatestFailure ? traceId : existing!.traceId,
+          spanId: isLatestFailure ? spanId : existing!.spanId,
+        });
+      }
     }
 
     if (Array.isArray(parsed.events)) {
@@ -398,7 +407,7 @@ export function makeTraceDiagnosticsAggregator(
         .slice(0, TOP_LIMIT),
       latestFailures,
       latestWarningAndErrorLogs,
-      partialFailure: input.partialFailure ? Option.some(true) : Option.none(),
+      partialFailure: input.partialFailure || groupLimitReached ? Option.some(true) : Option.none(),
       error: Option.fromNullishOr(input.error),
     };
   };

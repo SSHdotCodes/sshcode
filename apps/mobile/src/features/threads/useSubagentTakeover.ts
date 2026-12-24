@@ -16,7 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Haptics from "expo-haptics";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionSheetIOS, Alert, Platform } from "react-native";
 
 import { uuidv4 } from "../../lib/uuid";
@@ -62,8 +62,15 @@ export function useSubagentTakeover(
   });
   const environmentId = thread?.environmentId;
   const threadId = thread?.id;
-  const [androidSources, setAndroidSources] =
-    useState<ReadonlyArray<OrchestrationV2SubagentTakeoverSource> | null>(null);
+  const [androidSources, setAndroidSources] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly sources: ReadonlyArray<OrchestrationV2SubagentTakeoverSource>;
+  } | null>(null);
+  const currentTargetRef = useRef({ environmentId, threadId });
+  useEffect(() => {
+    currentTargetRef.current = { environmentId, threadId };
+  }, [environmentId, threadId]);
 
   const run = useCallback(
     async (source: OrchestrationV2SubagentTakeoverSource) => {
@@ -97,6 +104,12 @@ export function useSubagentTakeover(
     if (environmentId === undefined || threadId === undefined) return;
     void (async () => {
       const result = await loadSources({ environmentId, input: { threadId } });
+      if (
+        currentTargetRef.current.environmentId !== environmentId ||
+        currentTargetRef.current.threadId !== threadId
+      ) {
+        return;
+      }
       if (result._tag === "Failure") {
         if (isAtomCommandInterrupted(result)) return;
         Alert.alert("Couldn't list chats with subagents");
@@ -123,15 +136,17 @@ export function useSubagentTakeover(
         return;
       }
       // Android alerts hold only three buttons, so every chat goes in a sheet instead.
-      setAndroidSources(sources);
+      setAndroidSources({ environmentId, threadId, sources });
     })();
   }, [environmentId, loadSources, run, threadId]);
 
   const picker: SubagentTakeoverPicker | null =
-    androidSources === null
+    androidSources === null ||
+    androidSources.environmentId !== environmentId ||
+    androidSources.threadId !== threadId
       ? null
       : {
-          sources: androidSources,
+          sources: androidSources.sources,
           onPick: (source) => {
             setAndroidSources(null);
             void run(source);

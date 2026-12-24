@@ -3,7 +3,20 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { ChatDither } from "./ChatDither";
+import { ChatDither, type ChatDitherActivity } from "./ChatDither";
+
+/** The wave's clock, in seconds, for each frame it drew. */
+const waveClock = vi.hoisted(() => [] as number[]);
+vi.mock("@t3tools/client-runtime/new-chat-smoke", async (original) => {
+  const actual = await original<typeof import("@t3tools/client-runtime/new-chat-smoke")>();
+  return {
+    ...actual,
+    emberMosaicAt: (...args: Parameters<typeof actual.emberMosaicAt>) => {
+      waveClock.push(args[1]);
+      return actual.emberMosaicAt(...args);
+    },
+  };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -12,9 +25,12 @@ describe("ChatDither", () => {
   const originalGetContext = HTMLCanvasElement.prototype.getContext;
   const originalDpr = window.devicePixelRatio;
   let hidden = false;
+  let focused = true;
 
   beforeEach(() => {
     hidden = false;
+    focused = true;
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
     Object.defineProperty(document, "hidden", {
       configurable: true,
       get: () => hidden,
@@ -44,6 +60,7 @@ describe("ChatDither", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     (globalThis as unknown as { CanvasRenderingContext2D: unknown }).CanvasRenderingContext2D =
       originalCanvas2d;
     HTMLCanvasElement.prototype.getContext = originalGetContext;
@@ -168,5 +185,94 @@ describe("ChatDither", () => {
     rafSpy.mockRestore();
     cafSpy.mockRestore();
     rectSpy.mockRestore();
+  });
+
+  /** Mounts a working chat on a clock the test moves by hand. */
+  function workingChat() {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "performance", "requestAnimationFrame"],
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 200,
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 200,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const show = (activity: ChatDitherActivity) =>
+      act(() => {
+        root.render(
+          <ChatDither
+            mode="embers"
+            tint="rgb(100 150 200)"
+            coreDark="rgb(220 230 240)"
+            coreLight="rgb(80 90 100)"
+            activity={activity}
+          />,
+        );
+      });
+    show("working");
+    /** Frames the wave drew while the clock moved on. */
+    const drawn = (ms: number) => {
+      const before = waveClock.length;
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      });
+      return waveClock.length - before;
+    };
+    const setFocus = (next: boolean) => {
+      focused = next;
+      act(() => {
+        window.dispatchEvent(new Event(next ? "focus" : "blur"));
+      });
+    };
+    return { show, drawn, setFocus, unmount: () => act(() => root.unmount()) };
+  }
+
+  it("holds the wave while another app is in front and goes on from the same picture", () => {
+    const chat = workingChat();
+    expect(chat.drawn(2_000)).toBeGreaterThan(10);
+
+    chat.setFocus(false);
+    chat.drawn(200);
+    const stoppedAt = waveClock.at(-1)!;
+    expect(chat.drawn(60_000)).toBe(0);
+
+    chat.setFocus(true);
+    const before = waveClock.length;
+    expect(chat.drawn(1_000)).toBeGreaterThan(5);
+    expect(waveClock[before]! - stoppedAt).toBeLessThan(0.3);
+    chat.unmount();
+  });
+
+  it("still flares for an unwatched chat that needs you, then rests", () => {
+    const chat = workingChat();
+    chat.drawn(2_000);
+    chat.setFocus(false);
+    expect(chat.drawn(5_000)).toBeLessThan(3);
+
+    chat.show("needsYou");
+    expect(chat.drawn(2_000)).toBeGreaterThan(8);
+    expect(chat.drawn(5_000)).toBe(0);
+    chat.unmount();
+  });
+
+  it("lets the wave die down in an unwatched chat that finishes", () => {
+    const chat = workingChat();
+    chat.drawn(2_000);
+    chat.setFocus(false);
+    chat.drawn(5_000);
+
+    chat.show("idle");
+    expect(chat.drawn(2_000)).toBeGreaterThan(3);
+    expect(chat.drawn(5_000)).toBe(0);
+    chat.unmount();
   });
 });

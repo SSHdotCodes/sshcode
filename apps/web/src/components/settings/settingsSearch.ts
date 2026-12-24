@@ -152,7 +152,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    label: "Machines",
+    label: "Computers",
     paths: ["/settings/connections", "/settings/storage"],
   },
   {
@@ -371,7 +371,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Project defaults and overrides",
     to: "/settings/general",
     scope: "project-defaults",
-    searchTerms: ["model workspace environments projects inheritance checkout"],
+    searchTerms: ["model workspace environments projects inheritance checkout computer"],
   },
   {
     id: "project-overview",
@@ -399,10 +399,10 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "auto-model",
-    title: "Auto model suggestions",
+    title: "Suggest a better model",
     to: "/settings/general",
     searchTerms: [
-      "auto automatic suggest recommend model first message new chat simple task needs more power faster stronger pill chip picker",
+      "automatic suggestions recommend model first message new chat simple task needs more power faster stronger pill",
     ],
   },
   {
@@ -410,7 +410,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Ask a decision model",
     to: "/settings/general",
     searchTerms: [
-      "auto model decision system one openrouter perplexity gemini decision 2 ai studio zero data retention zdr privacy first message smarter suggestion",
+      "model decision system one openrouter perplexity gemini decision 2 ai studio zero data retention zdr privacy first message smarter suggestion",
     ],
   },
   {
@@ -548,7 +548,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "environment-identification",
-    title: "Environment identification",
+    title: "Computer label",
     to: "/settings/appearance",
     searchTerms: ["dev nightly artwork pill label hide none"],
     // The row is stage-dependent, so open its always-available Advanced group.
@@ -597,10 +597,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/chats",
   },
   {
+    id: "shared-panel-width",
+    title: "Shared panel width",
+    to: "/settings/chats",
+    searchTerms: ["right panel browser diff files resize same width all chats"],
+  },
+  {
     id: "project-grouping",
     title: "Project grouping",
     to: "/settings/chats",
-    searchTerms: ["combine matching repositories environments sidebar"],
+    searchTerms: ["combine matching repositories environments sidebar computer"],
   },
   {
     id: "project-order",
@@ -635,6 +641,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["show hide folder folders session tabs chips sidebar"],
   },
   {
+    id: "usage-rings",
+    title: "Usage rings",
+    to: "/settings/chats",
+    searchTerms: [
+      "limits plans rings circles bars show as sidebar bottom bar phone combine hide show",
+    ],
+  },
+  {
     id: "session-boxes",
     title: "Show chats as boxes",
     to: "/settings/chats",
@@ -645,7 +659,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Row details",
     to: "/settings/chats",
     searchTerms: [
-      "sidebar chat row details customize show hide picture mascot branch worktree computer machine cloud pull request lines changed diff terminals cpu gpu agent icon provider waiting monitors",
+      "sidebar chat row details customize show hide picture mascot branch worktree computer machine cloud pull request lines changed diff terminals cpu gpu agent icon logo chat picture provider waiting monitors",
     ],
   },
   {
@@ -1282,7 +1296,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/source-control",
     scope: "environment-defaults",
     searchTerms: [
-      "version control git github gitlab forgejo gitea tea codeberg bitbucket azure devops hosting integrations credentials scan server environment",
+      "version control git github gitlab forgejo gitea tea codeberg bitbucket azure devops hosting integrations credentials scan server environment computer",
     ],
   },
   {
@@ -1374,7 +1388,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "environment-icon",
-    title: "Environment icon",
+    title: "Computer icon",
     to: "/settings/connections",
     targetId: "connections-environment",
     searchTerms: ["machine glyph sidebar mac mini studio laptop desktop server cloud vm"],
@@ -1389,7 +1403,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "local-environment",
-    title: "Local environment",
+    title: "Run agents here",
     to: "/settings/connections",
     targetId: "connections-environment",
     searchTerms: ["turn off on disable enable local server agents remote only restart"],
@@ -1455,7 +1469,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "connections-environment",
-    title: "This machine",
+    title: "This computer",
     to: "/settings/connections",
     searchTerms: [
       "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
@@ -1464,7 +1478,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "remote-environments",
-    title: "Environments",
+    title: "Computers",
     to: "/settings/connections",
     searchTerms: [
       "add pair backend host code ssh config agent tunnel saved sshcode connect",
@@ -1476,14 +1490,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Load balancing",
     to: "/settings/connections",
     searchTerms: [
-      "automatic machine environment resources cpu memory capacity preference weight shared projects",
+      "automatic machine environment resources cpu memory capacity preference weight shared projects computer",
     ],
   },
   {
     id: "github-routing",
     title: "GitHub sharing",
     to: "/settings/connections",
-    searchTerms: ["pull request trusted environments shared credentials permissions read actions"],
+    searchTerms: [
+      "pull request trusted environments shared credentials permissions read actions computer",
+    ],
   },
   {
     id: "archive",

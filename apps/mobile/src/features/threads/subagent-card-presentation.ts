@@ -50,14 +50,18 @@ export function subagentInlineDetails(
 
 /** A group's wall time spans its first launch to its last completion. */
 export function subagentCardElapsed(
-  agents: ReadonlyArray<Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">>,
+  agents: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt" | "usageLimitPause">
+  >,
   nowMs: number,
 ): string | null {
   const starts = agents.flatMap((agent) =>
     agent.startedAt ? [DateTime.toEpochMillis(agent.startedAt)] : [],
   );
   if (starts.length === 0) return null;
-  const live = agents.some((agent) => isActiveSubagentStatus(agent.status));
+  const live = agents.some(
+    (agent) => agent.usageLimitPause === undefined && isActiveSubagentStatus(agent.status),
+  );
   // Settled agents without a completion timestamp must not keep counting their age.
   if (!live && agents.some((agent) => agent.completedAt === null)) return null;
   const ends = agents.flatMap((agent) =>

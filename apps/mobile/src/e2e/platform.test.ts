@@ -44,6 +44,19 @@ describe("the phone's E2E platform", () => {
     ]);
   });
 
+  it("prefers the native binary WebSocket opener when available", () => {
+    const nativeOpen = vi.fn(() => ({
+      listen: () => () => {},
+      send: () => {},
+      close: () => {},
+    }));
+    const n = natives({ openNativeSocket: nativeOpen });
+    const platform = phoneE2ePlatform(n.input)!;
+    platform.openSocket("wss://tunnel.example.test/api/e2e/ws");
+    expect(nativeOpen).toHaveBeenCalledExactlyOnceWith("wss://tunnel.example.test/api/e2e/ws");
+    expect(n.sockets).toEqual([]);
+  });
+
   it("a build without the native crypto module keeps the client and encrypts nothing", () => {
     // An older native binary running newer JavaScript must connect as it did.
     const missing = vi.fn(() => {

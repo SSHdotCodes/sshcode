@@ -283,6 +283,8 @@ export interface SupervisorConnectionState {
   readonly retryAt: number | null;
   /** The live connection's {@link ConnectionEncryption}; absent while not connected. */
   readonly encryption?: ConnectionEncryption;
+  /** True once this supervisor has reached a connected generation. */
+  readonly hasConnected?: true;
 }
 
 export type ConnectionProjectionPhase = "disconnected" | "synchronizing" | "ready";

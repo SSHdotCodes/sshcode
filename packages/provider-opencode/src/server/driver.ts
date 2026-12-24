@@ -273,8 +273,7 @@ export const OpenCodeDriver: ProviderDriver<
       });
       const effectiveConfig = { ...config, enabled } satisfies OpenCodeSettings;
       const isLocalBinary = effectiveConfig.serverUrl.trim().length === 0;
-      const home =
-        processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
+      const home = processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
       const binaryStatKey = isLocalBinary
         ? statBinaryFingerprint(effectiveConfig.binaryPath, processEnv).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -331,6 +330,12 @@ export const OpenCodeDriver: ProviderDriver<
                 Effect.andThen(cachedMaintenance({ fresh: true })),
               )
             : cachedMaintenance();
+      // Use the inventory the picker already loads. Only 1.x chat servers
+      // started here can take a per-process output limit.
+      const outputLimits =
+        isLocalBinary && processEnv.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX === undefined
+          ? new Map<string, number>()
+          : undefined;
       const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
         instanceId,
         displayName,
@@ -338,6 +343,7 @@ export const OpenCodeDriver: ProviderDriver<
         environment,
         enabled,
         config,
+        outputLimits,
       }).pipe(
         Effect.mapError(
           (cause) =>
@@ -557,6 +563,7 @@ export const OpenCodeDriver: ProviderDriver<
         host.paths.cwd,
         runtimeProbe.refresh,
         loadOpenCode2Models,
+        outputLimits,
       ).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
@@ -630,6 +637,7 @@ export const OpenCodeDriver: ProviderDriver<
       const loadWorkspaceForCwd = (cwd: string) => withOpenCode1Client(cwd, loadWorkspaceInventory);
       const invalidateCaches = Effect.sync(() => {
         catalogGeneration += 1;
+        outputLimits?.clear();
       }).pipe(
         Effect.andThen(runtimeProbe.invalidate),
         Effect.andThen(Effect.all([serverOwner.retire, openCode2Server.retire], { discard: true })),

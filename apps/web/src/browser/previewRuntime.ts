@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, PreviewRuntime, PreviewSessionSnapshot } from "@t3tools/contracts";
 
+import { isChatWindow } from "~/chatWindow/chatWindowRole";
 import { isElectron } from "~/env";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -43,14 +44,18 @@ export function alternatePreviewRuntime(
   return snapshot.runtime === "server" ? "desktop" : "server";
 }
 
-/** Electron hosts its own browser tabs; other clients need the environment to host them. */
+/**
+ * Electron hosts its own browser tabs; other clients need the environment to host them. The tabs
+ * belong to the main window, so a chat's own window has none and links open in the system browser.
+ */
 export function isPreviewAvailableFor(environmentId: EnvironmentId): boolean {
+  if (isChatWindow()) return false;
   return isPreviewSupportedInRuntime() || readEnvironmentSupportsServerBrowser(environmentId);
 }
 
 export function usePreviewAvailable(environmentId: EnvironmentId | null): boolean {
   const serverBrowser = useEnvironmentSupportsServerBrowser(environmentId);
-  return isPreviewSupportedInRuntime() || serverBrowser;
+  return !isChatWindow() && (isPreviewSupportedInRuntime() || serverBrowser);
 }
 
 /**

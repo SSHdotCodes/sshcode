@@ -31,8 +31,8 @@ export function limitRecoveryCommand(
     resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt)
   )
     return null;
-  // The blanket setting never arms a child: its lead decides. A resume the owner asked for
-  // on the child's own banner still runs. Snoozing their cards remains independent.
+  // Delegated waits are armed before the child result can be delivered.
+  // The scheduler still handles the owner’s independent choices on the child.
   const mayResume = autoResume && !ProjectionStore.isLeadManagedTask(thread);
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
   const armId = `limit-arm:${identity}`;
@@ -58,6 +58,7 @@ export function limitRecoveryCommand(
   // request from the chat's banner has its own command ID and still applies.
   if (
     !autoResume &&
+    recovery.delegated === undefined &&
     (recovery.requestId === armId || recovery.requestId === `delegated-reset:${thread.latestRunId}`)
   )
     return null;

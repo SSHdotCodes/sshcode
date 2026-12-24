@@ -28,30 +28,50 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import { RpcSerialization } from "effect/rpc";
 import * as NodeZlib from "node:zlib";
 
+import { layerSharedUpdatesJson, sharedUpdatesJson } from "./wsSharedEncoding.ts";
+
 export const MIN_COMPRESSED_MESSAGE_LENGTH = 1024;
 
-export const deflatedJson = RpcSerialization.RpcSerialization.of({
-  ...RpcSerialization.json,
-  makeUnsafe: () => {
-    const parser = RpcSerialization.json.makeUnsafe();
-    return {
-      decode: parser.decode,
-      encode: (response) => {
-        const encoded = parser.encode(response);
-        return typeof encoded === "string" && encoded.length >= MIN_COMPRESSED_MESSAGE_LENGTH
-          ? NodeZlib.deflateRawSync(encoded)
-          : encoded;
-      },
-    };
-  },
-});
+const deflated = (json: RpcSerialization.RpcSerialization["Service"]) =>
+  RpcSerialization.RpcSerialization.of({
+    ...json,
+    makeUnsafe: () => {
+      const parser = json.makeUnsafe();
+      return {
+        decode: parser.decode,
+        encode: (response) => {
+          const encoded = parser.encode(response);
+          return typeof encoded === "string" && encoded.length >= MIN_COMPRESSED_MESSAGE_LENGTH
+            ? NodeZlib.deflateRawSync(encoded)
+            : encoded;
+        },
+      };
+    },
+  });
 
-/** The serialization a /ws connection asked for: deflated JSON or plain JSON. */
+export const deflatedJson = deflated(RpcSerialization.json);
+export const deflatedSharedUpdatesJson = deflated(sharedUpdatesJson);
+
+const asksForDeflate = (url: URL) =>
+  url.searchParams.get(WS_MESSAGE_COMPRESSION_QUERY_PARAM) === WS_MESSAGE_COMPRESSION_DEFLATE_RAW;
+
+/** The serialization a connection asked for: deflated JSON or plain JSON. */
 export function rpcSerializationLayerFor(url: URL): Layer.Layer<RpcSerialization.RpcSerialization> {
-  return url.searchParams.get(WS_MESSAGE_COMPRESSION_QUERY_PARAM) ===
-    WS_MESSAGE_COMPRESSION_DEFLATE_RAW
+  return asksForDeflate(url)
     ? Layer.succeed(RpcSerialization.RpcSerialization, deflatedJson)
     : RpcSerialization.layerJson;
+}
+
+/**
+ * The same for the owner's own clients, who share the text of live updates. Not for a socket that
+ * looks into messages before they leave, as the one for guests does: it needs the values.
+ */
+export function ownerRpcSerializationLayerFor(
+  url: URL,
+): Layer.Layer<RpcSerialization.RpcSerialization> {
+  return asksForDeflate(url)
+    ? Layer.succeed(RpcSerialization.RpcSerialization, deflatedSharedUpdatesJson)
+    : layerSharedUpdatesJson;
 }
 
 /** Independent messages expose progress to iOS, which hides WebSocket fragments until FIN. */

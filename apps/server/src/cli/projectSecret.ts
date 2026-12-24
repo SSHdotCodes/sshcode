@@ -3,10 +3,9 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import type * as NodeNet from "node:net";
 import { AsyncEntry } from "@napi-rs/keyring";
-import { vaultServiceName } from "@t3tools/shared/browserPeer";
+import { installedStateDir, vaultServiceName } from "@t3tools/shared/browserPeer";
 import { planCommand } from "../secrets/ApiKeyLedger.ts";
 import {
   callerProof,
@@ -23,11 +22,7 @@ export const localRead =
   (platform: NodeJS.Platform): LocalRead =>
   (id) => {
     if (platform !== "darwin" && platform !== "linux") throw new Error();
-    const state = NodePath.join(
-      NodeOS.userInfo().homedir,
-      platform === "darwin" ? ".t3" : ".local/share/rtx-pro-apps/sshcode/data",
-      "userdata",
-    );
+    const state = installedStateDir(NodeOS.userInfo().homedir);
     return new AsyncEntry(vaultServiceName(state), id).getPassword();
   };
 

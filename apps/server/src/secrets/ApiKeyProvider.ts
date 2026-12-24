@@ -9,18 +9,17 @@ type KeyName = string | Pick<ApiKeyMetadata, "name" | "provider">;
 export function allowsKeyOrigin(key: KeyName, target: string) {
   const item: Exclude<KeyName, string> = typeof key === "string" ? { name: key } : key;
   const origin = keyDestination(item);
-  if (item.name === "GEMINI_API_KEY_ULTRA" || (item.provider !== undefined && !origin))
-    return false;
+  if (item.name === "GEMINI_API_KEY_AUTO" || (item.provider !== undefined && !origin)) return false;
   return !origin || URL.parse(target)?.origin === new URL(origin).origin;
 }
 
-/** A raw Ultra name never selects a destination. Project requests use the
+/** The name of Auto's own key never selects a destination. Project requests use the
  * owner's explicit Google choice via projectTarget. Auto remains separate. */
 export function apiKeyProvider(
   item: Pick<ApiKeyMetadata, "name" | "provider" | "connections">,
   device?: ApiKeyDevice,
 ): string | undefined {
-  if (item.name === "GEMINI_API_KEY_ULTRA") return;
+  if (item.name === "GEMINI_API_KEY_AUTO") return;
   const destination = keyDestination(item);
   if (item.provider !== undefined && !destination) return;
   const approved = item.connections?.find((c) => c.kind === "api" && c.device === device);

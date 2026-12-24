@@ -42,13 +42,17 @@ import {
   readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
-import { makeAntigravityNativeTurnWatcher } from "../../provider/acp/AntigravityNativeTurnError.ts";
+import {
+  makeAntigravityNativeTurnWatcher,
+  makeAntigravityRetryWatcher,
+} from "../../provider/acp/AntigravityNativeTurnError.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
   antigravityApprovalOptions,
   antigravityCommandOutlivesPrompt,
   antigravityPromptFailure,
   antigravityPromptStopFailure,
+  antigravityRetryFailure,
   antigravitySubagentInput,
   antigravitySubagentOutput,
   antigravityToolMayChangeSubagents,
@@ -185,6 +189,11 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const launchCache: AntigravityLaunchCache = new Map();
+  const watchRetries = makeAntigravityRetryWatcher({
+    dataDirectories: options.childWorkDirectories ?? [],
+    fileSystem: options.fileSystem,
+    path: options.path,
+  });
   // The attachments dir grant lets the agent read pasted files at the paths
   // the turn text references. It is a leaf directory of uploads. A session
   // without a workspace gets no workspace root rather than the server's cwd.
@@ -299,13 +308,20 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpDiscoveryInstructions: antigravityMcpDiscoveryInstructions,
     supportsMcpDiscovery: antigravitySupportsMcpDiscovery,
     inlineMediaBudgetBytes: ANTIGRAVITY_INLINE_MEDIA_BUDGET_BYTES,
-    buildPrompt: ({ text, attachments, promptCapabilities, remainingInlineMediaBytes }) =>
+    buildPrompt: ({
+      text,
+      attachments,
+      promptCapabilities,
+      remainingInlineMediaBytes,
+      agentInfo,
+    }) =>
       buildAntigravityPrompt({
         input: text,
         attachments,
         attachmentsDir: options.host.paths.attachmentsDir,
         promptCapabilities,
         remainingInlineMediaBytes,
+        agentInfo,
         mediaSpawner: options.mediaSpawner,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
@@ -480,6 +496,18 @@ export function makeAntigravityAcpAdapterFlavor(
             });
         });
     },
+    watchProviderRetries: (sessionId) =>
+      Effect.map(watchRetries(sessionId), (read) =>
+        Effect.gen(function* () {
+          const retry = yield* read;
+          return retry === undefined
+            ? undefined
+            : {
+                attempt: retry.attempt,
+                failure: antigravityRetryFailure(retry.detail, yield* DateTime.now),
+              };
+        }),
+      ),
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
       if (question === undefined) return undefined;

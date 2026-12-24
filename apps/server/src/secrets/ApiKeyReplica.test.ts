@@ -137,6 +137,79 @@ it.effect(
     ),
 );
 it.effect(
+  "an approval of a key that is no default stays on its computer through synced edits",
+  () =>
+    withPair((mac, remote) =>
+      Effect.gen(function* () {
+        const privacy = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            registerThreadLinkAndLineageCheck(privacy);
+          }),
+          () =>
+            Effect.sync(() => {
+              unregisterThreadLinkAndLineageCheck(privacy);
+            }),
+        );
+        const saved = yield* mac.save({ ...input, provider: openAI.provider });
+        yield* sync(mac, remote);
+        const chat = { device: "Mac" as const, id: threadId, title: "A durable chat" };
+        const caller = {
+          chat,
+          thread: threadId,
+          project: { id: "sample", name: "Example" },
+          current: async () => true,
+          privateNow: () => true,
+        };
+        const ready = mac.projectCommands!.request(caller, [input.name], false);
+        assert.isDefined((yield* ready).access);
+        yield* mac.projectCommands!.approveSaved(chat, saved.id);
+        assert.isTrue((yield* ready).ready);
+        yield* sync(mac, remote);
+        assert.isUndefined((yield* remote.list())[0]?.projectPermissions);
+        yield* remote.updateExpiry({ id: saved.id, expiresAt: 365 * 86_400_000 });
+        yield* sync(remote, mac);
+        assert.equal((yield* mac.list())[0]?.expiresAt, 365 * 86_400_000);
+        assert.isTrue((yield* ready).ready);
+        // A proxy chosen elsewhere is another recipient, also after it is removed again.
+        const proxy = {
+          device: "Mac",
+          kind: "api",
+          tool: "api",
+          variable: "API_KEY",
+          target: "https://proxy.example",
+          providerProxy: true,
+          delivery: "env",
+        } as const;
+        yield* remote.manage({ action: "connect", id: saved.id, connection: proxy });
+        yield* sync(remote, mac);
+        yield* remote.manage({ action: "disconnect", id: saved.id, connection: proxy });
+        yield* sync(remote, mac);
+        assert.isDefined((yield* ready).access);
+        yield* mac.projectCommands!.approveSaved(chat, saved.id);
+        assert.isTrue((yield* ready).ready);
+        // Nor does an approval pass to a replacement that belongs to another provider.
+        const moved = yield* mac.save({ ...input, provider: "OPENROUTER_API_KEY" });
+        assert.isUndefined(
+          (yield* mac.list()).find((key) => key.id === moved.id)?.projectPermissions,
+        );
+        yield* sync(mac, remote);
+        // Making it the default elsewhere starts its approvals afresh.
+        yield* mac.projectCommands!.approveSaved(chat, moved.id);
+        assert.isTrue((yield* ready).ready);
+        yield* remote.manage({
+          id: moved.id,
+          action: "assign",
+          previous: null,
+          projectKey: { provider: "OPENROUTER_API_KEY" },
+          replaceId: null,
+        });
+        yield* sync(remote, mac);
+        assert.isDefined((yield* ready).access);
+      }),
+    ),
+);
+it.effect(
   "syncs an expiry and a provider choice together in both directions and rejects stale edits",
   () =>
     withPair((mac, remote) =>
@@ -344,7 +417,7 @@ it.effect(
 it.effect("starts with no Gemini choice and only uses Ultra after a synced owner selection", () =>
   withPair((mac, remote) =>
     Effect.gen(function* () {
-      const name = "GEMINI_API_KEY_ULTRA",
+      const name = "GEMINI_API_KEY_AUTO",
         alias = "GEMINI_API_KEY";
       const { id } = yield* mac.save({ ...input, name });
       yield* sync(mac, remote);
@@ -393,7 +466,10 @@ it.effect("starts with no Gemini choice and only uses Ultra after a synced owner
         replaceId: null,
       });
       yield* sync(mac, remote);
-      assert.equal((yield* remote.prepare(alias, threadId).pipe(Effect.flip)).reason, "unavailable");
+      assert.equal(
+        (yield* remote.prepare(alias, threadId).pipe(Effect.flip)).reason,
+        "unavailable",
+      );
     }),
   ),
 );
@@ -423,8 +499,9 @@ it.effect("a chat grant wins over a default and an extra never takes over on exp
         c.id,
       );
       assert.equal(
-        (yield* remote.prepare(openAI.provider, threadId, { includeShared: false }).pipe(Effect.flip))
-          .reason,
+        (yield* remote
+          .prepare(openAI.provider, threadId, { includeShared: false })
+          .pipe(Effect.flip)).reason,
         "unavailable",
       );
       yield* TestClock.adjust("2 seconds");
@@ -432,7 +509,10 @@ it.effect("a chat grant wins over a default and an extra never takes over on exp
         (yield* remote.prepare(openAI.provider, threadId).pipe(Effect.flip)).reason,
         "unavailable",
       );
-      assert.equal((yield* remote.redeem(yield* remote.prepare("SECOND_KEY", threadId))).item.id, b.id);
+      assert.equal(
+        (yield* remote.redeem(yield* remote.prepare("SECOND_KEY", threadId))).item.id,
+        b.id,
+      );
     }),
   ),
 );
@@ -876,7 +956,7 @@ it.effect(
         ).pipe(Effect.flip);
         assert.equal(badHarness.reason, "invalid_connection");
 
-        const ultra = yield* mac.save({ ...input, name: "GEMINI_API_KEY_ULTRA" });
+        const ultra = yield* mac.save({ ...input, name: "GEMINI_API_KEY_AUTO" });
         assert.equal(
           (yield* mac.propose!(
             ultra.id,
@@ -1094,6 +1174,70 @@ it.effect("invalidates a ticket when only the other half of a Modal pair rotates
       const fresh = yield* remote.redeem(yield* remote.prepare(MODAL_ID, threadId));
       assert.notEqual(fresh.partnerId, token.id);
       assert.isString(fresh.partnerId);
+    }),
+  ),
+);
+
+it.effect("a request card's provider drops the connection and default it no longer allows", () =>
+  withPair((mac, remote) =>
+    Effect.gen(function* () {
+      const key = yield* mac.save(input);
+      yield* mac.manage({ action: "connect", id: key.id, connection: binding });
+      yield* mac.manage({
+        action: "assign",
+        id: key.id,
+        previous: null,
+        projectKey: { provider: "OPENROUTER_API_KEY" },
+        replaceId: null,
+      });
+      yield* sync(mac, remote);
+      const replacement = yield* mac.save({
+        ...input,
+        provider: "ANTHROPIC_API_KEY",
+        requestId: "card-request",
+        value: Redacted.make("private-fixture-two"),
+      });
+      yield* mac.finalize(replacement.id);
+      const [row] = yield* mac.list();
+      assert.equal(row?.id, replacement.id);
+      assert.isUndefined(row?.connections);
+      assert.isUndefined(row?.projectKey);
+      // The other computer accepts the replacement instead of refusing every packet.
+      yield* sync(mac, remote);
+      assert.equal((yield* remote.list())[0]?.id, replacement.id);
+      assert.isTrue(yield* matches(remote, "private-fixture-two"));
+    }),
+  ),
+);
+
+it.effect("an API proxy for a custom-named project default is marked and keeps it usable", () =>
+  withPair((mac, remote) =>
+    Effect.gen(function* () {
+      const key = yield* mac.save(input);
+      yield* mac.manage({
+        action: "assign",
+        id: key.id,
+        previous: null,
+        projectKey: { provider: "OPENROUTER_API_KEY" },
+        replaceId: null,
+      });
+      const api = {
+        device: "Remote",
+        kind: "api",
+        tool: "api",
+        variable: "API_KEY",
+        target: "https://proxy.example.invalid/v1",
+        delivery: "env",
+      } as const;
+      const proposal = yield* mac.propose!(key.id, api, []);
+      assert.isTrue(proposal.providerProxy);
+      const unmarked = yield* mac
+        .manage({ action: "connect", id: key.id, connection: api })
+        .pipe(Effect.flip);
+      assert.equal(unmarked.reason, "invalid_connection");
+      yield* mac.manage({ action: "connect", id: key.id, connection: proposal });
+      yield* sync(mac, remote);
+      assert.equal(projectTarget((yield* remote.list())[0]!, "Remote"), api.target);
     }),
   ),
 );

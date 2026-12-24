@@ -20,8 +20,10 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   isUsageWindowAlmostOut,
+  isUsageWindowLimited,
   recentUseBySource,
   limitPoolIconUrl,
+  usedPercentLabel,
 } from "@t3tools/shared/usageLimits";
 import { formatUsd, makeWindow } from "@t3tools/shared/usageFormat";
 import { chatBackdropPalette } from "@t3tools/client-runtime/new-chat-dashboard";
@@ -739,12 +741,12 @@ function usePlanLimits(active: boolean) {
   }, [active]);
   const lines = useMemo(() => {
     const pools = collectLimitPools(
-      collectLimitAccounts(presentations, { withNotices: true }),
+      collectLimitAccounts(presentations, { withNotices: true, now }),
       now,
       recentUseBySource(presentations),
     );
     const summaries = new Map(
-      summarizeProviderLimits(pools).map((entry) => [entry.pool.key, entry]),
+      summarizeProviderLimits(pools, now).map((entry) => [entry.pool.key, entry]),
     );
     return pools.flatMap((pool): PlanLine[] => {
       const summary = summaries.get(pool.key);
@@ -782,16 +784,18 @@ function usePlanLimits(active: boolean) {
 function LimitBar({
   usedPercent,
   almostOut,
+  limited,
   arrived,
   delay,
 }: {
   usedPercent: number;
   almostOut: boolean;
+  limited: boolean;
   arrived: boolean;
   delay: number;
 }) {
   const progress = useArrivalProgress(arrived, delay, 900);
-  const used = Math.min(almostOut ? 99 : 100, Math.max(0, usedPercent));
+  const used = limited ? 100 : Math.min(almostOut ? 99 : 100, Math.max(0, usedPercent));
   const color = LIMIT_TONE_COLOR[limitTone(used)];
   const motion = useAnimatedStyle(() => ({ transform: [{ scaleX: progress.get() }] }));
   return (
@@ -819,6 +823,7 @@ const LimitRow = memo(function LimitRow({
   detail,
   usedPercent,
   almostOut,
+  limited,
   arrived,
   index,
   accessibilityLabel,
@@ -829,10 +834,18 @@ const LimitRow = memo(function LimitRow({
   detail: string;
   usedPercent: number;
   almostOut: boolean;
+  limited: boolean;
   arrived: boolean;
   index: number;
   accessibilityLabel: string;
 }) {
+  const effectiveUsed = limited ? 100 : usedPercent;
+  const toneClass =
+    effectiveUsed >= 90
+      ? "text-danger-foreground"
+      : effectiveUsed >= 80
+        ? "text-warning-foreground"
+        : "text-foreground";
   return (
     <Stagger index={index} arrived={arrived}>
       <View accessible accessibilityLabel={accessibilityLabel}>
@@ -848,23 +861,27 @@ const LimitRow = memo(function LimitRow({
           >
             {detail}
           </Text>
-          <ArrivalNumber
-            value={Math.round(usedPercent)}
-            arrived={arrived}
-            format={formatRoundedPercent}
-            className={
-              usedPercent >= 90
-                ? "text-danger-foreground"
-                : usedPercent >= 80
-                  ? "text-warning-foreground"
-                  : "text-foreground"
-            }
-            style={[styles.caption, styles.share, { fontWeight: "600" }]}
-          />
+          {almostOut ? (
+            <Text
+              className={toneClass}
+              style={[styles.caption, styles.share, { fontWeight: "600" }]}
+            >
+              {"<1% left"}
+            </Text>
+          ) : (
+            <ArrivalNumber
+              value={Math.round(effectiveUsed)}
+              arrived={arrived}
+              format={formatRoundedPercent}
+              className={toneClass}
+              style={[styles.caption, styles.share, { fontWeight: "600" }]}
+            />
+          )}
         </View>
         <LimitBar
           usedPercent={usedPercent}
           almostOut={almostOut}
+          limited={limited}
           arrived={arrived}
           delay={260 + index * 80}
         />
@@ -922,9 +939,10 @@ const LimitsCard = memo(function LimitsCard({ onOpen }: { onOpen: () => void }) 
               detail={`${tightest.label}${resets ? ` · ${resets}` : ""}`}
               usedPercent={tightest.usedPercent}
               almostOut={isUsageWindowAlmostOut(tightest)}
+              limited={isUsageWindowLimited(tightest)}
               arrived={arrived}
               index={index}
-              accessibilityLabel={`${line.name}, ${tightest.label}: ${Math.round(tightest.usedPercent)}% used${resets ? `, ${resets.toLowerCase()}` : ""}`}
+              accessibilityLabel={`${line.name}, ${tightest.label}: ${usedPercentLabel(tightest)}${resets ? `, ${resets.toLowerCase()}` : ""}`}
             />
           );
         })}

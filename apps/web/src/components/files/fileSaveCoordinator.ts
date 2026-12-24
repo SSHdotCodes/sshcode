@@ -23,6 +23,8 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
 
   change(contents: string): void {
     if (this.disposed) return;
+    // Already on its way, such as an unsaved edit picked up again after a reconnect.
+    if (this.saving && contents === this.latestContents) return;
     this.latestContents = contents;
     this.latestRevision += 1;
     this.lastChangeAt = Date.now();

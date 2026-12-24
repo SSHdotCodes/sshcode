@@ -23,6 +23,11 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import {
+  DESKTOP_BACKEND_CHALLENGE_HEADER,
+  DESKTOP_BACKEND_PROOF_HEADER,
+  computeDesktopBackendProof,
+} from "@t3tools/shared/desktopBootstrapToken";
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopApp from "../app/DesktopApp.ts";
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
@@ -1209,6 +1214,93 @@ describe("DesktopBackendManager", () => {
     ),
   );
 
+  it.effect("retries a first start whose configuration could not be made", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const starts = yield* Queue.unbounded<void>();
+        const attempts = yield* Ref.make(0);
+        const instance = yield* makeTestInstance({
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Queue.offer(starts, undefined).pipe(
+                Effect.as(makeProcess({ exitCode: Effect.never })),
+              ),
+            ),
+          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
+          configResolve: Ref.updateAndGet(attempts, (count) => count + 1).pipe(
+            Effect.flatMap((attempt) =>
+              attempt === 1
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "DesktopBackendManager",
+                      method: "configResolve",
+                      description: "transient configuration failure",
+                    }),
+                  )
+                : Effect.succeed(baseConfig),
+            ),
+          ),
+        });
+
+        yield* instance.start;
+        assert.isTrue((yield* instance.snapshot).restartScheduled);
+        yield* TestClock.adjust(Duration.millis(500));
+        yield* Queue.take(starts).pipe(Effect.timeout("1 second"));
+        assert.equal(yield* Ref.get(attempts), 2);
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
+
+  it.effect(
+    "backs off from a server that dies right after starting, and forgets after a minute",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ready = yield* Queue.unbounded<void>();
+          const exits = yield* Queue.unbounded<void>();
+          const instance = yield* makeTestInstance({
+            spawnerLayer: Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  makeProcess({
+                    exitCode: Queue.take(exits).pipe(Effect.as(ChildProcessSpawner.ExitCode(1))),
+                  }),
+                ),
+              ),
+            ),
+            onReady: Queue.offer(ready, undefined).pipe(Effect.asVoid),
+          });
+          const scheduled = instance.snapshot.pipe(
+            Effect.tap(() => Effect.yieldNow),
+            Effect.repeat({ until: (snapshot) => snapshot.restartScheduled }),
+            Effect.map((snapshot) => snapshot.restartAttempt),
+          );
+
+          yield* instance.start;
+          for (const [attempt, delay] of [
+            [1, 500],
+            [2, 1_000],
+            [3, 2_000],
+          ] as const) {
+            yield* Queue.take(ready);
+            yield* Queue.offer(exits, undefined);
+            assert.equal(yield* scheduled, attempt);
+            yield* TestClock.adjust(Duration.millis(delay));
+          }
+
+          yield* Queue.take(ready);
+          yield* TestClock.adjust(Duration.seconds(59));
+          assert.equal((yield* instance.snapshot).restartAttempt, 3);
+          yield* TestClock.adjust(Duration.seconds(1));
+          assert.equal((yield* instance.snapshot).restartAttempt, 0);
+        }).pipe(Effect.provide(TestClock.layer())),
+      ),
+  );
+
   it.effect("reports state-directory ownership once without scheduling another backend", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1600,9 +1692,9 @@ describe("DesktopBackendManager", () => {
         const started = yield* Queue.takeN(teardownStarted, 2);
         assert.deepEqual(started.toSorted(), ["instance1", "instance2"]);
 
-        // Both backends are now hung in teardown. Advancing past the 5s
+        // Both backends are now hung in teardown. Advancing past the stop
         // budget must let the quit finalizer return without them.
-        yield* TestClock.adjust(Duration.seconds(5));
+        yield* TestClock.adjust(DesktopBackendManager.BACKEND_STOP_TIMEOUT);
         yield* Fiber.join(quitFiber);
         assert.equal(yield* Queue.size(teardownFinished), 0);
 
@@ -1613,5 +1705,158 @@ describe("DesktopBackendManager", () => {
         assert.deepEqual(finished.toSorted(), ["instance1", "instance2"]);
       }).pipe(Effect.provide(TestClock.layer())),
     ),
+  );
+
+  it.effect("stopAllPoolInstances waits until a server that ignores SIGTERM is killed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const terminated = yield* Deferred.make<void>();
+        const killed = yield* Deferred.make<void>();
+        const instance = yield* makeTestInstance({
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) =>
+              Effect.gen(function* () {
+                if (command._tag !== "StandardCommand") return yield* Effect.die("unexpected");
+                const grace = Duration.fromInputUnsafe(command.options.forceKillAfter ?? 0);
+                yield* Scope.addFinalizer(
+                  yield* Scope.Scope,
+                  // The spawner polls the process, so SIGKILL follows just after the grace.
+                  Deferred.succeed(terminated, undefined).pipe(
+                    Effect.andThen(Effect.sleep(Duration.sum(grace, Duration.millis(10)))),
+                    Effect.andThen(Deferred.succeed(killed, undefined)),
+                    Effect.asVoid,
+                  ),
+                );
+                return makeProcess({
+                  exitCode: Deferred.await(killed).pipe(
+                    Effect.as(ChildProcessSpawner.ExitCode(137)),
+                  ),
+                });
+              }),
+            ),
+          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
+        });
+        yield* instance.start;
+
+        const quitFiber = yield* DesktopApp.stopAllPoolInstances().pipe(
+          Effect.andThen(Deferred.isDone(killed)),
+          Effect.provide(DesktopBackendPool.layerTest([instance])),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(terminated);
+        yield* TestClock.adjust(DesktopBackendManager.BACKEND_STOP_TIMEOUT);
+
+        assert.isTrue(yield* Fiber.join(quitFiber));
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
+
+  it.effect(
+    "refuses readiness when another process answers the port without proving the bootstrap secret",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const secret = "a".repeat(64);
+          let readyCount = 0;
+          let probeCount = 0;
+          const exitCode = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          const instance = yield* makeTestInstance({
+            config: {
+              ...baseConfig,
+              bootstrap: {
+                ...baseConfig.bootstrap,
+                desktopBootstrapSecret: secret,
+              },
+            },
+            spawnerLayer: Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.succeed(makeProcess({ exitCode: Deferred.await(exitCode) })),
+              ),
+            ),
+            // A rogue local listener returns 200 OK without a valid HMAC proof.
+            httpClientLayer: layerHttpClient((request) => {
+              probeCount += 1;
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response("{}", {
+                    status: 200,
+                    headers: { [DESKTOP_BACKEND_PROOF_HEADER]: "0".repeat(64) },
+                  }),
+                ),
+              );
+            }),
+            onReady: Effect.sync(() => {
+              readyCount += 1;
+            }),
+          });
+
+          yield* instance.start;
+          yield* TestClock.adjust(Duration.millis(500));
+
+          assert.isAbove(probeCount, 1);
+          assert.strictEqual(readyCount, 0);
+          assert.isFalse((yield* instance.snapshot).ready);
+
+          yield* Deferred.succeed(exitCode, ChildProcessSpawner.ExitCode(0));
+          yield* instance.stop();
+        }).pipe(Effect.provide(TestClock.layer())),
+      ),
+  );
+
+  it.effect(
+    "marks ready once the listener proves it holds the bootstrap secret via HMAC challenge",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const secret = "b".repeat(64);
+          const ready = yield* Deferred.make<void>();
+          const exitCode = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          const seenChallenges: string[] = [];
+          const instance = yield* makeTestInstance({
+            config: {
+              ...baseConfig,
+              bootstrap: {
+                ...baseConfig.bootstrap,
+                desktopBootstrapSecret: secret,
+              },
+            },
+            spawnerLayer: Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.succeed(makeProcess({ exitCode: Deferred.await(exitCode) })),
+              ),
+            ),
+            httpClientLayer: layerHttpClient((request) => {
+              const challenge = request.headers[DESKTOP_BACKEND_CHALLENGE_HEADER];
+              if (typeof challenge === "string") seenChallenges.push(challenge);
+              const proof =
+                typeof challenge === "string" ? computeDesktopBackendProof(secret, challenge) : "";
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response("{}", {
+                    status: 200,
+                    headers: { [DESKTOP_BACKEND_PROOF_HEADER]: proof },
+                  }),
+                ),
+              );
+            }),
+            onReady: Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+          });
+
+          yield* instance.start;
+          yield* Deferred.await(ready);
+
+          assert.strictEqual(seenChallenges.length, 1);
+          assert.isTrue((yield* instance.snapshot).ready);
+
+          yield* Deferred.succeed(exitCode, ChildProcessSpawner.ExitCode(0));
+          yield* instance.stop();
+        }).pipe(Effect.provide(TestClock.layer())),
+      ),
   );
 });

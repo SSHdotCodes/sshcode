@@ -68,9 +68,9 @@ export function WorktreeBaseBranchPicker({
   const statusText =
     branches.error ??
     (branches.isPending && branches.data === null
-      ? "Loading refs…"
+      ? "Loading branches…"
       : branches.isFetchingNextPage
-        ? "Loading more refs…"
+        ? "Loading more branches…"
         : hasNextPage
           ? `Showing ${branches.refs.length} of ${branches.data?.totalCount} refs`
           : null);

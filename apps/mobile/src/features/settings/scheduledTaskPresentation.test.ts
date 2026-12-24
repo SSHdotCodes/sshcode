@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  describeScheduledTask,
   formatNextScheduledTaskRun,
   formatScheduledTaskInterval,
 } from "./scheduledTaskPresentation";
@@ -76,5 +77,46 @@ describe("formatNextScheduledTaskRun", () => {
 
   it("does not show an invalid date", () => {
     expect(formatNextScheduledTaskRun("invalid", now)).toBe("Next run unavailable");
+  });
+});
+
+describe("describeScheduledTask", () => {
+  const task = {
+    schedule: { type: "interval" as const, everyMs: 15 * MINUTE },
+    enabled: true,
+    nextRunAt: new Date(now + 10 * MINUTE).toISOString(),
+    lastRunStatus: "never" as const,
+  };
+  const at = new Date(2026, 8, 17, 8).toISOString();
+  const describeAt = (over: Partial<Parameters<typeof describeScheduledTask>[0]>) =>
+    describeScheduledTask({ ...task, ...over }, now, () => "8 AM");
+
+  it("says when it runs and what comes next", () => {
+    expect(describeAt({})).toBe("Every 15 minutes · Next run in 10 minutes");
+    expect(describeAt({ enabled: false })).toBe("Every 15 minutes · Paused");
+    expect(describeAt({ nextRunAt: null })).toBe("Every 15 minutes · Not scheduled");
+    expect(
+      describeAt({
+        schedule: { type: "webhook", signature: null, maxDeliveryAgeMinutes: null },
+        nextRunAt: null,
+      }),
+    ).toBe("On webhook · Listening");
+    expect(
+      describeAt({
+        schedule: { type: "fixed_time", timeOfDay: "09:05", weekdays: [1, 2, 3, 4, 5] },
+        enabled: false,
+      }),
+    ).toBe(`Weekdays at ${timeLabel(new Date(2026, 0, 1, 9, 5))} · Paused`);
+  });
+
+  it("says a one-time task was sent, not paused", () => {
+    const once = {
+      schedule: { type: "once" as const, runAt: at },
+      enabled: false,
+      nextRunAt: null,
+    };
+    expect(describeAt({ ...once, lastRunStatus: "succeeded" })).toBe("Sent 8 AM");
+    expect(describeAt(once)).toBe("Paused before it ran · 8 AM");
+    expect(describeAt({ ...once, lastRunStatus: "failed" })).toBe("Once · 8 AM · Paused");
   });
 });

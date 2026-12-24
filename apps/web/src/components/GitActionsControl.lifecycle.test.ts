@@ -17,8 +17,9 @@ vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "vcs-state" ? { isRunning: false } : null),
 }));
 vi.mock("~/state/entities", () => ({
-  useThreadProjection: () => null,
-  useThreadShell: (ref: { threadId: string }) => ({ branch: "main", id: ref.threadId }),
+  useThreadProjectionPart: () => null,
+  useThreadShellPart: (ref: { threadId: string }, select: (shell: unknown) => unknown) =>
+    select({ branch: "main", id: ref.threadId }),
 }));
 vi.mock("~/state/session", () => ({
   useEnvironmentScope: (environmentId: unknown, scope: string) =>

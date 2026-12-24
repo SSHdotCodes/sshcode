@@ -17,6 +17,32 @@ import type { PreviewMiniPlayerObstacles } from "../preview/previewMiniPlayerLay
 import { observeResize } from "../../lib/observeResize";
 import { useElementState } from "../../hooks/useElementState";
 
+type DetailsCard = PreviewMiniPlayerObstacles["detailsCard"];
+
+const UNMEASURED = {
+  width: 0,
+  height: 0,
+  padding: 48,
+  maxChatWidth: 768,
+  minChatWidth: 640,
+  composerHeight: 0,
+  timelineGutter: 0,
+  findBarLeft: 0,
+  findBarRight: 0,
+  findBarBottom: 0,
+  draftHeroTop: -1,
+};
+
+/**
+ * What the last canvas on screen measured. The next chat opens in the same place, so it
+ * starts from this instead of laying out once at zero size and again when measured. Its own
+ * measurement still follows before the first paint.
+ */
+let lastCanvas: { measurements: typeof UNMEASURED; detailsCard: DetailsCard } = {
+  measurements: UNMEASURED,
+  detailsCard: null,
+};
+
 /**
  * Owns the available conversation space. Cards only report where they sit; the
  * canvas decides when chat moves over to make room for them.
@@ -37,29 +63,41 @@ export function ChatCanvas({
   const widthProbeRef = useRef<HTMLDivElement | null>(null);
   const [timelineElement, registerTimeline] = useElementState<HTMLElement>();
   const [preview, setPreview] = useState<ChatCanvasPreview | null>(null);
-  const [detailsCard, setDetailsCard] = useState<PreviewMiniPlayerObstacles["detailsCard"]>(null);
-  const reportDetailsCard = useCallback((next: PreviewMiniPlayerObstacles["detailsCard"]) => {
-    setDetailsCard((current) =>
-      current?.left === next?.left &&
-      current?.right === next?.right &&
-      current?.bottom === next?.bottom
+  const [details, setDetails] = useState({ card: lastCanvas.detailsCard, reported: false });
+  const detailsCard = details.card;
+  const reportDetailsCard = useCallback((next: DetailsCard | "measuring") => {
+    setDetails((current) => {
+      const card = next === "measuring" ? current.card : next;
+      return current.reported &&
+        current.card?.left === card?.left &&
+        current.card?.right === card?.right &&
+        current.card?.bottom === card?.bottom
         ? current
-        : next,
+        : { card, reported: true };
+    });
+  }, []);
+  // The card reports in its own layout effect, which runs first. A chat without a card
+  // must not keep the room the last one took.
+  useLayoutEffect(() => {
+    setDetails((current) =>
+      current.reported || current.card === null ? current : { card: null, reported: false },
     );
   }, []);
-  const [measurements, setMeasurements] = useState({
-    width: 0,
-    height: 0,
-    padding: 48,
-    maxChatWidth: 768,
-    minChatWidth: 640,
-    composerHeight: 0,
-    timelineGutter: 0,
-    findBarLeft: 0,
-    findBarRight: 0,
-    findBarBottom: 0,
-    draftHeroTop: -1,
-  });
+  const [measurements, setMeasurements] = useState(() => lastCanvas.measurements);
+  // Layout effects stop while a kept chat is hidden, so only a canvas on screen writes this.
+  useLayoutEffect(() => {
+    lastCanvas = {
+      // The find bar and a new chat's headline belong to one chat, not to the space.
+      measurements: {
+        ...measurements,
+        findBarLeft: 0,
+        findBarRight: 0,
+        findBarBottom: 0,
+        draftHeroTop: -1,
+      },
+      detailsCard,
+    };
+  }, [measurements, detailsCard]);
   const reportPreview = useCallback((next: ChatCanvasPreview) => {
     setPreview((current) =>
       current?.key === next.key &&
@@ -89,7 +127,7 @@ export function ChatCanvas({
       const findBarBounds = findBar?.getBoundingClientRect();
       const heroBounds = heroTop?.getBoundingClientRect();
       const styles = getComputedStyle(probe);
-      const next = {
+      const measured = {
         findBarLeft: findBarBounds ? findBarBounds.left - canvasBounds.left : 0,
         findBarRight: findBarBounds ? findBarBounds.right - canvasBounds.left : 0,
         findBarBottom: findBarBounds ? findBarBounds.bottom - canvasBounds.top : 0,
@@ -99,18 +137,23 @@ export function ChatCanvas({
         padding: Number.parseFloat(styles.paddingLeft),
         maxChatWidth: Number.parseFloat(styles.width),
         minChatWidth: Number.parseFloat(styles.minWidth),
-        composerHeight: composerOverlayElement?.getBoundingClientRect().height ?? 0,
-        timelineGutter: timelineElement
-          ? (timelineElement.offsetWidth - timelineElement.clientWidth) / 2
-          : 0,
       };
-      setMeasurements((current) =>
-        Object.keys(next).every(
+      const composerHeight = composerOverlayElement?.getBoundingClientRect().height;
+      const timelineGutter =
+        timelineElement && (timelineElement.offsetWidth - timelineElement.clientWidth) / 2;
+      setMeasurements((current) => {
+        // The composer and transcript register after the canvas; until then their size is unknown.
+        const next = {
+          ...measured,
+          composerHeight: composerHeight ?? current.composerHeight,
+          timelineGutter: timelineGutter ?? current.timelineGutter,
+        };
+        return Object.keys(next).every(
           (key) => current[key as keyof typeof current] === next[key as keyof typeof next],
         )
           ? current
-          : next,
-      );
+          : next;
+      });
     };
     measure();
     const observed: Element[] = [element, probe];

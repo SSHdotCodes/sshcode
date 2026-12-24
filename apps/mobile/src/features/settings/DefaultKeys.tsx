@@ -9,6 +9,7 @@ import {
 import {
   availableProjectKeys,
   activeKeyApprovals,
+  approvalHost,
   keyUsageLines,
   projectDraft,
   projectDraftKey,
@@ -465,10 +466,12 @@ export function ProjectActivity({ item }: { item: ApiKeyMetadata }) {
 function AccessList({
   approvals,
   environmentId,
+  mac,
   refresh,
 }: {
   approvals: ReturnType<typeof activeKeyApprovals>;
   environmentId: EnvironmentId;
+  mac: EnvironmentId | undefined;
   refresh: () => void;
 }) {
   const allowed = useAtomValue(serverEnvironment.saveApiKey.permissionAtom(environmentId));
@@ -479,15 +482,16 @@ function AccessList({
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const lock = useRef(false);
-  const remove = async (approvalId: string) => {
-    if (!allowed || lock.current) return;
+  const remove = async (approval: (typeof approvals)[number]) => {
+    const host = approvalHost(approval, environmentId, mac);
+    if (!allowed || !host || lock.current) return;
     lock.current = true;
-    setPending(approvalId);
+    setPending(approval.id);
     setFailed(false);
     try {
       const result = await revoke({
-        environmentId,
-        input: { action: "revoke-project", approvalId },
+        environmentId: host,
+        input: { action: "revoke-project", approvalId: approval.id },
       });
       if (result._tag !== "Success") setFailed(true);
       refresh();
@@ -514,17 +518,21 @@ function AccessList({
               </Text>
             ))}
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={"Revoke " + a.keys + " for " + a.title}
-            className="min-h-11 justify-center"
-            disabled={pending !== null}
-            onPress={() => void remove(a.id)}
-          >
-            <Text className="font-t3-medium text-sm text-foreground">
-              {pending === a.id ? "Revoking…" : "Revoke"}
-            </Text>
-          </Pressable>
+          {approvalHost(a, environmentId, mac) ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={"Revoke " + a.keys + " for " + a.title}
+              className="min-h-11 justify-center"
+              disabled={pending !== null}
+              onPress={() => void remove(a)}
+            >
+              <Text className="font-t3-medium text-sm text-foreground">
+                {pending === a.id ? "Revoking…" : "Revoke"}
+              </Text>
+            </Pressable>
+          ) : (
+            <Text className="text-xs text-foreground-muted">Managed on Mac</Text>
+          )}
         </View>
       ))}
       {failed ? (
@@ -594,6 +602,7 @@ export function DefaultKeys({ environmentId, mac, keys, rows, refresh, manage, n
       <AccessList
         approvals={activeKeyApprovals(keys, now)}
         environmentId={environmentId}
+        mac={mac}
         refresh={refresh}
       />
       <ListRow label="Add provider" onPress={() => setEdit("add")} />

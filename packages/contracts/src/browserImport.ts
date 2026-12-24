@@ -148,7 +148,7 @@ const BROWSER_IMPORT_UNAVAILABLE_COPY: Readonly<Record<BrowserImportUnavailableR
   keychainItemMissing:
     "No encryption key in your Keychain — sign in to that browser once, then retry.",
   needsFullDiskAccess:
-    "Give SSHCode Full Disk Access in System Settings → Privacy & Security, then retry.",
+    "Give SSHCode Full Disk Access in System Settings › Privacy & Security, then retry.",
   browserRunning: "Quit the browser first so its cookie database can be read.",
   unsupportedPlatform: "Importing from this browser isn't possible on this platform.",
 };

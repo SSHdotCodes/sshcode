@@ -350,6 +350,8 @@ it("clears a saved failed answer to a closed card without resending it", async (
 it.each([
   ["Runtime request runtime-request:ask-user:t:c is resolved.", true],
   ["Runtime request r was not found.", true],
+  ["This was already answered.", true],
+  ["This no longer needs an answer.", true],
   ["Runtime request r no longer exists on thread t.", true],
   ["Runtime request r is pending.", false],
   ["Runtime request r on thread t is not ready for response execution.", false],

@@ -51,7 +51,7 @@ export function LevelRow(props: {
           <CheckIcon aria-hidden="true" className="size-3.5" />
         </>
       ) : props.isDefault ? (
-        <span className="text-muted-foreground/70 text-xs">Default</span>
+        <span className="text-muted-foreground text-xs">Default</span>
       ) : null}
     </>
   );
@@ -388,7 +388,7 @@ export function ModelPickerReasoningColumn(
         ) : (
           <>
             {locked ? (
-              <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
+              <div className="px-2 pb-1.5 text-muted-foreground text-xs">
                 Your prompt contains &quot;ultrathink&quot; in the text. Remove it to change this
                 option.
               </div>

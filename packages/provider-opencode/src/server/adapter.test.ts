@@ -219,7 +219,11 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     readonly isSubagent: boolean;
     readonly interactionMode?: "plan";
   },
-  turnSettings: { readonly backgroundCompaction?: boolean | Effect.Effect<boolean> } = {},
+  turnSettings: {
+    readonly backgroundCompaction?: boolean | Effect.Effect<boolean>;
+    readonly outputLimits?: ReadonlyMap<string, number>;
+    readonly environment?: NodeJS.ProcessEnv;
+  } = {},
 ) {
   const instanceId = ProviderInstanceId.make(`opencode-${suffix}`);
   const threadId = ThreadId.make(`thread-opencode-${suffix}`);
@@ -246,19 +250,23 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
       browserToolsAvailable: false,
     });
   }
+  let launchLimit: string | undefined;
   const adapter = yield* makeOpenCodeAdapterV2({
     instanceId,
-    settings: OPEN_CODE_TEST_SETTINGS,
-    environment: {},
+    settings: instructions?.hasT3Mcp ? OPENCODE_TEST_SETTINGS : OPEN_CODE_TEST_SETTINGS,
+    environment: turnSettings.environment ?? {},
+    outputLimits: turnSettings.outputLimits,
   }).pipe(
     Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
-      connectToOpenCodeServer: () =>
-        Effect.succeed({
+      connectToOpenCodeServer: ({ environment }: { environment: NodeJS.ProcessEnv }) => {
+        launchLimit = environment.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX;
+        return Effect.succeed({
           url: "http://test.invalid",
           external: !instructions?.hasT3Mcp,
           ...(instructions?.hasT3Mcp ? { serverPassword: "spawned-password" } : {}),
           exitCode: null,
-        }),
+        });
+      },
       createOpenCodeSdkClient: (input: { readonly serverPassword?: string }) => {
         sdkClientPasswords.push(input.serverPassword);
         return client;
@@ -336,6 +344,8 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     });
   return {
     ...(yield* trackTurnUpdates(runtime)),
+    adapter,
+    launchLimit,
     modelSelection,
     nativeSessionId,
     now,
@@ -548,6 +558,97 @@ const makeBackgroundCompactionHarness = Effect.fn("makeBackgroundCompactionHarne
 });
 
 describe("OpenCodeAdapterV2", () => {
+  it.effect(
+    "uses the 1.x model's limit for both chat and compaction and resets it across models",
+    () =>
+      Effect.gen(function* () {
+        const outputLimits = new Map([
+          ["anthropic/claude-sonnet", 128_000],
+          ["cloud/same", 128_000],
+        ]);
+        const harness = yield* makeOpenCodeRuntimeHarness(
+          "output-budget",
+          "root",
+          {
+            event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
+            config: { get: async () => ({ data: {} }) },
+            provider: {
+              list: async () => ({
+                data: {
+                  all: [
+                    {
+                      id: "anthropic",
+                      models: {
+                        "claude-sonnet": { limit: { context: 1_000_000, output: 128_000 } },
+                      },
+                    },
+                  ],
+                },
+              }),
+            },
+            session: {
+              create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+              promptAsync: async () => ({ data: true }),
+              abort: async () => ({ data: true }),
+            },
+            mcp: { add: async () => ({ data: true }) },
+          },
+          { hasT3Mcp: true, isSubagent: false },
+          { backgroundCompaction: true, outputLimits },
+        );
+        assert.equal(harness.launchLimit, "128000");
+        yield* harness.startTurn();
+        assert.equal(yield* harness.runtime.compactionThreshold!("root"), 872_000);
+        const sessionCapabilities = yield* harness.adapter.getCapabilities();
+        const change = (model: string) =>
+          harness.adapter.planSelectionTransition({
+            current: harness.modelSelection,
+            target: { ...harness.modelSelection, model },
+            sessionCapabilities,
+          });
+        assert.equal((yield* change("cloud/same")).type, "apply_on_next_turn");
+        assert.equal((yield* change("custom/unknown")).type, "restart_session");
+        outputLimits.clear();
+        assert.equal((yield* change("custom/unknown")).type, "restart_session");
+        assert.equal((yield* change(harness.modelSelection.model)).type, "apply_on_next_turn");
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect.each([
+    { limit: 0, environment: {}, expected: undefined },
+    { limit: 8_192, environment: {}, expected: undefined },
+    {
+      limit: 128_000,
+      environment: { OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "48000" },
+      expected: "48000",
+    },
+  ] as const)(
+    "preserves native or configured ceilings for a $limit-token model",
+    ({ limit, environment, expected }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeOpenCodeRuntimeHarness(
+          "output-default",
+          "root",
+          {
+            event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
+            session: {
+              create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            },
+            mcp: { add: async () => ({ data: true }) },
+          },
+          { hasT3Mcp: true, isSubagent: false },
+          { environment, outputLimits: new Map([["anthropic/claude-sonnet", limit]]) },
+        );
+        assert.equal(harness.launchLimit, expected);
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
   it.effect.each([true, false])(
     "registers managed MCP servers only on owned sessions (owned %s)",
     (owned) =>
@@ -707,6 +808,114 @@ describe("OpenCodeAdapterV2", () => {
       Effect.scoped,
     ),
   );
+  // The status recorded from OpenCode 1.19.6 with an API that answers 503.
+  it.effect.each(["recovered", "failed"] as const)(
+    "shows OpenCode's API retries and how they ended (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        const push = (event: unknown) => Effect.promise(() => nativeEvents.push(event));
+        let promptId = "";
+        const harness = yield* makeOpenCodeRuntimeHarness(`retry-${outcome}`, "root", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          provider: { list: async () => ({ data: { all: [] } }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            promptAsync: async (input: { messageID: string }) => {
+              promptId = input.messageID;
+              return { data: true };
+            },
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+          },
+        });
+        const status = (value: unknown) => ({
+          type: "session.status",
+          properties: { sessionID: "root", status: value },
+        });
+        yield* harness.startTurn();
+        const received = yield* harness.runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* push({
+          type: "message.updated",
+          properties: {
+            sessionID: "root",
+            info: { id: promptId, sessionID: "root", role: "user", time: { created: 1 } },
+          },
+        });
+        yield* push(status({ type: "busy" }));
+        for (const attempt of [1, 2]) {
+          yield* push(
+            status({ type: "retry", attempt, message: "overloaded", next: 1798012577879 }),
+          );
+          // OpenCode is busy again for each try, which is not an answer yet.
+          yield* push(status({ type: "busy" }));
+        }
+        if (outcome === "recovered") {
+          yield* push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root",
+              info: {
+                id: "assistant",
+                sessionID: "root",
+                role: "assistant",
+                parentID: promptId,
+                time: { created: 2 },
+              },
+            },
+          });
+          yield* push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "text",
+                id: "answer",
+                sessionID: "root",
+                messageID: "assistant",
+                text: "Done.",
+                time: { start: 2, end: 3 },
+              },
+            },
+          });
+        } else {
+          yield* push({
+            type: "session.error",
+            properties: {
+              sessionID: "root",
+              error: { name: "UnknownError", data: { message: "overloaded" } },
+            },
+          });
+        }
+        yield* push(status({ type: "idle" }));
+        const events = yield* Fiber.join(received);
+        const retries = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "error"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          retries.map((item) => [item.status, item.retry?.attempt, item.failure.message]),
+          [
+            ["running", 1, "overloaded"],
+            ["running", 2, "overloaded"],
+            ...(outcome === "recovered" ? [["completed", 2, "overloaded"]] : []),
+          ],
+        );
+        assert.equal(new Set(retries.map((item) => item.id)).size, 1);
+        const terminal = events.at(-1);
+        if (terminal?.type !== "turn.terminal") return yield* Effect.die("Missing terminal");
+        assert.equal(terminal.status, outcome === "recovered" ? "completed" : "failed");
+        if (terminal.status === "failed") assert.equal(terminal.retry?.attempt, 2);
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
   it.effect.each(["completed", "failed", "unresolved", "unavailable", "reconnect"] as const)(
     "normalizes OpenCode step usage for %s turns",
     (ending) =>
@@ -5127,6 +5336,10 @@ it.effect.each([false, true])(
             calls.push("permissions");
             return { data: {} };
           },
+          delete: async ({ sessionID }: { sessionID: string }) => {
+            calls.push(`delete:${sessionID}`);
+            return { data: true };
+          },
           revert: async () => {
             throw new Error("Native revert would change workspace files");
           },
@@ -5144,7 +5357,8 @@ it.effect.each([false, true])(
       if (invalid) {
         const error = yield* effect.pipe(Effect.flip);
         assert.equal(error._tag, "ProviderAdapterRollbackThreadError");
-        assert.deepEqual(calls, ["fork"]);
+        // The rejected fork is not left behind with a copy of the history.
+        assert.deepEqual(calls, ["fork", `delete:${forkId}`]);
       } else {
         const result = yield* effect;
         assert.equal(result.providerThread.nativeThreadRef?.nativeId, forkId);

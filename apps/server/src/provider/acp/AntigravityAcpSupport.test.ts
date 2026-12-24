@@ -22,6 +22,7 @@ import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   antigravityMcpServers,
   antigravityPermissionMode,
+  antigravitySupportsEmbeddedMedia,
   applyAntigravityAcpModelSelection,
   antigravityClientInfo,
   buildAntigravityPrompt,
@@ -74,6 +75,7 @@ function makeModelRuntime(
     value: string | boolean,
     options?: { readonly allowUnlistedValue?: boolean },
   ) {
+    if (failure) return yield* failure;
     selections.push(
       `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
     );
@@ -160,7 +162,11 @@ describe("applyAntigravityAcpModelSelection", () => {
     "rejects unavailable or non-native model ID %s without selecting a fallback",
     (model) =>
       Effect.gen(function* () {
-        const { runtime, selections } = makeModelRuntime();
+        // What agy 1.6.3 answers for an ID it does not know.
+        const { runtime, selections } = makeModelRuntime(
+          [modelConfig],
+          EffectAcpErrors.AcpRequestError.invalidParams(`Unknown model ID: ${model}`),
+        );
         const error = yield* applyAntigravityAcpModelSelection({
           runtime,
           model,
@@ -174,6 +180,20 @@ describe("applyAntigravityAcpModelSelection", () => {
         });
         expect(selections).toEqual([]);
       }),
+  );
+
+  it.effect("asks agy for a model that was added after the session opened", () =>
+    Effect.gen(function* () {
+      const { runtime, selections } = makeModelRuntime();
+      const model = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        model: "gemini-new",
+        mapError: (cause) => cause,
+      });
+
+      expect(model).toBe("gemini-new");
+      expect(selections).toEqual(["model=gemini-new (unlisted)"]);
+    }),
   );
 
   it.effect("accepts exact model IDs from grouped native options", () =>
@@ -1059,6 +1079,243 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
+  it.effect("sends TypeScript as text also when a picker called it an MPEG video", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const code = { ...textAttachment, id: "code", name: "server.ts", mimeType: "video/mp2t" };
+      const file = yield* fixture.write(code, Buffer.from("export {};"));
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Read it.",
+        attachments: [code],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        agentInfo: { name: "Antigravity ACP Server", version: "1.6.2" },
+        mediaSpawner: { exitCode: () => Effect.die("Text must not spawn ffmpeg") },
+      });
+      expect(prompt).toEqual([
+        { type: "text", text: "Read it." },
+        {
+          type: "resource",
+          resource: { uri: file.uri, mimeType: "text/plain", text: "export {};" },
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("embeds video, PDF, and link-only audio as resource blobs on agy 1.5.27+", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const video = { ...textAttachment, id: "clip", name: "clip.mp4", mimeType: "video/mp4" };
+      const pdf = { ...pdfAttachment, id: "doc", name: "doc.pdf", mimeType: "application/pdf" };
+      const aiff = { ...textAttachment, id: "aiff", name: "sound.aiff", mimeType: "audio/aiff" };
+      const m4a = { ...textAttachment, id: "m4a", name: "voice.m4a", mimeType: "audio/mp4" };
+      const clipBytes = Buffer.from("ftypmp42");
+      const pdfBytes = Buffer.from("%PDF-1.7");
+      const aiffBytes = Buffer.from("FORM....AIFF");
+      const m4aBytes = Buffer.from("ftypM4A ");
+      const clipFile = yield* fixture.write(video, clipBytes);
+      const pdfFile = yield* fixture.write(pdf, pdfBytes);
+      const aiffFile = yield* fixture.write(aiff, aiffBytes);
+      const m4aFile = yield* fixture.write(m4a, m4aBytes);
+
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Check all four.",
+        attachments: [video, pdf, aiff, m4a],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+        agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        mediaSpawner: { exitCode: () => Effect.die("Embedded media must not spawn ffmpeg") },
+      });
+
+      expect(prompt).toEqual([
+        { type: "text", text: "Check all four." },
+        {
+          type: "resource",
+          resource: {
+            uri: clipFile.uri,
+            mimeType: "video/mp4",
+            blob: clipBytes.toString("base64"),
+          },
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: pdfFile.uri,
+            mimeType: "application/pdf",
+            blob: pdfBytes.toString("base64"),
+          },
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: aiffFile.uri,
+            mimeType: "audio/aiff",
+            blob: aiffBytes.toString("base64"),
+          },
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: m4aFile.uri,
+            mimeType: "audio/mp4",
+            blob: m4aBytes.toString("base64"),
+          },
+        },
+      ]);
+      // Still sends native audio blocks when audio capability is advertised.
+      const nativeAudio = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [m4a],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { audio: true, embeddedContext: true },
+        agentInfo: { name: "Antigravity ACP Server", version: "1.6.2" },
+      });
+      expect(nativeAudio).toEqual([
+        { type: "audio", mimeType: "audio/mp4", data: m4aBytes.toString("base64") },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    { label: "agy 1.5.26", agentInfo: { name: "Antigravity ACP Server", version: "1.5.26" } },
+    { label: "unknown version", agentInfo: { name: "Antigravity ACP Server", version: "unknown" } },
+    { label: "missing agentInfo", agentInfo: undefined },
+    {
+      label: "antigravity-acp runtime",
+      agentInfo: { name: "antigravity-acp", version: "1.5.31" },
+    },
+  ])("keeps resource_link fallback for video and PDF on $label", ({ agentInfo }) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const video = { ...textAttachment, id: "clip", name: "clip.mp4", mimeType: "video/mp4" };
+      const clipFile = yield* fixture.write(video, "ftypmp42");
+      const pdfFile = yield* fixture.write(pdfAttachment, "%PDF-1.7");
+      const prompt = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [video, pdfAttachment],
+        attachmentsDir: fixture.attachmentsDir,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        agentInfo,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () => Stream.die("Fallback links must not read media bytes"),
+        }),
+      );
+      expect(prompt).toEqual([
+        { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+        { type: "text", text: `Use read_file on ${clipFile.filePath} for native media.` },
+        {
+          type: "resource_link",
+          uri: pdfFile.uri,
+          name: "report.pdf",
+          mimeType: "application/pdf",
+        },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "falls back to resource_link on agy 1.5.27+ when embeddedContext is false, over limit, or over budget",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const video = { ...textAttachment, id: "clip", name: "clip.mp4", mimeType: "video/mp4" };
+        const pdf = { ...pdfAttachment, id: "doc", name: "doc.pdf", mimeType: "application/pdf" };
+        const clipFile = yield* fixture.write(video, "12345");
+        const pdfFile = yield* fixture.write(pdf, "12345");
+        const noStreamFs = {
+          ...fixture.fs,
+          stream: () => Stream.die("Unembedded media must stay on disk"),
+        };
+
+        const noCap = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [video],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { image: true, audio: true, embeddedContext: false },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        }).pipe(Effect.provideService(FileSystem.FileSystem, noStreamFs));
+        expect(noCap).toEqual([
+          { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+          { type: "text", text: `Use read_file on ${clipFile.filePath} for native media.` },
+        ]);
+
+        // Over remaining base64 budget (5 bytes -> 8 base64 bytes > 4 remaining)
+        const overBudget = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [video, pdf],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { image: true, audio: true, embeddedContext: true },
+          remainingInlineMediaBytes: 4,
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        }).pipe(Effect.provideService(FileSystem.FileSystem, noStreamFs));
+        expect(overBudget).toEqual([
+          { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+          { type: "text", text: `Use read_file on ${clipFile.filePath} for native media.` },
+          {
+            type: "resource_link",
+            uri: pdfFile.uri,
+            name: "doc.pdf",
+            mimeType: "application/pdf",
+          },
+        ]);
+
+        // Video that grows past remaining budget between stat and read
+        const grew = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [video],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { embeddedContext: true },
+          remainingInlineMediaBytes: 4,
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fixture.fs,
+            stat: (filePath) =>
+              fixture.fs
+                .stat(filePath)
+                .pipe(Effect.tap(() => fixture.fs.writeFileString(filePath, "123456"))),
+          }),
+        );
+        expect(grew).toEqual([
+          { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+          { type: "text", text: `Use read_file on ${clipFile.filePath} for native media.` },
+        ]);
+
+        // Exact 16 MiB base64 budget fits 12 MiB raw video; 1 byte more falls back
+        yield* fixture.fs.truncate(clipFile.filePath, 12 * 1024 * 1024 + 1);
+        const rawOverBudget = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [video],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { embeddedContext: true },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        }).pipe(Effect.provideService(FileSystem.FileSystem, noStreamFs));
+        expect(rawOverBudget).toEqual([
+          { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+          { type: "text", text: `Use read_file on ${clipFile.filePath} for native media.` },
+        ]);
+
+        // Over 20 MiB raw limit gets the limit message
+        yield* fixture.fs.truncate(clipFile.filePath, 20 * 1024 * 1024 + 1);
+        const overLimit = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [video],
+          attachmentsDir: fixture.attachmentsDir,
+          promptCapabilities: { embeddedContext: true },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        }).pipe(Effect.provideService(FileSystem.FileSystem, noStreamFs));
+        expect(overLimit).toEqual([
+          { type: "resource_link", uri: clipFile.uri, name: "clip.mp4", mimeType: "video/mp4" },
+          {
+            type: "text",
+            text: `Over the 20 MiB inline limit. Use read_file on ${clipFile.filePath} for native media.`,
+          },
+        ]);
+      }),
+  );
+
   it.effect("rejects an empty turn", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
@@ -1105,6 +1362,17 @@ describe("Antigravity legacy model IDs", () => {
 });
 
 describe("Antigravity client identity", () => {
+  it.each([
+    [{ name: "Antigravity ACP Server", version: "1.5.26" }, false],
+    [{ name: "Antigravity ACP Server", version: "1.5.27" }, true],
+    [{ name: "Antigravity ACP Server", version: "1.6.2" }, true],
+    [{ name: "antigravity-acp", version: "1.6.2" }, false],
+    [{ name: "Antigravity ACP Server", version: "unknown" }, false],
+    [undefined, false],
+  ])("embedded media support for %j is %s", (agentInfo, expected) => {
+    expect(antigravitySupportsEmbeddedMedia(agentInfo)).toBe(expected);
+  });
+
   it.each([
     ["1.4.1", "zed"],
     ["1.5.0", "zed"],

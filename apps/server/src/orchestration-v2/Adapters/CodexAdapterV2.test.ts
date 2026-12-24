@@ -845,6 +845,10 @@ describe("CodexAdapterV2 process spawning", () => {
                 name: "switched",
                 transport: { type: "http", url: "https://example.com/mcp", headers: [] },
               },
+              {
+                name: "remote",
+                transport: { type: "stdio", command: "node", args: [], env: [] },
+              },
             ],
             disabledSkills: [],
             fingerprint: "a",
@@ -856,6 +860,10 @@ describe("CodexAdapterV2 process spawning", () => {
           switched: { command: "node" },
           remote: { url: "https://example.com/mcp" },
           "dotted.name": { command: "node" },
+        }),
+        urlMcpServers: CodexAdapterV2.codexUrlMcpServerNames({
+          switched: { command: "node" },
+          remote: { url: "https://example.com/mcp" },
         }),
         modelSelection: { model: "gpt-5.4" },
         runtimePolicy: {
@@ -884,7 +892,8 @@ describe("CodexAdapterV2 process spawning", () => {
             args: [],
             env: { T3CODE_THREAD_ID: threadId },
           },
-          "mcp_servers.switched": { url: "https://example.com/mcp", http_headers: {} },
+          // Codex refuses a command and a URL merged under one name, so its own entry stays.
+          "mcp_servers.switched.env.T3CODE_THREAD_ID": "thread-codex-mcp",
           "features.mcp_tool_list_changed": true,
           "mcp_servers.t3-code": {
             url: "http://127.0.0.1:43123/mcp",
@@ -1931,6 +1940,36 @@ function makeCodexReplayTurn(input: {
   };
 }
 
+const answerFrames = (
+  ids: { readonly threadId: string; readonly turnId: string },
+  id: string,
+  frames: ReadonlyArray<
+    readonly ["item/started" | "item/agentMessage/delta" | "item/completed", string]
+  >,
+): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> =>
+  frames.map(([method, text]) => ({
+    type: "emit_inbound",
+    label: `${method}/${id}`,
+    frame: {
+      method,
+      params: {
+        ...ids,
+        ...(method === "item/agentMessage/delta"
+          ? { itemId: id, delta: text }
+          : {
+              item: {
+                type: "agentMessage",
+                id,
+                text,
+                phase: "final_answer",
+                memoryCitation: null,
+              },
+              [method === "item/started" ? "startedAtMs" : "completedAtMs"]: 1782622440500,
+            }),
+      },
+    },
+  }));
+
 function codexReplayPreamble(input: {
   readonly backgroundCompaction?: boolean;
   readonly nativeThreadId: string;
@@ -2562,6 +2601,63 @@ describe("CodexAdapterV2 session initialize", () => {
     ),
   );
 
+  it.effect("keeps and closes a half-written answer when its app-server exits", () =>
+    Effect.gen(function* () {
+      const ids = { threadId: "exited-mid-answer", turnId: "exited-mid-answer-turn" };
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "exited-mid-answer",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId: ids.threadId,
+              nativeTurnId: ids.turnId,
+              prompt: "work",
+            }),
+            ...answerFrames(ids, "half", [
+              ["item/started", ""],
+              ["item/agentMessage/delta", "Half an answer"],
+            ]),
+            { type: "runtime_exit", status: "error" },
+          ],
+        }),
+      );
+      const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      const ended = yield* session.runtime.events.pipe(
+        Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      const threadId = ThreadId.make("thread-exited-mid-answer");
+      yield* session.runtime
+        .startTurn(
+          makeCodexTestTurnInput({
+            threadId,
+            providerThread: yield* session.ensureThread(threadId),
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("exited-mid-answer"),
+            text: "work",
+          }),
+        )
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(ended)));
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [[event.turnItem.text, event.turnItem.status, event.turnItem.streaming]]
+            : event.type === "message.updated" && event.message.role === "assistant"
+              ? [[event.message.text]]
+              : [],
+        ),
+        [["Half an answer"], ["Half an answer", "interrupted", false]],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("releases the scratch lease when Codex refuses to create a thread", () =>
     Effect.gen(function* () {
       let leases = 0;
@@ -3027,6 +3123,97 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       };
     });
 
+  it.effect("keeps an accepted turn stoppable when Stop interrupts its start", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "cancelled-start-thread";
+      const nativeTurnId = "cancelled-start-turn";
+      const prompt = "Run a command.";
+      const transcript = makeCodexReplayTranscript({
+        scenario: "cancelled-accepted-start",
+        entries: [
+          // Codex accepts turn/start and announces the turn, but its reply never arrives.
+          ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }).filter(
+            (entry) => !(entry.type === "emit_inbound" && entry.label === "turn/start"),
+          ),
+          {
+            type: "emit_inbound",
+            label: "after turn/started",
+            frame: { method: "account/rateLimits/updated", params: { rateLimits: {} } },
+          },
+          {
+            type: "expect_outbound",
+            label: "turn/interrupt",
+            frame: {
+              id: 4,
+              method: "turn/interrupt",
+              params: { threadId: nativeThreadId, turnId: nativeTurnId },
+            },
+          },
+          { type: "emit_inbound", label: "turn/interrupt", frame: { id: 4, result: {} } },
+          {
+            type: "emit_inbound",
+            label: "turn/completed",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+              },
+            },
+          },
+        ],
+      });
+      const announced = yield* Deferred.make<void>();
+      const stopRequested = yield* Deferred.make<void>();
+      const handled = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        undefined,
+        undefined,
+        // Notifications dispatch in order, so the next one proves turn/started was handled.
+        (method) =>
+          method === "turn/started"
+            ? Deferred.succeed(announced, undefined).pipe(
+                Effect.andThen(Deferred.await(stopRequested)),
+              )
+            : method === "account/rateLimits/updated"
+              ? Deferred.succeed(handled, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+      );
+      const starting = yield* harness.runtime
+        .startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("cancelled-start-attempt"),
+            text: prompt,
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(announced);
+      yield* Fiber.interrupt(starting);
+      yield* Deferred.succeed(stopRequested, undefined);
+      yield* Deferred.await(handled);
+      const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+        driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+        nativeTurnId,
+      });
+      yield* harness.runtime.interruptTurn({
+        providerThread: harness.providerThread,
+        providerTurnId,
+      });
+      yield* harness.firstTerminal;
+      assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("applies native background compaction on thread load only when enabled", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3294,6 +3481,106 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
         ),
       ),
+  );
+
+  it.effect("closes an approval Codex takes back when its turn is stopped", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "stopped-approval-thread";
+      const nativeTurnId = "stopped-approval-turn";
+      const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "stopped-approval",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt: "Clean up.",
+              turnPolicy: {
+                approvalPolicy: "on-request",
+                sandboxPolicy: { type: "workspaceWrite" },
+              },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 0,
+                method: "item/commandExecution/requestApproval",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  itemId: "rm-item",
+                  startedAtMs: 0,
+                  command: "rm -rf build",
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 4,
+                method: "turn/interrupt",
+                params: { threadId: nativeThreadId, turnId: nativeTurnId },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 4, result: {} } },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "serverRequest/resolved",
+                params: { threadId: nativeThreadId, requestId: 0 },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+            ? Queue.offer(pending, event.runtimeRequest)
+            : Effect.void,
+      );
+      const turnInput = makeCodexTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("stopped-approval-attempt"),
+        text: "Clean up.",
+      });
+      yield* harness.runtime.startTurn({
+        ...turnInput,
+        runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode: "auto-accept-edits" },
+      });
+      const request = yield* Queue.take(pending);
+      yield* harness.runtime.interruptTurn({
+        providerThread: harness.providerThread,
+        providerTurnId: request.providerTurnId!,
+      });
+      yield* harness.firstTerminal;
+      const last = harness.events.flatMap((event) =>
+        event.type === "runtime_request.updated"
+          ? [event.runtimeRequest.status]
+          : event.type === "node.updated" && event.node.runtimeRequestId === request.id
+            ? [event.node.status]
+            : event.type === "turn_item.updated" && event.turnItem.type === "approval_request"
+              ? [event.turnItem.status]
+              : [],
+      );
+      assert.sameMembers(last.slice(-3), ["cancelled", "cancelled", "cancelled"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
   );
 
   it.effect.each(["completed", "failed", "interrupted", "Stop"] as const)(
@@ -4082,6 +4369,66 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  // Without the report the server could not stop a turn it no longer waits for.
+  it.effect("reports a turn Codex accepts after its start was cut", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "cut-start-thread";
+      const nativeTurnId = "cut-start-turn";
+      const prompt = "Run a command.";
+      const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt });
+      const requested = yield* Deferred.make<void>();
+      let reported = false;
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "cut-start",
+          entries: [
+            ...preamble.slice(0, -2),
+            {
+              type: "emit_inbound",
+              label: "turn/started",
+              afterMs: 1000,
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            },
+          ],
+        }),
+        (event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_turn.updated") reported = true;
+          }),
+        (method) =>
+          method === "turn/start" ? Deferred.succeed(requested, undefined) : Effect.void,
+      );
+      const starting = yield* harness.runtime
+        .startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("cut-start-attempt"),
+            text: prompt,
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(requested);
+      yield* TestClock.adjust("500 millis");
+      yield* Fiber.interrupt(starting);
+      yield* TestClock.adjust("500 millis");
+      yield* Effect.yieldNow;
+      assert.isTrue(reported);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect.each([
     { relationshipToParent: "subagent" as const, archived: true },
     { relationshipToParent: null, archived: false },
@@ -4652,6 +4999,128 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ? [event.turnItem]
         : [],
     );
+
+  it.effect("closes the answer a steer cut off before the answer to the steer", () =>
+    Effect.gen(function* () {
+      const ids = { threadId: "steer-cuts-answer", turnId: "steer-cuts-answer-turn" };
+      const steerMessageId = MessageId.make("message-steer-cuts-answer");
+      const started = yield* Deferred.make<ProviderTurnId>();
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "steer-cuts-answer",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId: ids.threadId,
+              nativeTurnId: ids.turnId,
+              prompt: "Work.",
+            }),
+            // Codex drops a reply it is writing when a steer arrives, without completing it.
+            ...answerFrames(ids, "cut-off", [
+              ["item/started", ""],
+              ["item/agentMessage/delta", "Done."],
+            ]),
+            {
+              type: "expect_outbound",
+              label: "turn/steer",
+              frame: {
+                id: 4,
+                method: "turn/steer",
+                params: {
+                  threadId: ids.threadId,
+                  clientUserMessageId: steerMessageId,
+                  expectedTurnId: ids.turnId,
+                  input: [{ type: "text", text: "Also this." }],
+                },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 4, result: { turnId: ids.turnId } } },
+            ...(["item/started", "item/completed"] as const).map((method) => ({
+              type: "emit_inbound" as const,
+              label: method,
+              frame: {
+                method,
+                params: {
+                  ...ids,
+                  item: {
+                    type: "userMessage",
+                    id: "steer-item",
+                    clientId: steerMessageId,
+                    content: [{ type: "text", text: "Also this.", text_elements: [] }],
+                  },
+                },
+              },
+            })),
+            ...answerFrames(ids, "to-steer", [
+              ["item/started", ""],
+              ["item/agentMessage/delta", "Done."],
+            ]),
+            ...answerFrames(ids, "to-steer", [["item/completed", "Done."]]).map((entry) => ({
+              ...entry,
+              afterMs: 100,
+            })),
+            {
+              type: "emit_inbound",
+              label: "turn/completed",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: ids.threadId,
+                  turn: makeCodexReplayTurn({ id: ids.turnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        }),
+        (event) =>
+          event.type === "provider_turn.updated"
+            ? Deferred.succeed(started, event.providerTurn.id)
+            : Effect.void,
+      );
+      const turnInput = makeCodexTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("steer-cuts-answer"),
+        text: "Work.",
+      });
+      yield* harness.runtime.startTurn(turnInput);
+      yield* harness.runtime.steerTurn({
+        ...turnInput,
+        providerTurnId: yield* Deferred.await(started),
+        message: { ...turnInput.message, messageId: steerMessageId, text: "Also this." },
+      });
+      yield* awaitUntil(
+        () =>
+          harness.events.some(
+            (event) => event.type === "steer.updated" && event.status === "completed",
+          ),
+        "the steer",
+      );
+      yield* TestClock.adjust("50 millis");
+      yield* awaitUntil(() => assistantTurnItems(harness.events).length > 1, "the second answer");
+      yield* TestClock.adjust("50 millis");
+      yield* harness.firstTerminal;
+      // The answer to the steer shows while it is written, even with the same words.
+      assert.deepEqual(
+        assistantTurnItems(harness.events).map((item) => [
+          item.nativeItemRef?.nativeId,
+          item.text,
+          item.status,
+        ]),
+        [
+          ["cut-off", "Done.", "completed"],
+          ["to-steer", "Done.", "running"],
+          ["to-steer", "Done.", "completed"],
+        ],
+      );
+      assert.equal(assistantMessages(harness.events).length, 2);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
 
   it.effect(
     "times Codex responses until their moderation report, end-to-end once reasoning hides",
@@ -12338,6 +12807,246 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+  );
+
+  // Frames recorded from Codex 0.180, whose terminal prints each as its own line.
+  const hookRun = (status: string, entries: ReadonlyArray<unknown>, eventName: string) => ({
+    id: "user-prompt-submit:0:/tmp/codex-home/hooks.json",
+    eventName,
+    handlerType: "command",
+    executionMode: "sync",
+    scope: "turn",
+    sourcePath: "/tmp/codex-home/hooks.json",
+    source: "user",
+    displayOrder: 0,
+    status,
+    statusMessage: null,
+    startedAt: 1798011801,
+    completedAt: 1798011801,
+    durationMs: 12,
+    entries,
+  });
+  const configProblem =
+    "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (/tmp/codex-home/config.toml): `features.old_flag` is ignored.";
+  it.effect.each([
+    {
+      name: "a warning sent while the thread loads, once",
+      before: [
+        { method: "warning", params: { message: "Your account was flagged." } },
+        { method: "warning", params: { message: "Your account was flagged." } },
+      ],
+      during: [{ method: "warning", params: { message: "Your account was flagged." } }],
+      expected: ["Your account was flagged."],
+    },
+    {
+      name: "a settings problem Codex reports for the process and the thread",
+      before: [
+        { method: "configWarning", params: { summary: configProblem, details: null } },
+        { method: "warning", params: { message: configProblem } },
+      ],
+      during: [],
+      expected: [configProblem],
+    },
+    {
+      name: "an MCP server that did not start",
+      before: [
+        {
+          method: "mcpServer/startupStatus/updated",
+          params: { name: "broken", status: "starting", error: null, failureReason: null },
+        },
+        {
+          method: "mcpServer/startupStatus/updated",
+          params: {
+            name: "broken",
+            status: "failed",
+            error:
+              "MCP client for `broken` failed to start: MCP startup failed: No such file or directory (os error 2)",
+            failureReason: null,
+          },
+        },
+      ],
+      during: [
+        {
+          method: "mcpServer/startupStatus/updated",
+          params: {
+            name: "linear",
+            status: "failed",
+            error: "expired",
+            failureReason: "reauthenticationRequired",
+          },
+        },
+      ],
+      expected: [
+        "The MCP server “broken” did not start: No such file or directory (os error 2)",
+        "The MCP server “linear” needs you to sign in again.",
+      ],
+    },
+    {
+      name: "a prompt the user's own hook blocked",
+      before: [],
+      during: [
+        {
+          method: "hook/completed",
+          params: {
+            run: hookRun(
+              "blocked",
+              [{ kind: "feedback", text: "blocked here" }],
+              "userPromptSubmit",
+            ),
+          },
+        },
+      ],
+      expected: ["Your hook blocked this message: blocked here"],
+    },
+    {
+      name: "a turn the user's own hook stopped",
+      before: [],
+      during: [
+        {
+          method: "hook/completed",
+          params: {
+            run: hookRun("stopped", [{ kind: "stop", text: "office hours" }], "postToolUse"),
+          },
+        },
+      ],
+      expected: ["Your hook stopped Codex here: office hours"],
+    },
+    {
+      name: "another model answering for safety reasons",
+      before: [],
+      during: [
+        {
+          method: "model/rerouted",
+          params: {
+            fromModel: "gpt-5.6",
+            toModel: "gpt-5.2",
+            reason: "highRiskCyberActivity",
+          },
+        },
+      ],
+      expected: [
+        "OpenAI flagged this request as possible high-risk cyber activity, so gpt-5.2 answered instead of gpt-5.6.",
+      ],
+    },
+    {
+      // Codex 0.180.0 sends its reviewer's verdict on every request.
+      name: "why the approval reviewer stopped a step, and nothing for one it approved",
+      before: [],
+      during: [
+        "approved (risk: low, authorization: high): The user asked for this file.",
+        "denied (risk: high, authorization: low): It deletes files outside the project.",
+        "failed: guardian assessment was not valid JSON",
+      ].map((verdict) => ({
+        method: "guardianWarning",
+        params: { message: `Automatic approval review ${verdict}` },
+      })),
+      expected: [
+        "Codex’s reviewer did not allow this step: It deletes files outside the project.",
+        "Codex’s reviewer could not check this step, so it did not run: guardian assessment was not valid JSON",
+      ],
+    },
+    {
+      name: "why OpenAI's extra safety checks slow a reply down",
+      before: [],
+      during: [
+        { method: "autoApprovalReview/strictReviewRequired", params: { startedAtMs: 1 } },
+        { method: "model/verification", params: { verifications: ["trustedAccessForCyber"] } },
+        { method: "model/verification", params: { verifications: ["trustedAccessForCyber"] } },
+      ],
+      expected: [
+        "OpenAI asked for extra safety checks on this request, so some steps may take longer.",
+        "OpenAI flagged this account’s chats as possible cybersecurity risk, so replies may take longer while it runs extra safety checks. For security work, apply at https://chatgpt.com/cyber.",
+      ],
+    },
+    {
+      name: "nothing for lines a chat's user cannot act on",
+      before: [
+        {
+          method: "warning",
+          params: {
+            message:
+              "Model metadata for `gpt-5.6` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.",
+          },
+        },
+      ],
+      during: [
+        {
+          method: "hook/completed",
+          params: {
+            run: hookRun("failed", [{ kind: "error", text: "hook exited with code 1" }], "stop"),
+          },
+        },
+      ],
+      expected: [],
+    },
+  ])("shows $name", ({ before, during, expected }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeThreadId = "native-notices";
+        const nativeTurnId = "turn-notices";
+        const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Continue." });
+        const turnStart = preamble.findIndex(
+          (entry) => entry.type === "expect_outbound" && entry.label === "turn/start",
+        );
+        assert.isAbove(turnStart, 0);
+        const emit = (
+          frames: ReadonlyArray<{ readonly method: string; readonly params: object }>,
+        ) =>
+          frames.map(({ method, params }) => ({
+            type: "emit_inbound" as const,
+            frame: {
+              method,
+              params:
+                method === "configWarning"
+                  ? params
+                  : { threadId: nativeThreadId, turnId: nativeTurnId, ...params },
+            },
+          }));
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-notices",
+            entries: [
+              ...preamble.slice(0, turnStart),
+              ...emit(before),
+              ...preamble.slice(turnStart),
+              ...emit(during),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            text: "Continue.",
+            attemptId: RunAttemptId.make("attempt-notices"),
+          }),
+        );
+        yield* harness.firstTerminal;
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+              ? [event.turnItem.message]
+              : [],
+          ),
+          expected,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+    ),
   );
 
   it.effect.each(["published", "runtime"] as const)(

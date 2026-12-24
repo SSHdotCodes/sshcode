@@ -15,7 +15,12 @@ export function claudeBackgroundTaskInterruptInput(): OrchestratorFixtureInput {
     steps: [
       { type: "message", text: CLAUDE_BACKGROUND_TASK_INTERRUPT_PROMPT },
       // The recording interrupted right after the foreground tool use.
-      { type: "interrupt", targetRunIndex: 1, waitForTurnItemType: "command_execution" },
+      {
+        type: "interrupt",
+        targetRunIndex: 1,
+        waitForTurnItemType: "command_execution",
+        endsBackgroundWork: true,
+      },
     ],
   };
 }

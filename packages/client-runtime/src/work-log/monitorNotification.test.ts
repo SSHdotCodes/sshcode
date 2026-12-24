@@ -39,6 +39,24 @@ it("distinguishes a monitor wake from an update during work and timestamps the a
   expect(notificationWakeStamp(result, [], reported)).toBeNull();
 });
 
+it("draws a moved chat's wake as the original's, though its runs stayed behind", () => {
+  const at = "2026-12-15T18:51:00.000Z";
+  const reported = "2026-12-15T18:50:00.000Z";
+  const row = (id: string, woke: boolean): NotificationItem => ({
+    ...notification({ id, event: "output", detail: id }),
+    runId: null,
+    ...(woke ? { wokeAt: DateTime.makeUnsafe(at) } : {}),
+  });
+  const [wake, joined, nextWake] = [row("wake", true), row("joined", false), row("next", true)];
+  expect(notificationWakeStamp(wake, [], reported)).toEqual({ label: "Woken by monitor", at });
+  expect(notificationWakeStamp(joined, [], reported)?.label).toBe("Monitor update");
+  // An update during the woken turn joins its row; another wake began a turn of its own.
+  expect(monitorUpdateContinues(wake, joined)).toBe(true);
+  expect(monitorUpdateContinues(wake, nextWake)).toBe(false);
+  const merged = mergeMonitorUpdates([wake, joined]);
+  expect(notificationWakeStamp(merged, [], reported)).toEqual({ label: "Woken by monitor", at });
+});
+
 const description = "RL rollouts it1a-method: B5 with the hidden method on 59 tasks x2";
 
 function notification(input: {
@@ -47,7 +65,7 @@ function notification(input: {
   readonly outcome?: NotificationItem["outcome"];
   readonly detail?: string;
   readonly runId?: string;
-  readonly kind?: "monitor" | "background_task";
+  readonly kind?: "monitor" | "background_task" | "delegated_task";
   readonly summary?: string;
 }): NotificationItem {
   return {
@@ -97,6 +115,18 @@ describe("monitorNotificationLabel", () => {
     expect(monitorNotificationLabel(notification({ id: "n1", event: "output" }), 5)).toBe(
       `5 updates · ${description}`,
     );
+  });
+
+  it("calls the server's delegated tasks subagents", () => {
+    const label = (summary: string) =>
+      monitorNotificationLabel(
+        notification({ id: "n1", event: "", kind: "delegated_task", summary }),
+      );
+    expect(label("3 delegated tasks finished: Sol, Neon, Opus")).toBe(
+      "3 subagents finished: Sol, Neon, Opus",
+    );
+    expect(label("2 of 3 delegated tasks failed")).toBe("2 of 3 subagents failed");
+    expect(label('Delegated task "Review" finished')).toBe('Subagent "Review" finished');
   });
 
   it("leaves other notifications and unknown wording as they are", () => {

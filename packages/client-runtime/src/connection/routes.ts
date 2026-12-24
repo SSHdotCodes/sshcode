@@ -114,6 +114,34 @@ export function routeKeepsItsHost(route: ConnectionRoute): boolean {
   return httpBaseUrl !== null && addressKeepsItsHost(httpBaseUrl);
 }
 
+/**
+ * Whether a URL uses TLS (`https:`/`wss:`) with a non-loopback DNS hostname
+ * (never an IP literal, never loopback, never plain `http:`/`ws:`).
+ * Only such addresses authenticate the host by TLS certificate name before
+ * reading `/.well-known/t3/environment`; loopback ports can be reused by SSH
+ * tunnels or sandboxes, and IP literals/plain HTTP must verify the descriptor first.
+ */
+export function addressAuthenticatesByTlsDnsName(httpOrWsUrl: string): boolean {
+  try {
+    const url = new URL(httpOrWsUrl);
+    if (url.protocol !== "https:" && url.protocol !== "wss:") return false;
+    const host = normalizeHostname(url.hostname);
+    if (!host || isLocalLoopbackHost(host) || host.endsWith(".localhost")) return false;
+    // Reject IPv6 literals (contain ":") and IPv4 / numeric literals (URL canonicalizes
+    // legacy decimal/hex/octal IPv4 forms to dotted-quad decimal).
+    if (host.includes(":") || /^\d+(?:\.\d+)*$/u.test(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a direct route authenticates its host by TLS DNS name. */
+export function routeAuthenticatesByTlsDnsName(route: ConnectionRoute): boolean {
+  const httpBaseUrl = routeHttpBaseUrl(route);
+  return httpBaseUrl !== null && addressAuthenticatesByTlsDnsName(httpBaseUrl);
+}
+
 function routeHostname(route: ConnectionRoute): string | null {
   const httpBaseUrl = routeHttpBaseUrl(route);
   if (httpBaseUrl === null) return null;

@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as ServerConfig from "../config.ts";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import { beforeEach, describe, expect, it } from "@effect/vitest";
 
 import * as Context from "effect/Context";
@@ -339,5 +340,89 @@ it.effect("writes a change made just before shutdown instead of dropping it", ()
     expect(renames).toBeGreaterThan(0);
     expect(saved).toContain("Late change");
     resetChatTabsForTest();
+  }),
+);
+
+it.effect("saves again a minute after a full disk refused the change", () =>
+  Effect.gen(function* () {
+    resetChatTabsForTest();
+    let saved = '{"version":1,"existingSorted":false,"tabs":[],"chats":{}}';
+    let next = saved;
+    let full = true;
+    const refused = yield* Deferred.make<void>();
+    const written = yield* Deferred.make<void>();
+    const storage = FileSystem.layerNoop({
+      readFileString: () => Effect.sync(() => saved),
+      writeFileString: (_path, content) =>
+        Effect.suspend(() => {
+          if (full) {
+            return Deferred.succeed(refused, undefined).pipe(
+              Effect.andThen(Effect.die("ENOSPC: no space left on device")),
+            );
+          }
+          next = content;
+          return Effect.void;
+        }),
+      rename: () =>
+        Effect.sync(() => void (saved = next)).pipe(
+          Effect.andThen(Deferred.succeed(written, undefined)),
+          Effect.asVoid,
+        ),
+    });
+    const dependencies = Layer.mergeAll(
+      storage,
+      NodePath.layer,
+      Layer.succeed(ServerConfig.ServerConfig, {
+        stateDir: "/isolated",
+      } as ServerConfig.ServerConfig["Service"]),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        chatTabs = Context.get(
+          yield* Layer.build(chatTabsLayer.pipe(Layer.provide(dependencies))),
+          ChatTabs.ChatTabs,
+        );
+        yield* run({ action: "create", tab: "Garden" });
+        yield* Deferred.await(refused);
+        full = false;
+        yield* TestClock.adjust("1 minute");
+        yield* Deferred.await(written);
+      }),
+    );
+    expect(saved).toContain("Garden");
+  }),
+);
+
+it.effect("sets an unreadable tabs file aside instead of saving over it", () =>
+  Effect.gen(function* () {
+    resetChatTabsForTest();
+    const files = new Map([["/isolated/chat-tabs.json", '{"version":1,"tabs":[{"name":"Gar']]);
+    const storage = FileSystem.layerNoop({
+      readFileString: (path) => Effect.sync(() => files.get(path)!),
+      writeFileString: (path, content) => Effect.sync(() => void files.set(path, content)),
+      rename: (from, to) =>
+        Effect.sync(() => {
+          files.set(to, files.get(from)!);
+          files.delete(from);
+        }),
+    });
+    const dependencies = Layer.mergeAll(
+      storage,
+      NodePath.layer,
+      Layer.succeed(ServerConfig.ServerConfig, {
+        stateDir: "/isolated",
+      } as ServerConfig.ServerConfig["Service"]),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        chatTabs = Context.get(
+          yield* Layer.build(chatTabsLayer.pipe(Layer.provide(dependencies))),
+          ChatTabs.ChatTabs,
+        );
+        yield* run({ action: "create", tab: "New" });
+      }),
+    );
+    expect(files.get("/isolated/chat-tabs.json.unreadable")).toContain("Gar");
+    expect(files.get("/isolated/chat-tabs.json")).toContain("New");
   }),
 );

@@ -1,0 +1,238 @@
+// The live chat list as several clients follow it at once: one projector reads the changed rows,
+// and each client takes them at its own pace.
+import { assert, it } from "@effect/vitest";
+import {
+  type ApplicationStoredEvent,
+  ProjectId,
+  ThreadId,
+  type OrchestrationProjectShell,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+
+import { v2ThreadShell } from "../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
+import * as EventLogCompaction from "./orchestration-v2/EventLogCompaction.ts";
+import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
+import * as ProjectService from "./project/ProjectService.ts";
+import { subscribeOrchestrationV2Shell } from "./ws.ts";
+
+const TestLayer = Layer.merge(
+  OrchestrationEventStore.layer,
+  EventLogCompaction.layerCursorMemory(),
+).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+
+const NOW = "2026-01-05T00:00:00.000Z";
+const chat = (name: string) => ThreadId.make(`chat:${name}`);
+
+/** A server whose chats are `rows`; `change` commits an event for each chat it names. */
+const makeServer = Effect.gen(function* () {
+  const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+  const sql = yield* SqlClient.SqlClient;
+  const updates = yield* PubSub.unbounded();
+  const rows = new Map<ThreadId, OrchestrationV2ThreadShell>();
+  const reads: string[] = [];
+  let setReads = 0;
+  let version = 0;
+
+  const threadManagement = {
+    readShellSnapshot: (options?: { readonly interruptibleRunsOnly?: boolean }) =>
+      Effect.sync(() => {
+        const running = options?.interruptibleRunsOnly === true;
+        if (running) setReads += 1;
+        return Effect.succeed({
+          schemaVersion: 1,
+          snapshotSequence: 0,
+          threads: running ? [...rows.values()].filter((row) => row.activeRunId !== null) : [],
+          archivedThreads: [],
+        });
+      }),
+    getThreadShell: (threadId: ThreadId) =>
+      Effect.sync(() => {
+        reads.push(threadId);
+        return rows.get(threadId) ?? null;
+      }),
+  } as unknown as ThreadManagement.ThreadManagementService["Service"];
+
+  const insertEvent = (kind: "project" | "thread", id: string, type: string) =>
+    sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        ${`event:${(version += 1)}`}, ${kind}, ${id}, ${version}, ${type}, ${NOW}, 'server',
+        '{}', '{}', 2
+      ) RETURNING sequence
+    `.pipe(Effect.map((inserted) => inserted[0]!.sequence));
+
+  const change = (...names: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const events: Array<ApplicationStoredEvent> = [];
+      for (const name of names) {
+        const threadId = chat(name);
+        const sequence = yield* insertEvent("thread", threadId, "turn-item.updated");
+        const row = rows.get(threadId) ?? { ...v2ThreadShell, id: threadId };
+        rows.set(threadId, { ...row, title: `${name} at ${sequence}` });
+        events.push({ sequence, event: { type: "turn-item.updated", threadId } } as never);
+      }
+      yield* store.publishCommitted(events);
+    });
+
+  /** Connects a client, and returns once its live tail runs. */
+  const connect = Effect.gen(function* () {
+    const stream = yield* subscribeOrchestrationV2Shell({}).pipe(
+      Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(ProjectService.ProjectService, {
+        getShell: (projectId: ProjectId) =>
+          Effect.succeedSome({
+            id: projectId,
+            title: projectId,
+            workspaceRoot: `/tmp/${projectId}`,
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: NOW,
+            updatedAt: NOW,
+          } satisfies OrchestrationProjectShell),
+      } as unknown as ProjectService.ProjectService["Service"]),
+      Effect.provideService(ProjectEnrichment.ProjectEnrichmentService, {
+        subscribeChanges: PubSub.subscribe(updates),
+      } as ProjectEnrichment.ProjectEnrichmentService["Service"]),
+    );
+    const pull = yield* Stream.toPull(stream);
+    // Virtual time runs while the client waits: the projector's batching is time.
+    const next: Effect.Effect<ReadonlyArray<OrchestrationV2ShellStreamItem>> = Effect.gen(
+      function* () {
+        const pending = yield* Effect.forkChild(pull);
+        while (pending.pollUnsafe() === undefined) yield* TestClock.adjust("25 millis");
+        return yield* Fiber.join(pending);
+      },
+    ).pipe(Effect.orDie);
+    assert.equal((yield* next)[0]?.kind, "snapshot");
+    yield* insertEvent("project", `project:start:${version}`, "project.deleted");
+    const [started] = yield* next;
+    assert.equal(started?.kind, "project.removed");
+    return next;
+  });
+
+  return { change, connect, rows, reads, setReads: () => setReads };
+});
+
+const titles = (items: ReadonlyArray<OrchestrationV2ShellStreamItem>) =>
+  items.map((item) => (item.kind === "thread.updated" ? item.thread.title : item.kind));
+
+it.effect("reads a changed row once and gives every client the same one", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const window = yield* server.connect;
+    const phone = yield* server.connect;
+    yield* server.change("a");
+    const inWindow = yield* window;
+    const onPhone = yield* phone;
+    assert.lengthOf(inWindow, 1);
+    // The same object, so its size and its JSON are worked out once too.
+    assert.strictEqual(onPhone[0], inWindow[0]);
+    assert.deepEqual(server.reads, [chat("a")]);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("a client busy with its last chunk then gets each chat's newest row, in order", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const window = yield* server.connect;
+    const phone = yield* server.connect;
+    const inWindow: Array<OrchestrationV2ShellStreamItem> = [];
+    for (const name of ["a", "b", "a", "c"]) {
+      yield* server.change(name);
+      inWindow.push(...(yield* window));
+    }
+    // The window kept up, so it saw every state; the phone took nothing meanwhile.
+    const [firstA, b, secondA, c] = titles(inWindow);
+    assert.notStrictEqual(firstA, secondA);
+    assert.deepEqual(titles(yield* phone), [b, secondA, c]);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("reads no row while no client is ready for one, and then only the newest", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const phone = yield* server.connect;
+    for (let round = 0; round < 5; round += 1) {
+      yield* server.change("a");
+      yield* TestClock.adjust("1 second");
+    }
+    assert.isEmpty(server.reads);
+    const [latest] = titles(yield* phone);
+    assert.equal(latest, server.rows.get(chat("a"))!.title);
+    assert.deepEqual(server.reads, [chat("a")]);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("reads many changed running chats together, and long or stopped ones on their own", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const running = ["a", "b", "c", "d", "long"];
+    for (const name of running)
+      server.rows.set(chat(name), {
+        ...v2ThreadShell,
+        id: chat(name),
+        activeRunId: `run:${name}` as never,
+        itemCount: name === "long" ? 5_000 : 10,
+      });
+    server.rows.set(chat("stopped"), {
+      ...v2ThreadShell,
+      id: chat("stopped"),
+      activeRunId: null,
+    });
+    const window = yield* server.connect;
+    const changed = [...running, "stopped"];
+    yield* server.change(...changed);
+    assert.deepEqual(
+      titles(yield* window),
+      changed.map((name) => server.rows.get(chat(name))!.title),
+    );
+    assert.equal(server.setReads(), 1);
+    assert.sameMembers(server.reads, [chat("long"), chat("stopped")]);
+
+    // One changed chat is not worth reading every running one.
+    yield* server.change("a");
+    assert.deepEqual(titles(yield* window), [server.rows.get(chat("a"))!.title]);
+    assert.equal(server.setReads(), 1);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("goes back to single reads when most running chats are long", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const names = ["a", "b", "c", "d", "e"];
+    for (const name of names)
+      server.rows.set(chat(name), {
+        ...v2ThreadShell,
+        id: chat(name),
+        activeRunId: `run:${name}` as never,
+        itemCount: 5_000,
+      });
+    const window = yield* server.connect;
+    for (let round = 0; round < 3; round += 1) {
+      yield* server.change(...names);
+      assert.deepEqual(
+        titles(yield* window),
+        names.map((name) => server.rows.get(chat(name))!.title),
+      );
+    }
+    assert.equal(server.setReads(), 1);
+    assert.lengthOf(server.reads, 15);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);

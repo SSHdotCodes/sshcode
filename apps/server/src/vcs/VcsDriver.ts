@@ -17,6 +17,13 @@ import * as VcsProcess from "./VcsProcess.ts";
 export interface VcsCaptureCheckpointInput {
   readonly cwd: string;
   readonly checkpointRef: CheckpointRef;
+  /** More refs for the same snapshot. They are written together with the first: all or none. */
+  readonly additionalRefs?: ReadonlyArray<CheckpointRef>;
+}
+
+export interface VcsMissingCheckpointRefsInput {
+  readonly cwd: string;
+  readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
 }
 
 export interface VcsRestoreCheckpointInput {
@@ -52,6 +59,10 @@ export interface VcsCheckpointOps {
   readonly hasCheckpointRef: (
     input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,
   ) => Effect.Effect<boolean, VcsError>;
+  /** `hasCheckpointRef` for many refs in one step: the ones that do not exist, in order. */
+  readonly missingCheckpointRefs: (
+    input: VcsMissingCheckpointRefsInput,
+  ) => Effect.Effect<ReadonlyArray<CheckpointRef>, VcsError>;
   readonly restoreCheckpoint: (
     input: VcsRestoreCheckpointInput,
   ) => Effect.Effect<boolean, VcsError>;

@@ -1132,8 +1132,15 @@ export type PullRequestActionInput = typeof PullRequestActionInput.Type;
 // service rejects a body that is only whitespace.
 const CommentBody = Schema.String.check(Schema.isNonEmpty()).check(Schema.isMaxLength(65_536));
 
+/**
+ * One id per post, kept when the same post is sent again because its answer was lost: the server
+ * then posts it once. A server that does not know the field posts every request.
+ */
+const ClientRequestId = Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128)));
+
 export const PullRequestCommentInput = Schema.Struct({
   ...PullRequestRef.fields,
+  clientRequestId: ClientRequestId,
   body: CommentBody,
 });
 export type PullRequestCommentInput = typeof PullRequestCommentInput.Type;
@@ -1213,6 +1220,7 @@ export type PullRequestReviewCommentDraft = typeof PullRequestReviewCommentDraft
  */
 export const PullRequestSubmitReviewInput = Schema.Struct({
   ...PullRequestRef.fields,
+  clientRequestId: ClientRequestId,
   verdict: PullRequestReviewVerdict,
   /** The review's own words. May be empty, which is how an approval with no remarks is sent. */
   body: Schema.String.check(Schema.isMaxLength(65_536)),
@@ -1235,6 +1243,7 @@ export type PullRequestThreadCommentsResult = typeof PullRequestThreadCommentsRe
 
 export const PullRequestThreadReplyInput = Schema.Struct({
   ...PullRequestRef.fields,
+  clientRequestId: ClientRequestId,
   threadId: TrimmedNonEmptyString,
   body: CommentBody,
 });
@@ -1316,7 +1325,7 @@ const PROVIDER_REQUIREMENT = new Map<
       missing:
         "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`.",
       unauthenticated:
-        "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings → Source Control.",
+        "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings › Source Control.",
     },
   ],
   [
@@ -1348,9 +1357,9 @@ const PROVIDER_REQUIREMENT = new Map<
     "bitbucket",
     {
       missing:
-        "Bitbucket needs API credentials on the server. Add them in Settings → Source Control.",
+        "Bitbucket needs API credentials on the server. Add them in Settings › Source Control.",
       unauthenticated:
-        "Bitbucket rejected the configured credentials. Check them in Settings → Source Control.",
+        "Bitbucket rejected the configured credentials. Check them in Settings › Source Control.",
     },
   ],
 ]);

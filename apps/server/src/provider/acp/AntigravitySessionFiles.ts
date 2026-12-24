@@ -43,9 +43,8 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
 );
 
 /**
- * The agy CLI keeps every session in its own data directory
- * (`~/.gemini/antigravity-cli`), whatever `GEMINI_HOME` says, and lists each
- * one that still has a conversation file. Call after the process closes, only
+ * The agy CLI lists each session that still has a conversation file in its
+ * selected data directory. Call after the process closes, only
  * with an id that process's own `session/new` returned.
  */
 export const removeAntigravityCliSessionFiles = Effect.fn("removeAntigravityCliSessionFiles")(

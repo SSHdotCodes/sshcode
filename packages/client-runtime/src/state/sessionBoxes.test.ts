@@ -66,7 +66,7 @@ describe("what a working chat says it is doing", () => {
   it("uses plain words and never the command, file or tool", () => {
     expect(sessionBoxStepText("reading", { itemType: "command_execution" })).toBe("Reading files");
     expect(sessionBoxStepText("remote", { itemType: "command_execution" })).toBe(
-      "Working on another machine",
+      "Working on another computer",
     );
     expect(sessionBoxStepText("editing", { itemType: "file_change" })).toBe("Editing files");
     expect(sessionBoxStepText("thinking", null)).toBe("Thinking");
@@ -208,6 +208,17 @@ describe("session box presentation cache", () => {
     expect(after.topic).toBe(before.topic);
     expect(after.face).toBe(before.face);
     expect(after.label).toBe(sessionBoxName(title, { maxChars: 28 }).label);
+  });
+
+  it("counts only full units of a finished chat's age, like the chat list beside it", () => {
+    const thread = presentThreadShell(environmentId, { ...v2ThreadShell, title });
+    const ageAfter = (minutes: number) =>
+      presentSessionBoxCached(thread, { now: now + minutes * 60_000, unseen: false }).status;
+    expect(ageAfter(0.9)).toBe("just now");
+    expect(ageAfter(43.8)).toBe("43m ago");
+    expect(ageAfter(105)).toBe("1h ago");
+    expect(ageAfter(23 * 60 + 59)).toBe("23h ago");
+    expect(ageAfter(47 * 60)).toBe("1d ago");
   });
 
   it("recomputes the label when the surrounding titles or compact size change", () => {

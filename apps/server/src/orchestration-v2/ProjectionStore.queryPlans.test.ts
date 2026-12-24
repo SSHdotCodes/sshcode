@@ -180,15 +180,46 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
+    name: "chat list: getThreadFamily discovers children and user-authored timestamps on indexes",
+    capture: ({ store, busyThreadId }) =>
+      store.getShellSnapshot({ location: "active", subagentFamilyOf: busyThreadId }),
+    selectStatement: (q) => q.includes("SELECT t.thread_id FROM"),
+    requiredPlans: [/orchestration_v2_projection_threads_subagent_root_idx/],
+    forbiddenPlans: [/^SCAN t$/m, /USE TEMP B-TREE FOR ORDER BY/],
+  },
+  {
+    name: "usage: getUsageBindings with targeted sessionIds uses lineage and session indexes",
+    capture: ({ store, busyThreadId }) =>
+      store.getUsageBindings(busyThreadId, [providerInstanceId], {
+        sessionIds: ["sess-guard-1", "sess-guard-2"],
+      }),
+    selectStatement: (q) =>
+      q.includes("orchestration_v2_projection_provider_threads") &&
+      q.includes("orchestration_v2_projection_threads"),
+    requiredPlans: [
+      /orchestration_v2_projection_threads_usage_lineage_idx/,
+      /orchestration_v2_projection_provider_threads_usage_session_idx/,
+    ],
+  },
+  {
+    name: "usage: getUsageBindings fallback uses covering usage_idx without temp B-tree",
+    capture: ({ store, busyThreadId }) =>
+      store.getUsageBindings(busyThreadId, [providerInstanceId]),
+    selectStatement: (q) => q.includes("orchestration_v2_projection_provider_threads_usage_idx"),
+    requiredPlans: [/orchestration_v2_projection_provider_threads_usage_idx/],
+    forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+  },
+  {
     name: "chat list: getShellSnapshot active preselect",
     capture: ({ store }) =>
       store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
     selectStatement: (q) => q.includes("WITH RECURSIVE pending_secret AS MATERIALIZED"),
     requiredPlans: [
-      /SEARCH orchestration_v2_projection_turn_items USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 \(turn_item_id>\? AND turn_item_id<\?\)/,
+      /orchestration_v2_pending_secret_requests_thread_idx/,
       /SEARCH r USING INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
       /SEARCH i USING COVERING INDEX orchestration_v2_projection_turn_items_thread_run_idx \(thread_id=\?\)/,
       /SEARCH item USING INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
+      /SEARCH message USING (?:COVERING )?INDEX orchestration_v2_projection_messages_latest_user_authored_idx \(thread_id=\?\)/,
     ],
   },
   {
@@ -209,7 +240,7 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
       q.includes("WITH RECURSIVE pending_secret AS MATERIALIZED") &&
       q.includes("AS latest_user_authored_message_at"),
     requiredPlans: [
-      /SEARCH orchestration_v2_projection_turn_items USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 \(turn_item_id>\? AND turn_item_id<\?\)/,
+      /orchestration_v2_pending_secret_requests_thread_idx/,
       /SEARCH r USING INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
       /SEARCH i USING COVERING INDEX orchestration_v2_projection_turn_items_thread_run_idx \(thread_id=\?\)/,
       /SEARCH item USING INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
@@ -229,7 +260,7 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     selectStatement: (q) => q.includes("WITH RECURSIVE pending_secret AS MATERIALIZED"),
     requiredPlans: [
       /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
-      /SEARCH orchestration_v2_projection_turn_items USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 \(turn_item_id>\? AND turn_item_id<\?\)/,
+      /SEARCH orchestration_v2_pending_secret_requests USING (?:COVERING )?INDEX orchestration_v2_pending_secret_requests_thread_idx \(thread_id=\?\)/,
       /SEARCH r USING INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
     ],
   },
@@ -427,6 +458,41 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
 
+  // --- Reads that must not grow with a lead chat's runs and subagents ---
+  ...[
+    "dispatch.stop" as const,
+    "dispatch.result" as const,
+    "dispatch.result-accept" as const,
+    "dispatch.result-offers" as const,
+    "dispatch.scheduled-retries" as const,
+    "dispatch.delegate" as const,
+  ].map((name): QueryPlanGuard => ({
+    name: `long chat: ${name} never reads every run, attempt, provider turn or subagent`,
+    capture: ({ store, busyThreadId, sampleRunId, targetItemId }) =>
+      hotReads[name]({
+        threadId: busyThreadId,
+        runId: sampleRunId,
+        itemId: targetItemId,
+        messageId: MessageId.make("msg:busy:1:user"),
+        cursor: "",
+        afterSequence: 0,
+        throughSequence: 0,
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, store)),
+    selectStatement: (q) => /projection_(?:runs|run_attempts|provider_turns|subagents)\b/.test(q),
+    requiredPlans: [],
+    // Stop looks for one app-owned subagent (LIMIT 1).
+    ...(name === "dispatch.stop"
+      ? {
+          allowedCandidateScan:
+            "SEARCH orchestration_v2_projection_subagents USING INDEX orchestration_v2_projection_subagents_thread_idx (thread_id=?)",
+        }
+      : {}),
+    forbiddenPlans: [
+      /^SCAN orchestration_v2_projection_\S+$/m,
+      /^SEARCH \S+ USING INDEX orchestration_v2_projection_(?:runs|run_attempts|provider_turns|subagents)_thread(?:_ordinal)?_idx \(thread_id=\?\)$/m,
+    ],
+  })),
+
   // --- Recovery reads ---
   {
     name: "recovery: getRecoveryThreadIds uses partial recovery indexes",
@@ -449,12 +515,14 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
-    name: "recovery: inspect only messages when finding unsent input",
-    allowedCandidateScan:
-      "SCAN item USING INDEX orchestration_v2_projection_turn_items_user_message_idx",
+    name: "recovery: inspect only pending user messages when finding unsent input",
+    allowedCandidateScan: "SCAN pending",
     capture: ({ store }) => store.getRecoveryThreadIds("unread-steers"),
     selectStatement: (q) => q.includes("promoted_queued_to_steer"),
-    requiredPlans: [/orchestration_v2_projection_turn_items_user_message_idx/],
+    requiredPlans: [
+      /^SCAN pending$/m,
+      /SEARCH item USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 \(turn_item_id=\?\)/,
+    ],
   },
   {
     name: "recovery: local child lineage, unresolved assignments and transfers by source",
@@ -657,7 +725,13 @@ const largeTable =
 // whose result inherently spans threads. Index scans are still scans.
 const allowedScans = [
   {
-    scenario: /^shell\.(?:active|archive|family|visits)$/,
+    scenario: /^dispatch\.stop$/,
+    scan: "orchestration_v2_projection_provider_threads_recovery_idx",
+    statement: /\$\.pendingBackgroundTasks/,
+    reason: "Only the server's few sessions with a turn or background work are in this index.",
+  },
+  {
+    scenario: /^shell\.(?:active|archive|visits)$/,
     scan: "orchestration_v2_projection_threads",
     statement: /SELECT t\.thread_id FROM/,
     reason: "The list discovers chat IDs by archive, lineage and work flags.",
@@ -712,35 +786,34 @@ const allowedScans = [
     reason: "Only unacknowledged app-owned tasks are in this partial index.",
   },
   {
-    scenario: /^recovery\.boot\.unread-steers$/,
-    scan: "orchestration_v2_projection_turn_items_user_message_idx",
-    statement: /promoted_queued_to_steer/,
-    reason: "Only user messages can need redelivery. Exclude every tool and assistant row.",
-  },
-  {
     scenario: /^recovery\.boot\.runtime$/,
-    scan: "orchestration_v2_projection_subagents_thread_idx",
+    scan: "orchestration_v2_projection_nodes_live_idx",
     statement: /pending_provider_threads/,
-    reason: "Startup inspects persisted assignment state and completion policy across owners.",
+    reason: "Only unfinished root nodes can keep a child subagent thread live.",
   },
   {
     scenario: /^recovery\.boot\.runtime$/,
-    scan: "sqlite_autoindex_orchestration_v2_projection_threads_1",
+    scan: "orchestration_v2_projection_subagents_native_live_idx",
+    statement: /pending_provider_threads/,
+    reason: "Only unfinished provider-native subagents are in this partial index.",
+  },
+  {
+    scenario: /^recovery\.boot\.runtime$/,
+    scan: "orchestration_v2_projection_threads_pending_account_move_idx",
     statement: /json_type\(payload_json, '\$\.pendingAccountMove'\)/,
-    reason:
-      "A pending account move is stored only on the thread and can outlive its last active run and session.",
+    reason: "Only active threads with a pending account move are in this partial index.",
   },
   {
     scenario: /^recovery\.boot\.runtime$/,
-    scan: "orchestration_v2_projection_provider_threads",
+    scan: "orchestration_v2_projection_provider_threads_recovery_idx",
     statement: /WITH pending_provider_threads/,
-    reason: "Persisted pending provider work may belong to provider threads of any status.",
+    reason: "Only active provider threads or those with pending background work are indexed.",
   },
   {
     scenario: /^recovery\.boot\.runtime$/,
-    scan: "sqlite_autoindex_orchestration_v2_projection_provider_sessions_1",
+    scan: "orchestration_v2_projection_provider_sessions_live_idx",
     statement: /WITH pending_provider_threads/,
-    reason: "Startup enumerates provider sessions whose status survived process exit.",
+    reason: "Only non-stopped/non-error provider sessions are in this partial index.",
   },
   {
     scenario: /^recovery\.boot\.runtime$/,
@@ -1853,6 +1926,117 @@ it.effect(
         reqItems.turnItems.map((item) => item.id),
         ["item:busy:pending-req"],
       );
+    }).pipe(Effect.provide(layerTest)),
+  { timeout: 30_000 },
+);
+
+it.effect(
+  "hoists pending secret scan once across multi-chunk subagent families without losing requests",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const rootId = ThreadId.make("thread:family-large-root");
+      const projectId = ProjectId.make("project:family-large");
+      const createThreadPayload = (
+        id: ThreadId,
+        isSubagent: boolean,
+      ): Parameters<typeof store.apply>[0] => ({
+        id: EventId.make(`event:create:${id}`),
+        type: "thread.created",
+        threadId: id,
+        occurredAt: now,
+        payload: {
+          id,
+          projectId,
+          title: id,
+          modelSelection,
+          providerInstanceId,
+          activeProviderThreadId: null,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          worktreePath: null,
+          branch: null,
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          deletedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          createdBy: isSubagent ? "agent" : "user",
+          creationSource: isSubagent ? "provider" : "web",
+          lineage: isSubagent
+            ? { rootThreadId: rootId, parentThreadId: rootId, relationshipToParent: "subagent" }
+            : { rootThreadId: rootId, parentThreadId: null, relationshipToParent: null },
+        },
+      });
+      yield* store.apply(createThreadPayload(rootId, false));
+      const secretChildId = ThreadId.make("thread:family-large-child-270");
+      const authoredChildId = ThreadId.make("thread:family-large-child-12");
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let i = 1; i <= 280; i++) {
+            const childId = ThreadId.make(`thread:family-large-child-${i}`);
+            yield* store.apply(createThreadPayload(childId, true));
+          }
+          yield* store.apply({
+            id: EventId.make("event:family-large:secret"),
+            type: "turn-item.updated",
+            threadId: secretChildId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}family-large`),
+              threadId: secretChildId,
+              runId: null,
+              nodeId: NodeId.make("node:family-large-secret"),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "secret_request",
+              status: "waiting",
+              title: null,
+              label: "API key",
+              reason: "Needed for deploy",
+              secretStatus: "pending",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          });
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_messages
+              (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+            VALUES
+              ('msg:family:agent', ${secretChildId}, NULL, 'user', 0, ${nowIso}, ${nowIso}, '{"text":"agent prompt","createdBy":"agent","creationSource":"mcp"}'),
+              ('msg:family:user', ${authoredChildId}, NULL, 'user', 0, ${nowIso}, ${nowIso}, '{"text":"human prompt","createdBy":"user","creationSource":"web"}')
+          `;
+        }),
+      );
+
+      const queries: string[] = [];
+      const snapshot = yield* observeReads(
+        store.getShellSnapshot({ location: "active", subagentFamilyOf: rootId }),
+        (query) => queries.push(query),
+      );
+      assert.lengthOf(snapshot.threads, 280);
+      const secretScans = queries.filter((q) => q.includes("pending_secret AS MATERIALIZED"));
+      assert.lengthOf(secretScans, 1);
+      const secretChild = snapshot.threads.find((t) => t.id === secretChildId);
+      assert.isDefined(secretChild);
+      assert.equal(
+        secretChild!.pendingRuntimeRequest?.id,
+        `${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}family-large`,
+      );
+      assert.isNull(secretChild!.latestUserAuthoredMessageAt);
+      const authoredChild = snapshot.threads.find((t) => t.id === authoredChildId);
+      assert.isDefined(authoredChild);
+      assert.isNotNull(authoredChild!.latestUserAuthoredMessageAt);
     }).pipe(Effect.provide(layerTest)),
   { timeout: 30_000 },
 );

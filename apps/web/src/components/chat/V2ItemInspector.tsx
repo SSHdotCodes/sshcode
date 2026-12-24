@@ -21,7 +21,7 @@ import { memo, type ReactNode, Suspense, use, useMemo } from "react";
 import { canOpenLinksInApp, resolveLinkTarget } from "../../browser/browserLinkTarget";
 import { useOpenLink } from "../../browser/useOpenLink";
 import { useClientSettings } from "../../hooks/useSettings";
-import { useTheme } from "../../hooks/useTheme";
+import { useResolvedTheme } from "../../hooks/useTheme";
 import { cn } from "../../lib/utils";
 import {
   getRenderablePatch,
@@ -63,7 +63,7 @@ function SyntaxTokens({
   readonly text: string;
   readonly language: "json" | "typescript";
 }) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const highlighter = use(getSyntaxHighlighterPromise(language));
   const { tokens } = useMemo(
     () =>
@@ -292,7 +292,7 @@ function ToolCallBody(
 }
 
 function ToolPatch({ text }: { readonly text: string }) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const patch = useMemo(() => getRenderablePatch(text, "tool-edit"), [text]);
   if (patch?.kind !== "files") return <StructuredValue value={text} />;
   return (

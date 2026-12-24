@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { createMemoryStorage } from "./lib/storage";
 import {
   setPendingUserInputComposerAnswer,
   usePendingUserInputDraftStore,
@@ -91,3 +92,51 @@ it.each(["answered elsewhere", "timed out", "turn ended", "cancelled"])(
     expect(composer.getComposerDraft(target)?.files).toEqual([file]);
   },
 );
+
+describe("after a restart", () => {
+  const openWindow = async () => {
+    vi.resetModules();
+    return (await import("./pendingUserInputDraftStore")).usePendingUserInputDraftStore;
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("localStorage", createMemoryStorage());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it("still has the picks, typed answers and place of a half-answered card", async () => {
+    const store = await openWindow();
+    const answers = {
+      q1: { selectedOptionValues: ["Blue"], customAnswer: "but darker" },
+      q2: { selectedOptionValues: ["Left"] },
+    };
+    store.getState().setAnswersByRequestKey({ [key]: answers });
+    store.getState().setQuestionIndexByRequestKey({ [key]: 1 });
+    window.dispatchEvent(new Event("t3code:flush-pending-storage"));
+
+    const reopened = (await openWindow()).getState();
+    expect(reopened.answersByRequestKey).toEqual({ [key]: answers });
+    expect(reopened.questionIndexByRequestKey).toEqual({ [key]: 1 });
+  });
+
+  it("does not bring back an answered card, and saves only the latest ones", async () => {
+    const store = await openWindow();
+    const keys = Array.from({ length: 60 }, (_, index) => `request-${index}`);
+    for (const requestKey of keys) {
+      store.getState().setAnswersByRequestKey((existing) => ({
+        ...existing,
+        [requestKey]: { q1: { customAnswer: requestKey } },
+      }));
+    }
+    store.getState().clearRequest(keys[59]!);
+    window.dispatchEvent(new Event("beforeunload"));
+
+    expect(Object.keys((await openWindow()).getState().answersByRequestKey)).toEqual(
+      keys.slice(9, 59),
+    );
+  });
+});

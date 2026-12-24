@@ -1,23 +1,29 @@
-import { EnvironmentId, ThreadId, ScheduledTaskId, type ScheduledTask } from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import {
+  EnvironmentId,
+  ThreadId,
+  ScheduledTaskId,
+  type ScheduledTask,
+  type ScheduledTaskListResult,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ tasks: [] as unknown[] }));
 vi.mock("../../state/session", () => ({ readEnvironmentScope: () => true }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => true }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => "12-hour" }));
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinute: () => "2026-12-16T03:00" }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
-    scheduledTasksLive: () => null,
+    scheduledTasksLive: () => tasksAtom,
     setScheduledTaskEnabled: "toggle",
-    runScheduledTaskNow: { permissionAtom: () => null },
+    runScheduledTaskNow: { permissionAtom: () => permissionAtom },
   },
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
-vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: () => ({ data: { tasks: state.tasks }, error: null }),
-}));
 vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: React.ReactNode }) => children,
   TooltipTrigger: ({ render, children }: { render: React.ReactNode; children?: React.ReactNode }) =>
@@ -50,17 +56,30 @@ const once = (title: string, hours: number, lastRunStatus: ScheduledTask["lastRu
     updatedAt: at(-48),
   }) as ScheduledTask;
 
+const permissionAtom = Atom.make(true);
+const tasksAtom = Atom.make<AsyncResult.AsyncResult<ScheduledTaskListResult, Error>>(
+  AsyncResult.initial(),
+);
+let registry: AtomRegistry.AtomRegistry;
+let tasks: ScheduledTask[];
 let renderer: ReactTestRenderer;
 const render = async (chat = threadId) => {
+  registry.set(tasksAtom, AsyncResult.success({ tasks }));
   await act(async () => {
-    renderer = create(<ThreadAutomationsPanel environmentId={environmentId} threadId={chat} />);
+    renderer = create(
+      <RegistryContext.Provider value={registry}>
+        <ThreadAutomationsPanel environmentId={environmentId} threadId={chat} />
+      </RegistryContext.Provider>,
+    );
   });
 };
 const text = () => JSON.stringify(renderer.toJSON());
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useThreadDetailsFolds.setState({ open: {} });
-  state.tasks = [
+  registry = AtomRegistry.make();
+  tasks = [
     once("Morning summary", 6.75, "never"),
     once("3815 readiness", 4.25, "never"),
     once("Overnight Astra", 1.25, "never"),
@@ -69,6 +88,36 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => renderer.unmount());
+  registry.dispose();
+  vi.unstubAllGlobals();
+});
+
+it("keeps automations visible through an interruption and shows genuine load errors", async () => {
+  await render();
+  await act(async () => {
+    registry.set(
+      tasksAtom,
+      AsyncResult.failure(Cause.interrupt(), {
+        previousSuccess: Option.some(AsyncResult.success({ tasks })),
+      }),
+    );
+  });
+  expect(text()).toContain("Overnight Astra");
+  expect(text()).not.toContain("Could not load automations");
+
+  await act(async () => {
+    registry.set(tasksAtom, AsyncResult.success({ tasks: [once("Reconnected", 1, "never")] }));
+  });
+  expect(text()).toContain("Reconnected");
+
+  await act(async () => {
+    registry.set(
+      tasksAtom,
+      AsyncResult.failure(Cause.combine(Cause.interrupt(), Cause.fail(new Error("Access denied")))),
+    );
+  });
+  expect(text()).toContain("Could not load automations");
+  expect(text()).toContain("Access denied");
 });
 
 it("shows the next event and keeps later and finished automations one tap away", async () => {
@@ -95,14 +144,14 @@ it("remembers the open fold for the section across chats", async () => {
   await act(async () => renderer.unmount());
 
   const otherChat = ThreadId.make("other");
-  state.tasks = (state.tasks as ScheduledTask[]).map((task) => ({ ...task, threadId: otherChat }));
+  tasks = tasks.map((task) => ({ ...task, threadId: otherChat }));
   await render(otherChat);
   expect(text()).toContain("Morning summary");
   expect(renderer.root.findAllByProps({ "aria-expanded": true })).not.toEqual([]);
 });
 
 it("marks a failed run for the owner and never folds it", async () => {
-  state.tasks = [...state.tasks, once("Nightly export", -1, "failed")];
+  tasks = [...tasks, once("Nightly export", -1, "failed")];
   await render();
   expect(text()).toContain("Nightly export");
   expect(text()).toContain("Failed");

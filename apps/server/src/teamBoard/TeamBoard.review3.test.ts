@@ -31,6 +31,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Git from "../vcs/GitVcsDriver.ts";
 import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
+import * as TeamBoardTestkit from "./TeamBoard.testkit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
 import type { BoardMember, BoardTeam } from "./model.ts";
@@ -367,7 +368,7 @@ it.effect("keeps legacy worktrees independent on startup and when their provider
     }
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+      Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
         Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
         Layer.provideMerge(fixture),
       ),
@@ -414,7 +415,7 @@ it.effect(
         yield* board.endRun({ threadId: first, runId: RunId.make(`run-${first}`) });
       }).pipe(
         Effect.scoped,
-        Effect.provide(Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer)),
+        Effect.provide(Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer)),
       );
 
       // Epoch 2 (server restart): first is already completed; second's run was
@@ -466,7 +467,7 @@ it.effect(
         expect(owed?.text ?? "").toContain("Carry me into continuation");
       }).pipe(
         Effect.scoped,
-        Effect.provide(Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer)),
+        Effect.provide(Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer)),
       );
     }).pipe(
       Effect.provide(Layer.merge(fixture, ServerSettings.layerTest({ teamBoardHandOffs: true }))),
@@ -557,7 +558,7 @@ it.effect(
       yield* receipt!.finish(true);
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
           Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provideMerge(fixture),
         ),
@@ -644,7 +645,7 @@ it.effect(
       yield* receipt!.finish(true);
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
           Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provideMerge(fixture),
         ),
@@ -712,7 +713,7 @@ it.effect(
       expect(steered.some((text) => text.includes("Steer me after 10s wait"))).toBe(true);
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+        Layer.mergeAll(TeamBoardTestkit.layerProjections, TeamBoard.layer).pipe(
           Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provideMerge(fixture),
         ),

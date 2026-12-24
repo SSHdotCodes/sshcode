@@ -65,7 +65,7 @@ export function SearchIndexSettings() {
                   ? "Search status unavailable. Reconnect and try again."
                   : "Loading search status…"}
               <br />
-              Search runs on the connected machine and updates in the background.
+              Search runs on the connected computer and updates in the background.
             </>
           }
           control={

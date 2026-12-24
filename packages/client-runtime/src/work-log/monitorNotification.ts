@@ -18,19 +18,28 @@ export function notificationWakeStamp(
   if (kind === "system") return null;
   const messageId = notificationMessageId(item.id);
   const run = messageId && item.runId ? runs?.findLast((row) => row.id === item.runId) : undefined;
-  if (run?.startedAt == null || run.userMessageId !== messageId) {
+  // A moved chat's runs stayed on the other computer, so its wakes carry the time themselves.
+  const wokeAt = item.wokeAt ?? (run?.userMessageId === messageId ? run?.startedAt : undefined);
+  if (wokeAt == null) {
     return kind === "monitor" ? { label: "Monitor update", at: reportedAt } : null;
   }
   const label =
     kind === "monitor"
       ? "Woken by monitor"
-      : kind === "subagent" || kind === "delegated_task"
-        ? "Woken by subagent"
-        : kind === "command"
-          ? "Woken by command"
-          : "Woken by background task";
-  return { label, at: DateTime.formatIso(run.startedAt) };
+      : item.source.kind === "delegated_task" && item.source.taskIds.length > 1
+        ? `Woken by ${item.source.taskIds.length} subagents`
+        : kind === "subagent" || kind === "delegated_task"
+          ? "Woken by subagent"
+          : kind === "command"
+            ? "Woken by command"
+            : "Woken by background task";
+  return { label, at: DateTime.formatIso(wokeAt) };
 }
+
+/** A wake in a moved chat, whose rows have no run to show that a new turn began there. */
+export const isMovedWake = (
+  item: { readonly type: string; readonly wokeAt?: unknown } | undefined,
+) => item?.type === "notification" && item.wokeAt !== undefined;
 
 // The server words a monitor's summary as "<what it watches>: <what happened>".
 // The description may hold colons of its own, so what happened is matched by name.
@@ -57,6 +66,13 @@ function monitorEventLead(event: string, updates: number): string | null {
   return event.charAt(0).toUpperCase() + event.slice(1);
 }
 
+/** The server stores "delegated task" in what it reports; every client calls that a subagent. */
+function subagentSummary(summary: string): string {
+  return summary
+    .replace(/^((?:\d+ of )?\d+) delegated tasks\b/, "$1 subagents")
+    .replace(/^Delegated task\b/, "Subagent");
+}
+
 /**
  * Every row from one monitor opens with the same long description, and a
  * one-line row cuts off its end. What happened therefore leads the label.
@@ -64,7 +80,8 @@ function monitorEventLead(event: string, updates: number): string | null {
  */
 export function monitorNotificationLabel(item: NotificationItem, updates = 1): string {
   const parts = monitorNotificationParts(item);
-  if (parts === null) return item.summary;
+  if (parts === null)
+    return item.source.kind === "delegated_task" ? subagentSummary(item.summary) : item.summary;
   const lead = monitorEventLead(parts.event, updates);
   return lead === null ? parts.description : `${lead} · ${parts.description}`;
 }
@@ -75,6 +92,8 @@ export function monitorUpdateContinues(first: NotificationItem, next: Notificati
     first.outcome === "updated" &&
     next.outcome === "updated" &&
     first.runId === next.runId &&
+    // In a moved chat no row has a run; one that woke the agent began its own.
+    next.wokeAt === undefined &&
     first.summary === next.summary &&
     monitorNotificationParts(first)?.event === "output"
   );
@@ -94,6 +113,7 @@ export function mergeMonitorUpdates(items: ReadonlyArray<NotificationItem>): Not
     id: first.id,
     ordinal: first.ordinal,
     startedAt: first.startedAt,
+    ...(first.wokeAt === undefined ? {} : { wokeAt: first.wokeAt }),
     summary: monitorNotificationLabel(first, items.length),
     detail,
   };

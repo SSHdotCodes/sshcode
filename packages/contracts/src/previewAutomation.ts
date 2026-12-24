@@ -569,17 +569,15 @@ export type PreviewAutomationTypeInput = typeof PreviewAutomationTypeInput.Type;
 
 export const PreviewAutomationPressInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  key: Schema.String.check(Schema.isTrimmed())
-    .check(
-      Schema.isNonEmpty({
-        description:
-          "Keyboard key name such as Enter, Escape, Tab, ArrowDown, Backspace, or a single character.",
-      }),
-    )
-    .annotateKey({
+  key: Schema.String.check(
+    Schema.isNonEmpty({
       description:
         "Keyboard key name such as Enter, Escape, Tab, ArrowDown, Backspace, or a single character.",
     }),
+  ).annotateKey({
+    description:
+      "Keyboard key name such as Enter, Escape, Tab, ArrowDown, Backspace, or a single character.",
+  }),
   modifiers: Schema.optional(
     Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"])).annotate({
       description: "Modifier keys held while pressing key.",
@@ -1026,6 +1024,8 @@ export const PreviewAutomationTimeoutReason = Schema.Literals([
   "disabled",
   "covered",
   "detached",
+  /** It never started: the tab was busy with an earlier call all along. */
+  "queued",
 ]);
 
 export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAutomationTimeoutError>()(
@@ -1034,16 +1034,29 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
     ...PreviewAutomationRequestErrorFields,
     ...PreviewAutomationOptionalRemoteDiagnosticFields,
     reason: Schema.optional(PreviewAutomationTimeoutReason),
+    /** What a wait was still missing when it ended. */
+    unmet: Schema.optional(Schema.String),
+    /** The browser knows the page never got the action. */
+    notRun: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {
-    const target = this.reason === undefined ? "" : ` Target ${this.reason}.`;
+    if (this.reason === "queued")
+      return `${this.operation} timed out after ${this.timeoutMs}ms in line behind another call on this tab and did not run. Retry unchanged: yes; one call at a time per tab.`;
+    const target =
+      this.unmet !== undefined
+        ? ` Still ${this.unmet}.`
+        : this.reason === undefined
+          ? ""
+          : ` Target ${this.reason}.`;
     const recovery =
-      this.operation === "waitFor"
-        ? "Retry unchanged: yes; wait for loading or increase timeoutMs."
-        : this.operation === "snapshot" || this.operation === "status"
-          ? "Retry unchanged: yes; wait for loading."
-          : "Retry unchanged: no; inspect preview_snapshot first. The action may have run.";
+      this.operation === "evaluate"
+        ? "Retry unchanged: no; it was stopped and may have partly run. For long work, start it without awaiting, keep the result on window and read it later."
+        : this.operation === "waitFor"
+          ? "Retry unchanged: yes; wait for loading or increase timeoutMs."
+          : this.operation === "snapshot" || this.operation === "status"
+            ? "Retry unchanged: yes; wait for loading."
+            : `Retry unchanged: no; inspect preview_snapshot first. The action ${this.notRun ? "did not run" : "may have run"}.`;
     return `${this.operation} timed out after ${this.timeoutMs}ms.${target} ${recovery}`;
   }
 }
@@ -1101,11 +1114,9 @@ export class PreviewAutomationExecutionError extends Schema.TaggedError<PreviewA
   override get message(): string {
     if (this.navigationInterrupted && this.operation === "snapshot")
       return "Navigation interrupted observation. Retry unchanged: yes; wait for navigation.";
-    const summary =
-      this.reason === undefined
-        ? `Preview automation ${this.operation} failed on client ${this.clientId}.`
-        : `Preview automation ${this.operation} failed: ${this.reason}`;
-    return `${summary} Retry unchanged: no; inspect preview_status first.`;
+    return this.reason === undefined
+      ? `Preview automation ${this.operation} failed on client ${this.clientId}. Retry unchanged: no; inspect preview_status first.`
+      : `Preview automation ${this.operation} failed: ${this.reason.replace(/\.$/, "")}. Retry unchanged: no.`;
   }
 }
 

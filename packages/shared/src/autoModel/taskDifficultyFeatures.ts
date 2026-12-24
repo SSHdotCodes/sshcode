@@ -1,5 +1,3 @@
-import { fnv1a } from "../sessionBoxes/text.ts";
-
 /**
  * Feature strings for the task-difficulty model. This mirrors the Python featurizer the
  * model was trained with (scripts/auto-model/feat.py): any change here must be made
@@ -94,9 +92,4 @@ export function taskDifficultyFeatures(text: string, attachmentCount: number): s
   if (hasUrl) add("m:url");
   if (hasPath) add("m:path");
   return features;
-}
-
-/** The hash of each feature, for tests that pin this port to the trained one. */
-export function taskDifficultyFeatureHashes(features: ReadonlyArray<string>): number[] {
-  return features.map(fnv1a);
 }

@@ -1,3 +1,4 @@
+import { AutoModelSwitchSeed } from "./features/autoModel/AutoModelToggle";
 import { ChatTabSelectionSync } from "./features/chatTabs/ChatTabSelectionSync";
 import { IntroductionConflictAlert } from "./features/connection/IntroductionConflictAlert";
 import { PermissionUpdateNotice } from "./components/PermissionUpdateNotice";
@@ -109,6 +110,7 @@ function DeferredAppCoordinators() {
     <>
       <SubscriptionUsageCoordinator />
       <ChatTabSelectionSync />
+      <AutoModelSwitchSeed />
       <IntroductionConflictAlert />
       <PermissionUpdateNotice />
     </>

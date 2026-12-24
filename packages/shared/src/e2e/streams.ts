@@ -1,4 +1,4 @@
-import { TAG_BYTES } from "./primitives.ts";
+import { copyBytes, TAG_BYTES } from "./primitives.ts";
 import {
   checkPaddedCiphertext,
   MAX_RECORD_DATA_BYTES,
@@ -69,7 +69,7 @@ export interface EncryptedStream {
   readonly id: number;
   /** Server only. Call once, before writing any response body. */
   readonly respond: (head: ResponseHead, fin?: boolean) => Promise<void>;
-  /** HTTP body, at most one record per call. Await before supplying the next chunk. */
+  /** HTTP body chunk. May span multiple records; await before supplying the next chunk. */
   readonly writeBody: (bytes: Uint8Array, fin?: boolean) => Promise<void>;
   /** Return credit after reading bytes from a body event. */
   readonly consume: (bytes: number) => void;
@@ -212,7 +212,13 @@ interface StreamState {
   responseSent: boolean;
   txCredit: number;
   rxCredit: number;
+  rxTarget: number;
+  rxExpanded: boolean;
+  bodyStartedAt?: number;
+  receivedBytes: number;
   unconsumed: number;
+  pendingCredit: number;
+  cancelCredit?: Done | undefined;
   socketCompleted: number;
   creditWrite?: Write | undefined;
   bodyWrite?: Write | undefined;
@@ -265,12 +271,29 @@ class Fifo<T> {
 
 const REQUEST_IDLE_MS = 60_000;
 const EARLY_RESPONSE_GRACE_MS = 60_000;
+const STREAM_CREDIT_THRESHOLD = 128 * 1024;
+const STREAM_CREDIT_WAIT_MS = 10;
+const UPLOAD_SAMPLE_BYTES = 1024 * 1024;
+const FAST_UPLOAD_BYTES_PER_MS = 2_600; // 21 Mbit/s
 // Separate headroom for bounded control bursts while ciphertext is being decrypted.
 const MAX_RECEIVE_BYTES = 2 * MAX_SESSION_WINDOW;
 const MAX_URGENT_BYTES = 1024 * 1024;
 const MAX_SOCKET_RECEIVE_BYTES = 32 * 1024 * 1024;
 // Allow one refusal per live slot for races without sustaining a RESET echo.
 const MAX_CONSECUTIVE_REFUSALS = STREAM_LIMIT;
+
+function shouldExpandResponseWindow(head: ResponseHead): boolean {
+  if (head.z === true && typeof head.ul === "number" && head.ul > STREAM_INITIAL_CREDIT) {
+    return true;
+  }
+  if (!head.h) return false;
+  for (const [name, value] of head.h) {
+    if (name.toLowerCase() === "content-length" && /^\d{1,15}$/.test(value)) {
+      return Number(value) > STREAM_INITIAL_CREDIT;
+    }
+  }
+  return false;
+}
 
 function cipherSize(dataLength: number) {
   return Math.ceil((dataLength + 7) / 32) * 32 + TAG_BYTES;
@@ -473,7 +496,7 @@ class StreamSession implements EncryptedStreamSession {
       if (data.length > limit) throw error("RPC message exceeds size limit");
       const chunks = new Fifo<Uint8Array>();
       for (let offset = 0; offset < data.length; offset += MAX_RECORD_DATA_BYTES) {
-        chunks.push(Uint8Array.from(data.subarray(offset, offset + MAX_RECORD_DATA_BYTES)));
+        chunks.push(copyBytes(data, offset, offset + MAX_RECORD_DATA_BYTES));
       }
       if (chunks.length === 0) chunks.push(new Uint8Array());
       const done = completion<void>();
@@ -506,7 +529,7 @@ class StreamSession implements EncryptedStreamSession {
       this.#endSession("overloaded");
       return;
     }
-    this.#ingress.push(Uint8Array.from(ciphertext));
+    this.#ingress.push(copyBytes(ciphertext));
     this.#ingressBytes += ciphertext.length;
     if (this.#reading) return;
     this.#reading = true;
@@ -684,6 +707,9 @@ class StreamSession implements EncryptedStreamSession {
     stream.status = head.s;
     stream.responseSent = true;
     if (fin) this.#markRemoteFin(stream);
+    else if (!stream.ws && shouldExpandResponseWindow(head)) {
+      this.#expandRxWindow(stream);
+    }
     this.#emit({ type: "response", stream: stream.handle, head, fin });
     if (fin) this.#finishRemote(stream);
   }
@@ -707,7 +733,15 @@ class StreamSession implements EncryptedStreamSession {
       return;
     }
     stream.rxCredit -= bytes.length;
+    stream.receivedBytes += bytes.length;
     if (fin) this.#markRemoteFin(stream);
+    else if (
+      !stream.ws &&
+      !stream.rxExpanded &&
+      (upload ? this.#outrunsUploadWindow(stream) : stream.receivedBytes >= STREAM_CREDIT_THRESHOLD)
+    ) {
+      this.#expandRxWindow(stream);
+    }
     this.#updateIdle(stream);
     if (upload && stream.localDone) {
       if (fin) this.#finishRemote(stream);
@@ -776,9 +810,10 @@ class StreamSession implements EncryptedStreamSession {
   #grantSocketCredit(stream: StreamState) {
     if (stream.socketCompleted < STREAM_INITIAL_CREDIT) {
       this.#consume(stream, stream.unconsumed);
-    } else if (stream.creditWrite) {
+    } else if (stream.creditWrite || stream.pendingCredit > 0) {
       // Revoke credit still queued in plaintext. A selected record keeps its nonce.
-      stream.unconsumed += readCredit(stream.creditWrite.frame.data);
+      if (stream.creditWrite) stream.unconsumed += readCredit(stream.creditWrite.frame.data);
+      stream.unconsumed += stream.pendingCredit;
       this.#dropUnsentCredit(stream);
     }
   }
@@ -832,7 +867,11 @@ class StreamSession implements EncryptedStreamSession {
       responseSent: false,
       txCredit: STREAM_INITIAL_CREDIT,
       rxCredit: STREAM_INITIAL_CREDIT,
+      rxTarget: STREAM_INITIAL_CREDIT,
+      rxExpanded: false,
+      receivedBytes: 0,
       unconsumed: 0,
+      pendingCredit: 0,
       socketCompleted: 0,
     };
     this.#streams.set(id, stream);
@@ -877,13 +916,13 @@ class StreamSession implements EncryptedStreamSession {
       stream.localEnding ||
       stream.payload ||
       stream.bodyWrite ||
-      bytes.length > MAX_RECORD_DATA_BYTES ||
+      bytes.length > SOCKET_MESSAGE_LIMIT ||
       (server ? stream.status === undefined || stream.status === 101 : stream.ws)
     ) {
       return Promise.reject(error("Invalid or overlapping HTTP body write"));
     }
     stream.localEnding = fin;
-    return this.#queuePayload(stream, Uint8Array.from(bytes), fin ? FIN : 0);
+    return this.#queuePayload(stream, copyBytes(bytes), fin ? FIN : 0);
   }
 
   #writeMessage(stream: StreamState, message: string | Uint8Array): Promise<void> {
@@ -900,8 +939,7 @@ class StreamSession implements EncryptedStreamSession {
       this.#endOversizeSocket(stream);
       return Promise.reject(error("Socket message exceeds size limit"));
     }
-    const bytes =
-      typeof message === "string" ? this.#codec.encode(message) : Uint8Array.from(message);
+    const bytes = typeof message === "string" ? this.#codec.encode(message) : copyBytes(message);
     if (bytes.length > SOCKET_MESSAGE_LIMIT) {
       this.#endOversizeSocket(stream);
       return Promise.reject(error("Socket message exceeds size limit"));
@@ -953,16 +991,31 @@ class StreamSession implements EncryptedStreamSession {
     return stream.ws && stream.status === 101 && stream.responseSent;
   }
 
-  #consume(stream: StreamState, count: number) {
-    if (!Number.isInteger(count) || count < 0) throw error("Invalid consumed byte count");
-    if (stream.ended || stream.remoteDone || (this.#options.role === "server" && stream.localDone))
-      return;
-    // Keep credit moving while the final outbound message is draining. Once
-    // close is eligible, later inbound BODY must not keep moving it back.
-    if (stream.ws && stream.localEnding && !stream.payload && !stream.bodyWrite) return;
-    if (count > stream.unconsumed) throw error("Cannot grant credit for unread bytes");
-    if (count === 0) return;
-    stream.unconsumed -= count;
+  /**
+   * The starting window caps an upload at 256 KiB per round trip, about 25 Mbit at 80 ms. One that
+   * runs near that has a faster link than the window lets it use. A slower one fills its link
+   * already, and a wider window would only make messages queue behind it.
+   */
+  #outrunsUploadWindow(stream: StreamState) {
+    const now = this.#window.now();
+    const started = (stream.bodyStartedAt ??= now);
+    return (
+      stream.receivedBytes >= UPLOAD_SAMPLE_BYTES &&
+      stream.receivedBytes >= (now - started) * FAST_UPLOAD_BYTES_PER_MS
+    );
+  }
+
+  #expandRxWindow(stream: StreamState) {
+    if (stream.rxExpanded || stream.ended || stream.remoteDone) return;
+    stream.rxExpanded = true;
+    const extra = STREAM_MAX_CREDIT - stream.rxTarget;
+    if (extra <= 0) return;
+    stream.rxTarget = STREAM_MAX_CREDIT;
+    this.#queueStreamCredit(stream, extra);
+  }
+
+  #queueStreamCredit(stream: StreamState, count: number) {
+    if (count <= 0) return;
     if (stream.creditWrite) {
       const data = stream.creditWrite.frame.data;
       new DataView(data.buffer, data.byteOffset, 4).setUint32(0, readCredit(data) + count);
@@ -979,6 +1032,48 @@ class StreamSession implements EncryptedStreamSession {
       stream.queue.push(write);
     }
     this.resumeWrites();
+  }
+
+  #flushPendingCredit(stream: StreamState) {
+    stream.cancelCredit?.();
+    stream.cancelCredit = undefined;
+    if (
+      stream.ended ||
+      stream.remoteDone ||
+      (this.#options.role === "server" && stream.localDone)
+    ) {
+      stream.pendingCredit = 0;
+      return;
+    }
+    const count = stream.pendingCredit;
+    if (count <= 0) return;
+    stream.pendingCredit = 0;
+    this.#queueStreamCredit(stream, count);
+  }
+
+  #consume(stream: StreamState, count: number) {
+    if (!Number.isInteger(count) || count < 0) throw error("Invalid consumed byte count");
+    if (stream.ended || stream.remoteDone || (this.#options.role === "server" && stream.localDone))
+      return;
+    // Keep credit moving while the final outbound message is draining. Once
+    // close is eligible, later inbound BODY must not keep moving it back.
+    if (stream.ws && stream.localEnding && !stream.payload && !stream.bodyWrite) return;
+    if (count > stream.unconsumed) throw error("Cannot grant credit for unread bytes");
+    if (count === 0) return;
+    stream.unconsumed -= count;
+    stream.pendingCredit += count;
+    const threshold = Math.min(STREAM_CREDIT_THRESHOLD, Math.floor(stream.rxTarget / 2));
+    if (
+      stream.ws ||
+      stream.pendingCredit >= threshold ||
+      stream.rxCredit <= Math.floor(stream.rxTarget / 2)
+    ) {
+      this.#flushPendingCredit(stream);
+    } else if (!stream.cancelCredit) {
+      stream.cancelCredit = this.#options.clock.schedule(STREAM_CREDIT_WAIT_MS, () => {
+        this.#flushPendingCredit(stream);
+      });
+    }
   }
 
   #updateIdle(stream: StreamState) {
@@ -1023,6 +1118,9 @@ class StreamSession implements EncryptedStreamSession {
   }
 
   #dropUnsentCredit(stream: StreamState) {
+    stream.cancelCredit?.();
+    stream.cancelCredit = undefined;
+    stream.pendingCredit = 0;
     if (stream.creditWrite) {
       stream.queue.splice(stream.queue.indexOf(stream.creditWrite), 1);
       stream.creditWrite = undefined;
@@ -1052,6 +1150,9 @@ class StreamSession implements EncryptedStreamSession {
     stream.cancelIdle?.();
     stream.cancelEarlyResponse?.();
     stream.cancelAbort?.();
+    stream.cancelCredit?.();
+    stream.cancelCredit = undefined;
+    stream.pendingCredit = 0;
     stream.payload?.done.reject(error());
     stream.payload = undefined;
     stream.bodyWrite = undefined;

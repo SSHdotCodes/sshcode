@@ -17,6 +17,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -197,6 +198,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
   const catchUp = { shellSnapshotReads: 0 };
   const threads = ThreadManagementService.ThreadManagementService.of({
     mayHaveThreadLink: () => Effect.succeed(false),
+    getOwnSubagentIds: () => Effect.succeed([]),
     getThreadShell: (threadId) =>
       Effect.sync(() => shellReads.push(threadId)).pipe(
         Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
@@ -233,6 +235,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     waitForThreadStartup: unused,
     waitForThread: unused,
     settleAfterRun: unused,
+    archiveThread: unused,
     updateChatTabs: () => Effect.void,
     settleThread: unused,
     interruptThread: unused,
@@ -336,8 +339,10 @@ describe("AgentAwarenessRelay", () => {
       "thread.archived",
       "thread.unarchived",
       "thread.deleted",
+      "thread.snoozed",
     ] as const) {
       assert.isTrue(AgentAwarenessRelay.shouldPublishAgentAwarenessEvent({ type }));
+      assert.include(AgentAwarenessRelay.AGENT_AWARENESS_EVENT_TYPES, type);
     }
   });
 
@@ -355,6 +360,14 @@ describe("AgentAwarenessRelay", () => {
         payload: { type: "system_notice", id: "agent-model:edit", status: "completed" },
       }),
     );
+    for (const status of ["waiting", "completed", "cancelled"] as const) {
+      assert.isTrue(
+        publish({
+          type: "turn-item.updated",
+          payload: { type: "secret_request", status },
+        }),
+      );
+    }
     // A queued message taking the pick is quiet; a queue change or a cleaned-up run end is not.
     assert.isFalse(publish({ type: "run.updated", cleanup: true, payload: { status: "queued" } }));
     assert.isTrue(publish({ type: "run.updated", payload: { status: "queued" } }));
@@ -697,6 +710,38 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
+  it.effect("still tells the phone after the internet was gone for a few minutes", () =>
+    Effect.gen(function* () {
+      let online = true;
+      const { relay, currentShell, publications } = yield* makeTestRelay({
+        respond: () =>
+          online
+            ? Response.json({ ok: true, deliveries: [] })
+            : new Response("relay unavailable", { status: 503 }),
+      });
+      yield* relay.publishThread(THREAD_ID);
+      online = false;
+      yield* Ref.set(
+        currentShell,
+        shell({
+          status: "completed",
+          latestRunCompletedAt: DateTime.add(yield* DateTime.now, { seconds: 1 }),
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      for (let second = 0; second < 180; second++) {
+        yield* TestClock.adjust("1 second");
+        yield* relay.drain;
+      }
+      online = true;
+      const whileOffline = publications.length;
+      yield* TestClock.adjust("5 minutes");
+      yield* relay.drain;
+      assert.equal(publications.length, whileOffline + 1);
+      assert.equal(publications.at(-1)?.state?.phase, "completed");
+    }),
+  );
+
   it.effect("retries a confirmed completion without restarting its confirmation window", () =>
     Effect.gen(function* () {
       const { relay, currentShell, publications } = yield* makeTestRelay({
@@ -814,6 +859,84 @@ describe("AgentAwarenessRelay", () => {
       assert.equal(publications.length, 0);
     }),
   );
+
+  describe("muted chats", () => {
+    const question = (id: string) =>
+      shell({
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make(id),
+          kind: "user_input",
+          createdAt: DateTime.makeUnsafe(NOW),
+        },
+      });
+    const setup = Effect.gen(function* () {
+      const test = yield* makeTestRelay();
+      const publish = (thread: OrchestrationV2ThreadShell) =>
+        Ref.set(test.currentShell, thread).pipe(
+          Effect.andThen(test.relay.publishThread(THREAD_ID)),
+          Effect.andThen(TestClock.adjust("5 seconds")),
+          Effect.andThen(test.relay.drain),
+        );
+      return { ...test, publish };
+    });
+
+    it.effect("clears the phone's row and gives the relay nothing to alert about", () =>
+      Effect.gen(function* () {
+        const { publications, publish } = yield* setup;
+        yield* publish(shell());
+        yield* publish(shell({ notificationsMuted: true }));
+        assert.deepEqual(
+          publications.map(({ state }) => state?.phase ?? null),
+          ["running", null],
+        );
+        yield* publish({ ...question("one"), notificationsMuted: true });
+        yield* publish(
+          shell({
+            notificationsMuted: true,
+            status: "completed",
+            latestRunCompletedAt: yield* DateTime.now,
+          }),
+        );
+        assert.lengthOf(publications, 2);
+      }),
+    );
+
+    it.effect("alerts after unmuting only for what happens from then on", () =>
+      Effect.gen(function* () {
+        const { publications, publish } = yield* setup;
+        yield* publish({ ...question("one"), notificationsMuted: true });
+        yield* publish(question("one"));
+        const finished = shell({
+          status: "completed",
+          latestRunId: RunId.make("run-while-muted"),
+          latestRunCompletedAt: DateTime.add(yield* DateTime.now, { seconds: 1 }),
+        });
+        yield* publish({ ...finished, notificationsMuted: true });
+        yield* publish(finished);
+        assert.isEmpty(publications);
+        yield* publish(question("two"));
+        assert.deepEqual(
+          publications.map(({ state }) => state?.phase),
+          ["waiting_for_input"],
+        );
+      }),
+    );
+
+    it.effect("keeps the row when the chat is unmuted before it was cleared", () =>
+      Effect.gen(function* () {
+        const { relay, currentShell, publications, publish } = yield* setup;
+        yield* publish(question("one"));
+        yield* Ref.set(currentShell, { ...question("one"), notificationsMuted: true });
+        yield* relay.publishThread(THREAD_ID);
+        yield* publish(question("one"));
+        assert.lengthOf(publications, 1);
+        // The cancelled clearing leaves no deadline behind for a later one to skip its wait.
+        yield* Ref.set(currentShell, null);
+        yield* relay.publishThread(THREAD_ID);
+        assert.lengthOf(publications, 1);
+      }),
+    );
+  });
 
   it.effect("keeps a bot's own chat out of Live Activities", () =>
     Effect.gen(function* () {
@@ -1015,6 +1138,65 @@ describe("AgentAwarenessRelay", () => {
     }).pipe(Effect.scoped, Effect.provide(ProjectionStore.layerMemory)),
   );
 
+  it.effect("clears a live chat from the phone when it is snoozed", () =>
+    Effect.gen(function* () {
+      const { relay, deliver, publications, now } = yield* startStoreRelay();
+      const run = storeRun(1, now);
+      yield* deliver({
+        id: EventId.make("event:snooze:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: run.id,
+        occurredAt: now,
+        payload: run,
+      });
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running"],
+      );
+
+      const snoozedUntil = DateTime.add(now, { hours: 1 });
+      yield* deliver({
+        id: EventId.make("event:snooze:snoozed"),
+        type: "thread.snoozed",
+        threadId: THREAD_ID,
+        occurredAt: now,
+        payload: {
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Thread",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          snoozedUntil,
+          snoozedAt: now,
+          pinnedAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map(({ state }) => state?.phase ?? null),
+        ["running", null],
+      );
+    }).pipe(Effect.scoped, Effect.provide(ProjectionStore.layerMemory)),
+  );
+
   // A background command can leave the roster before its result starts
   // the next run. Delegated subagents
   // race the same way through their completion delivery.
@@ -1213,9 +1395,15 @@ describe("startup catch-up", { concurrent: false }, () => {
         const currentShell = yield* Ref.make<OrchestrationV2ThreadShell | null>(shell());
         const threads = ThreadManagementService.ThreadManagementService.of({
           mayHaveThreadLink: () => Effect.succeed(false),
+          getOwnSubagentIds: () => Effect.succeed([]),
           getThreadShell: () => Ref.get(currentShell),
           getShellSnapshot: () =>
-            Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, threads: [], archivedThreads: [] }),
+            Effect.succeed({
+              schemaVersion: 2,
+              snapshotSequence: 1,
+              threads: [],
+              archivedThreads: [],
+            }),
           readShellSnapshot: unused,
           ensureLegacyTranscript: unused,
           dispatch: unused,
@@ -1243,6 +1431,7 @@ describe("startup catch-up", { concurrent: false }, () => {
           waitForThreadStartup: unused,
           waitForThread: unused,
           settleAfterRun: unused,
+          archiveThread: unused,
           updateChatTabs: () => Effect.void,
           settleThread: unused,
           interruptThread: unused,
@@ -1261,7 +1450,10 @@ describe("startup catch-up", { concurrent: false }, () => {
 
         const authorizations: Array<string | null> = [];
         const fetch: typeof globalThis.fetch = Object.assign(
-          (_input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]) => {
+          (
+            _input: Parameters<typeof globalThis.fetch>[0],
+            init?: Parameters<typeof globalThis.fetch>[1],
+          ) => {
             authorizations.push(new Headers(init?.headers).get("authorization"));
             return Promise.resolve(Response.json({ ok: true, deliveries: [] }));
           },
@@ -1311,7 +1503,9 @@ describe("startup catch-up", { concurrent: false }, () => {
         assert.deepStrictEqual(authorizations, ["Bearer cred-1"]);
 
         // 50 burst publishes within max age while .bin stats are unchanged do 0 secret reads.
-        yield* TestClock.adjust(`${AgentAwarenessRelay.RELAY_SECRET_CACHE_MAX_AGE_MS - 1_000} millis`);
+        yield* TestClock.adjust(
+          `${AgentAwarenessRelay.RELAY_SECRET_CACHE_MAX_AGE_MS - 1_000} millis`,
+        );
         for (let i = 0; i < 50; i += 1) {
           yield* relay.publishThread(THREAD_ID);
         }

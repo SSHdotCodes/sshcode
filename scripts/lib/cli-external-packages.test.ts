@@ -15,6 +15,7 @@ import {
   isRuntimeExternalCliDependency,
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
+  selectWorkspaceRuntimeExternalDependencies,
   shouldBundleCliDependency,
 } from "./cli-external-packages.ts";
 
@@ -81,6 +82,9 @@ describe("selectCliRuntimeExternalDependencies", () => {
   });
 
   it("selects every external root declared by the server", () => {
+    const workspaceRoots = Object.keys(
+      selectWorkspaceRuntimeExternalDependencies(serverPackageJson.dependencies),
+    );
     assert.deepStrictEqual(
       Object.keys(selectCliRuntimeExternalDependencies(serverPackageJson.dependencies)).sort(),
       [
@@ -90,7 +94,8 @@ describe("selectCliRuntimeExternalDependencies", () => {
         "node-pty",
         "playwright-core",
         "undici",
-      ],
+        ...workspaceRoots,
+      ].sort(),
     );
   });
 });

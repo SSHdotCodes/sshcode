@@ -767,6 +767,90 @@ it.effect.each(["completed", "pending"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("news the failed turn never read waits for its retry, then joins it", () =>
+  Effect.gen(function* () {
+    const { source, threadId } = yield* seedFailedRun("unread-news");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const { messages, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+    const newsId = MessageId.make("message:thread-send-completion:unread-news");
+    const notification = {
+      source: { kind: "background_task" as const },
+      outcome: "completed" as const,
+      summary: "The peer answered",
+    };
+    const {
+      type: _type,
+      status: _status,
+      ...base
+    } = turnItems.find((item) => item.type === "user_message")!;
+    yield* sink.writeWithEffects({
+      effects: [
+        {
+          id: "news-before-failure",
+          threadId,
+          commandId: CommandId.make("news-before-failure"),
+          request: {
+            type: "provider-turn.steer",
+            providerSessionId: ProviderSessionId.make("session-before-failure"),
+            providerThreadId: source.providerThreadId!,
+            providerTurnId: ProviderTurnId.make("turn:unread-news"),
+            messageId: newsId,
+          },
+        },
+      ],
+      events: [
+        {
+          id: EventId.make("unread-news:message"),
+          type: "message.updated",
+          threadId,
+          runId: source.id,
+          occurredAt: now,
+          payload: {
+            ...messages[0]!,
+            id: newsId,
+            text: "The peer answered",
+            createdBy: "agent",
+            creationSource: "server",
+            notification,
+          },
+        },
+        {
+          id: EventId.make("unread-news:item"),
+          type: "turn-item.updated",
+          threadId,
+          runId: source.id,
+          occurredAt: now,
+          payload: {
+            ...base,
+            ...notification,
+            id: IdAllocator.derive.userTurnItem({ messageId: newsId }),
+            ordinal: 4,
+            type: "notification",
+            status: "pending",
+          },
+        },
+      ],
+    });
+    const newsRuns = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+      runs.filter((run) => run.userMessageId === newsId),
+    );
+    yield* orchestrator.recoverDelegatedTasks;
+    assert.isEmpty(yield* newsRuns);
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep();
+    yield* sweep();
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    const retries = runs.filter((run) => run.providerRetryContinuationOfRunId === source.id);
+    assert.lengthOf(retries, 1);
+    assert.deepEqual(
+      (yield* newsRuns).map((run) => [run.status, run.steerWhenLiveRunId]),
+      [["queued", retries[0]!.id]],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each(["stop", "manual", "model-change", "archive", "settle", "snooze"] as const)(
   "a stale retry cannot race %s or consume queued steering",
   (action) =>
@@ -1207,6 +1291,69 @@ it.effect.each([
       assert.equal(retry?.status, "scheduled");
       assert.equal(retry?.attempt, 1);
     }),
+);
+
+// The last words of the real programs after their own retries, recorded against a server that
+// cuts the answer off or goes silent.
+it.effect.each([
+  ["other", "stream disconnected before completion: stream closed before response.completed"],
+  ["other", "stream disconnected before completion: idle timeout waiting for SSE"],
+  ["-32603", "Internal error: Model stream ended without a finish reason."],
+  [
+    "-32603",
+    "Internal error: MiniMax Code Runtime failed: BYOK provider upstream error: Anthropic stream ended before message_stop",
+  ],
+  [
+    "-32603",
+    "Internal error: MiniMax Code Runtime failed: BYOK provider upstream error: terminated",
+  ],
+  [
+    "-32603",
+    "Internal error: MiniMax Code Runtime failed: LLM request timed out: no response from the provider within 300000ms.",
+  ],
+  [null, "Stream ended without finish_reason"],
+  [null, "Provider stream stalled: no response data for 300s (stream idle timeout)"],
+  [null, "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)"],
+  [null, "Request timed out.: This operation was aborted (20)"],
+] as const)("tries again a few times after a cut-off answer: %s %s", ([code, message]) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const cutOff = makeProviderFailure({ class: "provider_error", code, message });
+    assert.include(cutOff.summary ?? "", "connection to the provider was interrupted");
+    const first = nextAutomaticProviderRetry(cutOff, undefined, now);
+    assert.equal(first?.status, "scheduled");
+    assert.isUndefined(first?.networkDeadline);
+    assert.equal(
+      nextAutomaticProviderRetry(cutOff, { ...first!, attempt: 5 }, now)?.status,
+      "exhausted",
+    );
+  }),
+);
+
+it.effect("waits for the network when MiniMax cannot reach its provider", () =>
+  Effect.gen(function* () {
+    const offline = makeProviderFailure({
+      class: "provider_error",
+      code: "-32603",
+      message:
+        "Internal error: MiniMax Code Runtime failed: BYOK provider upstream error: Connection error.",
+    });
+    assert.isDefined(
+      nextAutomaticProviderRetry(offline, undefined, yield* DateTime.now)?.networkDeadline,
+    );
+  }),
+);
+
+it.effect("does not repeat an answer the provider stopped on purpose", () =>
+  Effect.gen(function* () {
+    for (const message of [
+      "stream disconnected before completion: Incomplete response returned, reason: content_filter",
+      "HTTP 400: invalid request, stream ended without a finish reason",
+    ]) {
+      const stopped = makeProviderFailure({ class: "provider_error", code: "other", message });
+      assert.isUndefined(nextAutomaticProviderRetry(stopped, undefined, yield* DateTime.now));
+    }
+  }),
 );
 
 it.effect.each([

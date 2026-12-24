@@ -1,13 +1,18 @@
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 
-import { getPairingServerKeyFromUrl } from "@t3tools/shared/remote";
+import { getPairingServerKeyFromUrl, normalizeHostedPairingHost } from "@t3tools/shared/remote";
 
 import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "./pairingUrl";
 
+export type HostedPairingHostError = "credentials" | "insecure" | "invalid";
+
 export interface HostedPairingRequest {
+  /** Normalized origin (`scheme://host[:port]`), or empty when `hostError` is set. */
   readonly host: string;
   readonly token: string;
   readonly label: string;
+  /** The link's host was refused (userinfo, non-HTTPS public address, or malformed). */
+  readonly hostError?: HostedPairingHostError;
   /** The server's end-to-end key the link carries (`sk`). */
   readonly serverKey?: string;
   /** The link carries a key that is not usable: it must fail, never pair without the key. */
@@ -57,8 +62,10 @@ export function isHostedStaticApp(url?: URL): boolean {
   return hostedOrigin !== null && (url ?? new URL(window.location.href)).origin === hostedOrigin;
 }
 
-export function readHostedPairingRequest(url: URL = new URL(window.location.href)) {
-  const host = url.searchParams.get("host")?.trim() ?? "";
+export function readHostedPairingRequest(
+  url: URL = new URL(window.location.href),
+): HostedPairingRequest | null {
+  const rawHost = url.searchParams.get("host")?.trim() ?? "";
   const token = getPairingTokenFromUrl(url)?.trim() ?? "";
   const label = url.searchParams.get("label")?.trim() ?? "";
   let serverKey: string | undefined;
@@ -69,12 +76,23 @@ export function readHostedPairingRequest(url: URL = new URL(window.location.href
     serverKeyDamaged = true;
   }
 
-  if (!host || !token) {
+  if (!rawHost || !token) {
     return null;
   }
 
+  const normalized = normalizeHostedPairingHost(rawHost);
+  if (!normalized.ok) {
+    return {
+      host: "",
+      token,
+      label,
+      hostError: normalized.reason,
+      ...(serverKeyDamaged ? { serverKeyDamaged: true as const } : {}),
+    } satisfies HostedPairingRequest;
+  }
+
   return {
-    host,
+    host: normalized.origin,
     token,
     label,
     ...(serverKey === undefined ? {} : { serverKey }),
@@ -82,8 +100,23 @@ export function readHostedPairingRequest(url: URL = new URL(window.location.href
   } satisfies HostedPairingRequest;
 }
 
-export function hasHostedPairingRequest(url: URL = new URL(window.location.href)): boolean {
-  return readHostedPairingRequest(url) !== null;
+let openedRequest: HostedPairingRequest | null = null;
+
+/**
+ * The pairing link this page was opened with. Its token leaves the address at once, which makes
+ * the router look again while the page still asks, so the link is remembered here until used,
+ * refused, or cancelled.
+ */
+export function openedHostedPairingRequest(
+  url: URL = new URL(window.location.href),
+): HostedPairingRequest | null {
+  openedRequest = readHostedPairingRequest(url) ?? openedRequest;
+  return openedRequest;
+}
+
+/** Clears the kept hosted pairing request once it has been used, refused, or cancelled. */
+export function clearOpenedHostedPairingRequest(): void {
+  openedRequest = null;
 }
 
 export function buildHostedPairingUrl(input: {

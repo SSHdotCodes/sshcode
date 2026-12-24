@@ -234,6 +234,32 @@ describe("instance-scoped model selection", () => {
     ]);
   });
 
+  it("lists the hidden model a schedule was saved with, and no other hidden one", () => {
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const options = getCustomModelOptionsByInstance(
+      {
+        ...settingsWithProviderInstances(),
+        providerModelPreferences: {
+          [instanceId]: { hiddenModels: ["claude-opus-4-6", "claude-haiku-4-5"], modelOrder: [] },
+        },
+      },
+      [
+        provider({
+          instanceId,
+          models: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+        }),
+      ],
+      instanceId,
+      "claude-opus-4-6",
+      { keepHiddenSelection: true },
+    );
+
+    expect(options.get(instanceId)?.map((option) => option.slug)).toEqual([
+      "claude-sonnet-4-6",
+      "claude-opus-4-6",
+    ]);
+  });
+
   it("drops server-reported custom rows that are no longer in settings", () => {
     const baseProvider = provider({
       instanceId: "claude_openrouter",
@@ -989,6 +1015,53 @@ describe("existing chat model follows every device", () => {
       selectedModel: oldSelection.model,
       modelOptions: { [instanceId]: oldSelection.options },
     });
+  });
+
+  it("leaves a fresh draft on Default even when the project carries Persistent", () => {
+    const model = "gpt-6.3-astra";
+    const models: ServerProvider["models"] = [
+      {
+        slug: model,
+        name: model,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              type: "select",
+              label: "Reasoning",
+              currentValue: "xhigh",
+              nativeValue: "medium",
+              effortSource: "harness",
+              options: [
+                { id: "xhigh", label: "Extra High", isDefault: true },
+                { id: "persistent", label: "Persistent" },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    const { modelOptions } = deriveEffectiveComposerModelState({
+      ...input,
+      providers: [{ ...input.providers[0]!, models }],
+      draft: null,
+      threadModelSelection: { instanceId, model },
+      projectModelSelection: {
+        instanceId,
+        model,
+        options: [{ id: "reasoningEffort", value: "persistent" }],
+      },
+    });
+    const state = getComposerProviderState({
+      provider: input.selectedProvider,
+      models,
+      model,
+      modelOptions: modelOptions?.[instanceId],
+      planModeEnabled: true,
+    });
+    expect(state.promptEffort).toBe("xhigh");
+    expect(state.modelOptionsForDispatch).toBeUndefined();
   });
 
   it("an explicit optionless pick overrides base traits for brand-new chats", () => {

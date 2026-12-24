@@ -3,6 +3,7 @@ import {
   ProjectAdmissionCommandId,
   ThreadManagementProviderInstanceDisabledError,
 } from "./ProviderInstancePolicy.ts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import type { OrchestrationV2StoredEvent } from "@t3tools/contracts";
 import * as ProviderCredentials from "../provider/ProviderCredentials.ts";
@@ -18,6 +19,7 @@ import type {
   ProjectionRecords,
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import { deniesLinkedThreadMutation, LINK_PEER_WRITE_DENIED } from "./ThreadLinks.ts";
 import {
   type ChatAttachment,
   ChatTabsError,
@@ -74,7 +76,7 @@ import * as TerminalHandoffState from "./TerminalHandoffState.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
-import { projectTurnItemForDetail } from "./WireProjection.ts";
+import { projectTurnItemForDetail, projectTurnItemForWire } from "./WireProjection.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ChatTabs from "../sessionBoxes/chatTabs.ts";
@@ -160,6 +162,7 @@ export interface ThreadManagementSendInput {
   readonly messageId: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
+  readonly senderLabel?: string;
   readonly notifySenderOnCompletion?: boolean;
   readonly mcpAttachmentSend?: true;
   readonly linkedPeer?: import("@t3tools/contracts").ThreadLinkPeer;
@@ -354,6 +357,8 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
+export { streamDomainEventsFiltered } from "./Orchestrator.ts";
+
 export interface ThreadManagementServiceShape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -518,6 +523,18 @@ export interface ThreadManagementServiceShape {
     // gates; the type stays accurate anyway.
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  /**
+   * Archives a thread. When the thread's own agent asks, it is mid-turn, so the
+   * thread archives once that turn completes, unless more work waits by then.
+   */
+  readonly archiveThread: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly byOwnAgent: boolean;
+  }) => Effect.Effect<
+    { readonly sequence: number } | { readonly archivesWhenTurnEnds: true },
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
   readonly interruptThread: (
     input: ThreadManagementInterruptInput,
   ) => Effect.Effect<ThreadManagementInterruptResult, ThreadManagementFailure>;
@@ -570,10 +587,12 @@ export interface ThreadManagementServiceShape {
   readonly adoptSubagents?: Orchestrator.OrchestratorV2["Service"]["adoptSubagents"];
   readonly subagentTakeoverSources?: Orchestrator.OrchestratorV2["Service"]["subagentTakeoverSources"];
   readonly getSubagentOwnerThreadId?: Orchestrator.OrchestratorV2["Service"]["getSubagentOwnerThreadId"];
+  readonly getOwnSubagentIds: Orchestrator.OrchestratorV2["Service"]["getOwnSubagentIds"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
   readonly streamDomainEvents: Orchestrator.OrchestratorV2["Service"]["streamDomainEvents"];
+  readonly streamDomainEventsFiltered?: Orchestrator.OrchestratorV2["Service"]["streamDomainEventsFiltered"];
 }
 
 export class ThreadManagementService extends Context.Service<
@@ -619,6 +638,24 @@ export function latestActiveRun(
     .filter(isActiveRun)
     .toSorted((left, right) => right.ordinal - left.ordinal)[0];
 }
+
+/**
+ * The run a subagent started by its lead belongs to: the one at work, else the newest. Reads the
+ * whole history only when nothing is at work.
+ */
+export const readDelegatingRun = <E, R>(
+  read: (filter?: {
+    readonly activeRunsOnly: true;
+  }) => Effect.Effect<Pick<OrchestrationV2ThreadProjection, "runs">, E, R>,
+) =>
+  Effect.gen(function* () {
+    const working = (yield* read({ activeRunsOnly: true })).runs.find((run) =>
+      ["starting", "running", "waiting"].includes(run.status),
+    );
+    return (
+      working ?? (yield* read()).runs.toSorted((left, right) => right.ordinal - left.ordinal)[0]
+    );
+  });
 
 function latestSteerableRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerTurns">,
@@ -786,7 +823,12 @@ const make = Effect.gen(function* () {
         threadId: projection.thread.id,
         title: projection.thread.title,
         updatedAt: projection.updatedAt,
-        items: projection.visibleTurnItems,
+        // Whole tool output belongs in a transcript. What a wake told the agent does not.
+        items: projection.visibleTurnItems.map((row) =>
+          row.item.type === "notification"
+            ? { ...row, item: projectTurnItemForWire(row.item) }
+            : row,
+        ),
       };
       let sizeBytes = Buffer.byteLength(
         threadTranscriptHeader(yield* environment.getEnvironmentId, transcript),
@@ -926,7 +968,11 @@ const make = Effect.gen(function* () {
         return yield* runCommand;
       }
       yield* assertDispatchTargetEnabled(command);
-      if (beforeSend) yield* beforeSend;
+      if (beforeSend) {
+        // It changes the chat's workspace, and the orchestrator asks only under the chat's lock.
+        yield* Orchestrator.recheckDispatchLimit(command);
+        yield* beforeSend;
+      }
       return yield* runCommand.pipe(
         Effect.provideService(ProjectAdmissionCommandId, command.commandId),
       );
@@ -1091,6 +1137,7 @@ const make = Effect.gen(function* () {
             ? {}
             : { scheduledTaskId: input.scheduledTaskId }),
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          ...(input.senderLabel === undefined ? {} : { senderLabel: input.senderLabel }),
           ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
           ...(input.mcpAttachmentSend === true ? { mcpAttachmentSend: true } : {}),
           ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
@@ -1353,18 +1400,27 @@ const make = Effect.gen(function* () {
       return { threadId: input.threadId, run: final.run, timedOut: !final.settled };
     });
 
-  const settleAfterRun: ThreadManagementServiceShape["settleAfterRun"] = Effect.fn(
-    "orchestrationV2.threadManagement.settleAfterRun",
-  )(function* (input) {
+  const closeAfterRun = Effect.fn("orchestrationV2.threadManagement.closeAfterRun")(function* (
+    input: {
+      readonly projectId: ProjectId;
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+    },
+    action: "settle" | "archive",
+  ) {
     // A turn that outlives this wait leaves its thread active.
     const { run } = yield* waitForThread({ ...input, timeoutMs: SETTLE_AFTER_RUN_WAIT_MS });
     if (run?.status !== "completed") return;
-    yield* dispatch({
-      type: "thread.settle",
-      commandId: CommandId.make(`server:settle-after-run:${input.runId}`),
-      threadId: input.threadId,
-    });
+    const commandId = CommandId.make(`server:${action}-after-run:${input.runId}`);
+    yield* dispatch(
+      action === "settle"
+        ? { type: "thread.settle", commandId, threadId: input.threadId }
+        : { type: "thread.archive", commandId, threadId: input.threadId, afterRunId: input.runId },
+    );
   });
+
+  const settleAfterRun: ThreadManagementServiceShape["settleAfterRun"] = (input) =>
+    closeAfterRun(input, "settle");
 
   const settleThread: ThreadManagementServiceShape["settleThread"] = Effect.fn(
     "orchestrationV2.threadManagement.settleThread",
@@ -1380,6 +1436,32 @@ const make = Effect.gen(function* () {
     }
     const result = yield* dispatch({
       type: "thread.settle",
+      commandId: input.commandId,
+      threadId: input.threadId,
+    });
+    return { sequence: result.sequence };
+  });
+
+  const archiveThread: ThreadManagementServiceShape["archiveThread"] = Effect.fn(
+    "orchestrationV2.threadManagement.archiveThread",
+  )(function* (input) {
+    const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
+    if (shell != null && shell.activeRunId !== null) {
+      // The archive after the turn would be refused with nobody left to tell.
+      if (deniesLinkedThreadMutation(shell, shell.id, "thread.archive"))
+        return yield* new Orchestrator.OrchestratorDispatchError({
+          commandId: input.commandId,
+          commandType: "thread.archive",
+          cause: LINK_PEER_WRITE_DENIED,
+        });
+      yield* closeAfterRun(
+        { projectId: shell.projectId, threadId: shell.id, runId: shell.activeRunId },
+        "archive",
+      ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
+      return { archivesWhenTurnEnds: true } as const;
+    }
+    const result = yield* dispatch({
+      type: "thread.archive",
       commandId: input.commandId,
       threadId: input.threadId,
     });
@@ -1813,7 +1895,14 @@ const make = Effect.gen(function* () {
       ),
     getThreadRecords: (threadId, fields, filter) =>
       ensureProjectionTranscript(threadId).pipe(
-        Effect.andThen(orchestrator.getThreadRecords(threadId, fields, filter)),
+        Effect.andThen(
+          // Queue reads compare the writer's own data version, so they stay on the writer.
+          filter?.queuedControls === true
+            ? orchestrator.getThreadRecords(threadId, fields, filter)
+            : orchestrator
+                .getThreadRecords(threadId, fields, filter)
+                .pipe(NodeSqliteClient.readOnly),
+        ),
       ),
     getThreadProjection,
     getCheckpointContext,
@@ -1838,6 +1927,7 @@ const make = Effect.gen(function* () {
     waitForThreadStartup,
     waitForThread,
     settleAfterRun,
+    archiveThread,
     settleThread,
     updateChatTabs,
     interruptThread,
@@ -1851,11 +1941,16 @@ const make = Effect.gen(function* () {
     adoptSubagents: orchestrator.adoptSubagents,
     subagentTakeoverSources: orchestrator.subagentTakeoverSources,
     getSubagentOwnerThreadId: orchestrator.getSubagentOwnerThreadId,
+    getOwnSubagentIds: orchestrator.getOwnSubagentIds,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     streamStoredEvents: orchestrator.streamStoredEvents.pipe(Stream.mapEffect(enrichStored)),
     streamStoredEventsFrom: (input) =>
       orchestrator.streamStoredEventsFrom(input).pipe(Stream.mapEffect(enrichStored)),
     streamDomainEvents: orchestrator.streamDomainEvents,
+    ...(Object.hasOwn(orchestrator, "streamDomainEventsFiltered") &&
+    typeof orchestrator.streamDomainEventsFiltered === "function"
+      ? { streamDomainEventsFiltered: orchestrator.streamDomainEventsFiltered }
+      : {}),
   });
 });
 

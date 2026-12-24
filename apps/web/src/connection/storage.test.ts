@@ -75,6 +75,74 @@ describe("ConnectionStorage.makeCatalogStore", () => {
     }),
   );
 
+  const savedComputer = (name: string) => ({
+    _tag: "BearerConnectionTarget",
+    environmentId: name,
+    label: name,
+    connectionId: `bearer:${name}`,
+  });
+
+  it.effect("keeps every computer it can read when one entry is unreadable", () =>
+    Effect.gen(function* () {
+      const raw = JSON.stringify({
+        schemaVersion: 1,
+        targets: [savedComputer("mac"), { _tag: "FromANewerVersion" }, savedComputer("tower")],
+        profiles: [],
+        credentials: [
+          {
+            connectionId: "bearer:tower",
+            credential: { _tag: "BearerConnectionCredential", token: "saved" },
+          },
+        ],
+        remoteDpopTokens: [],
+        disabledEnvironmentIds: ["mac"],
+      });
+      const writes: string[] = [];
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.succeed(raw),
+        write: (next) => Effect.sync(() => writes.push(next)),
+      });
+
+      const catalog = yield* store.read;
+      expect(catalog.targets.map((target) => target.environmentId)).toEqual(["mac", "tower"]);
+      expect(catalog.credentials).toHaveLength(1);
+      expect(catalog.disabledEnvironmentIds).toEqual(["mac"]);
+      // No copy of the saved list could be kept, so only a real change replaces it.
+      expect(writes).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps a computer another tab added since this one started", () =>
+    Effect.gen(function* () {
+      let saved: string | null = null;
+      const open = () =>
+        ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => saved),
+          write: (raw) =>
+            Effect.sync(() => {
+              saved = raw;
+            }),
+        });
+      const oldTab = yield* open();
+      expect(yield* oldTab.read).toEqual(emptyCatalog);
+      const newTab = yield* open();
+      const tower = decodeCatalog(
+        JSON.stringify({ ...emptyCatalog, targets: [savedComputer("tower")] }),
+      ).targets;
+      yield* newTab.update((catalog) => ({ ...catalog, targets: tower }));
+
+      yield* oldTab.update((catalog) => ({
+        ...catalog,
+        disabledEnvironmentIds: [EnvironmentId.make("mac")],
+      }));
+
+      expect(decodeCatalog(saved!)).toMatchObject({
+        targets: [{ environmentId: "tower" }],
+        disabledEnvironmentIds: ["mac"],
+      });
+    }),
+  );
+
   it.effect("does not hide catalog read failures", () =>
     Effect.gen(function* () {
       const failure = new ConnectionTransientError({
@@ -211,6 +279,25 @@ describe("ConnectionStorage.makeCatalogBackend", () => {
       expect(error).toBeInstanceOf(ConnectionTransientError);
       expect(error.message).toContain("Desktop secure storage is unavailable");
       expect(setConnectionCatalog).toHaveBeenCalledWith("{}");
+    }),
+  );
+
+  it.effect("lets a chat's own window read the computers but never save them", () =>
+    Effect.gen(function* () {
+      const setConnectionCatalog = vi.fn().mockResolvedValue(true);
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          chatWindow: {},
+          getConnectionCatalog: vi.fn().mockResolvedValue("saved computers"),
+          setConnectionCatalog,
+        },
+      });
+      const backend = ConnectionStorage.makeCatalogBackend(fixedHandle({} as IDBDatabase));
+
+      expect(yield* backend.read).toBe("saved computers");
+      yield* backend.write("{}");
+
+      expect(setConnectionCatalog).not.toHaveBeenCalled();
     }),
   );
 

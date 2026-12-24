@@ -254,6 +254,7 @@ describe("first screen shell cache", () => {
                 ...v2ThreadShell,
                 id: ThreadId.make("thread-with-extras"),
                 pinnedAt: v2ThreadShell.updatedAt,
+                notificationsMuted: true,
                 latestVisibleMessage: {
                   id: MessageId.make("msg-1"),
                   role: "assistant",
@@ -300,6 +301,7 @@ describe("first screen shell cache", () => {
           instanceId: "invalid/provider",
         },
         providerInstanceHistory: ["invalid/provider"],
+        notificationsMuted: "yes",
         itemCount: Number.MAX_SAFE_INTEGER + 1,
       })) {
         const json = JSON.stringify({

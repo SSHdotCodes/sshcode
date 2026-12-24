@@ -55,7 +55,21 @@ export function projectPickerSource(
   });
   const source = candidates[0];
   if (!source || candidates.length !== 1) return { keys };
-  return { mac: source.mac, keys: keys.map((k) => source.matched.get(k.id) ?? k) };
+  return {
+    mac: source.mac,
+    keys: keys.map((key) => {
+      const original = source.matched.get(key.id);
+      if (!original) return key;
+      // The Mac keeps the approvals of a default. Those of any other key stay on the computer
+      // where the owner gave them.
+      if (original.projectKey && !original.projectKey.account) return original;
+      const { projectPermissions: _, ...record } = original;
+      return {
+        ...record,
+        ...(key.projectPermissions ? { projectPermissions: key.projectPermissions } : {}),
+      };
+    }),
+  };
 }
 
 export const projectMacNotice =

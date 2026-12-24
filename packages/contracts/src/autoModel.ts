@@ -2,6 +2,16 @@ import * as Schema from "effect/Schema";
 import { ThreadId, IsoDateTime } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 
+/** How Auto's picks went in the chats started since a moment, such as the start of the month. */
+export const AutoModelReport = Schema.Struct({
+  picks: Schema.Int,
+  /** Chats still on Auto's pick, or on the stronger model Auto offered later. */
+  kept: Schema.Int,
+  /** The kinds of work whose pick was changed most, in the words of `AutoModelWhy.work`. */
+  mostChanged: Schema.Array(Schema.String),
+});
+export type AutoModelReport = typeof AutoModelReport.Type;
+
 export const AutoTaskKind = Schema.Literals([
   "design",
   "engineering",

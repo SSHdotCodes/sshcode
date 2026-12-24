@@ -9,6 +9,7 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.allowed }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => "12-hour" }));
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinute: () => "2026-10-31T12:00" }));
 vi.mock("../settings/scheduledTasksSettings.logic", () => ({
   isFinishedOnceTask: () => false,

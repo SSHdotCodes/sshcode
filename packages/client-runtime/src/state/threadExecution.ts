@@ -1,3 +1,4 @@
+import { plainLogLine } from "@t3tools/shared/logLine";
 import {
   latestRootProviderFailureItem,
   latestUnheldRun,
@@ -11,6 +12,7 @@ import {
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderGoal,
+  type OrchestrationV2Run,
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ThreadProjection,
@@ -20,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
+  DELEGATED_COMPLETION_TASK_ID,
   derivePendingBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
@@ -35,7 +38,7 @@ import {
   type ThreadRunSummary,
   type ThreadRuntimeSummary,
 } from "./models.ts";
-import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
+import { formatSubagentDisplayTitle, subagentUsageLimitStatusLine } from "./subagentDisplay.ts";
 
 const ACTIVITY_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 const INTERRUPTIBLE_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
@@ -317,6 +320,7 @@ export function deriveThreadPendingBackgroundTasks(
     turnItems: projection.turnItems,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs: projection.runs,
+    subagents: projection.subagents,
     pullRequests: projection.thread.pullRequests,
   });
 }
@@ -404,6 +408,24 @@ function threadErrorSource(
     : `${ended.id}@${isoOrEmpty(ended.completedAt)}`;
 }
 
+/**
+ * The run Stop ends: the latest one at work. Stop reply (`keepHelpers`) leaves alone a run that
+ * only waits for its helpers or for the provider's retry.
+ */
+export function runToStop(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  keepHelpers: boolean,
+): OrchestrationV2Run | undefined {
+  return runs.findLast(
+    (run) =>
+      run.status === "preparing" ||
+      run.status === "starting" ||
+      run.status === "running" ||
+      (!keepHelpers &&
+        (run.status === "waiting" || run.automaticProviderRetry?.status === "scheduled")),
+  );
+}
+
 export function threadRuntimeHasInterruptibleRun(
   runtime: ThreadRuntimeSummary | null | undefined,
 ): boolean {
@@ -436,6 +458,10 @@ export interface PendingBackgroundWorkItem {
   /** A subagent's own thread, when it has one. */
   readonly childThreadId: ThreadId | undefined;
   readonly wakeTime?: string;
+  readonly usageLimitPause?: Extract<
+    OrchestrationV2PendingBackgroundTask,
+    { kind: "subagent" }
+  >["usageLimitPause"];
   readonly held?: { readonly runId: RunId; readonly since: string };
 }
 
@@ -462,6 +488,8 @@ function joinWithAnd(parts: ReadonlyArray<string>): string {
 
 /** A held message's queued date is stable, so it needs no ticking clock. */
 export function formatPendingBackgroundWorkItem(item: PendingBackgroundWorkItem): string {
+  if (item.usageLimitPause !== undefined)
+    return `${item.label} · ${subagentUsageLimitStatusLine(item.usageLimitPause)}`;
   if (item.held === undefined) return item.label;
   // @effect-diagnostics-next-line globalDate:off -- Locale formatting at the client presentation boundary.
   const date = new Date(item.held.since).toLocaleDateString([], {
@@ -482,7 +510,13 @@ export function presentPendingBackgroundWork(
 ): PendingBackgroundWorkPresentation | null {
   const leadWorking = options?.leadWorking === true;
   if (tasks.length === 0) return null;
-  const runningTasks = tasks.filter((task) => task.kind !== "subagent" || task.held === undefined);
+  const runningTasks = tasks.filter(
+    (task) =>
+      task.kind !== "subagent" || (task.held === undefined && task.usageLimitPause === undefined),
+  );
+  const pausedCount = tasks.filter(
+    (task) => task.kind === "subagent" && task.usageLimitPause !== undefined,
+  ).length;
   const running = runningTasks.length > 0;
   const waiting = backgroundWorkHoldsCompletion(runningTasks);
   const items = tasks
@@ -515,6 +549,9 @@ export function presentPendingBackgroundWork(
         ...(wakeTime === undefined ? {} : { wakeTime }),
         childThreadId: task.kind === "subagent" ? task.childThreadId : undefined,
         ...(task.kind === "subagent" && task.held !== undefined ? { held: task.held } : {}),
+        ...(task.kind === "subagent" && task.usageLimitPause !== undefined
+          ? { usageLimitPause: task.usageLimitPause }
+          : {}),
       };
     })
     // `map` returned a new array; Hermes has no `toSorted`.
@@ -524,7 +561,9 @@ export function presentPendingBackgroundWork(
     );
   const [only] = items;
   if (items.length === 1 && only !== undefined) {
-    if (only.held !== undefined)
+    if (only.taskId === DELEGATED_COMPLETION_TASK_ID)
+      return { title: only.label, items, waiting, running };
+    if (only.held !== undefined || only.usageLimitPause !== undefined)
       return { title: formatPendingBackgroundWorkItem(only), items, waiting, running };
     if (only.wakeTime !== undefined) {
       const title = leadWorking ? "1 timer running" : "Waiting on a timer";
@@ -561,21 +600,32 @@ export function presentPendingBackgroundWork(
   }
   const counts = new Map<BackgroundWorkKind, number>();
   for (const item of items) {
-    if (item.held === undefined) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
+    if (item.held === undefined && item.usageLimitPause === undefined)
+      counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
   }
   const groups = Array.from(counts, ([kind, count]) => {
     const { singular, plural } = BACKGROUND_WORK_KINDS[kind];
     return `${count} ${count === 1 ? singular : plural}`;
   });
-  const heldCount = items.length - runningTasks.length;
+  const heldCount = items.length - runningTasks.length - pausedCount;
   const held = heldCount > 0 ? ` · ${heldCount} held` : "";
+  const paused =
+    pausedCount > 0 ? `${pausedCount} ${pausedCount === 1 ? "subagent" : "subagents"} paused` : "";
   const title = running
     ? waiting && leadWorking
       ? `${joinWithAnd(groups)} running${held}`
       : `${waiting ? "Waiting on" : "Running"} ${joinWithAnd(groups)}${held}`
-    : `Held: ${heldCount} messages`;
-  return { title, items, waiting, running };
+    : heldCount > 0
+      ? `Held: ${heldCount} messages`
+      : "";
+  return { title: [title, paused].filter(Boolean).join(" · "), items, waiting, running };
 }
+
+/**
+ * Full test suites and builds stay silent for an hour or more, so only a much longer
+ * silence is worth an amber line.
+ */
+const QUIET_COMMAND_MINUTES = 120;
 
 export function antigravityCommandWaitMinutes(
   quietSince: string | undefined,
@@ -583,11 +633,16 @@ export function antigravityCommandWaitMinutes(
 ): number | null {
   if (quietSince === undefined) return null;
   const minutes = Math.floor((nowMs - Date.parse(quietSince)) / 60_000);
-  return minutes >= 30 ? minutes : null;
+  return minutes >= QUIET_COMMAND_MINUTES ? minutes : null;
 }
 
 export function antigravityCommandWaitMessage(minutes: number): string {
-  return `A command has been running ${minutes} min with no output. It may be waiting for input.`;
+  return `A command has had no output for ${formatDuration(minutes * 60_000)}. It may be stuck.`;
+}
+
+/** The same wait as a chat row's status line. */
+export function antigravityCommandWaitLine(minutes: number): string {
+  return `Command quiet for ${formatDuration(minutes * 60_000)}`;
 }
 
 // A monitor's name is often an instruction ("Watch build and wake me ...").
@@ -609,7 +664,8 @@ export function monitorReport(
   const description = task.description?.trim() || "monitor";
   const prefix = `${description}:`;
   const raw = task.lastEventSummary?.trim() ?? "";
-  const summary = raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw;
+  // An older server sends a JSON log line as it is.
+  const summary = plainLogLine(raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw);
   return { subject: monitorSubject(description, summary ? 22 : 48), summary };
 }
 
@@ -622,7 +678,7 @@ export function activeSubagentProgress(tasks: ReadonlyArray<OrchestrationV2Pendi
   let stopped = 0;
   let oldest: string | undefined;
   for (const task of tasks) {
-    if (task.kind !== "subagent" || task.held) continue;
+    if (task.kind !== "subagent" || task.held || task.usageLimitPause) continue;
     running++;
     done += task.finishedSiblingCount ?? 0;
     failed += task.failedSiblingCount ?? 0;

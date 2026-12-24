@@ -1,4 +1,5 @@
 import * as ThreadAppearance from "../assets/ThreadAppearance.ts";
+import * as AccountLoadService from "../provider/AccountLoadService.ts";
 import * as ProviderCredentials from "../provider/ProviderCredentials.ts";
 import * as ChatVisitLog from "./ChatVisitLog.ts";
 import * as LiveProgress from "../liveProgress/LiveProgress.ts";
@@ -76,6 +77,7 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadLifecycleService from "./ThreadLifecycleService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as QuietRuns from "../scheduledTasks/QuietRuns.ts";
 import * as ScheduledTaskState from "../scheduledTasks/ScheduledTaskState.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -333,9 +335,12 @@ export const layerWarmWorktreePool = WarmWorktreePool.layer.pipe(
 const layerManagedProjectFoldersProvided = ManagedProjectFolders.layer.pipe(
   Layer.provide(layerProjectService),
 );
+// One instance: the picks of launches and of agents' tools count each other's sessions.
+const layerAccountLoad = AccountLoadService.layer.pipe(Layer.provide(ProjectionStore.layer));
 const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerAccountLoad,
       layerProjectSetupScriptRunner,
       ProjectionStore.layer,
       layerWarmWorktreePool,
@@ -352,9 +357,14 @@ const layerThreadLifecycleProvided = ThreadLifecycleService.layer.pipe(
 const layerSecretRequestsProvided = SecretRequests.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerProjectService)),
 );
+// One instance: the effect worker counts the runs, the schedule list shows what came of it.
+const layerQuietRunsProvided = QuietRuns.layer.pipe(
+  Layer.provide(Layer.merge(layerEventSinkProvided, ProjectionStore.layer)),
+);
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerQuietRunsProvided,
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerSecretRequestsProvided,
@@ -379,6 +389,8 @@ const layerThreadTitleRegenerationProvided = ThreadTitleRegenerationService.laye
 const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerQuietRunsProvided,
+      layerStores,
       layerHandoffBriefsProvided,
       layerRunFinalizationServiceProvided,
       layerCheckpointRollbackServiceProvided,
@@ -500,6 +512,7 @@ export const layerProduction = Layer.mergeAll(
   LiveProgress.layerReactor.pipe(Layer.provide(layerOrchestratorProvided)),
   ProviderHealthReactor.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   ProviderRecentUseReactor.layer,
+  layerAccountLoad,
   EventLogCompaction.layer,
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerThreadManagementProvided)),

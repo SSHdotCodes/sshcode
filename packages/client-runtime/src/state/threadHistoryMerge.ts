@@ -150,9 +150,21 @@ export function mergeOlderHistoryIntoProjection(
   if (page.length === 0) return projection;
   // Server page order fills gaps between rows from a partial conversation load.
   // Existing rows supply live values; rows outside this range keep their order.
+  const current = projection.visibleTurnItems;
+  const isLocal = (row: OrchestrationV2ProjectedTurnItem) =>
+    row.visibility === "local" && row.sourceThreadId === projection.thread.id;
+  // A live update can bring back an old row (a command that just finished), which
+  // then sits before rows a later page holds. Such a page goes in by ordinal.
+  const crosses =
+    !overlaps &&
+    (current[0]?.item.ordinal ?? Infinity) < page.at(-1)!.item.ordinal &&
+    current.every(isLocal) &&
+    page.every(isLocal);
   const visible = overlaps
-    ? interleavePage(projection.visibleTurnItems, page, pageKeys)
-    : [...page, ...projection.visibleTurnItems];
+    ? interleavePage(current, page, pageKeys)
+    : crosses
+      ? [...page, ...current].sort((left, right) => left.item.ordinal - right.item.ordinal)
+      : [...page, ...current];
   if (
     visible.length === projection.visibleTurnItems.length &&
     visible.every((row, index) => row === projection.visibleTurnItems[index])
@@ -180,6 +192,59 @@ export function applyHistoryPageMeta(
     expanded: true,
     // Preserve the partial-timeline watermark across load-earlier pages.
     latestLocalTurnOrdinal: current.latestLocalTurnOrdinal,
+  };
+}
+
+/** A step still running when the connection dropped may have ended since. A snapshot has every node. */
+function settleMissedItems(
+  rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  nodes: OrchestrationV2ThreadProjection["nodes"],
+): ReadonlyArray<OrchestrationV2ProjectedTurnItem> {
+  let nodeById: Map<string, OrchestrationV2ThreadProjection["nodes"][number]> | undefined;
+  return rows.map((row) => {
+    const { item } = row;
+    if (item.nodeId === null || !isUnsettled(item.status)) return row;
+    nodeById ??= new Map(nodes.map((node) => [String(node.id), node]));
+    const node = nodeById.get(String(item.nodeId));
+    if (node === undefined || isUnsettled(node.status)) return row;
+    const status = node.status === "rolled_back" ? "interrupted" : node.status;
+    return { ...row, item: { ...item, status, completedAt: node.completedAt } };
+  });
+}
+
+function isUnsettled(
+  status: OrchestrationV2ThreadProjection["nodes"][number]["status"],
+): status is "idle" | "pending" | "running" | "waiting" {
+  return status === "idle" || status === "pending" || status === "running" || status === "waiting";
+}
+
+/**
+ * A fresh bounded snapshot holds only the newest turns. Rows the client already
+ * has from before that window are still right, and may be what is on screen, so
+ * they stay in front of it along with the cursor that continues them. Null when
+ * the two do not meet: the client missed more than the window covers.
+ */
+export function keepOlderHistory(
+  snapshot: OrchestrationV2ThreadProjection,
+  latestLocalTurnOrdinal: number | null,
+  previous: {
+    readonly projection: OrchestrationV2ThreadProjection;
+    readonly history: ThreadHistoryMeta;
+  },
+): {
+  readonly projection: OrchestrationV2ThreadProjection;
+  readonly history: ThreadHistoryMeta;
+} | null {
+  const first = snapshot.visibleTurnItems[0];
+  if (first === undefined) return null;
+  const rows = previous.projection.visibleTurnItems;
+  const key = projectedItemKey(first);
+  const start = rows.findIndex((row) => projectedItemKey(row) === key);
+  if (start <= 0) return null;
+  const older = settleMissedItems(rows.slice(0, start), snapshot.nodes);
+  return {
+    projection: mergeOlderHistoryIntoProjection(snapshot, older),
+    history: { ...previous.history, error: null, latestLocalTurnOrdinal },
   };
 }
 
@@ -212,6 +277,7 @@ export function createHistoryPrefetch() {
     }
     const movingUp = previousTop !== undefined && top < previousTop;
     previousTop = top;
+    if (history?.error) requested = undefined;
     if (
       !history?.hasMoreHistory ||
       !history.historyCursor ||

@@ -1,6 +1,8 @@
 import { DESKTOP_MEDIA_MAX_BYTES } from "./desktopMediaLimits.ts";
 import type {
   DesktopBridge,
+  DesktopServerTrouble,
+  DesktopChatWindow,
   DesktopConnectionWakeupReason,
   DesktopNotificationResponse,
   DesktopPreviewOpenLinkEvent,
@@ -13,6 +15,7 @@ import type {
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
+import { chatWindowBridge } from "./chatWindowBridge.ts";
 import * as IpcChannels from "./ipc/channels.ts";
 import { shouldExposeDesktopPreloadApi } from "./ipc/trustedOrigin.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
@@ -83,7 +86,7 @@ if (canExposeDesktopApi) {
   // Toggling this setting relaunches the app; cache per window to avoid repeated sync IPC.
   let cachedLocalEnvironmentEnabled: boolean | undefined;
 
-  contextBridge.exposeInMainWorld("desktopBridge", {
+  const bridge: DesktopBridge = {
     prepareDesktopMedia: (input) => {
       if (
         !(input.bytes instanceof Uint8Array) ||
@@ -172,6 +175,15 @@ if (canExposeDesktopApi) {
           handler,
         );
     },
+    getServerTrouble: () => ipcRenderer.invoke(IpcChannels.GET_SERVER_TROUBLE_CHANNEL),
+    onServerTrouble: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, trouble: unknown) =>
+        listener(trouble as DesktopServerTrouble | null);
+      ipcRenderer.on(IpcChannels.SERVER_TROUBLE_CHANNEL, handler);
+      return () => ipcRenderer.removeListener(IpcChannels.SERVER_TROUBLE_CHANNEL, handler);
+    },
+    takeSettingsRepairs: () => ipcRenderer.invoke(IpcChannels.TAKE_SETTINGS_REPAIRS_CHANNEL),
+    restartServer: () => ipcRenderer.invoke(IpcChannels.RESTART_SERVER_CHANNEL),
     getLocalEnvironmentBearerToken: () =>
       ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
     getLocalEnvironmentEnabled: () => {
@@ -524,7 +536,47 @@ if (canExposeDesktopApi) {
           ipcRenderer.removeListener(IpcChannels.PREVIEW_OPEN_LINK_CHANNEL, wrappedListener);
       },
     },
-  } satisfies DesktopBridge);
+    chatWindows: {
+      open: (chat, options) =>
+        ipcRenderer.invoke(IpcChannels.OPEN_CHAT_WINDOW_CHANNEL, {
+          chat: { environmentId: chat.environmentId, threadId: chat.threadId },
+          ...(options?.existingOnly === undefined ? {} : { existingOnly: options.existingOnly }),
+        }),
+      list: () => ipcRenderer.invoke(IpcChannels.LIST_CHAT_WINDOWS_CHANNEL),
+      onChange: (listener) => {
+        const wrappedListener = (_event: Electron.IpcRendererEvent, windows: unknown) => {
+          if (Array.isArray(windows)) listener(windows as readonly DesktopChatWindow[]);
+        };
+        ipcRenderer.on(IpcChannels.CHAT_WINDOWS_CHANGED_CHANNEL, wrappedListener);
+        return () =>
+          ipcRenderer.removeListener(IpcChannels.CHAT_WINDOWS_CHANGED_CHANNEL, wrappedListener);
+      },
+      onOpenPath: (listener) => {
+        const wrappedListener = (_event: Electron.IpcRendererEvent, path: unknown) => {
+          if (typeof path === "string") listener(path);
+        };
+        ipcRenderer.on(IpcChannels.MAIN_WINDOW_OPEN_PATH_CHANNEL, wrappedListener);
+        return () =>
+          ipcRenderer.removeListener(IpcChannels.MAIN_WINDOW_OPEN_PATH_CHANNEL, wrappedListener);
+      },
+    },
+  };
+  // Absent in the bundle check, which runs this file without a real process.
+  const isChatWindow = (preloadProcess.argv as string[] | undefined)?.includes(
+    IpcChannels.CHAT_WINDOW_ARGUMENT,
+  );
+  contextBridge.exposeInMainWorld(
+    "desktopBridge",
+    isChatWindow
+      ? chatWindowBridge(bridge, {
+          openInMainWindow: (path) =>
+            ipcRenderer.invoke(IpcChannels.OPEN_IN_MAIN_WINDOW_CHANNEL, path),
+          getKeepOnTop: () => ipcRenderer.invoke(IpcChannels.GET_CHAT_WINDOW_KEEP_ON_TOP_CHANNEL),
+          setKeepOnTop: (keepOnTop) =>
+            ipcRenderer.invoke(IpcChannels.SET_CHAT_WINDOW_KEEP_ON_TOP_CHANNEL, keepOnTop),
+        })
+      : bridge,
+  );
 }
 
 function unwrapEnsureSshEnvironmentResult(result: unknown) {

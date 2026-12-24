@@ -72,18 +72,18 @@ export const toOperationError = (cause: unknown): ServerBrowserOperationError =>
     });
   }
   if (cause instanceof Error && cause.name === "TimeoutError") {
-    return new ServerBrowserOperationError(
-      "PreviewAutomationTimeoutError",
-      firstLine,
-      timeoutReason === undefined
-        ? /waiting for locator|locator\./i.test(message)
+    return new ServerBrowserOperationError("PreviewAutomationTimeoutError", firstLine, {
+      ...(timeoutReason !== undefined
+        ? { reason: timeoutReason }
+        : /waiting for locator|locator\./i.test(message)
           ? { reason: "absent" }
-          : {}
-        : { reason: timeoutReason },
-    );
+          : {}),
+      // Playwright logs this right before it sends the page any input.
+      ...(/performing .* action/i.test(message) ? {} : { notRun: true }),
+    });
   }
   if (
-    /while parsing selector|Unknown engine|Unexpected token|strict mode violation|not a valid selector/i.test(
+    /while parsing (?:css )?selector|Unknown engine|Unexpected token|strict mode violation|not a valid selector/i.test(
       message,
     )
   ) {
@@ -151,6 +151,14 @@ const refsFor = (page: Page) => {
   return state;
 };
 
+/** The ref in a locator that is only a ref, however it was copied: `[ref=ab12-e3]`, `ab12-e3`. */
+const refIn = (page: Page, selector: string): string | undefined => {
+  const ref = selector.replace(/^[\s@[]*(?:(?:aria-)?ref\s*=)?[\s"'<[]*|[\s"'>\]]*$/g, "");
+  return pageRefs.get(page)?.refs.has(ref) || /^[0-9a-z]{4}-(?:f\d+)?e\d+$/.test(ref)
+    ? ref
+    : undefined;
+};
+
 const targetLocator = (
   page: Page,
   input: { readonly locator?: string | undefined; readonly selector?: string | undefined },
@@ -162,8 +170,8 @@ const targetLocator = (
     /\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g,
     " ",
   );
-  if (/(?:^|>>)\s*\*?aria-ref\s*=/.test(engines)) {
-    const ref = /^\s*aria-ref\s*=\s*(\S+)\s*$/.exec(selector)?.[1];
+  const ref = refIn(page, selector);
+  if (ref !== undefined || /(?:^|>>)\s*\*?aria-ref\s*=/.test(engines)) {
     const nativeRef = ref === undefined ? undefined : pageRefs.get(page)?.refs.get(ref);
     if (nativeRef === undefined) {
       throw new ServerBrowserOperationError(
@@ -192,7 +200,17 @@ const targetPoint = async (
   input: { readonly x?: number | undefined; readonly y?: number | undefined },
   timeout: number,
 ) => {
-  if (locator === null) return { x: input.x ?? 0, y: input.y ?? 0 };
+  if (locator === null) {
+    const point = { x: input.x ?? 0, y: input.y ?? 0 };
+    const view = page.viewportSize();
+    // Chrome drops a click out there without a word.
+    if (view && (point.x < 0 || point.y < 0 || point.x >= view.width || point.y >= view.height))
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationExecutionError",
+        `Point ${point.x},${point.y} is outside the ${view.width}x${view.height} view. Scroll first.`,
+      );
+    return point;
+  }
   await locator.scrollIntoViewIfNeeded({ timeout });
   const box = await locator.boundingBox({ timeout });
   if (box) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
@@ -805,34 +823,45 @@ export const click = async (
 export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
   const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const locator = targetLocator(page, input);
-  const readValue = (target: Locator) =>
-    target.evaluate(
-      (element) => {
-        const control = element as unknown as {
-          value?: string;
-          textContent: string | null;
-          innerText?: string;
-          isContentEditable?: boolean;
-        };
-        return {
-          value: control.value ?? control.innerText ?? control.textContent ?? "",
-          contentEditable: control.isContentEditable === true,
-        };
-      },
-      undefined,
-      { timeout },
-    );
-  if (locator !== null && input.clear) {
-    await locator.fill(input.text, { timeout });
-    const retained = await readValue(locator);
+  const readValue = (element: unknown) => {
+    const control = element as {
+      value?: string;
+      textContent: string | null;
+      innerText?: string;
+      isContentEditable?: boolean;
+    };
+    const value = control.value ?? control.innerText ?? control.textContent ?? "";
+    const contentEditable = control.isContentEditable === true;
+    // Empty rich editors keep a <br> for the caret. Chromium reports it as a newline.
+    const placeholder = contentEditable && value === "\n" && control.textContent === "";
+    return { value, contentEditable, placeholder };
+  };
+  const verify = (after: ReturnType<typeof readValue>, expected: string | undefined) => {
+    if (expected === "" && after.placeholder) return;
+    // Chromium may preserve a rich-text space as NBSP while editing inline nodes.
+    // Passwords and ordinary inputs still require the exact literal value.
     const normalize = (value: string) =>
-      retained.contentEditable ? value.replace(/\u00a0/g, " ") : value;
-    if (normalize(retained.value) !== normalize(input.text)) {
+      after.contentEditable ? value.replace(/\u00a0/g, " ") : value;
+    if (
+      expected !== undefined
+        ? normalize(after.value) !== normalize(expected)
+        : input.text.length > 0 && !normalize(after.value).includes(normalize(input.text))
+    ) {
       throw new ServerBrowserOperationError(
         "PreviewAutomationExecutionError",
         "The field did not retain the exact requested text. Its input handler may have formatted, changed or rejected it. Inspect the page before retrying.",
       );
     }
+  };
+  if (locator !== null && input.clear) {
+    await locator.fill(input.text, { timeout });
+    const after = await locator.evaluate(readValue, undefined, { timeout }).catch((cause) => {
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationExecutionError",
+        `The text was typed, but the field could not be read back: ${toOperationError(cause).message}`,
+      );
+    });
+    verify(after, input.text);
     return;
   }
   // A shadow host also matches :focus; use its innermost focused descendant.
@@ -918,12 +947,11 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
           prefix.selectNodeContents(element);
           prefix.setEnd(range.startContainer, range.startOffset);
           const start = prefix.toString().length;
-          return { value, contentEditable: true, start, end: start + range.toString().length };
+          return { value, start, end: start + range.toString().length };
         }
       }
       return {
         value,
-        contentEditable: control.isContentEditable === true,
         start: control.selectionStart,
         end: control.selectionEnd,
       };
@@ -943,14 +971,7 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
     }
     await page.keyboard.insertText(input.text);
     // Pin readback to the original field: input handlers may move focus to the next field.
-    const after = await element.evaluate((element) => {
-      const control = element as unknown as {
-        value?: string;
-        innerText?: string;
-        textContent: string | null;
-      };
-      return control.value ?? control.innerText ?? control.textContent ?? "";
-    });
+    const after = await element.evaluate(readValue);
     const expected = input.clear
       ? input.text
       : typeof selection.start === "number" && typeof selection.end === "number"
@@ -958,20 +979,7 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
           input.text +
           selection.value.slice(selection.end)
         : undefined;
-    // Chromium may preserve a rich-text space as NBSP while editing inline nodes.
-    // Passwords and ordinary inputs still require the exact literal value.
-    const normalize = (value: string) =>
-      selection.contentEditable ? value.replace(/\u00a0/g, " ") : value;
-    if (
-      expected !== undefined
-        ? normalize(after) !== normalize(expected)
-        : input.text.length > 0 && !normalize(after).includes(normalize(input.text))
-    ) {
-      throw new ServerBrowserOperationError(
-        "PreviewAutomationExecutionError",
-        "The field did not retain the exact requested text. Its input handler may have formatted, changed or rejected it. Inspect the page before retrying.",
-      );
-    }
+    verify(after, expected);
   } finally {
     await element.dispose();
   }
@@ -1026,7 +1034,15 @@ export const select = async (
       "PreviewAutomationTargetNotEditableError",
       "This element is not a <select>. Click a custom dropdown, then click its option.",
     );
-  return { selected: await locator.selectOption(values, { timeout }) };
+  try {
+    return { selected: await locator.selectOption(values, { timeout }) };
+  } catch (cause) {
+    if (!(cause instanceof Error) || !/did not find some options/.test(cause.message)) throw cause;
+    throw new ServerBrowserOperationError("PreviewAutomationTimeoutError", cause.message, {
+      unmet: `no option ${input.values.map((value) => JSON.stringify(value)).join(" or ")}`,
+      notRun: true,
+    });
+  }
 };
 
 export const drag = async (
@@ -1058,8 +1074,37 @@ export const setInputFiles = async (page: Page, input: PreviewAutomationUploadIn
   return true;
 };
 
+const KEY_NAMES =
+  "Enter Escape Tab Backspace Delete Insert Space Home End PageUp PageDown ArrowUp ArrowDown ArrowLeft ArrowRight Alt Control Meta Shift";
+/** What agents call a key, in lower case, and what Playwright calls it. */
+const KEYS = new Map([
+  ...KEY_NAMES.split(" ").map((name) => [name.toLowerCase(), name] as const),
+  ["return", "Enter"],
+  ["esc", "Escape"],
+  ["del", "Delete"],
+  ["up", "ArrowUp"],
+  ["down", "ArrowDown"],
+  ["left", "ArrowLeft"],
+  ["right", "ArrowRight"],
+  ["ctrl", "Control"],
+  ["cmd", "Meta"],
+  ["command", "Meta"],
+  ["option", "Alt"],
+]);
+
 export const press = async (page: Page, input: PreviewAutomationPressInput) => {
-  await page.keyboard.press([...(input.modifiers ?? []), input.key].join("+"));
+  // A "+" separates keys, except where it is the key itself.
+  const named = Array.from(input.key.matchAll(/(\+|[^+]+)(?:\+|$)/g), (match) => match[1] ?? "");
+  const keys = [...(input.modifiers ?? []), ...named].map(
+    (key) => KEYS.get(key.toLowerCase()) ?? key,
+  );
+  try {
+    await page.keyboard.press(keys.join("+"));
+  } catch (cause) {
+    // A combination that fails halfway leaves its first keys held down for every later action.
+    for (const key of keys) await page.keyboard.up(key).catch(constVoid);
+    throw cause;
+  }
 };
 
 export const scroll = async (page: Page, input: PreviewAutomationScrollInput) => {
@@ -1071,6 +1116,58 @@ export const scroll = async (page: Page, input: PreviewAutomationScrollInput) =>
     return;
   }
   await locator.evaluate((element, [x, y]) => element.scrollBy(x, y), delta);
+};
+
+const scriptError = (details: {
+  readonly text: string;
+  readonly exception?: { readonly description?: string };
+}) =>
+  new ServerBrowserOperationError(
+    "PreviewAutomationExecutionError",
+    details.exception?.description ?? details.text,
+  );
+
+const withoutWrapping = (source: string) => source.replace(/^[\s(]+|[\s;)]+$/g, "");
+
+/**
+ * Runs an agent's script as a browser console would: `await` works at its top
+ * level and a later script may declare the same names again. One that returns
+ * from its top level runs as a function body, and one that is only a function
+ * is called.
+ */
+const runScript = async (cdp: CDPSession, input: PreviewAutomationEvaluateInput) => {
+  const run = (expression: string) =>
+    cdp.send("Runtime.evaluate", { expression, awaitPromise: true, replMode: true });
+  let reply = await run(input.expression);
+  // Without a call stack the script never started, so nothing can run twice.
+  if (
+    reply.exceptionDetails?.stackTrace === undefined &&
+    reply.exceptionDetails?.exception?.description?.includes("Illegal return statement")
+  )
+    reply = await run(`(async () => {\n${input.expression}\n})()`);
+  if (reply.exceptionDetails) throw scriptError(reply.exceptionDetails);
+  const { result } = reply;
+  const { objectId } = result;
+  // The description is a function's source, an element's tag, and what JSON cannot hold.
+  if (objectId === undefined)
+    return "value" in result ? result.value : (result.description ?? null);
+  const isScript =
+    result.type === "function" &&
+    withoutWrapping(result.description ?? "") === withoutWrapping(input.expression);
+  try {
+    if ((result.type === "function" && !isScript) || result.subtype === "node")
+      return result.description ?? null;
+    const { result: read, exceptionDetails } = await cdp.send("Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration: `function () { return this${isScript ? "()" : ""}; }`,
+      awaitPromise: input.awaitPromise ?? true,
+      returnByValue: input.returnByValue ?? true,
+    });
+    if (exceptionDetails) throw scriptError(exceptionDetails);
+    return "value" in read ? read.value : (read.description ?? null);
+  } finally {
+    void cdp.send("Runtime.releaseObject", { objectId }).catch(constVoid);
+  }
 };
 
 /**
@@ -1096,21 +1193,26 @@ export const evaluate = async (
       );
     }, timeoutMs);
   });
-  const evaluation = cdp.send("Runtime.evaluate", {
-    expression: input.expression,
-    awaitPromise: input.awaitPromise ?? true,
-    returnByValue: input.returnByValue ?? true,
-  });
+  const evaluation = runScript(cdp, input);
   void evaluation.catch(constVoid);
-  const result = await Promise.race([evaluation, expired]).finally(() => clearTimeout(timer));
-  if (result.exceptionDetails) {
-    throw new ServerBrowserOperationError(
-      "PreviewAutomationExecutionError",
-      result.exceptionDetails.exception?.description ?? result.exceptionDetails.text,
-    );
-  }
-  const value =
-    "value" in result.result ? result.result.value : (result.result.description ?? null);
+  const value = await Promise.race([evaluation, expired])
+    .catch((cause: unknown) => {
+      if (navigationInterrupted(cause))
+        throw new ServerBrowserOperationError(
+          "PreviewAutomationExecutionError",
+          "The page navigated before the script finished",
+        );
+      if (
+        cause instanceof Error &&
+        /reference chain is too long|couldn't be returned by value/.test(cause.message)
+      )
+        throw new ServerBrowserOperationError(
+          "PreviewAutomationExecutionError",
+          "The value cannot be returned as JSON; return only the fields you need",
+        );
+      throw cause;
+    })
+    .finally(() => clearTimeout(timer));
   const actualBytes = Buffer.byteLength(JSON.stringify(value ?? null), "utf8");
   if (actualBytes > MAX_EVALUATION_BYTES) {
     throw new ServerBrowserOperationError(
@@ -1122,14 +1224,23 @@ export const evaluate = async (
   return value;
 };
 
-export const waitFor = async (page: Page, input: PreviewAutomationWaitForInput) => {
+export const waitFor = async (
+  page: Page,
+  input: PreviewAutomationWaitForInput,
+  stillAwaited: () => Promise<boolean> = async () => true,
+) => {
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const locator = targetLocator(page, input);
   const { text, urlIncludes } = input;
   const checks: Array<() => Promise<boolean>> = [];
+  /** What each check, in the same order, says while it does not hold. */
+  const missing: Array<() => string | Promise<string>> = [];
   // Like the desktop host: the selector must match an element, visible or not.
-  if (locator !== null) checks.push(async () => (await locator.count()) > 0);
+  if (locator !== null) {
+    checks.push(async () => (await locator.count()) > 0);
+    missing.push(() => "no element matches the locator");
+  }
   if (text !== undefined) {
     // A navigation can destroy the context mid-check; that counts as not yet.
     checks.push(() =>
@@ -1138,15 +1249,36 @@ export const waitFor = async (page: Page, input: PreviewAutomationWaitForInput) 
         .then((found) => found === true)
         .catch(() => false),
     );
+    // CSS can show "Save" as "SAVE", which is what the page's visible text then holds.
+    missing.push(() =>
+      withDeadline(
+        page.evaluate(
+          `(document.body?.innerText ?? "").toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`,
+        ),
+        WAIT_POLL_MS,
+        () => new Error("The page did not answer."),
+      ).then(
+        (found) => (found === true ? "text differs in upper/lower case" : "text not on the page"),
+        () => "text not on the page",
+      ),
+    );
   }
-  if (urlIncludes !== undefined) checks.push(async () => page.url().includes(urlIncludes));
+  if (urlIncludes !== undefined) {
+    checks.push(async () => page.url().includes(urlIncludes));
+    missing.push(() => `the URL is ${page.url()}`);
+  }
   for (;;) {
     const results = await Promise.all(checks.map((check) => check()));
-    if (results.every(Boolean)) return;
+    // Nobody reads the answer of a wait its caller left; ending it frees the tab for the next call.
+    if (results.every(Boolean) || !(await stillAwaited())) return;
     if (Date.now() >= deadline) {
+      const unmet = await Promise.all(
+        missing.filter((_, index) => !results[index]).map((describe) => describe()),
+      );
       throw new ServerBrowserOperationError(
         "PreviewAutomationTimeoutError",
         `Waited ${timeoutMs}ms without every condition holding.`,
+        { unmet: unmet.join("; ") },
       );
     }
     await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));

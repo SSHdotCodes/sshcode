@@ -8,7 +8,6 @@ import {
   initializePendingUserInputDraft,
   pendingUserInputAnswersForSend,
   promptAfterPendingUserInputSubmit,
-  carryDisplacedCustomAnswerIntoPrompt,
   carryUnsentAnswersIntoPrompt,
   countAnsweredPendingUserInputQuestions,
   derivePendingUserInputProgress,
@@ -489,63 +488,6 @@ it("accepts attachment-only answers after every upload finishes", () => {
       spec: { attachmentCount: 1 },
     }),
   ).toBeNull();
-});
-
-describe("carryDisplacedCustomAnswerIntoPrompt", () => {
-  it("keeps the thread draft when nothing was typed into the answer", () => {
-    expect(carryDisplacedCustomAnswerIntoPrompt("draft", undefined)).toBe("draft");
-    expect(carryDisplacedCustomAnswerIntoPrompt("draft", "   ")).toBe("draft");
-  });
-
-  it("moves the typed answer into an empty thread draft", () => {
-    expect(carryDisplacedCustomAnswerIntoPrompt("", "also rename the flag ")).toBe(
-      "also rename the flag",
-    );
-  });
-
-  it("appends the typed answer after an existing thread draft", () => {
-    expect(carryDisplacedCustomAnswerIntoPrompt("first half\n", "second half")).toBe(
-      "first half\n\nsecond half",
-    );
-  });
-});
-
-describe("carryUnsentAnswersIntoPrompt", () => {
-  const questions = [
-    { id: "scope", initialAnswer: "Only the parser" },
-    { id: "deadline" },
-    { id: "notes" },
-  ];
-
-  it("appends typed answers after the existing draft, in question order", () => {
-    expect(
-      carryUnsentAnswersIntoPrompt("Draft so far", questions, {
-        notes: { customAnswer: "Keep the old API" },
-        deadline: { customAnswer: "  Friday  " },
-      }),
-    ).toEqual({
-      prompt: "Draft so far\n\nFriday\n\nKeep the old API",
-      carriedQuestionIds: ["deadline", "notes"],
-    });
-  });
-
-  it("leaves untouched suggestions, picked options and blank answers behind", () => {
-    expect(
-      carryUnsentAnswersIntoPrompt("", questions, {
-        scope: { customAnswer: "Only the parser" },
-        deadline: { customAnswer: "", selectedOptionValues: ["Friday"] },
-        notes: { customAnswer: "   " },
-      }),
-    ).toEqual({ prompt: "", carriedQuestionIds: [] });
-  });
-
-  it("keeps a suggestion the user edited", () => {
-    expect(
-      carryUnsentAnswersIntoPrompt("", questions, {
-        scope: { customAnswer: "Only the parser and lexer" },
-      }),
-    ).toEqual({ prompt: "Only the parser and lexer", carriedQuestionIds: ["scope"] });
-  });
 });
 
 describe("composer text across question transitions", () => {

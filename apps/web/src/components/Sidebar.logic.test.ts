@@ -1,4 +1,9 @@
-import { rankSidebarSearchResults, withoutRemovedCheckout } from "./Sidebar.logic";
+import {
+  createSidebarListKeepers,
+  rankSidebarSearchResults,
+  sidebarOrderKeys,
+  withoutRemovedCheckout,
+} from "./Sidebar.logic";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +46,7 @@ import {
   resolveSidebarRowAccessibility,
   resolveSidebarThreadStatus,
   resolveSidebarDisplayStatus,
+  resolveCollapsedGroupStatus,
   resolveSidebarV2TopStatus,
   resolveThreadLastVisitedAt,
   resolveThreadRowClassName,
@@ -81,6 +87,7 @@ import {
   deriveSidebarThreadCapabilitiesSignature,
   parseSidebarThreadCapabilities,
   statusSlotIdentity,
+  pausableListeners,
 } from "./Sidebar.logic";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -97,6 +104,7 @@ import {
   DEFAULT_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   type Project,
+  type SidebarThreadSummary,
   type Thread,
 } from "../types";
 import {
@@ -337,6 +345,35 @@ describe("sidebar quick filters", () => {
     expect(filterSidebarThreads([seen, unseen], "needs-you", {}, false, later).threads).toEqual([
       unseen,
     ]);
+  });
+
+  it("excludes archived, deleted and snoozed chats from unread and needs-you counts", () => {
+    const snoozed = {
+      ...approval,
+      id: ThreadId.make("snoozed-approval"),
+      lastVisitedAt: "2026-10-25T20:00:00.000Z",
+      latestRun: completed.latestRun,
+      snoozedUntil: new Date(now + 60 * 60_000).toISOString(),
+    };
+    const woke = {
+      ...approval,
+      id: ThreadId.make("woke-approval"),
+      snoozedUntil: new Date(now - 60_000).toISOString(),
+    };
+    const archived = {
+      ...approval,
+      id: ThreadId.make("archived-approval"),
+      lastVisitedAt: "2026-10-25T20:00:00.000Z",
+      latestRun: completed.latestRun,
+      archivedAt: "2026-10-26T01:30:00.000Z",
+    };
+    const list = [snoozed, woke, archived];
+    const all = filterSidebarThreads(list, "all", {}, false, now);
+    expect(all.threads).toBe(list);
+    expect(all.needsYouCount).toBe(1);
+    expect(all.unreadCount).toBe(0);
+    expect(filterSidebarThreads(list, "needs-you", {}, false, now).threads).toEqual([woke]);
+    expect(filterSidebarThreads(list, "unread", {}, false, now).threads).toEqual([]);
   });
 
   it("explains pending approvals, inherited questions, plans, errors and limits", () => {
@@ -1506,7 +1543,7 @@ describe("resolveThreadStatusPill", () => {
           hasPendingUserInput: true,
         },
       }),
-    ).toMatchObject({ label: "Pending Approval", pulse: false });
+    ).toMatchObject({ label: "Needs approval", pulse: false });
   });
 
   it("shows awaiting input when plan mode is blocked on user answers", () => {
@@ -1517,7 +1554,7 @@ describe("resolveThreadStatusPill", () => {
           hasPendingUserInput: true,
         },
       }),
-    ).toMatchObject({ label: "Awaiting Input", pulse: false });
+    ).toMatchObject({ label: "Needs you", pulse: false });
   });
 
   it("falls back to working when the thread is actively running without blockers", () => {
@@ -1561,7 +1598,7 @@ describe("resolveThreadStatusPill", () => {
       resolveThreadStatusPill({
         thread: { ...baseThread, hasPendingApprovals: true, source: sleepingShell({}) },
       }),
-    ).toMatchObject({ label: "Pending Approval" });
+    ).toMatchObject({ label: "Needs approval" });
   });
 
   it("shows waiting for an idle thread with pending background tasks", () => {
@@ -1679,7 +1716,7 @@ describe("resolveProjectStatusIndicator", () => {
           pulse: false,
         },
         {
-          label: "Pending Approval",
+          label: "Needs approval",
           colorClass: "text-amber-600",
           dotClass: "bg-amber-500",
           pulse: false,
@@ -1691,7 +1728,7 @@ describe("resolveProjectStatusIndicator", () => {
           pulse: true,
         },
       ]),
-    ).toMatchObject({ label: "Pending Approval", dotClass: "bg-amber-500" });
+    ).toMatchObject({ label: "Needs approval", dotClass: "bg-amber-500" });
   });
 
   it("prefers plan-ready over completed when no stronger action is needed", () => {
@@ -3061,6 +3098,48 @@ it("keeps archived search rows inside the selected machine and All Chats", () =>
   expect(search("release", "all")).toEqual([]);
 });
 
+it("puts a live chat above the loaded archived chat it moved from", () => {
+  const tower = EnvironmentId.make("tower");
+  const chat = (
+    id: string,
+    updatedAt: string,
+    source: Partial<SidebarThreadSummary["source"]>,
+    environmentId = localEnvironmentId,
+  ) => {
+    const thread = makeThreadFixture({
+      environmentId,
+      id: ThreadId.make(id),
+      title: "Moss report",
+      updatedAt,
+    });
+    return { ...thread, source: { ...thread.source, ...source } };
+  };
+  const live = chat(
+    "live",
+    "2026-12-01T12:00:00.000Z",
+    {
+      movedFrom: {
+        environmentId: localEnvironmentId,
+        threadId: ThreadId.make("original"),
+        label: "Mac",
+      },
+    },
+    tower,
+  );
+  const original = chat("original", "2026-12-03T12:00:00.000Z", {
+    movedTo: { environmentId: tower, threadId: live.id, movedAt: "2026-12-01T12:00:00.000Z" },
+  });
+  const newest = chat("newest", "2026-12-04T12:00:00.000Z", {});
+  const between = chat("between", "2026-12-02T12:00:00.000Z", {});
+  expect(
+    rankSidebarSearchResults({
+      known: [original, between, live, newest],
+      matches: [],
+      query: "moss report",
+    }),
+  ).toEqual([newest, live, original, between]);
+});
+
 it("merges loaded chats and archived matches by topic, then by the row activity", () => {
   const chat = (id: string, title: string, latestUserMessageAt: string, worktreePath?: string) => ({
     environmentId: localEnvironmentId,
@@ -3274,4 +3353,133 @@ describe("statusSlotIdentity", () => {
     expect(statusSlotIdentity(null)).not.toBe(statusSlotIdentity("input"));
     expect(statusSlotIdentity("working")).toBe(statusSlotIdentity("input"));
   });
+});
+
+describe("pausableListeners", () => {
+  it("starts no drag while another chat's action is on its way", () => {
+    let paused = true;
+    const presses: string[] = [];
+    const listeners = pausableListeners(
+      { onPointerDown: (event: string) => presses.push(event) },
+      () => paused,
+    );
+    listeners?.onPointerDown?.("while pinning");
+    paused = false;
+    listeners?.onPointerDown?.("after");
+    expect(presses).toEqual(["after"]);
+  });
+});
+
+describe("resolveCollapsedGroupStatus", () => {
+  const base = makeThreadFixture({
+    environmentId: EnvironmentId.make("env-1"),
+    id: ThreadId.make("thread-1"),
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    runtime: null,
+    lastVisitedAt: "2026-03-09T12:00:00.000Z",
+    updatedAt: "2026-03-09T11:00:00.000Z",
+    latestRun: makeLatestRun({ completedAt: "2026-03-09T11:00:00.000Z" }),
+    goal: null,
+  });
+  const makeRuntime = (
+    status: "idle" | "running" | "failed",
+    lastErrorClass: "usage_limit" | null = null,
+  ) => ({
+    providerInstanceId: base.modelSelection.instanceId,
+    providerName: "Claude",
+    status,
+    activeRunId: status === "running" ? RunId.make("run-1") : null,
+    hasPendingBackgroundWork: status === "idle",
+    activeSubagentCount: 0,
+    lastError: status === "failed" ? "boom" : null,
+    lastErrorClass,
+    updatedAt: "2026-03-09T13:00:00.000Z",
+  });
+  it("returns null when every member is idle and read", () => {
+    expect(resolveCollapsedGroupStatus([base], {})).toBeNull();
+  });
+  it("picks the most urgent status across members", () => {
+    const waiting = { ...base, id: ThreadId.make("waiting"), runtime: makeRuntime("idle") };
+    const working = { ...base, id: ThreadId.make("working"), runtime: makeRuntime("running") };
+    const goal = {
+      ...working,
+      id: ThreadId.make("goal"),
+      goal: { objective: "ship", status: "active" as const },
+    };
+    const done = {
+      ...base,
+      id: ThreadId.make("done"),
+      latestRun: makeLatestRun({ completedAt: "2026-03-09T13:00:00.000Z" }),
+    };
+    const failed = {
+      ...base,
+      id: ThreadId.make("failed"),
+      latestRun: {
+        ...makeLatestRun({ completedAt: "2026-03-09T13:00:00.000Z" }),
+        status: "failed" as const,
+      },
+      runtime: makeRuntime("failed"),
+    };
+    const limited = {
+      ...base,
+      id: ThreadId.make("limited"),
+      runtime: makeRuntime("failed", "usage_limit"),
+    };
+    const approval = { ...base, id: ThreadId.make("approval"), hasPendingApprovals: true };
+    const input = { ...base, id: ThreadId.make("input"), hasPendingUserInput: true };
+
+    expect(resolveCollapsedGroupStatus([waiting], {})?.label).toBe("Waiting");
+    expect(resolveCollapsedGroupStatus([waiting, working], {})?.label).toBe("Working");
+    expect(resolveCollapsedGroupStatus([waiting, goal], {})?.label).toBe("Goal");
+    expect(resolveCollapsedGroupStatus([working, done], {})?.label).toBe("Done");
+    expect(resolveCollapsedGroupStatus([done, failed], {})?.label).toBe("Failed");
+    expect(resolveCollapsedGroupStatus([failed, limited], {})?.label).toBe("Limited");
+    expect(resolveCollapsedGroupStatus([limited, approval], {})?.label).toBe("Approval");
+    expect(resolveCollapsedGroupStatus([approval, input], {})?.label).toBe("Needs you");
+  });
+  it("ignores a failure the user already opened when nowMs is provided", () => {
+    const seenFailure = {
+      ...base,
+      id: ThreadId.make("failed-seen"),
+      latestRun: {
+        ...makeLatestRun({ completedAt: "2026-03-09T11:00:00.000Z" }),
+        status: "failed" as const,
+      },
+      runtime: makeRuntime("failed"),
+      lastVisitedAt: "2026-03-09T11:30:00.000Z",
+    };
+    expect(
+      resolveCollapsedGroupStatus([seenFailure], {}, Date.parse("2026-03-09T12:00:00.000Z")),
+    ).toBeNull();
+  });
+});
+
+it("knows both order keys of every listed chat when a drag asks", () => {
+  const environmentId = EnvironmentId.make("mac");
+  const keys = sidebarOrderKeys([
+    { environmentId, id: ThreadId.make("a"), pinOrderKey: "m", activeOrderKey: "c" },
+    { environmentId, id: ThreadId.make("b"), pinOrderKey: null, activeOrderKey: "f" },
+  ]);
+  expect([...keys.pinned()]).toEqual([
+    ["mac:a", "m"],
+    ["mac:b", null],
+  ]);
+  expect([...keys.active()]).toEqual([
+    ["mac:a", "c"],
+    ["mac:b", "f"],
+  ]);
+});
+
+it("keeps the shown list while only chats outside it change", () => {
+  const keep = createSidebarListKeepers<{ readonly id: string }>();
+  const [a, b] = [{ id: "a" }, { id: "b" }];
+  const shown = keep.visible([a, b]);
+  expect(keep.visible([a, b])).toBe(shown);
+  const changed = { id: "a" };
+  expect(keep.visible([changed, b])[0]).toBe(changed);
+
+  const items = keep.items([{ kind: "marker", marker: "pinned-header" }]);
+  expect(keep.items([{ kind: "marker", marker: "pinned-header" }])).toBe(items);
+  expect(keep.items([{ kind: "thread", key: "a", section: "active" }])).not.toBe(items);
 });

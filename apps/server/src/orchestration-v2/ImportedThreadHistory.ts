@@ -23,13 +23,16 @@ export function importedMessageEvents(input: {
   readonly createdAt: DateTime.Utc;
   readonly updatedAt: DateTime.Utc;
   readonly ordinal: number;
-  readonly interrupted?: boolean;
+  readonly status?: "completed" | "interrupted";
   readonly eventPrefix: string;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const { threadId, id: messageId, context, attachments, createdAt, updatedAt } = input;
+  const provenance = {
+    createdBy: input.role === "user" ? ("user" as const) : ("agent" as const),
+    creationSource: "server" as const,
+  };
   const message: OrchestrationV2ConversationMessage = {
-    createdBy: input.role === "user" ? "user" : "agent",
-    creationSource: "server",
+    ...provenance,
     id: messageId,
     threadId,
     runId: null,
@@ -52,7 +55,7 @@ export function importedMessageEvents(input: {
     nativeItemRef: null,
     parentItemId: null,
     ordinal: input.ordinal,
-    status: input.interrupted ? ("interrupted" as const) : ("completed" as const),
+    status: input.status ?? ("completed" as const),
     title: null,
     startedAt: createdAt,
     completedAt: updatedAt,
@@ -62,8 +65,7 @@ export function importedMessageEvents(input: {
     input.role === "user"
       ? {
           ...baseTurnItem,
-          createdBy: "user",
-          creationSource: "server",
+          ...provenance,
           type: "user_message",
           messageId,
           inputIntent: "turn_start",

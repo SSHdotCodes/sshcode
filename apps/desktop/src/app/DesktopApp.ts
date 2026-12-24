@@ -1,15 +1,12 @@
 import * as Cause from "effect/Cause";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
-import * as NetService from "@t3tools/shared/Net";
 import * as Crypto from "effect/Crypto";
 import * as ElectronApp from "../electron/ElectronApp.ts";
-import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import { installDesktopIpcHandlers } from "../ipc/DesktopIpcHandlers.ts";
@@ -19,7 +16,10 @@ import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
+import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
+import { DEFAULT_DESKTOP_BACKEND_PORT, findFreePort } from "../backend/DesktopBackendPort.ts";
+import * as DesktopServerWatch from "../backend/DesktopServerWatch.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopLegacyLocalStorage from "./DesktopLegacyLocalStorage.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
@@ -29,8 +29,10 @@ import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopState from "./DesktopState.ts";
+import { StartupOver } from "./startupFailure.ts";
 import * as DesktopRemoteUpdates from "../updates/DesktopRemoteUpdates.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
@@ -38,29 +40,10 @@ import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-// The personal SSHCode starts its scan at 3773; starting elsewhere keeps each app on a
-// stable port (and paired devices on the right server) whichever launches first.
-const DEFAULT_DESKTOP_BACKEND_PORT = 3873;
-const MAX_TCP_PORT = 65_535;
-const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
-
 const makeDesktopRunId = Crypto.Crypto.pipe(
   Effect.flatMap((crypto) => crypto.randomUUIDv4()),
   Effect.map((value) => value.replaceAll("-", "").slice(0, 12)),
 );
-
-export class DesktopBackendPortUnavailableError extends Schema.TaggedError<DesktopBackendPortUnavailableError>()(
-  "DesktopBackendPortUnavailableError",
-  {
-    startPort: Schema.Int,
-    maxPort: Schema.Int,
-    hosts: Schema.Array(Schema.String),
-  },
-) {
-  override get message(): string {
-    return `No desktop backend port is available on hosts ${this.hosts.join(", ")} between ${this.startPort} and ${this.maxPort}.`;
-  }
-}
 
 export class DesktopDevelopmentBackendPortRequiredError extends Schema.TaggedError<DesktopDevelopmentBackendPortRequiredError>()(
   "DesktopDevelopmentBackendPortRequiredError",
@@ -77,78 +60,16 @@ const { logInfo: logBootstrapInfo, logWarning: logBootstrapWarning } =
 const { logInfo: logStartupInfo, logError: logStartupError } =
   DesktopObservability.makeComponentLogger("desktop-startup");
 
-const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
-  configuredPort: Option.Option<number>,
-) {
-  if (Option.isSome(configuredPort)) {
-    return {
-      port: configuredPort.value,
-      selectedByScan: false,
-    } as const;
-  }
-
-  const net = yield* NetService.NetService;
-  for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
-    let availableOnEveryHost = true;
-
-    for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
-      if (!(yield* net.canListenOnHost(port, host))) {
-        availableOnEveryHost = false;
-        break;
-      }
-    }
-
-    if (availableOnEveryHost) {
-      return {
-        port,
-        selectedByScan: true,
-      } as const;
-    }
-  }
-
-  return yield* new DesktopBackendPortUnavailableError({
-    startPort: DEFAULT_DESKTOP_BACKEND_PORT,
-    maxPort: MAX_TCP_PORT,
-    hosts: DESKTOP_BACKEND_PORT_PROBE_HOSTS,
-  });
-});
-
-const handleFatalStartupError = Effect.fn("desktop.startup.handleFatalStartupError")(function* (
+/** Ends the start; main.ts says why once everything it began has stopped. */
+const failStartup = Effect.fn("desktop.startup.failStartup")(function* <E>(
   stage: string,
-  error: unknown,
-): Effect.fn.Return<
-  void,
-  never,
-  | DesktopShutdown.DesktopShutdown
-  | DesktopState.DesktopState
-  | ElectronApp.ElectronApp
-  | ElectronDialog.ElectronDialog
-> {
-  const shutdown = yield* DesktopShutdown.DesktopShutdown;
+  cause: Cause.Cause<E>,
+) {
   const state = yield* DesktopState.DesktopState;
-  const electronApp = yield* ElectronApp.ElectronApp;
-  const electronDialog = yield* ElectronDialog.ElectronDialog;
-  const message = error instanceof Error ? error.message : String(error);
-  const detail =
-    error instanceof Error && typeof error.stack === "string" ? `\n${error.stack}` : "";
-  yield* logStartupError("fatal startup error", {
-    stage,
-    message,
-    ...(detail.length > 0 ? { detail } : {}),
-  });
-  const wasQuitting = yield* Ref.getAndSet(state.quitting, true);
-  if (!wasQuitting) {
-    yield* electronDialog.showErrorBox(
-      "SSHCode failed to start",
-      `Stage: ${stage}\n${message}${detail}`,
-    );
-  }
-  yield* shutdown.request;
-  yield* electronApp.quit;
+  yield* logStartupError("fatal startup error", { stage, message: Cause.pretty(cause) });
+  if (yield* Ref.getAndSet(state.quitting, true)) yield* Ref.set(yield* StartupOver, true);
+  return yield* Effect.failCause(cause);
 });
-
-const fatalStartupCause = <E>(stage: string, cause: Cause.Cause<E>) =>
-  handleFatalStartupError(stage, Cause.pretty(cause)).pipe(Effect.andThen(Effect.failCause(cause)));
 
 export const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
   function* (): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
@@ -158,7 +79,7 @@ export const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances"
     const instances = yield* pool.list;
     yield* Effect.forEach(
       instances,
-      (instance) => instance.stop({ timeout: Duration.seconds(5) }),
+      (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_STOP_TIMEOUT }),
       { concurrency: "unbounded" },
     );
   },
@@ -214,19 +135,19 @@ const bootstrap = (shellEnvironmentFiber: Fiber.Fiber<void> | null) =>
       return yield* new DesktopDevelopmentBackendPortRequiredError();
     }
 
-    const backendPortSelection = yield* resolveDesktopBackendPort(
-      environment.configuredBackendPort,
-    );
-    const backendPort = backendPortSelection.port;
-    yield* logBootstrapInfo(
-      backendPortSelection.selectedByScan
-        ? "selected backend port via sequential scan"
-        : "using configured backend port",
-      {
-        port: backendPort,
-        ...(backendPortSelection.selectedByScan ? { startPort: DEFAULT_DESKTOP_BACKEND_PORT } : {}),
-      },
-    );
+    const backendPort = yield* Option.match(environment.configuredBackendPort, {
+      onSome: (port) =>
+        logBootstrapInfo("using configured backend port", { port }).pipe(Effect.as(port)),
+      onNone: () =>
+        findFreePort.pipe(
+          Effect.tap((port) =>
+            logBootstrapInfo("selected backend port via sequential scan", {
+              port,
+              startPort: DEFAULT_DESKTOP_BACKEND_PORT,
+            }),
+          ),
+        ),
+    });
 
     if (settings.serverExposureMode !== environment.defaultDesktopSettings.serverExposureMode) {
       yield* logBootstrapInfo("bootstrap restoring persisted server exposure mode", {
@@ -267,6 +188,7 @@ const bootstrap = (shellEnvironmentFiber: Fiber.Fiber<void> | null) =>
       }
       yield* primaryBackend.start;
       yield* logBootstrapInfo("bootstrap backend start requested");
+      yield* Effect.forkScoped((yield* DesktopServerWatch.DesktopServerWatch).run);
       // The renderer is bundled and shows the saved chat list while the server
       // starts, so on macOS the window opens now rather than once it is ready.
       if (
@@ -349,6 +271,8 @@ const startup = Effect.gen(function* () {
   yield* electronApp.setPath("userData", userDataPath);
   yield* logStartupInfo("runtime logging configured", { logDir: environment.logDir });
   yield* desktopSettings.load;
+  // Before the server starts, which reads this file too and can't start with a damaged one.
+  yield* (yield* DesktopClientSettings.DesktopClientSettings).get.pipe(Effect.ignore);
 
   if (linuxElectronOptions !== null) {
     yield* logStartupInfo("linux password store configured", {
@@ -366,7 +290,7 @@ const startup = Effect.gen(function* () {
 
   yield* electronApp.whenReady.pipe(
     Effect.withSpan("desktop.electron.whenReady"),
-    Effect.catchCause((cause) => fatalStartupCause("whenReady", cause)),
+    Effect.catchCause((cause) => failStartup("whenReady", cause)),
   );
   yield* logStartupInfo("app ready");
   if (environment.platform === "linux") {
@@ -382,7 +306,7 @@ const startup = Effect.gen(function* () {
   yield* DesktopRemoteUpdates.listen;
   yield* linuxUrlHandler.register;
   yield* bootstrap(shellEnvironmentFiber).pipe(
-    Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+    Effect.catchCause((cause) => failStartup("bootstrap", cause)),
   );
 }).pipe(Effect.withSpan("desktop.startup"));
 
@@ -408,7 +332,11 @@ const scopedProgram = Effect.scoped(
     );
 
     yield* startup;
+    yield* Ref.set(yield* StartupOver, true);
     yield* shutdown.awaitRequest;
+    // Before this scope closes, which takes the app's listeners away: while the servers stop, a
+    // second Quit must still wait for them, and someone opening the app must still be heard.
+    yield* stopAllPoolInstances();
   }),
 );
 

@@ -26,10 +26,12 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
+import { flushWindowStorage } from "../app/DesktopLifecycle.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
@@ -774,15 +776,18 @@ export const make = Effect.gen(function* () {
           // means quitAndInstall's app.quit() exits before the pool's
           // scope cascade has a chance to run its stop finalizer, so the
           // WSL child gets hard-killed by the OS instead of receiving
-          // SIGTERM + grace. Stops run concurrently with the same 5s
-          // budget the primary had on its own.
+          // SIGTERM + grace. Stops run concurrently within one budget.
           const instances = yield* pool.list;
           yield* Effect.forEach(
             instances,
-            (instance) => instance.stop({ timeout: Duration.seconds(5) }),
+            (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_STOP_TIMEOUT }),
             { concurrency: "unbounded" },
           );
           yield* desktopWindow.flushMainWindowBounds;
+          // The updater's own quit on Windows and Linux closes the windows without asking them.
+          yield* flushWindowStorage.pipe(
+            Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
+          );
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,

@@ -20,7 +20,20 @@ const lucideIconsDirectory = NodePath.join(
   NodePath.dirname(requireFromWeb.resolve("lucide-react/package.json")),
   "dist/esm/icons",
 );
-const lucideIcons = ["bot"];
+const lucideIcons = [
+  "bot",
+  "box",
+  "bug",
+  "circle-dashed",
+  "film",
+  "git-branch",
+  "git-pull-request",
+  "image",
+  "message-circle",
+  "messages-square",
+  "mouse-pointer-click",
+  "terminal",
+];
 
 async function lucideSvg(name) {
   const module = await import(

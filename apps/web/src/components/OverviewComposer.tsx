@@ -17,8 +17,13 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { collapseExpandedComposerCursor, detectComposerTrigger } from "../composer-logic";
 import { useThreadSearch } from "../state/queries";
 import { formatRelativeTimeLabel } from "../timestampFormat";
-import { useTheme } from "../hooks/useTheme";
-import { insertOverviewChatMention, overviewMessageContext } from "../lib/overviewComposer";
+import { useResolvedTheme } from "../hooks/useTheme";
+import {
+  insertOverviewChatMention,
+  overviewDraftTarget,
+  overviewMessageContext,
+} from "../lib/overviewComposer";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { useThreadShells } from "../state/entities";
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 import { composerContextRecordsFromDraft } from "./composerContextPresentation";
@@ -30,14 +35,25 @@ import {
 import { useComposerTriggerState } from "./chat/useComposerTriggerState";
 import { Button } from "./ui/button";
 
+const NO_THREADS: ReadonlyArray<ThreadContextRecord> = [];
+
 export function OverviewComposer(props: {
   environmentId: EnvironmentId;
   onSend: (text: string, context?: OrchestrationMessageContext) => void;
   autoFocus: boolean;
   busy?: boolean;
 }) {
-  const [draft, setDraft] = useState({ text: "", cursor: 0 });
-  const [threads, setThreads] = useState<ThreadContextRecord[]>([]);
+  // Kept like a chat's draft, so leaving Overview does not lose a half-typed question.
+  const target = overviewDraftTarget(props.environmentId);
+  const saved = useComposerDraftStore((store) => store.getComposerDraft(target));
+  const text = saved?.prompt ?? "";
+  const threads = saved?.threadContexts ?? NO_THREADS;
+  const [cursor, setCursor] = useState(() => collapseExpandedComposerCursor(text, text.length));
+  const draft = { text, cursor: Math.min(cursor, text.length) };
+  const setDraft = (next: { readonly text: string; readonly cursor: number }) => {
+    useComposerDraftStore.getState().setPrompt(target, next.text);
+    setCursor(next.cursor);
+  };
   const editorRef = useRef<ComposerPromptEditorHandle>(null);
   const { trigger, setTrigger, resetTrigger, dismissTrigger, resolveTrigger } =
     useComposerTriggerState(() => null);
@@ -50,7 +66,7 @@ export function OverviewComposer(props: {
   const mentioning = trigger?.kind === "path" || trigger?.kind === "chat";
   const describing = trigger?.kind === "chat";
   const shells = useThreadShells(mentioning, trigger?.kind === "path");
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const describedEnvironments = useMemo(
     () => (describing ? [props.environmentId] : []),
     [describing, props.environmentId],
@@ -103,8 +119,8 @@ export function OverviewComposer(props: {
     const text = editorRef.current?.readSnapshot().value ?? draft.text;
     if (props.busy || text.trim().length === 0 || text.length > 4_000) return;
     props.onSend(text, overviewMessageContext(text, threads));
-    setDraft({ text: "", cursor: 0 });
-    setThreads([]);
+    useComposerDraftStore.getState().clearComposerContent(target);
+    setCursor(0);
     resetTrigger(null);
   };
   useQuestComposer({
@@ -133,11 +149,10 @@ export function OverviewComposer(props: {
     if (currentTrigger?.kind !== "path" && currentTrigger?.kind !== "chat") return;
     const next = insertOverviewChatMention(snapshot.value, currentTrigger, item.thread, item.label);
     const cursor = collapseExpandedComposerCursor(next.text, next.cursor);
-    setThreads((previous) => [
-      ...previous.filter((record) => record.contextId !== next.record.contextId),
-      next.record,
-    ]);
     setDraft({ text: next.text, cursor });
+    useComposerDraftStore
+      .getState()
+      .addThreadContexts(target, [next.record], { appendReference: false });
     resetTrigger(null);
     requestAnimationFrame(() => {
       if (editorRef.current?.readSnapshot().value === next.text) editorRef.current.focusAt(cursor);

@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { Command } from "effect/cli";
-import { describe, expect } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, vi } from "vite-plus/test";
 
 import { makeCli } from "../binCli.ts";
 import { PersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -193,7 +193,7 @@ describe("sshcode server command safety", () => {
             ),
             Effect.flip,
           );
-          expect(String(error)).toContain("A SSHCode server is already running");
+          expect(String(error)).toContain("An SSHCode server is already running");
           expect(yield* Effect.promise(() => NodeFSP.readFile(statePath, "utf8"))).toBe(record);
           expect(yield* pathExists(newDirectory)).toBe(false);
           expect(yield* Effect.promise(() => NodeFSP.readdir(stateDir))).toEqual([
@@ -206,6 +206,21 @@ describe("sshcode server command safety", () => {
 });
 
 describe("sshcode app", () => {
+  let shortTmpDir: string | undefined;
+  beforeEach(async () => {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Vitest hook binds a real host Unix socket dir.
+    if (process.platform === "win32") return;
+    shortTmpDir = await NodeFSP.mkdtemp(NodePath.join("/tmp", "t3-app-"));
+    vi.stubEnv("TMPDIR", shortTmpDir);
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    if (shortTmpDir !== undefined) {
+      const dir = shortTmpDir;
+      shortTmpDir = undefined;
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
   it.effect("rejects SSH before it tries to reach a desktop app", () =>
     withTempDirectory("t3-app-ssh-test-", (root) =>
       Effect.gen(function* () {

@@ -114,24 +114,12 @@ describe("DesktopClientSettings diagnostics", () => {
         }),
       );
 
-      if (result.result._tag !== "Failure") return assert.fail("expected a decode failure");
-      assert.instanceOf(
-        result.result.failure,
-        DesktopClientSettings.DesktopClientSettingsReadError,
+      if (result.result._tag !== "Success") return assert.fail("expected recovered settings");
+      const damaged = result.records.find(
+        (record) =>
+          Array.isArray(record.message) && record.message[0] === "A settings file was damaged.",
       );
-      assert.equal(result.result.failure.operation, "decode-document");
-      assert.equal(result.records.length, 1);
-      const message = result.records[0]?.message;
-      if (!Array.isArray(message)) {
-        return assert.fail("expected structured warning arguments");
-      }
-      assert.equal(message[0], "Could not decode desktop client settings.");
-      const schemaError = message[1];
-      if (schemaError === null || typeof schemaError !== "object") {
-        return assert.fail("expected the schema error in the warning");
-      }
-      assert.equal("_tag" in schemaError ? schemaError._tag : undefined, "SchemaError");
-      assert.equal(result.records[0]?.annotations.settingsPath, result.settingsPath);
+      assert.equal(damaged?.annotations.settingsPath, result.settingsPath);
     }),
   );
 });

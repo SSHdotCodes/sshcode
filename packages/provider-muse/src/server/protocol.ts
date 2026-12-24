@@ -172,14 +172,19 @@ export const MuseTurnCompleted = Schema.Struct({
   turnId: NonEmptyString,
   terminal: NonEmptyString,
   reason: Schema.optional(Schema.String),
-  error: Schema.optional(Schema.Struct({ message: Schema.String })),
+  error: Schema.optional(
+    Schema.Struct({ message: Schema.String, kind: Schema.optional(Schema.String) }),
+  ),
   usage: Schema.optional(MuseUsage),
 });
-export const MuseTurnRetryScheduled = Schema.Struct({
+/** `turn/retryScheduled` for the whole turn, `turn/modelRetryScheduled` (no `reason`) for one request. */
+export const MuseRetryScheduled = Schema.Struct({
   turnId: NonEmptyString,
   nextAttempt: Schema.Int.check(Schema.isGreaterThan(0)),
   maxAttempts: Schema.Int.check(Schema.isGreaterThan(0)),
-  reason: NonEmptyString,
+  reason: Schema.optional(Schema.String),
+  errorKind: Schema.optional(Schema.String),
+  httpStatus: Schema.optional(Schema.Int),
   retryDelayMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 export const MuseCompactResult = Schema.Struct({

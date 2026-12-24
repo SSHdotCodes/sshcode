@@ -157,4 +157,30 @@ describe("SessionAura", () => {
     root = null;
     expect(unobserved).toContain(aura);
   });
+
+  it("groups additive layers inside one blend container while keeping normal layers outside", () => {
+    act(() =>
+      root!.render(
+        <SessionAura
+          effect="embers"
+          color="oklch(0.76 0.16 210)"
+          seed="embers-row"
+          presence="live"
+          tone="working"
+        />,
+      ),
+    );
+
+    const aura = container!.querySelector<HTMLElement>("[data-session-aura]")!;
+    const blendGroups = aura.querySelectorAll('[data-aura="blend"]');
+    expect(blendGroups).toHaveLength(1);
+    const blendGroup = blendGroups[0]!;
+    expect(blendGroup.querySelectorAll('[data-aura~="ember"]').length).toBeGreaterThan(0);
+    expect(blendGroup.querySelector('[data-aura~="light"]')).not.toBeNull();
+    expect(blendGroup.querySelector('[data-aura~="sheen"]')).not.toBeNull();
+    expect(blendGroup.querySelector('[data-aura~="heat"]')).toBeNull();
+    expect(aura.querySelector('[data-aura~="live"] > [data-aura~="heat"]')).not.toBeNull();
+    expect(blendGroup.querySelector('[data-aura~="rim"]')).toBeNull();
+    expect(aura.querySelector('[data-aura~="live"] > [data-aura~="rim"]')).not.toBeNull();
+  });
 });

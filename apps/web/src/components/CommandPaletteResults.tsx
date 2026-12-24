@@ -205,9 +205,7 @@ function DisabledCommandPaletteResultRow(props: {
             <ThreadSearchMatchExcerpt match={item.threadContentMatch} />
           ) : null}
           {item.description ? (
-            <span className="min-w-0 text-muted-foreground text-xs dark:text-muted-foreground/70">
-              {item.description}
-            </span>
+            <span className="min-w-0 text-muted-foreground text-xs">{item.description}</span>
           ) : null}
         </span>
       ) : (
@@ -266,9 +264,7 @@ function CommandPaletteResultRow(props: {
             <ThreadSearchMatchExcerpt match={item.threadContentMatch} />
           ) : null}
           {item.description ? (
-            <span className="min-w-0 text-muted-foreground text-xs dark:text-muted-foreground/70">
-              {item.description}
-            </span>
+            <span className="min-w-0 text-muted-foreground text-xs">{item.description}</span>
           ) : null}
         </span>
       ) : (
@@ -279,7 +275,7 @@ function CommandPaletteResultRow(props: {
       )}
       {item.titleTrailingContent}
       {item.activityAt ? (
-        <span className="min-w-12 shrink-0 text-right text-xs tabular-nums text-muted-foreground/70">
+        <span className="min-w-12 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
           <RelativeTimeLabel at={item.activityAt} />
         </span>
       ) : null}

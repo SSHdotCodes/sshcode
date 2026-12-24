@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
+import { installedStateDir } from "@t3tools/shared/browserPeer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
@@ -9,12 +10,14 @@ import * as NodeOS from "node:os";
 import { assert, it, vi } from "vite-plus/test";
 
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import {
   loginShellEnvironmentCache,
   makeLoginShellEnvironmentCache,
   fixPath,
   hydratePosixHome,
+  resolveBaseDir,
 } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
@@ -206,4 +209,12 @@ effectIt.effect("captures only exports from a fixture shell, preserving multilin
     assert.notProperty(exports, "BEFORE");
     assert.notProperty(exports, "AFTER");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("commands that open the credential store look where the app keeps its data", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const home = yield* HostProcess.HomeDirectory;
+    assert.equal(installedStateDir(home), path.join(yield* resolveBaseDir(undefined), "userdata"));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

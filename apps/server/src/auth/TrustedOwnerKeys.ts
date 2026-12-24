@@ -4,9 +4,11 @@ import * as NodeFS from "node:fs";
 import * as Effect from "effect/Effect";
 
 /**
- * Owner phone keys the owner added on the Mac. A phone's T3 Connect session is bound
+ * The owner's phone key, added on the Mac. A phone's T3 Connect session is bound
  * to a key that never leaves the phone (DPoP). Inside the end-to-end encrypted socket,
  * a session with an added key has full owner rights on any route.
+ *
+ * One phone at a time: a new one replaces the old one once it is saved.
  *
  * Adding a phone: the Mac shows a one-time code (80 random bits, 10 minutes, 5 tries).
  * The owner types it on the phone, which sends only HMAC(code, its key thumbprint), and
@@ -18,6 +20,8 @@ interface Trusted {
   readonly trustedAt: string;
   /** Sessions this key signed in with, so revoking one in Connections removes the phone. */
   readonly sessions: ReadonlyArray<string>;
+  /** First time this trusted key completed an encrypted socket handshake on this computer. */
+  readonly encryptedConnectedAt?: string;
 }
 
 export interface TrustedOwnerKey {
@@ -41,6 +45,16 @@ let file: string | undefined;
 let trusted = new Map<string, Trusted>();
 let loadedStamp = "";
 let checkedAt = 0;
+/**
+ * Whether `trusted` is what a file said, so an empty list means "no phone" and not "no idea".
+ * A file deleted while running still counts (the owner's phone was removed); one that was never
+ * there, or can't be read, doesn't.
+ */
+let fileKnown = false;
+let unreadable = false;
+/** `trusted` holds an unsaved shorter list after the file was removed on a full disk. */
+let unsaved = false;
+let changeListener: (() => void) | undefined;
 let pairing: { code: string; expiresAt: number; tries: number } | undefined;
 const sessionsByKey = new Map<string, Set<string>>();
 const removalListeners = new Map<string, Set<() => void>>();
@@ -59,6 +73,15 @@ function announceRemoved(keys: Iterable<string>): void {
       }
     }
   }
+}
+
+/** Every change of the trusted keys: whoever lost trust is disconnected, then listeners run. */
+function adopt(next: Map<string, Trusted>): void {
+  const before = trusted;
+  trusted = next;
+  const removed = [...before.keys()].filter((key) => !next.has(key));
+  announceRemoved(removed);
+  if (removed.length > 0 || next.size !== before.size) changeListener?.();
 }
 
 function watchWhileListening(): void {
@@ -110,11 +133,14 @@ const fileStamp = (path: string) => {
 function readTrusted(path: string): Map<string, Trusted> {
   const next = new Map<string, Trusted>();
   let text: string;
+  unreadable = false;
   try {
     text = NodeFS.readFileSync(path, "utf8");
   } catch (cause) {
-    if ((cause as { code?: unknown }).code !== "ENOENT")
+    if ((cause as { code?: unknown }).code !== "ENOENT") {
+      unreadable = true;
       process.emitWarning(`Trusted phone keys unreadable; none are trusted: ${String(cause)}`);
+    }
     return next;
   }
   try {
@@ -127,6 +153,8 @@ function readTrusted(path: string): Map<string, Trusted> {
       const thumbprint = "thumbprint" in entry ? entry.thumbprint : undefined;
       const trustedAt = "trustedAt" in entry ? entry.trustedAt : undefined;
       const sessions = "sessions" in entry ? entry.sessions : undefined;
+      const encryptedConnectedAt =
+        "encryptedConnectedAt" in entry ? entry.encryptedConnectedAt : undefined;
       if (typeof thumbprint !== "string" || normalize(thumbprint).length < MIN_THUMBPRINT) continue;
       next.set(normalize(thumbprint), {
         trustedAt: typeof trustedAt === "string" ? trustedAt : "",
@@ -135,9 +163,14 @@ function readTrusted(path: string): Map<string, Trusted> {
               .filter((id): id is string => typeof id === "string" && id.length > 0)
               .slice(-MAX_SESSIONS_PER_KEY)
           : [],
+        ...(typeof encryptedConnectedAt === "string" && encryptedConnectedAt.length > 0
+          ? { encryptedConnectedAt }
+          : {}),
       });
     }
+    fileKnown = true;
   } catch (cause) {
+    unreadable = true;
     process.emitWarning(`Trusted phone keys unreadable; none are trusted: ${String(cause)}`);
   }
   return next;
@@ -153,16 +186,20 @@ function refresh(force = false): void {
   if (!force && now - checkedAt < RELOAD_CHECK_MS) return;
   checkedAt = now;
   const stamp = fileStamp(file);
+  if (unsaved && stamp === "missing") return;
   if (!force && stamp === loadedStamp) return;
-  const before = trusted;
-  trusted = readTrusted(file);
+  unsaved = false;
   loadedStamp = stamp;
   // Deleted or edited by hand: its live owner connections end too.
-  announceRemoved([...before.keys()].filter((key) => !trusted.has(key)));
+  adopt(readTrusted(file));
 }
+
+export const trustedOwnerKeysFile = (stateDir: string) => `${stateDir}/trusted-owner-keys.json`;
 
 export function loadTrustedOwnerKeys(path: string): void {
   file = path;
+  fileKnown = false;
+  unsaved = false;
   pairing = undefined;
   sessionsByKey.clear();
   refresh(true);
@@ -179,10 +216,11 @@ function write(next: ReadonlyMap<string, Trusted>): boolean {
   if (file === undefined) return false;
   const body = JSON.stringify(
     {
-      keys: [...next].map(([thumbprint, { trustedAt, sessions }]) => ({
+      keys: [...next].map(([thumbprint, { trustedAt, sessions, encryptedConnectedAt }]) => ({
         thumbprint,
         trustedAt,
         sessions,
+        ...(encryptedConnectedAt !== undefined ? { encryptedConnectedAt } : {}),
       })),
     },
     null,
@@ -215,9 +253,16 @@ function write(next: ReadonlyMap<string, Trusted>): boolean {
     }
     loadedStamp = fileStamp(file);
     checkedAt = Date.now();
+    fileKnown = true;
+    unreadable = false;
+    unsaved = false;
     return true;
   } catch (cause) {
-    NodeFS.rmSync(temporary, { force: true });
+    try {
+      NodeFS.rmSync(temporary, { force: true });
+    } catch {
+      // Leaving a stray temporary file is harmless; it is never read.
+    }
     process.emitWarning(`Could not save trusted phone keys: ${String(cause)}`);
     return false;
   }
@@ -250,6 +295,34 @@ export function noteOwnerPhoneSession(thumbprint: string | undefined, sessionId:
     sessions: [...entry.sessions, sessionId].slice(-MAX_SESSIONS_PER_KEY),
   });
   if (write(next)) trusted = next;
+}
+
+/**
+ * Records that a currently trusted owner phone key completed an encrypted socket handshake
+ * on this computer. Persisted so encrypted-only mode can be enabled only after a proven
+ * encrypted connection to this computer.
+ */
+export function noteOwnerPhoneEncryptedConnection(thumbprint: string | undefined): void {
+  const key = normalize(thumbprint);
+  if (file === undefined || key.length < MIN_THUMBPRINT) return;
+  refresh(true);
+  const entry = trusted.get(key);
+  if (entry === undefined || entry.encryptedConnectedAt !== undefined) return;
+  const next = new Map(trusted);
+  next.set(key, {
+    ...entry,
+    encryptedConnectedAt: new Date(Date.now()).toISOString(),
+  });
+  if (write(next)) trusted = next;
+}
+
+/** Whether at least one currently trusted phone has connected with encryption to this computer. */
+export function hasTrustedOwnerKeyWithEncryptedConnection(): boolean {
+  refresh();
+  for (const entry of trusted.values()) {
+    if (entry.encryptedConnectedAt !== undefined) return true;
+  }
+  return false;
 }
 
 export const ownerKeySessions = (thumbprint: string): ReadonlyArray<string> => {
@@ -295,7 +368,10 @@ export function cancelOwnerPhonePairing(): void {
 
 export type OwnerPhoneClaim = "trusted" | "no-code" | "wrong-code" | "save-failed";
 
-/** The phone's proof for its own session key. One code adds one phone. */
+/**
+ * The phone's proof for its own session key. One code adds one phone, which replaces any other
+ * only once the file with it is saved: a failed save leaves the old phone as it was.
+ */
 export function claimOwnerPhonePairing(
   thumbprint: string | undefined,
   proof: string,
@@ -316,12 +392,64 @@ export function claimOwnerPhonePairing(
   }
   pairing = undefined;
   refresh(true);
-  if (trusted.has(key)) return "trusted";
-  const next = new Map(trusted);
-  next.set(key, { trustedAt: new Date(Date.now()).toISOString(), sessions: [] });
-  if (!write(next)) return "save-failed";
-  trusted = next;
-  return "trusted";
+  return trustOnly(key, { encryptedConnected: true }) === "failed" ? "save-failed" : "trusted";
+}
+
+/** Makes `key` the one trusted phone. Already the only one: nothing is written or ended. */
+function trustOnly(
+  key: string,
+  options?: { readonly encryptedConnected?: boolean },
+): "unchanged" | "changed" | "failed" {
+  const known = trusted.get(key);
+  const encryptedConnectedAt =
+    known?.encryptedConnectedAt ??
+    (options?.encryptedConnected ? new Date(Date.now()).toISOString() : undefined);
+  if (
+    known !== undefined &&
+    trusted.size === 1 &&
+    known.encryptedConnectedAt === encryptedConnectedAt
+  ) {
+    return "unchanged";
+  }
+  const next = new Map([
+    [
+      key,
+      {
+        ...(known ?? { trustedAt: new Date(Date.now()).toISOString(), sessions: [] }),
+        ...(encryptedConnectedAt !== undefined ? { encryptedConnectedAt } : {}),
+      },
+    ],
+  ]);
+  if (!write(next)) return "failed";
+  adopt(next);
+  return "changed";
+}
+
+/**
+ * What the host reports to sync peers: its one phone, or null for none. Undefined when it has no
+ * answer: a file that was never there or can't be read says nothing, and an older list with
+ * several phones doesn't say which one stays.
+ */
+export function ownerPhoneForSync(): string | null | undefined {
+  refresh();
+  if (!fileKnown || unreadable || trusted.size > 1) return undefined;
+  return [...trusted.keys()][0] ?? null;
+}
+
+/** Sync target side: trust exactly what the primary host said. The same phone again changes nothing. */
+export function setOwnerPhoneFromMac(key: string | null): "unchanged" | "changed" | "failed" {
+  refresh(true);
+  if (key !== null) return trustOnly(key);
+  if (trusted.size === 0 && !unreadable) return "unchanged";
+  return clearOwnerKeys() ? "changed" : "failed";
+}
+
+/** Called whenever the trusted keys change, however they did. One listener: the Mac's sync. */
+export function onOwnerPhoneChange(listener: () => void): () => void {
+  changeListener = listener;
+  return () => {
+    if (changeListener === listener) changeListener = undefined;
+  };
 }
 
 export function listOwnerKeys(): ReadonlyArray<TrustedOwnerKey> {
@@ -337,23 +465,56 @@ export function listOwnerKeys(): ReadonlyArray<TrustedOwnerKey> {
 export function removeOwnerKey(thumbprint: string): boolean {
   const key = normalize(thumbprint);
   refresh(true);
-  if (!trusted.has(key)) return true;
+  // A file that can't be read now may still hold it.
+  if (!trusted.has(key)) return !unreadable;
   const next = new Map(trusted);
   next.delete(key);
-  if (!write(next)) return false;
-  trusted = next;
-  announceRemoved([key]);
+  return writeFewer(next);
+}
+
+/** Remove every owner phone and cancel any open pairing code. Returns whether the list is now empty. */
+export function clearOwnerKeys(): boolean {
+  cancelOwnerPhonePairing();
+  refresh(true);
+  if (trusted.size === 0 && !unreadable) return true;
+  return writeFewer(new Map());
+}
+
+/** Saves a list that trusts fewer phones. False when the file still holds the old one. */
+function writeFewer(next: Map<string, Trusted>): boolean {
+  // A missing file trusts nothing, so when the shorter list can't be written, deleting the file
+  // still removes the phone.
+  if (!write(next)) {
+    if (!removeFile()) return false;
+    // The space that freed may be enough to record it across restarts. Not saved, the shorter
+    // list holds for as long as the server runs.
+    if (!write(next)) unsaved = true;
+  }
+  adopt(next);
   return true;
 }
 
+function removeFile(): boolean {
+  if (file === undefined) return false;
+  try {
+    NodeFS.rmSync(file, { force: true });
+    loadedStamp = fileStamp(file);
+    checkedAt = Date.now();
+    return true;
+  } catch (cause) {
+    process.emitWarning(`Could not remove trusted phone keys: ${String(cause)}`);
+    return false;
+  }
+}
+
 /**
- * Resolves when a key that is trusted now stops being trusted (removed, revoked, or the file
- * deleted). A key not trusted now never resolves: it carries no owner rights to end.
+ * Resolves when the key is not trusted: at once if it isn't now, else when it is removed,
+ * revoked, or the file is deleted. Ask only for a connection that was given owner rights.
  */
 export const ownerKeyRemoved = (thumbprint: string | undefined): Effect.Effect<void> =>
   Effect.suspend(() => {
     const key = normalize(thumbprint);
-    if (!isTrustedOwnerKey(key)) return Effect.never;
+    if (!isTrustedOwnerKey(key)) return Effect.void;
     return Effect.callback<void>((resume) => {
       const listeners = removalListeners.get(key) ?? new Set<() => void>();
       const listener = () => resume(Effect.void);
@@ -379,4 +540,8 @@ export function resetTrustedOwnerKeysForTest(): void {
   sessionsByKey.clear();
   loadedStamp = "";
   checkedAt = 0;
+  fileKnown = false;
+  unreadable = false;
+  unsaved = false;
+  changeListener = undefined;
 }

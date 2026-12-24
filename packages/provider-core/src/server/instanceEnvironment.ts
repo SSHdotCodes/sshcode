@@ -21,6 +21,31 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   return providerChildEnvironment(next);
 });
 
+/**
+ * Claude Code clamps this ceiling to the active Anthropic model on each request,
+ * including after a live switch. Unknown gateway models don't get that protection.
+ * https://code.claude.com/docs/en/env-vars#claude-code-max-output-tokens
+ */
+export function withAnthropicClaudeOutputLimit(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const baseUrl = environment.ANTHROPIC_BASE_URL?.trim();
+  const usesOtherProvider = [
+    environment.CLAUDE_CODE_USE_BEDROCK,
+    environment.CLAUDE_CODE_USE_VERTEX,
+    environment.CLAUDE_CODE_USE_FOUNDRY,
+    environment.CLAUDE_CODE_USE_ANTHROPIC_AWS,
+    environment.CLAUDE_CODE_USE_MANTLE,
+    environment.CLAUDE_CODE_USE_GATEWAY,
+  ].some((value) => /^(1|true|yes|on)$/i.test(value?.trim() ?? ""));
+  if (
+    environment.CLAUDE_CODE_MAX_OUTPUT_TOKENS !== undefined ||
+    usesOtherProvider ||
+    (baseUrl && !/^https:\/\/api\.anthropic\.com\/?$/i.test(baseUrl))
+  ) {
+    return environment;
+  }
+  return { ...environment, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128000" };
+}
+
 // These configure the serving SSHCode process. The CLI shim supplies its own home,
 // and chat temp, thread identity, provider homes and tool paths remain available.
 const serverOnly = new Set([

@@ -37,6 +37,7 @@ import {
   foldLedger,
   jsonBytes,
   NO_BOARD_SIBLINGS,
+  fitPaths,
   normalizePaths,
   pathOf,
   pathsOverlap,
@@ -1299,10 +1300,13 @@ const make = Effect.gen(function* () {
     let claimFiles: ReadonlyArray<string> | undefined;
     if (requested !== undefined || user !== undefined) {
       const requestedFiles = requested?.files ?? [];
-      const clippedFiles = requestedFiles.length > MAX_TOOL_POST_FILES;
-      const files = yield* normalizePaths(
-        clippedFiles ? requestedFiles.slice(0, MAX_TOOL_POST_FILES) : requestedFiles,
-      );
+      // Longest first, so a worktree inside another checkout keeps its own paths.
+      const roots = [...team.participants.values()]
+        .map(({ cwd }) => cwd)
+        .sort((left, right) => right.length - left.length);
+      const keptFiles = fitPaths(requestedFiles, MAX_TOOL_POST_FILES);
+      const clippedFiles = keptFiles.length < requestedFiles.length;
+      const files = yield* normalizePaths(keptFiles, roots);
       const kind = user === undefined ? requested!.kind : user.decision ? "decision" : "message";
       const parent =
         input.replyTo === undefined
@@ -1326,6 +1330,7 @@ const make = Effect.gen(function* () {
       const own = ledger.claims.filter(
         (claim) => claim.memberId === memberId && claim.runId === actor.runId,
       );
+      let unpinned: string | undefined;
       if (
         kind === "decision" &&
         hasRun &&
@@ -1344,9 +1349,7 @@ const make = Effect.gen(function* () {
         const remaining = own.length - paths.length;
         const claims =
           (paths.join(", ") || "none") + (remaining > 0 ? ` (+${remaining} more)` : "");
-        return yield* new TeamBoardError({
-          message: `Your claims: ${claims}. Use a claimed path in post.files or send post.kind="claim" with the desired post.files, then retry.`,
-        });
+        unpinned = `Posted without a pin: a pin needs files you claim. Your claims: ${claims}.`;
       }
       const blocked =
         kind === "claim"
@@ -1382,12 +1385,14 @@ const make = Effect.gen(function* () {
         const parts = [
           ...(clippedText.clipped ? [`clipped text to ${MAX_TOOL_POST_LENGTH} chars`] : []),
           ...(clippedFiles
-            ? [`kept first ${MAX_TOOL_POST_FILES} of ${requestedFiles.length} files`]
+            ? [`kept first ${keptFiles.length} of ${requestedFiles.length} files`]
             : []),
         ];
         const joined = parts.join("; ");
         clippedNotice = `${joined[0]!.toUpperCase()}${joined.slice(1)}.`;
       }
+      const replaces =
+        kind === "decision" && unpinned === undefined && parent?.pinned ? parent.id : undefined;
       const to = requested?.to?.replace(/\p{Cc}/gu, "").trim();
       write = {
         id: postId,
@@ -1399,7 +1404,7 @@ const make = Effect.gen(function* () {
         ...(to ? { to } : {}),
         ...(parent === undefined ? {} : { replyTo: parent.id }),
         ...(requested?.commit === undefined ? {} : { commit: requested.commit }),
-        ...(kind === "decision" ? { pinned: true } : {}),
+        ...(kind === "decision" && unpinned === undefined ? { pinned: true } : {}),
         ...(first === undefined
           ? {}
           : {
@@ -1409,14 +1414,15 @@ const make = Effect.gen(function* () {
               },
             }),
       };
-      const replaces = kind === "decision" && parent?.pinned ? parent.id : undefined;
-      if (kind === "decision") {
+      if (write.pinned) {
         const pins = repoPosts.filter((post) => post.pinned && post.id !== replaces);
         if (jsonBytes([...pins, write].map(toolPost)) > PINNED_BYTES)
           return yield* new TeamBoardError({
             message: "Pinned decisions are full. Reply to one with an updated decision.",
           });
       }
+      if (unpinned !== undefined)
+        clippedNotice = clippedNotice === undefined ? unpinned : `${clippedNotice} ${unpinned}`;
       if (kind === "claim") claimFiles = files;
       if (kind === "finding") {
         const repeat = repoPosts.find(

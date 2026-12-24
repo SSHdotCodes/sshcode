@@ -4,6 +4,21 @@ const MODEL_KEY_PREFIX = "model:";
 const LEGACY_SECTION_KEY_PREFIX = "legacy-models:";
 const MAC_APP_KEY_PREFIX = "mac-app:";
 
+/** The Auto row at the top of an unsent chat's list. */
+export const MODEL_PICKER_AUTO_KEY = "auto-model";
+
+const OFFER_KEY_PREFIX = "offer:";
+
+/** A model's row in the short list Auto offers above the usual one, which can hold it too. */
+export function modelPickerOfferKey(modelKey: string): string {
+  return `${OFFER_KEY_PREFIX}${modelKey}`;
+}
+
+/** The model behind an offered row; any other key passes through. */
+export function modelKeyOfRow(key: string): string {
+  return key.startsWith(OFFER_KEY_PREFIX) ? key.slice(OFFER_KEY_PREFIX.length) : key;
+}
+
 export function modelPickerModelKey(instanceId: ProviderInstanceId, slug: string): string {
   return `${MODEL_KEY_PREFIX}${instanceId.length}:${instanceId}${slug}`;
 }

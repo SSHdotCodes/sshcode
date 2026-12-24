@@ -1,4 +1,5 @@
 import { observeResize } from "~/lib/observeResize";
+import { deleteTextHighlight, setTextHighlight } from "~/lib/textHighlights";
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindText";
@@ -137,8 +138,8 @@ export function useThreadFindHighlights(input: {
       return;
     }
     const clearHighlights = () => {
-      CSS.highlights.delete(THREAD_FIND_HIGHLIGHT_NAME);
-      CSS.highlights.delete(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME);
+      deleteTextHighlight(THREAD_FIND_HIGHLIGHT_NAME);
+      deleteTextHighlight(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME);
     };
     if (!container || query.length === 0) {
       selectionRef.current.onActiveRange(null);
@@ -357,8 +358,8 @@ function makeThreadFindHighlightPainter(container: HTMLElement) {
   const windows = new Map<Element, Set<Range>>();
   const rangesByRow = new Map<string, Range[]>();
   let selected: Range | null = null;
-  CSS.highlights.set(THREAD_FIND_HIGHLIGHT_NAME, inactive);
-  CSS.highlights.set(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME, active);
+  setTextHighlight(THREAD_FIND_HIGHLIGHT_NAME, inactive);
+  setTextHighlight(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME, active);
   const show = (range: Range) => {
     zoned.add(range);
     if (range !== selected && foldsHiding(range, container).length === 0) inactive.add(range);

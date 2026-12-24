@@ -22,6 +22,7 @@ import { findProjectForChangeRequest, useOpenPrLink } from "~/lib/openPullReques
 import { preloadPullRequestDetailPanel } from "../chat/rightPanelSurfacePreload";
 import { cn } from "~/lib/utils";
 import { useShortcutModifierState } from "~/shortcutModifierState";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useProjects, useServerConfigs, useThreadShell } from "~/state/entities";
 import { PullRequestsUnavailableState } from "./PullRequestsUnavailableState";
 import { threadEnvironment } from "~/state/threads";
@@ -335,7 +336,7 @@ export function ThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
     return (
       <PullRequestsUnavailableState
         title="Linked pull requests unavailable"
-        error="This environment does not support multiple linked pull requests."
+        error="Update SSHCode on this computer to link more than one pull request."
       />
     );
   }
@@ -374,7 +375,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
           repository: link.repository,
           number: link.number,
         },
-      });
+      }).then((result) => toastCommandFailure(result, "Could not unlink the pull request"));
     },
     [threadRef, unlink],
   );
@@ -389,7 +390,14 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
           number: link.number,
           watching,
         },
-      });
+      }).then((result) =>
+        toastCommandFailure(
+          result,
+          watching
+            ? "Could not watch the pull request"
+            : "Could not stop watching the pull request",
+        ),
+      );
     },
     [threadRef, watch],
   );

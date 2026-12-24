@@ -24,12 +24,17 @@ import {
 } from "../linuxSecretStorage.ts";
 import { resolveDefaultDesktopUpdateChannel } from "../updates/updateChannels.ts";
 import { isValidDistroName } from "../wsl/wslPathParsing.ts";
+import { keepLastGood, readSettingsFile, repairSettingsFile } from "./settingsFile.ts";
 
 export interface DesktopSettings {
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  /** Chats open in windows of their own, which come back at the next start. */
+  readonly chatWindows: readonly SavedChatWindow[];
+  /** Where the chat window moved, sized or closed last stood; a new one starts there. */
+  readonly lastChatWindowBounds: ChatWindowBounds | null;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -74,11 +79,32 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
   height: 780,
 } as const;
 
+const ChatWindowBoundsSchema = Schema.Struct({
+  x: Schema.Int,
+  y: Schema.Int,
+  width: Schema.Int.check(Schema.isGreaterThan(0)),
+  height: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+export type ChatWindowBounds = typeof ChatWindowBoundsSchema.Type;
+const SavedChatWindowSchema = Schema.Struct({
+  environmentId: Schema.NonEmptyString,
+  threadId: Schema.NonEmptyString,
+  bounds: ChatWindowBoundsSchema,
+  keepOnTop: Schema.Boolean,
+  /** Filled the screen; `bounds` are the ones it goes back to. */
+  maximized: Schema.optionalKey(Schema.Boolean),
+  /** Stood in front of the main window. The list goes from the back to the front. */
+  inFront: Schema.optionalKey(Schema.Boolean),
+});
+export type SavedChatWindow = typeof SavedChatWindowSchema.Type;
+
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
+  chatWindows: [],
+  lastChatWindowBounds: null,
   serverExposureMode: "local-only",
   tailscaleServeEnabled: false,
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
@@ -101,6 +127,9 @@ const DesktopSettingsDocument = Schema.Struct({
   linuxPasswordStore: Schema.optionalKey(Schema.Unknown),
   mainWindowBounds: Schema.optionalKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  // Read entry by entry, so one that cannot be read costs neither the others nor the settings.
+  chatWindows: Schema.optionalKey(Schema.Unknown),
+  lastChatWindowBounds: Schema.optionalKey(Schema.Unknown),
   serverExposureMode: Schema.optionalKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -119,7 +148,7 @@ type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
-const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
+const decodeDesktopSettingsDocument = Schema.decodeUnknownOption(DesktopSettingsDocument);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
@@ -163,6 +192,10 @@ export class DesktopAppSettings extends Context.Service<
     readonly setMainWindowBounds: (
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setChatWindows: (
+      windows: readonly SavedChatWindow[],
+      lastBounds: ChatWindowBounds | null,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
@@ -212,6 +245,15 @@ export function normalizeMainWindowBounds(value: unknown): DesktopWindowBounds |
   return Option.getOrNull(decodeDesktopWindowBounds(value));
 }
 
+const decodeChatWindowBounds = Schema.decodeUnknownOption(ChatWindowBoundsSchema);
+const decodeSavedChatWindow = Schema.decodeUnknownOption(SavedChatWindowSchema);
+
+function normalizeSavedChatWindows(value: unknown): readonly SavedChatWindow[] {
+  return Array.isArray(value)
+    ? value.flatMap((entry) => Option.toArray(decodeSavedChatWindow(entry)))
+    : [];
+}
+
 function normalizeDesktopSettingsDocument(
   parsed: DesktopSettingsDocument,
   appVersion: string,
@@ -236,6 +278,8 @@ function normalizeDesktopSettingsDocument(
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    chatWindows: normalizeSavedChatWindows(parsed.chatWindows),
+    lastChatWindowBounds: Option.getOrNull(decodeChatWindowBounds(parsed.lastChatWindowBounds)),
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -268,6 +312,12 @@ function toDesktopSettingsDocument(
   }
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
+  }
+  if (settings.chatWindows.length > 0) {
+    document.chatWindows = settings.chatWindows;
+  }
+  if (settings.lastChatWindowBounds !== null) {
+    document.lastChatWindowBounds = settings.lastChatWindowBounds;
   }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
@@ -323,6 +373,26 @@ function setMainWindowBounds(
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
       };
+}
+
+const sameChatWindows = Schema.toEquivalence(
+  Schema.Struct({
+    windows: Schema.Array(SavedChatWindowSchema),
+    last: Schema.NullOr(ChatWindowBoundsSchema),
+  }),
+);
+
+function setChatWindows(
+  settings: DesktopSettings,
+  windows: readonly SavedChatWindow[],
+  last: ChatWindowBounds | null,
+): DesktopSettings {
+  return sameChatWindows(
+    { windows: settings.chatWindows, last: settings.lastChatWindowBounds },
+    { windows, last },
+  )
+    ? settings
+    : { ...settings, chatWindows: windows, lastChatWindowBounds: last };
 }
 
 function setTailscaleServe(
@@ -393,27 +463,20 @@ function applyWslWindowsFallback(settings: DesktopSettings): DesktopSettings {
   return setWslOnly(setWslBackendEnabled(settings, false), false);
 }
 
-function readSettings(
-  fileSystem: FileSystem.FileSystem,
-  settingsPath: string,
-  appVersion: string,
-): Effect.Effect<DesktopSettings> {
-  const defaultSettings = resolveDefaultDesktopSettings(appVersion);
-
-  return fileSystem.readFileString(settingsPath).pipe(
-    Effect.option,
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.succeed(defaultSettings),
-        onSome: (raw) =>
-          decodeDesktopSettingsJson(raw).pipe(
-            Effect.map((parsed) => normalizeDesktopSettingsDocument(parsed, appVersion)),
-            Effect.orElseSucceed(() => defaultSettings),
-          ),
-      }),
+const readSettings = Effect.fnUntraced(function* (settingsPath: string, appVersion: string) {
+  const file = { path: settingsPath, decode: decodeDesktopSettingsDocument };
+  const document = yield* readSettingsFile(file).pipe(
+    Effect.catch((error) =>
+      error.reason._tag === "NotFound"
+        ? Effect.succeedNone
+        : repairSettingsFile(file, Option.none()),
     ),
   );
-}
+  return Option.match(document, {
+    onNone: () => resolveDefaultDesktopSettings(appVersion),
+    onSome: (parsed) => normalizeDesktopSettingsDocument(parsed, appVersion),
+  });
+});
 
 const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
@@ -484,6 +547,10 @@ const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (inp
       ),
     );
   }).pipe(Effect.ensuring(input.fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)));
+  yield* keepLastGood(input.settingsPath, `${encoded}\n`).pipe(
+    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+    Effect.provideService(Path.Path, input.path),
+  );
 });
 
 /** @public Service construction is part of the canonical Effect module API. */
@@ -537,9 +604,11 @@ export const make = Effect.gen(function* () {
     get: SynchronizedRef.get(settingsRef),
     load: Effect.gen(function* () {
       const settings = yield* readSettings(
-        fileSystem,
         environment.desktopSettingsPath,
         environment.appVersion,
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
       );
       return yield* SynchronizedRef.setAndGet(settingsRef, settings);
     }).pipe(Effect.withSpan("desktop.settings.load")),
@@ -553,6 +622,12 @@ export const make = Effect.gen(function* () {
             height: bounds.height,
             isMaximized,
           },
+        }),
+      ),
+    setChatWindows: (windows, last) =>
+      persist((settings) => setChatWindows(settings, windows, last)).pipe(
+        Effect.withSpan("desktop.settings.setChatWindows", {
+          attributes: { count: windows.length },
         }),
       ),
     setServerExposureMode: (mode) =>
@@ -618,6 +693,8 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         load: SynchronizedRef.get(settingsRef),
         setMainWindowBounds: (bounds, isMaximized) =>
           update((settings) => setMainWindowBounds(settings, bounds, isMaximized)),
+        setChatWindows: (windows, last) =>
+          update((settings) => setChatWindows(settings, windows, last)),
         setServerExposureMode: (mode) =>
           update((settings) => setServerExposureMode(settings, mode)),
         setTailscaleServe: (input) => update((settings) => setTailscaleServe(settings, input)),

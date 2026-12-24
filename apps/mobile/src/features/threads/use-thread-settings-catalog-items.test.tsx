@@ -1084,4 +1084,157 @@ describe("useThreadSettingsCatalogItems", () => {
     const searchedItems = renderSession({ searchQuery: "deepseek" });
     expect(searchedItems.filter((item) => item.kind === "model")).toHaveLength(2);
   });
+
+  it("keeps mobile browsing, Favorites, and Search aligned on Claude Code first and falls back to Google Ultra when both Claude accounts are tight or out", () => {
+    const sonnet = "claude-sonnet-5-5";
+    const claudeUsage = (usedPercent: number, limited = false): ServerProvider["usageLimits"] => ({
+      checkedAt: "2026-11-17T08:00:00.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          ...(limited ? { limited: true } : {}),
+          resetsAt: "2026-11-19T08:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    });
+    const makeClaude = (
+      instanceId: string,
+      displayName: string,
+      usageLimits?: ServerProvider["usageLimits"],
+    ): ServerProvider => ({
+      ...makeAccount(instanceId, displayName, 0),
+      models: [{ slug: sonnet, name: "Claude Sonnet 5.5", isCustom: false, capabilities: null }],
+      usageLimits,
+    });
+    const googleUltra: ServerProvider = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Google Ultra",
+      continuation: { groupKey: "antigravity:instance:antigravity" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Ultra" },
+      checkedAt: "2026-11-17T08:00:00.000Z",
+      models: [{ slug: sonnet, name: "Claude Sonnet 5.5", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-11-17T08:00:00.000Z",
+        windows: [
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            modelIds: [sonnet],
+            usedPercent: 10,
+            resetsAt: "2026-11-22T08:00:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+
+    const runScenario = (
+      providers: ReadonlyArray<ServerProvider>,
+      overrides: Partial<ThreadSettingsCatalogSession> = {},
+    ) => {
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: Object.fromEntries(
+          providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true, config: {} }]),
+        ),
+      };
+      const options = buildModelOptions(
+        { settings, providers } as unknown as ServerConfig,
+        null,
+        undefined,
+        null,
+      );
+      const catalog = buildModelOptionMakerCatalog(options, {
+        providers,
+        providerInstances: settings.providerInstances,
+        favorites: [{ instanceId: "claudeAgent", slug: sonnet }],
+        search: overrides.searchQuery,
+      });
+      const sonnetModel = catalog.groups.flatMap((g) => g.models)[0]!;
+      act(() => {
+        root.render(
+          <Probe
+            session={{
+              providers,
+              accountSession: { now: NOW, instanceId: null, balance: true, selection: null },
+              makerGroups: catalog.groups,
+              providerGroups: groupByProvider(options),
+              displayedOption: null,
+              routeMemory: {
+                [sonnetModel.key]: {
+                  instanceId: "antigravity",
+                  slug: sonnet,
+                  over: { instanceId: "claudeAgent", slug: sonnet },
+                },
+              },
+              favoriteKeys: new Set([`claudeAgent:${sonnet}`]),
+              isApplied: () => false,
+              isDisplayed: () => false,
+              manageHidden: false,
+              providerExpansionOverrides: new Set(),
+              providerFilter: null,
+              searchQuery: "",
+              showLegacy: false,
+              ...overrides,
+            }}
+          />,
+        );
+      });
+      return latestItems;
+    };
+
+    // 1. Max 1 open (24%), Max 2 unknown, remembered Google Ultra -> Claude Code in browsing, Favorites, and first in Search.
+    const normalProviders = [
+      makeClaude("claudeAgent", "Max 1", claudeUsage(76)),
+      makeClaude("claudeAgent_work", "Max 2", undefined),
+      googleUltra,
+    ];
+    const normalBrowse = runScenario(normalProviders, { providerFilter: "maker:anthropic" });
+    expect(normalBrowse.find((item) => item.kind === "model")?.option.selection.instanceId).toBe(
+      "claudeAgent",
+    );
+    const normalFavs = runScenario(normalProviders, { providerFilter: "@favorites" });
+    expect(normalFavs.find((item) => item.kind === "model")?.option.selection.instanceId).toBe(
+      "claudeAgent",
+    );
+    const normalSearch = runScenario(normalProviders, { searchQuery: "sonnet" });
+    expect(
+      normalSearch
+        .filter((item) => item.kind === "model")
+        .map((item) => item.option.selection.instanceId),
+    ).toEqual(["claudeAgent", "antigravity"]);
+
+    // 2. Both Claude accounts tight/out, Google Ultra open -> Google Ultra in browsing, Favorites, and first in Search.
+    const exhaustedProviders = [
+      makeClaude("claudeAgent", "Max 1", claudeUsage(97)),
+      makeClaude("claudeAgent_work", "Max 2", claudeUsage(100, true)),
+      googleUltra,
+    ];
+    const exhaustedBrowse = runScenario(exhaustedProviders, { providerFilter: "maker:anthropic" });
+    expect(exhaustedBrowse.find((item) => item.kind === "model")?.option.selection.instanceId).toBe(
+      "antigravity",
+    );
+    const exhaustedFavs = runScenario(exhaustedProviders, { providerFilter: "@favorites" });
+    expect(exhaustedFavs.find((item) => item.kind === "model")?.option.selection.instanceId).toBe(
+      "antigravity",
+    );
+    const exhaustedSearch = runScenario(exhaustedProviders, { searchQuery: "sonnet" });
+    expect(
+      exhaustedSearch
+        .filter((item) => item.kind === "model")
+        .map((item) => item.option.selection.instanceId),
+    ).toEqual(["antigravity", "claudeAgent"]);
+  });
 });

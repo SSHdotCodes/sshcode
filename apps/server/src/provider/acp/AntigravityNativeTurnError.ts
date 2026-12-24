@@ -71,6 +71,68 @@ function finalPlanner(payload: Uint8Array) {
   }
 }
 
+// An error step keeps its text in field 24.3.2.
+function errorStepText(payload: Uint8Array): string | undefined {
+  try {
+    let bytes = payload;
+    for (const wanted of [24, 3, 2]) {
+      const found = fields(bytes).find(([field]) => field === wanted);
+      if (found === undefined) return undefined;
+      bytes = found[1];
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+const RETRIED_REQUEST = /^API error \(attempt (\d+)\): (.+)$/su;
+
+/**
+ * agy (1.6.3) retries a failed model request with growing pauses, for minutes, and sends its
+ * client nothing. Each failed attempt is one error step in the conversation file; while it
+ * waits to try again, that step is the last one.
+ */
+export function makeAntigravityRetryWatcher(input: {
+  readonly dataDirectories: ReadonlyArray<string>;
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+}) {
+  const { fileSystem: fs, path } = input;
+  return Effect.fnUntraced(function* (sessionId: string) {
+    if (!/^[a-z0-9_-]{1,128}$/iu.test(sessionId)) return Effect.undefined;
+    const logs = yield* Effect.forEach(input.dataDirectories, (directory) =>
+      Effect.gen(function* () {
+        const file = path.join(yield* fs.realPath(directory), "conversations", `${sessionId}.db`);
+        const [last] = (yield* fs.exists(file))
+          ? yield* query<{ idx: number | null }>(file, "SELECT max(idx) AS idx FROM steps")
+          : [];
+        return [{ file, seen: last?.idx ?? -1 }];
+      }).pipe(Effect.orElseSucceed(() => [])),
+    );
+    return Effect.gen(function* () {
+      for (const log of logs.flat()) {
+        // Only one of the folders holds this conversation.
+        const found = yield* Effect.orElseSucceed(fs.realPath(log.file), () => undefined);
+        if (found !== log.file) continue;
+        const [step] = yield* query<{ idx: number; payload: unknown }>(
+          log.file,
+          `SELECT idx, step_payload AS payload FROM steps
+            WHERE idx = (SELECT max(idx) FROM steps)
+              AND idx > ? AND step_type = ? AND length(step_payload) <= ?`,
+          [log.seen, ERROR_STEP, MAX_ERROR_BYTES],
+        );
+        if (!(step?.payload instanceof Uint8Array)) continue;
+        log.seen = step.idx;
+        const [, attempt, detail] =
+          RETRIED_REQUEST.exec(errorStepText(step.payload)?.trim() ?? "") ?? [];
+        if (detail !== undefined) return { attempt: Math.max(1, Number(attempt)), detail };
+      }
+      return undefined;
+    });
+  });
+}
+
 const hasFinishedReply = Effect.fnUntraced(function* (file: string, start: number) {
   const columns = yield* query<{ name: string }>(
     file,

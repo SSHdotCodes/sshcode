@@ -1,4 +1,5 @@
 import { describe, it, assert } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -12,7 +13,9 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -26,7 +29,9 @@ import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
+import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import type { ProviderInstallation } from "@t3tools/provider-core/server/maintenance";
 import {
   makeProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilities,
@@ -205,6 +210,7 @@ function makeRegistry(
       setProviderMaintenanceActionState,
       setProviderRecentFailure: () => Effect.void,
       setProviderRecentUse: () => Effect.void,
+      setProviderAccountLoads: () => Effect.void,
       setProviderIncidents: () => Effect.void,
       setModelUnavailable: () => Effect.void,
       recordModelHealthEvent: () => Effect.void,
@@ -1673,4 +1679,61 @@ it.effect(
       );
       assert.deepStrictEqual(order, [CODEX_INSTANCE_ID, gateway]);
     }),
+);
+
+it.effect("defers an automatic update without failing when staging reports busy", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { registry } = yield* makeRegistry(baseProvider);
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "runner-busy-" });
+    const entry = path.join(root, "tool");
+    yield* fs.writeFileString(entry, "#!/bin/sh\n");
+    yield* fs.chmod(entry, 0o700);
+    const installation: ProviderInstallation = {
+      key: "busy-tool",
+      root: path.join(root, "releases"),
+      entry,
+      sourceChecks: () => [],
+      stage: async () => {
+        throw new HarnessUpdateDeferredError("Another update is running on Tower.");
+      },
+      check: async () => {},
+    };
+    const caps: ProviderMaintenanceCapabilities = {
+      ...lifecycleFor(CODEX_DRIVER),
+      installedVersion: "0.0.0",
+      latestVersion: "0.0.1",
+      update: {
+        ...lifecycleFor(CODEX_DRIVER).update!,
+        allowDuringUse: true,
+        installation,
+      },
+    };
+    const mockedRegistry = {
+      ...registry,
+      getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(caps),
+    };
+    const runner = yield* makeTestRunner(mockedRegistry);
+    const deferred = yield* ProviderMaintenanceRunner.checkInstalledHarnesses(
+      mockedRegistry,
+      runner,
+      { enabled: Effect.succeed(true), automatic: Effect.succeed(true) },
+    );
+    assert.deepStrictEqual([...deferred], [CODEX_INSTANCE_ID]);
+    const state = (yield* registry.getProviders)[0]?.updateState;
+    assert.strictEqual(state?.status, "unchanged");
+    assert.strictEqual(state?.message, "Another update is running on Tower.");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide([
+      NodeServices.layer,
+      layerNonWindowsPlatform,
+      ProviderLatestVersions.layer,
+      layerLatestVersionHttpClient("0.0.1"),
+      layerMockSpawner(() => {
+        throw new Error("unexpected command");
+      }),
+    ]),
+  ),
 );

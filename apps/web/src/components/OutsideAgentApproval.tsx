@@ -143,7 +143,7 @@ function MatchedSignIn(props: {
       ) : null}
       <p className="text-xs text-muted-foreground">
         Approving gives access to whoever runs {signIn.redirectHost}. The name is chosen by the app.
-        You can disconnect it any time in Settings → Connections → Outside agents.
+        You can disconnect it any time in Settings › Connections › Outside agents.
       </p>
       <div className="flex justify-end gap-2">
         <Button

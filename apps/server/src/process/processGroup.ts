@@ -1,0 +1,89 @@
+// @effect-diagnostics nodeBuiltinImport:off - Reads and signals processes by pid.
+/** Programs a server started that go on when it is killed, and how the next server ends them. */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeUtil from "node:util";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+
+/** A program started as the leader of its own process group, and when it started. */
+export const ProcessGroup = Schema.Struct({ pid: Schema.Number, startTime: Schema.String });
+export type ProcessGroup = typeof ProcessGroup.Type;
+
+/** When the process group that `pid` leads started, across reboots. Undefined when it is gone. */
+export const linuxGroupStartTime = async (pid: number) => {
+  const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
+    // The process can disappear either before opening stat or during the read.
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ESRCH")
+    )
+      return "";
+    throw error;
+  });
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const boot = await NodeFSP.readFile("/proc/sys/kernel/random/boot_id", "utf8");
+  return fields[0] === "Z" || Number(fields[2]) !== pid || fields[19] === undefined
+    ? undefined
+    : `${boot.trim()}:${fields[19]}`;
+};
+
+const darwinGroupStartTime = async (pid: number) => {
+  const { stdout } = await execFile("/bin/ps", ["-p", String(pid), "-o", "pgid=,lstart="], {
+    timeout: 2_000,
+    env: { TZ: "UTC", LC_ALL: "C" },
+  });
+  const match = /^\s*(\d+)\s+(\S.*?)\s*$/.exec(stdout);
+  return match !== null && Number(match[1]) === pid ? match[2] : undefined;
+};
+
+/**
+ * Tells the group `pid` leads from any other that gets the same pid later. Undefined when it is
+ * gone, or cannot be told on this system.
+ */
+export const identifyGroup = Effect.fn("processGroup.identify")(function* (pid: number) {
+  const platform = yield* HostProcess.Platform;
+  const read =
+    platform === "linux"
+      ? linuxGroupStartTime
+      : platform === "darwin"
+        ? darwinGroupStartTime
+        : undefined;
+  if (read === undefined) return undefined;
+  const startTime = yield* Effect.tryPromise(() => read(pid)).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  return startTime === undefined ? undefined : ({ pid, startTime } satisfies ProcessGroup);
+});
+
+const signalGroup = (pid: number, signal: NodeJS.Signals) => {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // Every process of the group has ended.
+  }
+};
+
+/** Ends a program that a killed server left running. Does nothing once it has ended. */
+export const endLeftoverGroup = Effect.fn("processGroup.endLeftover")(function* (
+  group: ProcessGroup,
+  program: string,
+) {
+  const alive = identifyGroup(group.pid).pipe(
+    Effect.map((now) => now?.startTime === group.startTime),
+  );
+  if (!(yield* alive)) return;
+  yield* Effect.logWarning("Stopping a program left by a previous server", {
+    program,
+    pid: group.pid,
+  });
+  signalGroup(group.pid, "SIGTERM");
+  for (let attempt = 0; attempt < 10 && (yield* alive); attempt += 1)
+    yield* Effect.sleep("100 millis");
+  signalGroup(group.pid, "SIGKILL");
+});

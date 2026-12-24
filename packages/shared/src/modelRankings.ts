@@ -10,6 +10,7 @@ import {
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { memoizeText } from "./memoizeText.ts";
 import { supersededModelVersions } from "./model.ts";
 import { MODEL_GENERATION_RULES, modelGeneration } from "./modelGenerations.ts";
 import { isModelSelectionProviderEnabled } from "./serverSettings.ts";
@@ -372,6 +373,37 @@ function resolveModelFamily(
   previous: boolean,
 ): string {
   if (model.family) return model.family;
+  return familyFromText(
+    [
+      previous ? "1" : "",
+      provider.driver,
+      provider.instanceId ?? ABSENT,
+      provider.displayName ?? ABSENT,
+      model.subProvider ?? ABSENT,
+      model.slug,
+    ].join("\u0000"),
+  );
+}
+
+/** An absent field, which reads differently from an empty one. */
+const ABSENT = "\u0001";
+const familyFromText = memoizeText((key) => {
+  const [previous = "", driver = "", ...rest] = key.split("\u0000");
+  const [instanceId, displayName, subProvider] = rest
+    .slice(0, 3)
+    .map((field) => (field === ABSENT ? undefined : field));
+  return readModelFamily(
+    { slug: rest.slice(3).join("\u0000"), ...(subProvider === undefined ? {} : { subProvider }) },
+    { driver, ...(instanceId === undefined ? {} : { instanceId }), displayName },
+    previous === "1",
+  );
+});
+
+function readModelFamily(
+  model: Omit<ModelFamilySource, "family">,
+  provider: ModelFamilyProvider,
+  previous: boolean,
+): string {
   const slug = model.slug.toLowerCase();
   if (!previous) {
     for (const [family, pattern] of ADDITIONAL_FAMILY_PATTERNS)
@@ -683,8 +715,8 @@ const NAMES_A_RELEASE = /(?:^|[-_/:,@ ])(?:\d+(?:\.\d+)?|[a-z]\d{1,2}(?:\.\d+)*)
  * retired a V4.1 `k3` and a `q8` retired a `q4`. Dated copies share their release
  * rather than ordering it (`-1017` and `-1214` coexist), as they do in the picker.
  */
-function releaseIdentity(identity: string): string {
-  let release = identity;
+const releaseIdentity = memoizeText((slug) => {
+  let release = normalizedFamilyModelId(slug);
   for (let stripped = true; stripped;) {
     stripped = false;
     for (const suffix of [DATED_COPY_SUFFIX, RELEASE_MODE_SUFFIX, VARIANT_SUFFIX]) {
@@ -702,7 +734,7 @@ function releaseIdentity(identity: string): string {
     }
   }
   return release;
-}
+});
 
 export type ModelFamilyReplacement = {
   readonly instanceId: ServerProvider["instanceId"];
@@ -715,7 +747,7 @@ export function modelFamilySupersessions(providers: ReadonlyArray<ServerProvider
     .flatMap((provider) =>
       provider.models.map((model) => ({
         family: modelRankingFamily(model, provider),
-        identity: releaseIdentity(normalizedFamilyModelId(model.slug)),
+        identity: releaseIdentity(model.slug),
         generation: sharedGeneration(model, provider),
         instanceId: provider.instanceId,
         model: model.slug,
@@ -915,11 +947,26 @@ export function modelRankingCatalog(
   });
 }
 
+/**
+ * A family named only by its harness ("instance:<id>") would read as the instance's id or
+ * driver, which are internal: it takes the instance's display name instead. Saved families
+ * kept that id as their label, so this also runs on stored labels.
+ */
+function familyDisplayLabel(
+  family: string,
+  label: string,
+  catalog: ReadonlyArray<ModelRankingContender>,
+): string {
+  const item = catalog.find((candidate) => candidate.family === family);
+  if (item === undefined) return label;
+  return label === item.selection.instanceId || label === item.driver ? item.providerLabel : label;
+}
+
 export function modelRankingFamilyCatalog(catalog: ReadonlyArray<ModelRankingContender>) {
   return [...new Set(catalog.map((item) => item.family))]
     .map((family) => ({
       family,
-      label: modelFamilyLabel(family),
+      label: familyDisplayLabel(family, modelFamilyLabel(family), catalog),
       unavailableReason: catalog.some((item) => item.family === family && !item.unavailableReason)
         ? null
         : "No current models available in this family",
@@ -1058,9 +1105,10 @@ export function modelRankingRows(
       if (!showAll && (!candidate || internal || (background && !positions.has(entry.id))))
         return [];
       const display = candidate ?? catalog.find((item) => item.family === family);
+      const label = familyDisplayLabel(family, entry.label, catalog);
       return [
         {
-          entry,
+          entry: label === entry.label ? entry : { ...entry, label },
           rank: positions.get(entry.id) ?? null,
           tier: positions.has(entry.id) ? rankedEntryTier(category, entry) : null,
           tierIndex: tierPositions.get(entry.id) ?? null,

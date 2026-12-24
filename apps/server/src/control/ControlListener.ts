@@ -88,6 +88,7 @@ const startScoped = Effect.fnUntraced(function* (input: {
   readonly accountHome?: string;
   readonly deviceManagement?: Parameters<typeof makeHandler>[2];
   readonly localActivity?: Parameters<typeof makeHandler>[3];
+  readonly localAuth?: Parameters<typeof makeHandler>[4];
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -152,7 +153,7 @@ const startScoped = Effect.fnUntraced(function* (input: {
   yield* ensurePrivateDirectory(challengeDir, uid);
   const challenges = yield* makeChallenges(challengeDir);
   yield* server
-    .serve(makeHandler(challenges, input.desktop, input.deviceManagement, input.localActivity))
+    .serve(makeHandler(challenges, input.desktop, input.deviceManagement, input.localActivity, input.localAuth))
     .pipe(Effect.provideService(HttpMiddleware.TracerDisabledWhen, () => true));
   return { path: socketPath, address: server.address };
 });

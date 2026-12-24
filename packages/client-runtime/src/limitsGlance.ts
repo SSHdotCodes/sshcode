@@ -34,6 +34,11 @@ export function nextResetAt(window: LimitPoolWindow): number | null {
   return window.resets[0]?.at ?? null;
 }
 
+/** The soonest reset still ahead, in epoch milliseconds; null when none was reported or all passed. */
+export function upcomingResetAt(window: LimitPoolWindow, now: number): number | null {
+  return window.resets.find((reset) => reset.at > now)?.at ?? null;
+}
+
 const MINUTE = 60_000;
 
 /** The next future reset, or a status when every reported reset time has passed. */
@@ -46,8 +51,8 @@ export function resetsInLabel(window: LimitPoolWindow, now: number): string | nu
 /** Just the countdown, for places too small for a sentence: `2h 14m`. The
     last minute reads `<1m`, not `0m`, as thread times do. */
 export function resetsInShort(window: LimitPoolWindow, now: number): string | null {
-  const at = window.resets.find((reset) => reset.at > now)?.at;
-  if (at === undefined) return null;
+  const at = upcomingResetAt(window, now);
+  if (at === null) return null;
   return at - now < MINUTE ? "<1m" : formatDuration(at - now);
 }
 
@@ -61,8 +66,13 @@ export interface ProviderLimits {
   readonly tightest: LimitPoolWindow;
 }
 
-function byTightness(left: LimitPoolWindow, right: LimitPoolWindow): number {
+function isExpiredWindow(window: LimitPoolWindow, now: number | undefined): boolean {
+  return now !== undefined && window.resets.length > 0 && upcomingResetAt(window, now) === null;
+}
+
+function byTightness(left: LimitPoolWindow, right: LimitPoolWindow, now?: number): number {
   return (
+    Number(isExpiredWindow(left, now)) - Number(isExpiredWindow(right, now)) ||
     right.usedPercent - left.usedPercent ||
     (nextResetAt(left) ?? Number.POSITIVE_INFINITY) -
       (nextResetAt(right) ?? Number.POSITIVE_INFINITY)
@@ -74,11 +84,16 @@ function byTightness(left: LimitPoolWindow, right: LimitPoolWindow): number {
  * this past week first), each with its windows in the provider's own order
  * (session, then weekly) like the Claude and Codex apps. Spending a window
  * never moves its bar; colour and `tightest` carry what is about to run out.
+ * When `now` is supplied, active windows take precedence over windows whose
+ * reset time has already passed.
  */
-export function summarizeProviderLimits(pools: readonly LimitPool[]): ProviderLimits[] {
+export function summarizeProviderLimits(
+  pools: readonly LimitPool[],
+  now?: number,
+): ProviderLimits[] {
   return pools.flatMap((pool) => {
     const windows = displayLimitWindows(pool);
-    const tightest = [...windows].sort(byTightness)[0];
+    const tightest = [...windows].sort((left, right) => byTightness(left, right, now))[0];
     return tightest ? [{ driver: pool.driver, pool, windows, tightest }] : [];
   });
 }
@@ -201,24 +216,37 @@ export interface PlanRun {
   readonly working: boolean;
 }
 
+type PlanRunThread = Pick<
+  EnvironmentThreadShell,
+  "environmentId" | "providerInstanceId" | "latestRun" | "runtime"
+>;
+
+// The rings ask again on every chat update, and each update replaces one of thousands of chats.
+const planRuns = new WeakMap<PlanRunThread, PlanRun | null>();
+
+function planRunFromThread(thread: PlanRunThread): PlanRun | null {
+  const working = threadRuntimeIsActive(thread.runtime);
+  const at = Date.parse(thread.latestRun?.requestedAt ?? thread.latestRun?.startedAt ?? "");
+  if (!working && Number.isNaN(at)) return null;
+  const instanceId =
+    working && thread.runtime ? thread.runtime.providerInstanceId : thread.providerInstanceId;
+  return {
+    sourceKey: `${thread.environmentId}:${instanceId}`,
+    at: Number.isNaN(at) ? 0 : at,
+    working,
+  };
+}
+
 /** The latest run of every chat and subagent that has one, on the plan it ran on. */
-export function planRunsFromThreads(
-  threads: ReadonlyArray<
-    Pick<EnvironmentThreadShell, "environmentId" | "providerInstanceId" | "latestRun" | "runtime">
-  >,
-): PlanRun[] {
+export function planRunsFromThreads(threads: ReadonlyArray<PlanRunThread>): PlanRun[] {
   const runs: PlanRun[] = [];
   for (const thread of threads) {
-    const working = threadRuntimeIsActive(thread.runtime);
-    const at = Date.parse(thread.latestRun?.requestedAt ?? thread.latestRun?.startedAt ?? "");
-    if (!working && Number.isNaN(at)) continue;
-    const instanceId =
-      working && thread.runtime ? thread.runtime.providerInstanceId : thread.providerInstanceId;
-    runs.push({
-      sourceKey: `${thread.environmentId}:${instanceId}`,
-      at: Number.isNaN(at) ? 0 : at,
-      working,
-    });
+    let run = planRuns.get(thread);
+    if (run === undefined) {
+      run = planRunFromThread(thread);
+      planRuns.set(thread, run);
+    }
+    if (run !== null) runs.push(run);
   }
   return runs;
 }

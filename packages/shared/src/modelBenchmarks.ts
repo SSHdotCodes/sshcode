@@ -1678,5 +1678,34 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
         },
       },
     },
+    {
+      id: "claude-sonnet-5-6",
+      label: "Claude Sonnet 5.6",
+      aaSlug: "claude-sonnet-5-6",
+      scores: {},
+      outputTokensPerTask: 221098,
+      efforts: {
+        max: {
+          aaSlug: "claude-sonnet-5-6",
+          outputTokensPerTask: 221098,
+        },
+        xhigh: {
+          aaSlug: "claude-sonnet-5-6-xhigh",
+          outputTokensPerTask: 100196,
+        },
+        high: {
+          aaSlug: "claude-sonnet-5-6-high",
+          outputTokensPerTask: 56733,
+        },
+        medium: {
+          aaSlug: "claude-sonnet-5-6-medium",
+          outputTokensPerTask: 32059,
+        },
+        low: {
+          aaSlug: "claude-sonnet-5-6-low",
+          outputTokensPerTask: 24620,
+        },
+      },
+    },
   ],
 };

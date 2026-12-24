@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -9,6 +10,7 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
+  type ThreadMovedTo,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
@@ -18,15 +20,19 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadSearch from "./ThreadSearch.ts";
+import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as Config from "../config.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -98,6 +104,7 @@ const thread = (
     readonly title?: string;
     readonly archivedAt?: DateTime.Utc;
     readonly deletedAt?: DateTime.Utc;
+    readonly movedTo?: ThreadMovedTo;
   } = {},
 ): Extract<OrchestrationV2DomainEvent, { type: "thread.created" }> => ({
   id: EventId.make(`created:${threadId}`),
@@ -127,6 +134,7 @@ const thread = (
     settledAt: null,
     lastVisitedAt: null,
     deletedAt: overrides.deletedAt ?? null,
+    ...(overrides.movedTo ? { movedTo: overrides.movedTo } : {}),
   },
 });
 
@@ -335,6 +343,11 @@ it.layer(layerTest)("ThreadSearch", (it) => {
 
       const both = ThreadId.make("thread:both");
       const assistantOnly = ThreadId.make("thread:assistant");
+      const movedTo = {
+        environmentId: EnvironmentId.make("tower"),
+        threadId: ThreadId.make("thread:live"),
+        movedAt: DateTime.formatIso(at(1)),
+      };
       const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
         thread(both, project),
         message(both, "both-assistant", "assistant", "needle from the answer", { minute: 3 }),
@@ -346,7 +359,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
           streaming: true,
         }),
         message(assistantOnly, "assistant-system", "system", "needle system prompt"),
-        thread(ThreadId.make("thread:archived"), project, { archivedAt: at(1) }),
+        thread(ThreadId.make("thread:archived"), project, { archivedAt: at(1), movedTo }),
         message(ThreadId.make("thread:archived"), "archived", "user", "needle archived"),
         thread(ThreadId.make("thread:deleted"), project, { deletedAt: at(1) }),
         message(ThreadId.make("thread:deleted"), "deleted", "user", "needle deleted"),
@@ -362,6 +375,15 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         new Set([both, assistantOnly, ThreadId.make("thread:archived")]),
       );
       assert.isTrue(result.matches.find((m) => m.threadId === "thread:archived")?.archived);
+      assert.deepEqual(
+        result.matches.flatMap((match) => (match.movedTo ? [[match.threadId, match.movedTo]] : [])),
+        [
+          [
+            ThreadId.make("thread:archived"),
+            { environmentId: movedTo.environmentId, threadId: movedTo.threadId },
+          ],
+        ],
+      );
       assert.isFalse(
         result.matches.some(
           (m) => m.snippet.includes("still typing") || m.snippet.includes("system prompt"),
@@ -1004,6 +1026,42 @@ it.effect("repairs persisted caches on startup and restores newly visible thread
   }).pipe(Effect.provide(repairLayer)),
 );
 
+it.effect("says what an archived chat became from the first search after a restart", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const project = ProjectId.make("restart-moved");
+    const original = ThreadId.make("restart-original");
+    // Open again here, so it is a chat of its own.
+    const reopened = ThreadId.make("restart-reopened");
+    const movedTo = {
+      environmentId: EnvironmentId.make("tower"),
+      threadId: ThreadId.make("restart-live"),
+      movedAt: DateTime.formatIso(at(1)),
+    };
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(original, project, { archivedAt: at(1), movedTo }));
+    yield* commitSearchEvent(message(original, "restart-a", "user", "restartword"));
+    yield* commitSearchEvent(thread(reopened, project, { movedTo }));
+    yield* commitSearchEvent(message(reopened, "restart-b", "user", "restartword"));
+    yield* search.backfillBatch;
+    const moves = (from: typeof search) =>
+      from
+        .search({ query: "restartword", mode: "keyword" })
+        .pipe(
+          Effect.map(
+            ({ matches }) =>
+              new Map(matches.map((match) => [match.threadId, match.movedTo?.threadId])),
+          ),
+        );
+    const expected = new Map([
+      [original, movedTo.threadId],
+      [reopened, undefined],
+    ]);
+    assert.deepEqual(yield* moves(search), expected);
+    assert.deepEqual(yield* moves(yield* ThreadSearch.make), expected);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
 it.effect("keeps the repair watermark when a changed body fails decoding", () =>
   Effect.gen(function* () {
     const search = yield* ThreadSearch.ThreadSearch;
@@ -1102,4 +1160,326 @@ it.effect("keeps a persisted board note out of search results and activity", () 
     );
     assert.equal((yield* search.status).totalMessages, 1);
   }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect(
+  "refreshes only changed threads on live events and repair while preserving order, archive, and movedTo",
+  () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("inc-project");
+      const alpha = ThreadId.make("inc-alpha");
+      const beta = ThreadId.make("inc-beta");
+      yield* createProject(project);
+      yield* commitSearchEvent(thread(alpha, project, { title: "Alpha baseline" }));
+      yield* commitSearchEvent(thread(beta, project, { title: "Beta baseline" }));
+      yield* commitSearchEvent(message(alpha, "inc-a1", "user", "sharedkeyword", { minute: 1 }));
+      yield* commitSearchEvent(message(beta, "inc-b1", "user", "sharedkeyword", { minute: 2 }));
+      while (yield* search.backfillBatch) {}
+
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const threadQueries = () =>
+        spans.flatMap((span) => {
+          const q = span.attributes.get("db.query.text");
+          return typeof q === "string" && q.includes("FROM orchestration_v2_projection_threads t")
+            ? [q]
+            : [];
+        });
+      const fullScans = () =>
+        threadQueries().filter((q) => q.includes("ORDER BY activityAt DESC")).length;
+
+      yield* Effect.gen(function* () {
+        // Rename alpha via live event: incremental thread-scoped read, no full scan.
+        const renamed: OrchestrationV2DomainEvent = {
+          ...thread(alpha, project, { title: "Alpha renamed" }),
+          id: EventId.make("inc-rename-alpha"),
+          type: "thread.metadata-updated",
+          occurredAt: at(5),
+          payload: {
+            ...thread(alpha, project, { title: "Alpha renamed" }).payload,
+            updatedAt: at(5),
+          },
+        };
+        yield* commitSearchEvent(renamed);
+        yield* search.handle(renamed);
+        assert.equal(fullScans(), 0);
+        assert.isTrue(threadQueries().some((q) => q.includes("AND t.thread_id IN")));
+        assert.deepEqual(
+          (yield* search.search({ query: "Alpha renamed", mode: "keyword" })).matches.map(
+            (m) => m.threadId,
+          ),
+          [alpha],
+        );
+
+        // Archive beta with movedTo via repair: incremental read updates archived & movedTo.
+        const movedTo: ThreadMovedTo = {
+          environmentId: EnvironmentId.make("tower"),
+          threadId: ThreadId.make("inc-beta-live"),
+          movedAt: DateTime.formatIso(at(6)),
+        };
+        const archived: OrchestrationV2DomainEvent = {
+          ...thread(beta, project, { title: "Beta baseline", archivedAt: at(6), movedTo }),
+          id: EventId.make("inc-archive-beta"),
+          type: "thread.archived",
+          occurredAt: at(6),
+          payload: {
+            ...thread(beta, project, { title: "Beta baseline", archivedAt: at(6), movedTo })
+              .payload,
+            updatedAt: at(6),
+          },
+        };
+        yield* commitSearchEvent(archived);
+        yield* search.repair;
+        assert.equal(fullScans(), 0);
+        const afterArchive = yield* search.search({ query: "sharedkeyword", mode: "keyword" });
+        // Beta has newer activity (minute 2 > minute 1), so ordering stays [beta, alpha].
+        assert.deepEqual(
+          afterArchive.matches.map((m) => [m.threadId, m.archived, m.movedTo?.threadId]),
+          [
+            [beta, true, ThreadId.make("inc-beta-live")],
+            [alpha, false, undefined],
+          ],
+        );
+
+        // Unarchive beta: movedTo is cleared and archived flips back to false.
+        const unarchived: OrchestrationV2DomainEvent = {
+          ...thread(beta, project, { title: "Beta baseline" }),
+          id: EventId.make("inc-unarchive-beta"),
+          type: "thread.unarchived",
+          occurredAt: at(7),
+          payload: {
+            ...thread(beta, project, { title: "Beta baseline" }).payload,
+            archivedAt: null,
+            updatedAt: at(7),
+          },
+        };
+        yield* commitSearchEvent(unarchived);
+        yield* search.handle(unarchived);
+        assert.equal(fullScans(), 0);
+        const afterUnarchive = yield* search.search({ query: "sharedkeyword", mode: "keyword" });
+        assert.deepEqual(
+          afterUnarchive.matches.map((m) => [m.threadId, m.archived, m.movedTo]),
+          [
+            [beta, false, undefined],
+            [alpha, false, undefined],
+          ],
+        );
+      }).pipe(Effect.withTracer(tracer));
+    }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect(
+  "refreshes affected project threads on project rename, delete, and repository identity change",
+  () =>
+    Effect.gen(function* () {
+      const changesPubSub =
+        yield* PubSub.unbounded<ProjectEnrichmentService.ProjectEnrichmentChange>();
+      let repoDisplayName = "OldRepoName";
+      let refreshedAlias: Deferred.Deferred<void> | undefined;
+      const repoRoot = "/work/proj-rename";
+      const makeEnrichment = (displayName: string): ProjectEnrichmentService.ProjectEnrichment => ({
+        repositoryIdentity: {
+          canonicalKey: `github.com/org/${displayName.toLowerCase()}`,
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://github.com/org/${displayName.toLowerCase()}.git`,
+          },
+          displayName,
+        },
+        faviconPath: null,
+        repositoryIdentityResolved: true,
+      });
+      const enrichmentLayer = Layer.succeed(
+        ProjectEnrichmentService.ProjectEnrichmentService,
+        ProjectEnrichmentService.ProjectEnrichmentService.of({
+          peek: (root) =>
+            Effect.succeed(
+              root === repoRoot
+                ? makeEnrichment(repoDisplayName)
+                : { repositoryIdentity: null, faviconPath: null, repositoryIdentityResolved: true },
+            ),
+          request: () => Effect.void,
+          getAvailable: (root) =>
+            Effect.gen(function* () {
+              if (root === repoRoot && repoDisplayName === "FreshRepoAlias" && refreshedAlias) {
+                yield* Deferred.succeed(refreshedAlias, undefined);
+              }
+              return root === repoRoot
+                ? makeEnrichment(repoDisplayName)
+                : { repositoryIdentity: null, faviconPath: null, repositoryIdentityResolved: true };
+            }),
+          invalidate: () => Effect.void,
+          subscribeChanges: PubSub.subscribe(changesPubSub),
+        }),
+      );
+      const enrichedLayer = ThreadSearch.layer.pipe(
+        Layer.provide(enrichmentLayer),
+        Layer.provideMerge(ProjectionStore.layer),
+        Layer.provideMerge(ProjectStore.layer),
+        Layer.provideMerge(EventStore.layer),
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+        Layer.provide(policy),
+        Layer.provideMerge(configLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      const fakeSink = Layer.succeed(
+        EventSink.EventSinkV2,
+        EventSink.EventSinkV2.of({
+          latestSequence: () => Effect.succeed(0),
+          stream: () => Stream.empty,
+        } as never),
+      );
+
+      yield* Effect.gen(function* () {
+        const search = yield* ThreadSearch.ThreadSearch;
+        const projects = yield* ProjectStore.ProjectStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const projectA = ProjectId.make("proj-rename");
+        const projectB = ProjectId.make("proj-other");
+        const threadA = ThreadId.make("thread-proj-a");
+        const threadB = ThreadId.make("thread-proj-b");
+        yield* createProject(projectA);
+        yield* createProject(projectB);
+        yield* commitSearchEvent(thread(threadA, projectA, { title: "Thread A" }));
+        yield* commitSearchEvent(thread(threadB, projectB, { title: "Thread B" }));
+        while (yield* search.backfillBatch) {}
+
+        // Initially searchable by initial repository identity.
+        assert.deepEqual(
+          (yield* search.search({ query: "OldRepoName", mode: "keyword" })).matches.map(
+            (m) => m.threadId,
+          ),
+          [threadA],
+        );
+
+        const spans: Tracer.NativeSpan[] = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        });
+        const threadQueries = () =>
+          spans.flatMap((span) => {
+            const q = span.attributes.get("db.query.text");
+            return typeof q === "string" && q.includes("FROM orchestration_v2_projection_threads t")
+              ? [q]
+              : [];
+          });
+
+        yield* Effect.gen(function* () {
+          // Rename projectA and record a project event in orchestration_events.
+          yield* projects.apply({
+            sequence: 0,
+            eventId: EventId.make("project:updated:rename"),
+            aggregateKind: "project",
+            aggregateId: projectA,
+            occurredAt: DateTime.formatIso(at(10)),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.meta-updated",
+            payload: {
+              projectId: projectA,
+              title: "RenamedProjectTitle",
+              workspaceRoot: repoRoot,
+              defaultModelSelection: null,
+              scripts: [],
+              updatedAt: DateTime.formatIso(at(10)),
+            },
+          });
+          yield* sql`
+          INSERT INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+          ) VALUES (
+            'evt:project:rename', 'project', ${projectA}, 2, 'project.meta-updated',
+            ${DateTime.formatIso(at(10))}, 'user', '{}', '{}', 1
+          )
+        `;
+          yield* search.repair;
+          assert.isFalse(threadQueries().some((q) => q.includes("ORDER BY activityAt DESC")));
+          assert.isTrue(threadQueries().some((q) => q.includes("AND t.project_id IN")));
+          assert.deepEqual(
+            (yield* search.search({ query: "RenamedProjectTitle", mode: "keyword" })).matches.map(
+              (m) => m.threadId,
+            ),
+            [threadA],
+          );
+
+          // Repository identity change refreshes only the changed workspace root.
+          yield* search.start().pipe(Effect.provide(fakeSink));
+          // Let the initial startup refresh acquire and finish before measuring the enrichment change.
+          yield* search.repair;
+          spans.length = 0;
+          refreshedAlias = yield* Deferred.make<void>();
+          repoDisplayName = "FreshRepoAlias";
+          yield* PubSub.publish(changesPubSub, {
+            workspaceRoot: repoRoot,
+            enrichment: makeEnrichment(repoDisplayName),
+            repositoryIdentityResolved: true,
+          });
+          yield* TestClock.adjust("300 millis");
+          yield* Deferred.await(refreshedAlias);
+          // Acquiring the search mutex via repair ensures index.patchThreads has finished.
+          yield* search.repair;
+          assert.isTrue(threadQueries().some((q) => q.includes("AND p.workspace_root IN")));
+          assert.isFalse(threadQueries().some((q) => q.includes("ORDER BY activityAt DESC")));
+          assert.deepEqual(
+            (yield* search.search({ query: "FreshRepoAlias", mode: "keyword" })).matches.map(
+              (m) => m.threadId,
+            ),
+            [threadA],
+          );
+
+          // Deleting projectA via repair removes its threads while keeping projectB's threads.
+          yield* projects.apply({
+            sequence: 0,
+            eventId: EventId.make("project:deleted:a"),
+            aggregateKind: "project",
+            aggregateId: projectA,
+            occurredAt: DateTime.formatIso(at(15)),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.deleted",
+            payload: {
+              projectId: projectA,
+              deletedAt: DateTime.formatIso(at(15)),
+            },
+          });
+          yield* sql`
+          INSERT INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+          ) VALUES (
+            'evt:project:delete', 'project', ${projectA}, 3, 'project.deleted',
+            ${DateTime.formatIso(at(15))}, 'user', '{}', '{}', 1
+          )
+        `;
+          yield* search.repair;
+          assert.lengthOf(
+            (yield* search.search({ query: "Thread A", mode: "keyword" })).matches,
+            0,
+          );
+          assert.deepEqual(
+            (yield* search.search({ query: "Thread B", mode: "keyword" })).matches.map(
+              (m) => m.threadId,
+            ),
+            [threadB],
+          );
+        }).pipe(Effect.withTracer(tracer));
+      }).pipe(Effect.provide(enrichedLayer), Effect.scoped);
+    }),
 );

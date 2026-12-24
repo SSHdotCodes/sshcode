@@ -1117,6 +1117,48 @@ function mediaLimitFailure(limit: string) {
   });
 }
 
+/**
+ * agy (1.6.3) ends a turn it could not finish with a reply that is only this line, on an
+ * ordinary `end_turn`: "⚠ agent executor error: generating and executing: A response attempt
+ * was blocked by content safety filters\nOutput retries exhausted after 4 attempts".
+ */
+const EXECUTOR_ERROR_REPLY =
+  /^⚠\uFE0F?[^\S\r\n]*agent executor error: (?:generating and executing: )?([^\r\n]+(?:\r?\nOutput retries exhausted after \d+ attempts)?)(?:\s*\r?\nError ID: [\w-]{1,128})?$/u;
+
+function executorErrorFailure(reply: string) {
+  const message = reply.length > 4_096 ? undefined : EXECUTOR_ERROR_REPLY.exec(reply)?.[1]?.trim();
+  if (!message) return undefined;
+  if (/\bblocked by content safety filters\b/u.test(message)) {
+    return makeProviderFailure({
+      class: "provider_error",
+      code: "SAFETY",
+      message,
+      summary:
+        "Google's safety filter blocked every reply to this message. Try wording it differently.",
+      retryable: false,
+    });
+  }
+  return (
+    nativeApiFailure(message, false) ?? makeProviderFailure({ class: "provider_error", message })
+  );
+}
+
+/** What made agy try a model request again, from the text it records for the failed attempt. */
+export function antigravityRetryFailure(
+  detail: string,
+  now: DateTime.Utc,
+): OrchestrationV2ProviderFailure {
+  return (
+    antigravityPromptStopFailure({
+      stopReason: "error",
+      error: { code: -32603, message: detail },
+      reachedModel: true,
+      replyText: undefined,
+      now,
+    }) ?? makeProviderFailure({ class: "provider_error", message: detail, retryable: true })
+  );
+}
+
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 
 /** Maps JSON-RPC prompt errors carrying agy's inline media limit so the session retires. */
@@ -1217,7 +1259,7 @@ export function antigravityPromptStopFailure(input: {
     const cli = CLI_QUOTA_NOTICE.exec(message);
     resetAt = cli === null ? undefined : cliQuotaResetAt(cli, input.now);
     // The CLI's notice always names its wait.
-    if (resetAt === undefined) return undefined;
+    if (resetAt === undefined) return executorErrorFailure(message);
   }
   return makeProviderFailure({
     class: "usage_limit",

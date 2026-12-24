@@ -8,9 +8,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationReadScope,
+  AuthSessionId,
+  AuthStandardClientScopes,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
+import { deriveEnrollmentPsk, parseEnrollmentCode } from "@t3tools/shared/e2e/enrollment";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import {
   createNoiseHandshake,
@@ -18,11 +21,16 @@ import {
   sshCodeNoisePrologue,
 } from "@t3tools/shared/e2e/noise";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import type * as Socket from "effect/socket/Socket";
-import { HttpRouter, HttpServer } from "effect/http";
+import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 
+import { E2eRequestSession } from "../auth/E2eRequestSession.ts";
+import * as OwnerSession from "../auth/OwnerSession.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Config from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
@@ -34,6 +42,9 @@ import {
   HalfOpenTables,
   serveE2eSocket,
   type E2eSessionContext,
+  type E2eSocketOptions,
+  type PreviewChannel,
+  type SessionLogin,
 } from "./E2eSocket.ts";
 
 const primitives = nodeNoisePrimitives;
@@ -237,30 +248,58 @@ const environment = Layer.succeed(Environment.ServerEnvironment, {
 const startServer = (
   options: {
     readonly grants?: E2eChannelGrants["Service"];
+    readonly authenticateSession?: E2eSocketOptions<never>["authenticateSession"];
+    readonly servePreview?: (channel: PreviewChannel) => Effect.Effect<void>;
     readonly onRpc?: (context: E2eSessionContext, socket: Socket.Socket) => Effect.Effect<void>;
+    readonly exitAfterOnRpc?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
-    const probe = { rpcSessions: 0, rpcActive: 0 };
+    const probe = {
+      rpcSessions: 0,
+      rpcActive: 0,
+      httpHits: [] as number[],
+    };
     const tables = new HalfOpenTables();
-    const route = HttpRouter.add(
-      "GET",
-      E2E_SOCKET_PATH,
-      serveE2eSocket({
-        tables,
-        serveRpc: (context, socket) =>
+    const route = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const router = yield* HttpRouter.HttpRouter;
+        yield* router.add(
+          "GET",
+          "/api/assets/*",
           Effect.gen(function* () {
-            probe.rpcSessions++;
-            probe.rpcActive++;
-            if (options.onRpc) yield* options.onRpc(context, socket);
-            return yield* Effect.never;
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                probe.rpcActive--;
-              }),
-            ),
-          ),
+            const inside = yield* Effect.serviceOption(E2eRequestSession);
+            if (Option.isNone(inside)) return HttpServerResponse.empty({ status: 401 });
+            probe.httpHits.push(performance.now());
+            return HttpServerResponse.text("ok");
+          }),
+        );
+        yield* router.add(
+          "GET",
+          E2E_SOCKET_PATH,
+          serveE2eSocket({
+            tables,
+            router,
+            ...(options.authenticateSession
+              ? { authenticateSession: options.authenticateSession }
+              : {}),
+            ...(options.servePreview ? { servePreview: options.servePreview } : {}),
+            serveRpc: (context, socket) =>
+              Effect.gen(function* () {
+                probe.rpcSessions++;
+                probe.rpcActive++;
+                if (options.onRpc) yield* options.onRpc(context, socket);
+                if (options.exitAfterOnRpc) return;
+                return yield* Effect.never;
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    probe.rpcActive--;
+                  }),
+                ),
+              ),
+          }),
+        );
       }),
     );
     const core = Enrollment.layer.pipe(
@@ -294,8 +333,9 @@ const startServer = (
     const address = server.address;
     if (!("port" in address)) return yield* Effect.die("Expected TCP port");
     const store = Context.get(services, Devices.E2eDeviceStore);
+    const enrollment = Context.get(services, Enrollment.E2eEnrollment);
     const serverKey = yield* store.withIdentity((id) => id.publicKey());
-    return { port: address.port, probe, tables, store, serverKey };
+    return { port: address.port, probe, tables, store, enrollment, serverKey };
   });
 
 const addDevice = (store: Devices.E2eDeviceStore["Service"]) =>
@@ -539,4 +579,519 @@ it.live(
         }
       }),
     ),
+);
+
+// --- Part 2A: Removed/revoked/signed-out peer that stopped reading cannot run requests during refuse ---
+
+const openSession = (
+  port: number,
+  serverKey: Uint8Array,
+  identity: NoiseIdentity,
+  extraPayload: Record<string, unknown> = {},
+) =>
+  Effect.gen(function* () {
+    const raw = yield* Effect.promise(() => openRawWs(port));
+    const handshake = createNoiseHandshake(primitives, {
+      role: "initiator",
+      pattern: "XX",
+      identity,
+      prologue: sshCodeNoisePrologue("XX", environmentId),
+      expectedRemoteStaticKey: serverKey,
+    });
+    const m1 = concat(
+      [0x54, 0x33, 0x45, 0x32, 1, 1],
+      yield* Effect.promise(() => handshake.writeMessage()),
+    );
+    raw.write(encodeClientFrame(0x02, true, m1));
+    const m2 = yield* Effect.promise(() => raw.nextBinary(2_000));
+    expect(m2?.[0]).toBe(2);
+    yield* Effect.promise(() => handshake.readMessage(m2!.subarray(1)));
+    const m3 = concat(
+      [3],
+      yield* Effect.promise(() =>
+        handshake.writeMessage(encoder.encode(JSON.stringify(payload3(extraPayload)))),
+      ),
+    );
+    raw.write(encodeClientFrame(0x02, true, m3));
+    const finished = yield* Effect.promise(() => handshake.finish());
+    if (finished.state !== "ready") return yield* Effect.die("Expected ready handshake");
+    const transport = finished.result.transport;
+    const readyFrame = yield* Effect.promise(() => raw.nextBinary(2_000));
+    expect(readyFrame).toBeDefined();
+    const ready = JSON.parse(
+      new TextDecoder().decode((yield* Effect.promise(() => transport.receiveRecord(readyFrame!))).data),
+    );
+    expect(ready.t).toBe("ready");
+    return { raw, transport, handshake };
+  });
+
+const floodUntilBacklogged = (
+  raw: Awaited<ReturnType<typeof openRawWs>>,
+  sendRecord: (record: { kind: number; flags: number; streamId: number; data: Uint8Array }) => Effect.Effect<void>,
+  writtenCount: () => number,
+) =>
+  Effect.gen(function* () {
+    raw.socket.pause();
+    const credit = new Uint8Array(4);
+    new DataView(credit.buffer).setUint32(0, 64 * 1024);
+    let still = 0;
+    let acks = 0;
+    while (still < 3 && acks < 2_000 && !raw.isClosed()) {
+      const before = writtenCount();
+      yield* sendRecord({ kind: 7, flags: 0, streamId: 0, data: credit });
+      acks++;
+      for (let i = 0; i < 25 && writtenCount() === before; i++) {
+        yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 2)));
+      }
+      still = writtenCount() === before ? still + 1 : 0;
+    }
+    yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 50)));
+  });
+
+it.live(
+  "REGRESSION [P2-device]: removed device that stopped reading cannot run HTTP or RPC requests and drops at once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let written = 0;
+        const rpcReceivedAt: number[] = [];
+        const server = yield* startServer({
+          onRpc: (_context, socket) =>
+            Effect.gen(function* () {
+              const reader = yield* socket.reader;
+              const writer = yield* socket.writer;
+              yield* Effect.forkScoped(
+                Effect.forever(
+                  Effect.flatMap(reader.pull, () =>
+                    Effect.sync(() => {
+                      rpcReceivedAt.push(performance.now());
+                    }),
+                  ),
+                ).pipe(Effect.ignore),
+              );
+              while (true) {
+                yield* writer.write(new Uint8Array(NodeCrypto.randomBytes(64 * 1024)));
+                written++;
+              }
+            }).pipe(Effect.scoped, Effect.ignore),
+        });
+        const { identity, device } = yield* addDevice(server.store);
+        const { raw, transport, handshake } = yield* openSession(
+          server.port,
+          server.serverKey,
+          identity,
+        );
+        try {
+          const send = (record: Parameters<typeof transport.sendRecord>[0]) =>
+            Effect.promise(async () => {
+              raw.write(encodeClientFrame(0x02, true, await transport.sendRecord(record)));
+            });
+          yield* floodUntilBacklogged(raw, send, () => written);
+          expect(server.probe.rpcActive).toBe(1);
+          const removedAt = performance.now();
+          yield* server.store.removeDevice(device.id);
+          for (let i = 0; i < 6; i++) {
+            yield* send({
+              kind: 3,
+              flags: 1,
+              streamId: 1 + i * 2,
+              data: encoder.encode(JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false })),
+            });
+            yield* send({
+              kind: 1,
+              flags: 3,
+              streamId: 0,
+              data: encoder.encode(`{"rpc":${i}}`),
+            });
+            yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 50)));
+          }
+          expect(server.probe.httpHits.filter((at) => at > removedAt)).toEqual([]);
+          expect(rpcReceivedAt.filter((at) => at > removedAt)).toEqual([]);
+          // Backlogged socket drops immediately rather than waiting REFUSE_MS (1,000 ms).
+          expect(server.probe.rpcActive).toBe(0);
+          const deadline = performance.now() + 400;
+          while (!raw.isClosed() && performance.now() < deadline) {
+            raw.socket.resume();
+            yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 10)));
+          }
+          expect(raw.isClosed()).toBe(true);
+        } finally {
+          handshake.close();
+          transport.close();
+          raw.destroy();
+        }
+      }),
+    ),
+  30_000,
+);
+
+it.live(
+  "REGRESSION [P2-session]: signed-out session-mode login that stopped reading cannot run HTTP or RPC requests and drops at once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let written = 0;
+        const rpcReceivedAt: number[] = [];
+        const loginInvalidated = yield* Deferred.make<void>();
+        const login: SessionLogin = {
+          session: {
+            sessionId: AuthSessionId.make("sess-p2"),
+            subject: "cloud-user:p2",
+            method: "bearer-access-token",
+            scopes: AuthStandardClientScopes,
+          },
+          invalidated: Deferred.await(loginInvalidated),
+        };
+        const server = yield* startServer({
+          authenticateSession: () => Effect.succeed(login),
+          onRpc: (_context, socket) =>
+            Effect.gen(function* () {
+              const reader = yield* socket.reader;
+              const writer = yield* socket.writer;
+              yield* Effect.forkScoped(
+                Effect.forever(
+                  Effect.flatMap(reader.pull, () =>
+                    Effect.sync(() => {
+                      rpcReceivedAt.push(performance.now());
+                    }),
+                  ),
+                ).pipe(Effect.ignore),
+              );
+              while (true) {
+                yield* writer.write(new Uint8Array(NodeCrypto.randomBytes(64 * 1024)));
+                written++;
+              }
+            }).pipe(Effect.scoped, Effect.ignore),
+        });
+        const identity = newIdentity();
+        const { raw, transport, handshake } = yield* openSession(
+          server.port,
+          server.serverKey,
+          identity,
+          { session: { url: "/ws?wsTicket=t", dpop: "p" } },
+        );
+        try {
+          const send = (record: Parameters<typeof transport.sendRecord>[0]) =>
+            Effect.promise(async () => {
+              raw.write(encodeClientFrame(0x02, true, await transport.sendRecord(record)));
+            });
+          yield* floodUntilBacklogged(raw, send, () => written);
+          const signedOutAt = performance.now();
+          yield* Deferred.succeed(loginInvalidated, undefined);
+          yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 20)));
+          for (let i = 0; i < 6; i++) {
+            yield* send({
+              kind: 3,
+              flags: 1,
+              streamId: 1 + i * 2,
+              data: encoder.encode(JSON.stringify({ m: "GET", p: `/api/assets/${i}`, h: [], ws: false })),
+            });
+            yield* send({
+              kind: 1,
+              flags: 3,
+              streamId: 0,
+              data: encoder.encode(`{"rpc":${i}}`),
+            });
+            yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 50)));
+          }
+          expect(server.probe.httpHits.filter((at) => at > signedOutAt)).toEqual([]);
+          expect(rpcReceivedAt.filter((at) => at > signedOutAt)).toEqual([]);
+          expect(server.probe.rpcActive).toBe(0);
+        } finally {
+          handshake.close();
+          transport.close();
+          raw.destroy();
+        }
+      }),
+    ),
+  30_000,
+);
+
+it.live(
+  "REGRESSION [P2-channel]: revoked channel whose peer stopped reading stops handling messages and drops at once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let written = 0;
+        const previewMessagesAt: number[] = [];
+        const grantRevoked = yield* Deferred.make<void>();
+        const channelReady = yield* Deferred.make<void>();
+        const login: SessionLogin = {
+          session: {
+            sessionId: AuthSessionId.make("sess-ch-p2"),
+            subject: "cloud-user:ch-p2",
+            method: "bearer-access-token",
+            scopes: AuthStandardClientScopes,
+          },
+          invalidated: Effect.never,
+        };
+        const server = yield* startServer({
+          grants: {
+            has: () => false,
+            open: () =>
+              Effect.succeed({
+                kind: "open" as const,
+                grant: {
+                  login,
+                  deviceId: "sess-ch-p2",
+                  scopes: AuthStandardClientScopes,
+                  channelTarget: "preview" as const,
+                  revoked: Deferred.await(grantRevoked),
+                  allows: () => Effect.succeed(true),
+                },
+              }),
+            request: () => Effect.succeed({ t: "channel-refused", reason: "target" }),
+            sessionClosed: () => Effect.void,
+          },
+          servePreview: (channel) =>
+            Effect.gen(function* () {
+              yield* Effect.promise(() => channel.stream.respond({ s: 101 }));
+              yield* Deferred.succeed(channelReady, undefined);
+              yield* Effect.forkScoped(
+                Effect.forever(
+                  Effect.flatMap(Queue.take(channel.messages), (event) =>
+                    Effect.sync(() => {
+                      event.take();
+                      previewMessagesAt.push(performance.now());
+                    }),
+                  ),
+                ),
+              );
+              while (true) {
+                yield* Effect.promise(() =>
+                  channel.stream.writeMessage(new Uint8Array(NodeCrypto.randomBytes(64 * 1024))),
+                );
+                written++;
+              }
+            }).pipe(Effect.scoped, Effect.ignore),
+        });
+        const channelIdentity = newIdentity();
+        const { raw, transport, handshake } = yield* openSession(
+          server.port,
+          server.serverKey,
+          channelIdentity,
+          { channel: true },
+        );
+        try {
+          const send = (record: Parameters<typeof transport.sendRecord>[0]) =>
+            Effect.promise(async () => {
+              raw.write(encodeClientFrame(0x02, true, await transport.sendRecord(record)));
+            });
+          yield* send({
+            kind: 3,
+            flags: 0,
+            streamId: 1,
+            data: encoder.encode(JSON.stringify({ m: "GET", p: "/api/preview/stream", h: [], ws: true })),
+          });
+          yield* Deferred.await(channelReady);
+          // Pause reading and feed both session credit (stream 0) and stream 1 credit.
+          raw.socket.pause();
+          const credit = new Uint8Array(4);
+          new DataView(credit.buffer).setUint32(0, 64 * 1024);
+          let still = 0;
+          let acks = 0;
+          while (still < 3 && acks < 2_000 && !raw.isClosed()) {
+            const before = written;
+            yield* send({ kind: 7, flags: 0, streamId: 0, data: credit });
+            yield* send({ kind: 7, flags: 0, streamId: 1, data: credit });
+            acks++;
+            for (let i = 0; i < 25 && written === before; i++) {
+              yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 2)));
+            }
+            still = written === before ? still + 1 : 0;
+          }
+          yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 50)));
+          const revokedAt = performance.now();
+          yield* Deferred.succeed(grantRevoked, undefined);
+          raw.socket.resume();
+          const closedInMs = yield* Effect.promise(async () => {
+            await Promise.race([raw.closedDone, new Promise<void>((r) => setTimeout(r, 1_500))]);
+            return performance.now() - revokedAt;
+          });
+          expect(raw.isClosed()).toBe(true);
+          expect(closedInMs).toBeLessThan(500);
+          expect(previewMessagesAt.filter((at) => at > revokedAt)).toEqual([]);
+        } finally {
+          handshake.close();
+          transport.close();
+          raw.destroy();
+        }
+      }),
+    ),
+  30_000,
+);
+
+it.live(
+  "normal close still delivers goodbye on removal/sign-out and delivers the final RPC message on clean exit",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // 1. Clean serveRpc exit delivers its last RPC message before closing.
+        const cleanServer = yield* startServer({
+          exitAfterOnRpc: true,
+          onRpc: (_context, socket) =>
+            Effect.gen(function* () {
+              const writer = yield* socket.writer;
+              yield* writer.write("final-rpc-message");
+            }).pipe(Effect.scoped, Effect.ignore),
+        });
+        const cleanDevice = yield* addDevice(cleanServer.store);
+        const cleanClient = yield* openSession(
+          cleanServer.port,
+          cleanServer.serverKey,
+          cleanDevice.identity,
+        );
+        try {
+          const lastBinary = yield* Effect.promise(() => cleanClient.raw.nextBinary(2_000));
+          expect(lastBinary).toBeDefined();
+          const lastRecord = yield* Effect.promise(() =>
+            cleanClient.transport.receiveRecord(lastBinary!),
+          );
+          expect(lastRecord.kind).toBe(1);
+          expect(new TextDecoder().decode(lastRecord.data)).toBe("final-rpc-message");
+          yield* Effect.promise(() =>
+            Promise.race([cleanClient.raw.closedDone, new Promise<void>((r) => setTimeout(r, 2_000))]),
+          );
+          expect(cleanClient.raw.isClosed()).toBe(true);
+        } finally {
+          cleanClient.handshake.close();
+          cleanClient.transport.close();
+          cleanClient.raw.destroy();
+        }
+
+        // 2. Normal device removal and session-mode sign-out still deliver CONTROL close goodbye.
+        const loginInvalidated = yield* Deferred.make<void>();
+        const login: SessionLogin = {
+          session: {
+            sessionId: AuthSessionId.make("sess-normal-close"),
+            subject: "cloud-user:normal",
+            method: "bearer-access-token",
+            scopes: AuthStandardClientScopes,
+          },
+          invalidated: Deferred.await(loginInvalidated),
+        };
+        const server = yield* startServer({
+          authenticateSession: () => Effect.succeed(login),
+        });
+        const { identity, device } = yield* addDevice(server.store);
+        const devClient = yield* openSession(server.port, server.serverKey, identity);
+        const sessClient = yield* openSession(server.port, server.serverKey, newIdentity(), {
+          session: { url: "/ws?wsTicket=t", dpop: "p" },
+        });
+        try {
+          yield* server.store.removeDevice(device.id);
+          const devByeFrame = yield* Effect.promise(() => devClient.raw.nextBinary(2_000));
+          expect(devByeFrame).toBeDefined();
+          const devBye = JSON.parse(
+            new TextDecoder().decode(
+              (yield* Effect.promise(() => devClient.transport.receiveRecord(devByeFrame!))).data,
+            ),
+          );
+          expect(devBye).toMatchObject({ t: "close", reason: "device-removed" });
+
+          yield* Deferred.succeed(loginInvalidated, undefined);
+          const sessByeFrame = yield* Effect.promise(() => sessClient.raw.nextBinary(2_000));
+          expect(sessByeFrame).toBeDefined();
+          const sessBye = JSON.parse(
+            new TextDecoder().decode(
+              (yield* Effect.promise(() => sessClient.transport.receiveRecord(sessByeFrame!))).data,
+            ),
+          );
+          expect(sessBye).toMatchObject({ t: "close", reason: "session-invalid" });
+        } finally {
+          devClient.handshake.close();
+          devClient.transport.close();
+          devClient.raw.destroy();
+          sessClient.handshake.close();
+          sessClient.transport.close();
+          sessClient.raw.destroy();
+        }
+      }),
+    ),
+  30_000,
+);
+
+// --- Part 2B: Junk M1 flood during enrollment cannot lock out the real device ---
+
+it.live(
+  "REGRESSION [P3]: a flood of >20/s junk enrollment M1s on loopback does not lock out the real device",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* startServer();
+        const reply = yield* server.enrollment
+          .start({ mode: "typed" })
+          .pipe(Effect.provideService(OwnerSession.OwnerSession, { source: "control" }));
+        if (reply.mode !== "typed") return yield* Effect.die("Expected typed enrollment");
+
+        // Flood 40 junk 54-byte M1 frames on loopback well within one second.
+        yield* Effect.promise(async () => {
+          const batch = Array.from({ length: 40 }, async () => {
+            const raw = await openRawWs(server.port);
+            raw.write(
+              encodeClientFrame(
+                0x02,
+                true,
+                concat([0x54, 0x33, 0x45, 0x32, 1, 2], primitives.randomBytes(48)),
+              ),
+            );
+            await raw.nextFrame(300);
+            raw.destroy();
+          });
+          await Promise.all(batch);
+        });
+
+        // The real device must still enroll immediately over loopback instead of getting 1008.
+        const identity = newIdentity();
+        const secret = parseEnrollmentCode(reply.typedCode);
+        const psk = deriveEnrollmentPsk(primitives, secret, environmentId);
+        const raw = yield* Effect.promise(() => openRawWs(server.port));
+        const handshake = createNoiseHandshake(primitives, {
+          role: "initiator",
+          pattern: "XXpsk3",
+          psk,
+          identity,
+          prologue: sshCodeNoisePrologue("XXpsk3", environmentId),
+        });
+        try {
+          const m1 = concat(
+            [0x54, 0x33, 0x45, 0x32, 1, 2],
+            yield* Effect.promise(() => handshake.writeMessage()),
+          );
+          raw.write(encodeClientFrame(0x02, true, m1));
+          const m2 = yield* Effect.promise(() => raw.nextBinary(2_000));
+          expect(m2?.[0]).toBe(2);
+          yield* Effect.promise(() => handshake.readMessage(m2!.subarray(1)));
+          const m3 = concat(
+            [3],
+            yield* Effect.promise(() =>
+              handshake.writeMessage(
+                encoder.encode(
+                  JSON.stringify(
+                    payload3({ enroll: { label: "Real phone", kind: "ios" } }),
+                  ),
+                ),
+              ),
+            ),
+          );
+          raw.write(encodeClientFrame(0x02, true, m3));
+          const initiated = yield* Effect.promise(() => handshake.finish());
+          if (initiated.state !== "awaiting-responder") {
+            return yield* Effect.die("Expected awaiting-responder");
+          }
+          const readyFrame = yield* Effect.promise(() => raw.nextBinary(2_000));
+          expect(readyFrame).toBeDefined();
+          const confirmed = yield* Effect.promise(() => initiated.confirm(readyFrame!));
+          const ready = JSON.parse(new TextDecoder().decode(confirmed.firstRecord.data));
+          expect(ready.t).toBe("ready");
+          confirmed.result.transport.close();
+        } finally {
+          secret.bytes.fill(0);
+          psk.fill(0);
+          handshake.close();
+          raw.destroy();
+        }
+      }),
+    ),
+  30_000,
 );

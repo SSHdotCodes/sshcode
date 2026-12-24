@@ -20,7 +20,8 @@ export function useProjectScans(environmentIds: readonly EnvironmentId[]) {
             environmentId,
             data: Option.getOrNull(AsyncResult.value(result)),
             error: result._tag === "Failure" ? formatEnvironmentQueryError(result.cause) : null,
-            isPending: result.waiting || result._tag === "Initial",
+            isPending:
+              result.waiting || result._tag === "Initial" || AsyncResult.isInterrupted(result),
             refresh: () => registry.refresh(atom),
           };
         }),

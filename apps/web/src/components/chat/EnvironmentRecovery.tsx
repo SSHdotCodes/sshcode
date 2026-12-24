@@ -1,5 +1,6 @@
 import {
   connectionRecovery,
+  UNKNOWN_COMPUTER,
   type EnvironmentConnectionPresentation,
 } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -65,9 +66,25 @@ export function environmentRecoveryBannerItem(input: {
 }
 
 /**
+ * A chat that is still loading, usually over before this fades in. One the server doesn't know
+ * yet is asked for again for some seconds: it may have been made a moment ago somewhere else.
+ */
+export function LookingForChat() {
+  return (
+    <p
+      role="status"
+      data-slot="looking-for-chat"
+      className="flex h-full min-h-0 w-full flex-1 items-center justify-center bg-background px-6 text-sm text-muted-foreground transition-opacity delay-1000 duration-150 starting:opacity-0"
+    >
+      Looking for this chat…
+    </p>
+  );
+}
+
+/**
  * What a chat route shows in place of a chat it has never loaded while its environment
- * is unreachable. A quiet first connect usually lands within a moment, so it keeps the
- * frame empty rather than flashing a notice.
+ * is unreachable. A quiet first connect usually lands within a moment, so it says nothing
+ * about the computer.
  */
 export function EnvironmentRecoveryScreen(props: {
   readonly label: string;
@@ -76,7 +93,7 @@ export function EnvironmentRecoveryScreen(props: {
 }) {
   const recovery = connectionRecovery(props.connection, props.label);
   if (recovery === null || (recovery.kind === "reconnecting" && recovery.action === null)) {
-    return null;
+    return <LookingForChat />;
   }
   // Update guidance is the next step itself; a raw failure stays in Connections.
   const note =
@@ -106,6 +123,26 @@ export function EnvironmentRecoveryScreen(props: {
           {recovery.action}
         </Button>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * A chat link to a computer this app has no connection to. It waits a moment before showing,
+ * because computers can still be registering while the app starts.
+ */
+export function UnknownComputerScreen(props: { readonly onOpenConnections: () => void }) {
+  return (
+    <div
+      role="status"
+      data-slot="unknown-computer"
+      className="flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center gap-1.5 bg-background px-6 text-center transition-opacity delay-1000 duration-150 starting:opacity-0"
+    >
+      <p className="max-w-md text-sm font-medium text-foreground">{UNKNOWN_COMPUTER.title}</p>
+      <p className="max-w-md text-xs text-muted-foreground">{UNKNOWN_COMPUTER.detail}</p>
+      <Button size="xs" variant="outline" className="mt-2" onClick={props.onOpenConnections}>
+        {UNKNOWN_COMPUTER.action}
+      </Button>
     </div>
   );
 }

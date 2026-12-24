@@ -70,6 +70,56 @@ describe("shared skills library", () => {
     }),
   );
 
+  it.effect("shows a Git origin without the token pasted into its URL", () =>
+    Effect.sync(() => {
+      const root = makeTempDir("sshcode-skills-");
+      const home = NodePath.join(root, "home");
+      const state = NodePath.join(root, "state");
+      writeSkill(NodePath.join(home, ".agents", "skills", "review"), "review", "Review");
+      NodeFS.mkdirSync(state, { recursive: true });
+      const url = "https://user:fake-skill-token@github.com/org/skills.git?access_token=fake";
+      NodeFS.writeFileSync(
+        NodePath.join(state, "shared-skills.json"),
+        JSON.stringify({ version: 1, disabled: [], managed: { review: { source: "git", url } } }),
+      );
+      const list = readLibrary(home, state);
+      expect(list.skills[0]?.origin).toBe("https://github.com/org/skills.git");
+      expect(JSON.stringify(list)).not.toContain("fake-skill-token");
+    }),
+  );
+
+  it.effect("keeps both records when two Git additions run at once", () =>
+    Effect.gen(function* () {
+      const root = makeTempDir("sshcode-skills-");
+      const home = NodePath.join(root, "home");
+      const state = NodePath.join(root, "state");
+      const repos = ["first", "second"].map((name) => {
+        const repo = NodePath.join(root, "repos", name);
+        writeSkill(repo, name, "From git");
+        git(["init", "-b", "main"], repo);
+        git(["add", "SKILL.md"], repo);
+        git(["commit", "-m", "skill"], repo);
+        return repo;
+      });
+      yield* Effect.promise(() =>
+        Promise.all(
+          repos.map((url) =>
+            applySharedSkillsCommand({
+              homeDir: home,
+              stateDir: state,
+              command: { type: "addGit", url },
+            }),
+          ),
+        ),
+      );
+      const skills = readLibrary(home, state).skills;
+      expect(skills.map((skill) => [skill.name, skill.canRemove])).toEqual([
+        ["first", true],
+        ["second", true],
+      ]);
+    }),
+  );
+
   it.effect("adds, turns off, updates, and removes only skills this section installed", () =>
     Effect.gen(function* () {
       const root = makeTempDir("sshcode-skills-");

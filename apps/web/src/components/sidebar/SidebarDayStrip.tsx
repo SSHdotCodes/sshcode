@@ -1,11 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import { buildDayActivity, dayActivitySummary } from "@t3tools/client-runtime/day-activity";
+import { createDayActivityReader, dayActivitySummary } from "@t3tools/client-runtime/day-activity";
 import { harnessIdentityTint } from "@t3tools/shared/harnessMascots";
-import { memo, useMemo } from "react";
+import { memo, useDeferredValue, useMemo, useState } from "react";
 
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { useThreadShells } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
+import { subagentDayRunsAtom } from "../../state/threads";
 
 const HOURS = 24;
 const HOUR = 3_600_000;
@@ -42,12 +43,20 @@ function leadTint(
  */
 export const SidebarDayStrip = memo(function SidebarDayStrip() {
   // Subagents count too, though the list above hides them.
-  const threads = useThreadShells(true, true);
+  const chats = useThreadShells();
+  const subagentRuns = useAtomValue(subagentDayRunsAtom);
+  const latestThreads = useMemo(() => [...chats, ...subagentRuns], [chats, subagentRuns]);
+  // Counting every chat again can wait for a key press or a frame.
+  const threads = useDeferredValue(latestThreads);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const now = useNowMinuteMs();
   // The current hour is the last of the 24.
   const start = new Date(now).setMinutes(0, 0, 0) - (HOURS - 1) * HOUR;
-  const activity = useMemo(() => buildDayActivity(threads, now, start), [now, start, threads]);
+  const [readDayActivity] = useState(createDayActivityReader);
+  const activity = useMemo(
+    () => readDayActivity(threads, now, start),
+    [now, readDayActivity, start, threads],
+  );
   // The colour of whichever provider did the most of the day's work.
   const tint = leadTint(presentations, activity.leadSource);
   const summary = dayActivitySummary(activity);
@@ -81,7 +90,7 @@ export const SidebarDayStrip = memo(function SidebarDayStrip() {
       </div>
       <span
         aria-hidden
-        className="hidden shrink-0 text-muted-foreground/75 tabular-nums @[19rem]:inline"
+        className="hidden shrink-0 text-muted-foreground tabular-nums @[19rem]:inline"
       >
         {summary}
       </span>

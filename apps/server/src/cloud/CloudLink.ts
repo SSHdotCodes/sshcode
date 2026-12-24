@@ -1737,9 +1737,15 @@ const make = Effect.gen(function* () {
       }
 
       const keyPair = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
-      // Under require the answer looks the same, but the credential is random and no
-      // pairing row exists, so `/oauth/token` refuses it with the declared 401 (A-E7a.5).
-      const issued = E2eRequire.currentOf(Option.getOrUndefined(requireService)).enforced
+      // Under require, only the owner's currently trusted phone key gets a real pairing link;
+      // any other key gets a random dummy credential with no pairing row, so `/oauth/token`
+      // refuses it with the declared 401 (A-E7a.5).
+      const requirePolicy = E2eRequire.currentOf(Option.getOrUndefined(requireService));
+      const issued = E2eRequire.refusesSubject(
+        requirePolicy,
+        "cloud-connect",
+        proof.clientProofKeyThumbprint,
+      )
         ? {
             credential: Buffer.from(nodeNoisePrimitives.randomBytes(24)).toString("base64url"),
             expiresAt: DateTime.add(now, { minutes: 2 }),

@@ -302,7 +302,10 @@ it.effect(
       if (exit._tag !== "Success") {
         assert.fail(`Expected a validation refusal, got ${String(exit)}`);
       }
-      assert.equal(exit.value.text, "The task changed while checks ran. Nothing changed.");
+      assert.equal(
+        exit.value.text,
+        "The task changed while checks ran. Nothing changed; call merge_task again.",
+      );
       assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));
     }),
 );

@@ -69,8 +69,8 @@ export function RelayClientInstallDialog() {
           </DialogTitle>
           <DialogDescription>
             {isInstalling
-              ? "SSHCode is preparing this environment for secure access through T3 Connect."
-              : "SSHCode needs the relay client to make this environment available through T3 Connect."}
+              ? "SSHCode is preparing this computer for secure access through T3 Connect."
+              : "SSHCode needs the relay client to make this computer available through T3 Connect."}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel scrollFade={false}>

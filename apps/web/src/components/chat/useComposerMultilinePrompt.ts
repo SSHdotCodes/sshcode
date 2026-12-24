@@ -4,6 +4,8 @@ import { observeResize } from "../../lib/observeResize";
 export function measureComposerMultilinePrompt(body: HTMLElement): boolean | null {
   const editor = body.querySelector<HTMLElement>('[data-testid="composer-editor"]');
   if (!editor || editor.clientWidth === 0) return null;
+  // Every block starts a line, and measuring all the lines of a long draft slows each key.
+  if (editor.childElementCount > 1) return true;
 
   const bodyStyle = getComputedStyle(body);
   const expandedWidth =
@@ -29,12 +31,17 @@ export function useComposerMultilinePrompt(body: HTMLElement | null): boolean {
     // Measuring reads layout, so one measurement per frame runs after all of the frame's DOM
     // writes instead of forcing a layout after each mutation.
     let frame: number | null = null;
+    // Set only on a change: React redoes the whole composer for an equal value that arrives
+    // right after another update, which is every key.
+    let shown: boolean | null = null;
     const measure = () => {
       if (frame !== null) return;
       frame = requestAnimationFrame(() => {
         frame = null;
         const next = measureComposerMultilinePrompt(body);
-        if (next !== null) setIsMultiline(next);
+        if (next === null || next === shown) return;
+        shown = next;
+        setIsMultiline(next);
       });
     };
     measure();

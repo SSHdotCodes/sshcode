@@ -476,6 +476,7 @@ describe("Muse standing instructions persistence", () => {
 
           const finalizationReached = yield* Deferred.make<void>();
           const releaseFinalization = yield* Deferred.make<void>();
+          let asked = 0;
           yield* runExecution.startRootRun({
             commandId: CommandId.make("cmd:muse-review:1"),
             appThread: seeded.appThread,
@@ -490,9 +491,14 @@ describe("Muse standing instructions persistence", () => {
             providerTurnOrdinal: 1,
             nativeThreadHasTurns: false,
             shouldFinalizeRun: () =>
-              Deferred.succeed(finalizationReached, undefined).pipe(
-                Effect.andThen(Deferred.await(releaseFinalization)),
-                Effect.as(true),
+              Effect.suspend(() =>
+                // The first ask comes when the turn is reported: a Stop may have come before it.
+                asked++ === 0
+                  ? Effect.succeed(true)
+                  : Deferred.succeed(finalizationReached, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseFinalization)),
+                      Effect.as(true),
+                    ),
               ),
             message: {
               messageId: seeded.messageId,

@@ -144,7 +144,7 @@ export function createAutocorrectEngine(options: AutocorrectEngineOptions): Auto
       if (!isPersonalWordProtected(word)) continue;
       extraTargets.set(word, count * 500_000);
     }
-    personalTargetIndex = extraTargets.size > 0 ? new SymSpellIndex(extraTargets) : null;
+    personalTargetIndex = extraTargets.size > 0 ? SymSpellIndex.of(extraTargets) : null;
     return personalTargetIndex;
   };
 

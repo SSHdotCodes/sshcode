@@ -21,6 +21,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpSessionRegistryTestkit from "../../mcp/McpSessionRegistry.testkit.ts";
+import * as QuietRuns from "../../scheduledTasks/QuietRuns.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -280,6 +281,7 @@ export function layerWithRegistry<Error>(
       MigrationError | PlatformError.PlatformError | SqlError
     >;
     readonly eventStoreLayer?: typeof EventStore.layer;
+    readonly projectionStoreLayer?: typeof ProjectionStore.layer;
     readonly runEffectWorker?: boolean;
     readonly accountProviders?: ReadonlyArray<ServerProvider>;
     readonly getProvidersForUsageLimits?: Parameters<typeof ProviderRegistryMock.layer>[1];
@@ -332,7 +334,7 @@ export function layerWithRegistry<Error>(
     }).pipe(Layer.orDie);
   const layerStores = Layer.mergeAll(
     options.eventStoreLayer ?? EventStore.layer,
-    ProjectionStore.layer,
+    options.projectionStoreLayer ?? ProjectionStore.layer,
     ProjectStore.layer,
     CommandReceiptStore.layer,
     EffectOutbox.layer,
@@ -372,7 +374,7 @@ export function layerWithRegistry<Error>(
     Layer.provide(Layer.mergeAll(layerCheckpointStore, IdAllocator.layer)),
   );
   const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
-    Layer.provide(IdAllocator.layer),
+    Layer.provide(Layer.merge(IdAllocator.layer, layerServerConfig)),
   );
   const layerPersistence = Layer.mergeAll(
     layerStores,
@@ -525,9 +527,14 @@ export function layerWithRegistry<Error>(
           ),
         )
       : Layer.empty;
+  const layerQuietRunsProvided = QuietRuns.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerStores, layerEventSinkProvided, layerDatabase)),
+  );
   const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerQuietRunsProvided,
+        layerStores,
         layerHandoffBriefsProvided,
         layerRunFinalizationServiceProvided,
         layerCheckpointRollbackServiceProvided,

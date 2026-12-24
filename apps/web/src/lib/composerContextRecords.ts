@@ -22,6 +22,7 @@ import type {
 import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
+  clampContextText,
   collectComposerContextReferences,
   sanitizeComposerContextLabel,
   toKindScopedComposerContextId,
@@ -47,18 +48,6 @@ import type { ReviewCommentContext } from "~/reviewCommentContext";
  */
 
 const PREVIEW_LABEL_MAX_CHARS = 48;
-
-/**
- * A review selection can be arbitrarily large, but the wire schema bounds `text` and `diff`.
- * Clamp at the same boundary so an oversized selection still sends, marked where it was cut,
- * rather than failing to encode at send time.
- */
-const TRUNCATION_MARKER = "\n… truncated …";
-
-function clampContextText(value: string, max: number): string {
-  if (value.length <= max) return value;
-  return `${value.slice(0, Math.max(0, max - TRUNCATION_MARKER.length))}${TRUNCATION_MARKER}`;
-}
 
 type ReviewCommentPresentation = ReviewCommentContext | ReviewCommentContextRecord;
 

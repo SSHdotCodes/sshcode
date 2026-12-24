@@ -142,8 +142,8 @@ export function summarizeT3ToolCalls(
       const threads = new Set(threadIds).size;
       const object = targetsKnown
         ? messages === threads && messages > 1
-          ? `messages to ${quantity(threads, "thread")}`
-          : `${quantity(messages, "message")} to ${quantity(threads, "thread")}`
+          ? `messages to ${quantity(threads, "chat")}`
+          : `${quantity(messages, "message")} to ${quantity(threads, "chat")}`
         : quantity(messages, "message");
       label = phrase("Sent", "send", object);
       break;
@@ -164,12 +164,12 @@ export function summarizeT3ToolCalls(
           });
         });
       label = resultsKnown
-        ? `Created ${quantity(new Set(createdIds).size, "thread")}`
-        : `Requested thread creation ${times}`;
+        ? `Created ${quantity(new Set(createdIds).size, "chat")}`
+        : `Asked for new chats ${times}`;
       break;
     }
     case "delegate":
-      label = phrase("Delegated", "delegate", quantity(countEntities(entityIds("taskId")), "task"));
+      label = phrase("Started", "start", quantity(countEntities(entityIds("taskId")), "subagent"));
       break;
     case "council":
       label = phrase("Consulted", "consult", `other models ${times}`);
@@ -177,8 +177,8 @@ export function summarizeT3ToolCalls(
     case "thread-read":
     case "thread-wait": {
       const targets = threadIds.every((value) => value !== undefined)
-        ? quantity(new Set(threadIds).size, "thread")
-        : `threads ${times}`;
+        ? quantity(new Set(threadIds).size, "chat")
+        : `chats ${times}`;
       label =
         action === "thread-read"
           ? phrase("Read", "read", targets)
@@ -186,7 +186,7 @@ export function summarizeT3ToolCalls(
       break;
     }
     case "thread-list":
-      label = phrase("Listed", "list", `threads ${times}`);
+      label = phrase("Listed", "list", `chats ${times}`);
       break;
     case "link-files":
       label = phrase("Read", "read", `a linked chat's folder ${times}`);
@@ -195,7 +195,7 @@ export function summarizeT3ToolCalls(
       label = phrase(
         "Requested interrupts for",
         "interrupt",
-        quantity(countEntities(threadIds), "thread"),
+        quantity(countEntities(threadIds), "chat"),
       );
       break;
     case "workflow-stop":
@@ -206,13 +206,13 @@ export function summarizeT3ToolCalls(
       );
       break;
     case "task-status":
-      label = phrase("Checked", "check", `task status ${times}`);
+      label = phrase("Checked", "check", `on subagents ${times}`);
       break;
     case "task-cancel":
       label = phrase(
-        "Requested cancellation of",
-        "cancel",
-        quantity(countEntities(entityIds("taskId")), "task"),
+        "Asked to stop",
+        "stop",
+        quantity(countEntities(entityIds("taskId")), "subagent"),
       );
       break;
     case "schedule-create":
@@ -250,28 +250,28 @@ export function summarizeT3ToolCalls(
       label = phrase("Requested", "request", quantity(selected.length, "scheduled task run"));
       break;
     case "thread-configuration":
-      label = phrase("Checked", "check", `thread configuration ${times}`);
+      label = phrase("Checked", "check", `chat settings ${times}`);
       break;
     case "thread-configure":
-      label = phrase("Set", "set", `thread model ${times}`);
+      label = phrase("Set", "set", `a chat's model ${times}`);
       break;
     case "thread-fork":
-      label = phrase("Requested", "request", quantity(selected.length, "thread fork"));
+      label = phrase("Requested", "request", quantity(selected.length, "chat fork"));
       break;
     case "thread-merge":
       label = phrase("Requested", "request", quantity(selected.length, "context merge"));
       break;
     case "thread-search":
-      label = phrase("Searched", "search", `threads ${times}`);
+      label = phrase("Searched", "search", `chats ${times}`);
       break;
     case "thread-transfers":
-      label = phrase("Checked", "check", `thread transfers ${times}`);
+      label = phrase("Checked", "check", `chat forks ${times}`);
       break;
     case "thread-organize":
-      label = phrase("Organized", "organize", `threads ${times}`);
+      label = phrase("Organized", "organize", `chats ${times}`);
       break;
     case "thread-update":
-      label = phrase("Updated", "update", quantity(countEntities(threadIds), "thread"));
+      label = phrase("Updated", "update", quantity(countEntities(threadIds), "chat"));
       break;
     case "queue-list":
       label = phrase("Listed", "list", `queued messages ${times}`);
@@ -367,10 +367,10 @@ export function summarizeT3ToolCalls(
       );
       break;
     case "environment-read":
-      label = phrase("Checked", "check", `environment preferences ${times}`);
+      label = phrase("Checked", "check", `computer preferences ${times}`);
       break;
     case "environment-update":
-      label = phrase("Updated", "update", `environment preferences ${times}`);
+      label = phrase("Updated", "update", `computer preferences ${times}`);
       break;
     case "attachment-prepare":
       label = phrase(
@@ -401,7 +401,7 @@ export function summarizeT3ToolCalls(
         (call) => Array.isArray(call.input?.attachments) && call.input.attachments.length > 0,
       );
       const targets = threadIds.every((value) => value !== undefined)
-        ? ` to ${quantity(new Set(threadIds).size, "thread")}`
+        ? ` to ${quantity(new Set(threadIds).size, "chat")}`
         : "";
       label = phrase(
         "Sent",

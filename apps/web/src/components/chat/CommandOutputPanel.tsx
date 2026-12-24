@@ -2,14 +2,14 @@ import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminalOutput";
 import { useMemo } from "react";
 
-import { useTheme } from "../../hooks/useTheme";
+import { useResolvedTheme } from "../../hooks/useTheme";
 import { useServerConfig } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { ToolOutputText } from "./ToolOutputText";
 
 function TerminalOutputText({ text }: { text: string }) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const spans = useMemo(
     () => terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]),
     [text, resolvedTheme],

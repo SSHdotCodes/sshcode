@@ -19,6 +19,7 @@ import {
   ThreadPullRequestLink,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -266,7 +267,7 @@ function messageEvents(row: LegacyMessageRow): ReadonlyArray<OrchestrationV2Doma
     createdAt,
     updatedAt,
     ordinal: row.ordinal,
-    interrupted: row.is_streaming === 1,
+    ...(row.is_streaming === 1 ? { status: "interrupted" } : {}),
     eventPrefix: IMPORT_EVENT_PREFIX,
   });
 }
@@ -536,8 +537,11 @@ const make = Effect.gen(function* () {
           payload: thread,
         },
       ];
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
+      // All in the write's own transaction, so nothing is announced before the whole import is
+      // saved.
+      yield* eventSink.write({
+        events,
+        prepareEvents: Effect.gen(function* () {
           yield* Effect.forEach(
             previews,
             (message) =>
@@ -556,7 +560,6 @@ const make = Effect.gen(function* () {
               `,
             { discard: true },
           );
-          yield* eventSink.write({ events });
           yield* sql`
             INSERT INTO orchestration_v2_legacy_imports (
               thread_id,
@@ -576,8 +579,9 @@ const make = Effect.gen(function* () {
             )
             ON CONFLICT(thread_id) DO NOTHING
           `;
+          return events;
         }),
-      );
+      });
       importedThreadCount += 1;
       importedMessageCount += previews.length;
     }
@@ -613,28 +617,48 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  // Threads whose transcript import this process has already confirmed.
-  // `transcript_imported_at` is never reset to NULL, so a positive answer
-  // stays valid for the process lifetime; ensureTranscript runs on most
-  // thread reads and command dispatches, so skipping the lock + lookup here
-  // keeps that path off the database entirely after first confirmation.
-  const confirmedTranscriptThreadIds = new Set<ThreadId>();
+  // Threads that need no transcript import for the rest of this process, by id only.
+  // ensureTranscript runs on most thread reads and command dispatches, so skipping the
+  // lookup here keeps that path off the database. Two answers stay true for good:
+  // - The import is done: `transcript_imported_at` is never reset to NULL.
+  // - The thread exists in V2 without an import row. Only a shell import adds that row, in
+  //   the transaction that creates its V2 thread, so one statement that sees the thread and
+  //   no row proves there is nothing to import. Not seeing the thread yet proves nothing.
+  const settledTranscriptThreadIds = new Set<ThreadId>();
 
-  const ensureTranscriptBase = (threadId: ThreadId) =>
+  /** Whether a transcript import is waiting. Looked up on a reader, never behind a write. */
+  const transcriptIsPending = (threadId: ThreadId) =>
+    sql<{
+      readonly in_v2: number;
+      readonly import_thread_id: string | null;
+      readonly transcript_imported_at: string | null;
+    }>`
+      SELECT
+        EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+        ) AS in_v2,
+        legacy_import.thread_id AS import_thread_id,
+        legacy_import.transcript_imported_at
+      FROM (SELECT 1) AS one
+      LEFT JOIN orchestration_v2_legacy_imports AS legacy_import
+        ON legacy_import.thread_id = ${threadId}
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.map(([found]) => {
+        if (found === undefined) return false;
+        const hasImport = found.import_thread_id !== null;
+        if (hasImport && found.transcript_imported_at === null) return true;
+        if (hasImport || found.in_v2 === 1) settledTranscriptThreadIds.add(threadId);
+        return false;
+      }),
+    );
+
+  const importTranscript = (threadId: ThreadId) =>
     transcriptImports.withLock(
       threadId,
       Effect.gen(function* () {
-        const imports = yield* sql<LegacyImportRow>`
-          SELECT thread_id, transcript_imported_at
-          FROM orchestration_v2_legacy_imports
-          WHERE thread_id = ${threadId}
-          LIMIT 1
-        `;
-        const imported = imports[0];
-        if (imported === undefined || imported.transcript_imported_at !== null) {
-          if (imported !== undefined) {
-            confirmedTranscriptThreadIds.add(threadId);
-          }
+        // Whoever held the lock may have imported it.
+        if (!(yield* transcriptIsPending(threadId))) {
           return { importedThreadCount: 0, importedMessageCount: 0 };
         }
         const messages = yield* listMessages(threadId);
@@ -681,7 +705,7 @@ const make = Effect.gen(function* () {
             last_error = NULL
           WHERE thread_id = ${threadId}
         `;
-        confirmedTranscriptThreadIds.add(threadId);
+        settledTranscriptThreadIds.add(threadId);
         return {
           importedThreadCount: 1,
           importedMessageCount: missing.length,
@@ -690,9 +714,16 @@ const make = Effect.gen(function* () {
     );
 
   const ensureTranscript = (threadId: ThreadId) =>
-    confirmedTranscriptThreadIds.has(threadId)
+    settledTranscriptThreadIds.has(threadId)
       ? Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 })
-      : ensureTranscriptBase(threadId).pipe(
+      : // Looked up before taking the lock: a lead that starts sixty subagents asks for its own
+        // chat hundreds of times at once, and those lookups must not wait for one another.
+        transcriptIsPending(threadId).pipe(
+          Effect.flatMap((pending) =>
+            pending
+              ? importTranscript(threadId)
+              : Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+          ),
           Effect.mapError(
             (cause) =>
               new LegacyV1ThreadImportError({

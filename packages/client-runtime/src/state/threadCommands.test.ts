@@ -176,6 +176,52 @@ describe("remote thread lifecycle commands", () => {
       }),
   );
 
+  it.effect.each([true, false])(
+    "mutes a chat at once and undoes it only if refused (accepted=%s)",
+    (accepted) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const visiblyMuted = () => h.registry.get(h.visibleAtom)?.threads[0]?.notificationsMuted;
+        const saving = h.commands.updateMetadata.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, notificationsMuted: true },
+        });
+        expect(visiblyMuted()).toBe(true);
+        const request = yield* Queue.take(h.requests);
+        expect(request.command).toMatchObject({
+          type: "thread.metadata.update",
+          threadId: THREAD_ID,
+          notificationsMuted: true,
+        });
+        yield* accepted
+          ? Deferred.succeed(request.reply, { sequence: 2 })
+          : Deferred.fail(request.reply, new Error("Chat update rejected"));
+        yield* Effect.promise(() => saving);
+        expect(visiblyMuted()).toBe(accepted ? true : undefined);
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "shows a new chat name at once and keeps the old one only if refused (accepted=%s)",
+    (accepted) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const visibleTitle = () => h.registry.get(h.visibleAtom)?.threads[0]?.title;
+        const oldTitle = visibleTitle();
+        const saving = h.commands.updateMetadata.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, title: "A better name" },
+        });
+        expect(visibleTitle()).toBe("A better name");
+        const request = yield* Queue.take(h.requests);
+        yield* accepted
+          ? Deferred.succeed(request.reply, { sequence: 2 })
+          : Deferred.fail(request.reply, new Error("Chat update rejected"));
+        yield* Effect.promise(() => saving);
+        expect(visibleTitle()).toBe(accepted ? "A better name" : oldTitle);
+      }),
+  );
+
   it.effect("dispatches an answer while the same chat is still fetching older history", () =>
     Effect.gen(function* () {
       const reading = yield* Deferred.make<void>();
@@ -241,6 +287,7 @@ describe("remote thread lifecycle commands", () => {
   );
 
   const actions = [
+    ["archive", {}, { archivedAt: expect.anything() }],
     ["settle", {}, { settledOverride: "settled", pinnedAt: null, snoozedUntil: null }],
     ["unsettle", { reason: "user" }, { settledOverride: "active", settledAt: null }],
     ["snooze", { snoozedUntil: "2099-01-01T00:00:00.000Z" }, { snoozedUntil: FUTURE }],
@@ -250,6 +297,18 @@ describe("remote thread lifecycle commands", () => {
     ["setAutoSettle", { enabled: false }, { autoSettleDisabledAt: expect.any(Object) }],
     ["reorderPin", { orderKey: "b" }, { pinOrderKey: "b" }],
     ["reorderActive", { orderKey: "b" }, { activeOrderKey: "b" }],
+    ["archive", {}, { archivedAt: expect.any(Object) }],
+    // Hidden, not deleted: `deletedAt` closes the open thread, and the server can still refuse.
+    ["delete", {}, { archivedAt: expect.any(Object), deletedAt: null }],
+    [
+      "markUnread",
+      {},
+      {
+        lastVisitedAt: DateTime.subtract(NOW, { milliseconds: 1 }),
+        snoozedUntil: null,
+        snoozedAt: null,
+      },
+    ],
   ] as const;
 
   it.effect.each(["reorderActive", "reorderPin"] as const)(
@@ -302,6 +361,14 @@ describe("remote thread lifecycle commands", () => {
                 : {}),
               ...(action === "unpin" || action === "settle"
                 ? { pinnedAt: NOW, pinOrderKey: "a" }
+                : {}),
+              ...(action === "markUnread"
+                ? {
+                    lastVisitedAt: NOW,
+                    latestRunCompletedAt: NOW,
+                    snoozedUntil: NOW,
+                    snoozedAt: NOW,
+                  }
                 : {}),
             },
           ],
@@ -396,6 +463,40 @@ describe("remote thread lifecycle commands", () => {
         yield* Effect.promise(() => unsettle);
         expect(h.registry.get(h.visibleAtom)).toBe(confirmed);
       }),
+  );
+
+  it.effect("shows a visit at once, so the chat being read never flashes unread", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const visitedAt = () => h.registry.get(h.visibleAtom)?.threads[0]?.lastVisitedAt;
+      const visit = (at: string) =>
+        h.commands.visit.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, visitedAt: at },
+        });
+      const result = visit("2026-09-12T11:00:00.000Z");
+      expect(visitedAt()).toEqual(DateTime.makeUnsafe("2026-09-12T11:00:00.000Z"));
+      // The server keeps the later watermark; an older visit must not move it back.
+      const older = visit("2026-09-12T10:30:00.000Z");
+      expect(visitedAt()).toEqual(DateTime.makeUnsafe("2026-09-12T11:00:00.000Z"));
+      const first = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(first.reply, { sequence: 2 });
+      const second = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(second.reply, { sequence: 3 });
+      yield* Effect.promise(() => Promise.all([result, older]));
+      const confirmed = {
+        ...SNAPSHOT,
+        snapshotSequence: 3,
+        threads: [
+          {
+            ...SNAPSHOT.threads[0]!,
+            lastVisitedAt: DateTime.makeUnsafe("2026-09-12T11:00:00.000Z"),
+          },
+        ],
+      };
+      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), confirmed);
+      expect(h.registry.get(h.visibleAtom)).toBe(confirmed);
+    }),
   );
 
   it.effect("isolates environments and does not restore a remotely removed thread", () =>

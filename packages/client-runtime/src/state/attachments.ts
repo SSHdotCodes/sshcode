@@ -1,4 +1,6 @@
 import {
+  AttachmentUploadStatus,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   WS_METHODS,
   type AttachmentCreateUploadUrlInput,
@@ -6,9 +8,17 @@ import {
   type AttachmentDeleteInput,
   type EnvironmentId,
 } from "@t3tools/contracts";
+import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentFetchError, type EnvironmentFetch } from "../e2e/fetch.ts";
+import { requestGuarded } from "../rpc/client.ts";
+import { sendWithSocketRecovery } from "../rpc/pendingSend.ts";
 import {
   createEnvironmentRpcCommand,
   executeAtomQuery,
@@ -29,6 +39,9 @@ export function createAttachmentEnvironmentAtoms<R, E>(
     createUploadUrl: createEnvironmentRpcCommand(runtime, {
       label: "environment-command:attachments:create-upload-url",
       tag: WS_METHODS.attachmentsCreateUploadUrl,
+      // Asking again only leaves an unused URL behind, so a dropped socket need not fail the upload.
+      execute: (input: AttachmentCreateUploadUrlInput) =>
+        sendWithSocketRecovery(requestGuarded(WS_METHODS.attachmentsCreateUploadUrl, input)),
     }),
     remove: createEnvironmentRpcCommand(runtime, {
       label: "environment-command:attachments:delete",
@@ -193,7 +206,7 @@ export async function runAttachmentUploadCycle<E, RE>(input: {
       status: "failed",
       step: "resolve-url",
       attachmentId,
-      error: new Error("The environment is not connected."),
+      error: new Error("The computer is not connected."),
     };
   }
 
@@ -207,6 +220,274 @@ export async function runAttachmentUploadCycle<E, RE>(input: {
   return { status: "uploaded", attachmentId };
 }
 
+/** The transfer cannot succeed by sending again: the server or this device refused the file. */
+export class AttachmentTransferError extends Schema.TaggedError<AttachmentTransferError>()(
+  "AttachmentTransferError",
+  { message: Schema.String, status: Schema.optionalKey(Schema.Number) },
+) {}
+const isTransferError = Schema.is(AttachmentTransferError);
+
+/** The reason sending again cannot help, or undefined when only the connection broke. */
+const finalFailure = (error: unknown) =>
+  isTransferError(error)
+    ? error
+    : error instanceof EnvironmentFetchError && error.error?._tag === "ConnectionBlockedError"
+      ? new AttachmentTransferError({ message: error.message })
+      : undefined;
+/** 409: the server holds fewer bytes than this request skipped. The others come from a proxy. */
+const RESUMABLE_STATUSES: ReadonlySet<number> = new Set([409, 502, 503, 504]);
+
+const refusedTransfer = (status: number) =>
+  new AttachmentTransferError({
+    status,
+    message:
+      status === 413
+        ? "This connection does not accept a file this large."
+        : status === 507
+          ? "The computer does not have enough free disk space for this file."
+          : `Attachment upload failed (${status}).`,
+  });
+
+/** One attachment's bytes on one kind of connection. */
+export interface AttachmentTransfer {
+  readonly sizeBytes: number;
+  /** Sends everything from `offset` on and gives the response status. Throws when it breaks off. */
+  readonly send: (offset: number, signal: AbortSignal) => Promise<number>;
+  /** How many bytes the server holds, or null when it cannot say and the file starts over. */
+  readonly received: (signal: AbortSignal) => Promise<number | null>;
+}
+
+/** Tries in a row that bring no new bytes before an upload gives up: about two minutes. */
+const MAX_STALLED_TRIES = 10;
+const stalledDelay = (tries: number) => Duration.seconds(Math.min(15, 2 ** (tries - 1)));
+
+/**
+ * Sends an attachment over a connection that may drop. After a break it asks the server how much
+ * arrived and sends the rest, so one upload finishes once however often the phone reconnects.
+ */
+export const sendAttachmentBytes = Effect.fn("AttachmentUpload.send")(function* (
+  transfer: AttachmentTransfer,
+) {
+  // Unknown until the server says how much it holds.
+  let offset: number | undefined = 0;
+  let furthest = 0;
+  let stalledTries = 0;
+  for (;;) {
+    if (offset !== undefined) {
+      const from: number = offset;
+      const status = yield* Effect.tryPromise({
+        try: (signal) => transfer.send(from, signal),
+        catch: finalFailure,
+      }).pipe(
+        Effect.catch((failure) => (failure ? Effect.fail(failure) : Effect.succeed(undefined))),
+      );
+      if (status !== undefined) {
+        if (status >= 200 && status < 300) return;
+        if (!RESUMABLE_STATUSES.has(status)) return yield* refusedTransfer(status);
+      }
+    }
+    const held = yield* Effect.tryPromise((signal) => transfer.received(signal)).pipe(
+      Effect.option,
+    );
+    if (
+      Option.isSome(held) &&
+      held.value !== null &&
+      (!Number.isInteger(held.value) || held.value < 0 || held.value > transfer.sizeBytes)
+    ) {
+      return yield* new AttachmentTransferError({
+        message: "The server reported an invalid upload offset.",
+      });
+    }
+    offset = Option.isSome(held) ? (held.value ?? 0) : undefined;
+    if (offset === transfer.sizeBytes) return;
+    if (offset !== undefined && offset > furthest) {
+      furthest = offset;
+      stalledTries = 0;
+      continue;
+    }
+    stalledTries += 1;
+    if (stalledTries > MAX_STALLED_TRIES) {
+      return yield* new AttachmentTransferError({
+        message: "The connection was lost during the upload.",
+      });
+    }
+    yield* Effect.sleep(stalledDelay(stalledTries));
+  }
+});
+
+/** {@link sendAttachmentBytes} for `runAttachmentUploadCycle`'s transport. */
+export function runAttachmentTransfer(transfer: AttachmentTransfer): AttachmentByteUpload {
+  const controller = new AbortController();
+  return {
+    done: Effect.runPromise(sendAttachmentBytes(transfer), { signal: controller.signal }),
+    abort: () => controller.abort(),
+  };
+}
+
+const UPLOAD_CHUNK_BYTES = 256 * 1024;
+const ANCHOR_BYTES = 4096;
+const CHUNK_SAMPLE_BYTES = 64;
+const decodeUploadStatus = Schema.decodeUnknownOption(AttachmentUploadStatus);
+
+const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean => {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+};
+
+/** An attachment sent inside an encrypted session, which can continue a broken upload. */
+export function encryptedAttachmentTransfer(input: {
+  /** The signed upload URL on the environment's pseudo-origin. */
+  readonly url: string;
+  readonly sizeBytes: number;
+  readonly mimeType: string;
+  readonly fetch: EnvironmentFetch;
+  /** Reads up to `maxBytes` of the file from `offset`. */
+  readonly read: (offset: number, maxBytes: number) => Promise<Uint8Array<ArrayBuffer>>;
+  /** Optional metadata check (size, mtime) run before resuming and after the final read. */
+  readonly verifyUnchanged?: (() => Promise<boolean>) | undefined;
+  readonly onProgress?: ((fraction: number) => void) | undefined;
+}): AttachmentTransfer {
+  const { sizeBytes } = input;
+  let headAnchor: Uint8Array | undefined;
+  const chunkSamples = new Map<number, Uint8Array>();
+
+  const recordSamples = (startOffset: number, bytes: Uint8Array) => {
+    if (startOffset === 0 && headAnchor === undefined) {
+      headAnchor = bytes.slice(0, Math.min(ANCHOR_BYTES, bytes.length));
+    }
+    if (startOffset % UPLOAD_CHUNK_BYTES === 0 && !chunkSamples.has(startOffset)) {
+      chunkSamples.set(startOffset, bytes.slice(0, Math.min(CHUNK_SAMPLE_BYTES, bytes.length)));
+    }
+  };
+
+  const assertUnchangedBeforeResume = async (from: number) => {
+    if (input.verifyUnchanged && !(await input.verifyUnchanged())) {
+      throw new AttachmentTransferError({
+        message: "The attachment changed during upload.",
+      });
+    }
+    if (from <= 0) return;
+    if (headAnchor !== undefined) {
+      const checkLen = Math.min(headAnchor.length, from);
+      const currentHead = await input.read(0, checkLen);
+      if (!bytesEqual(currentHead, headAnchor.subarray(0, checkLen))) {
+        throw new AttachmentTransferError({
+          message: "The attachment changed during upload.",
+        });
+      }
+    }
+    const boundary = Math.floor((from - 1) / UPLOAD_CHUNK_BYTES) * UPLOAD_CHUNK_BYTES;
+    const savedSample = chunkSamples.get(boundary);
+    if (savedSample !== undefined) {
+      const sampleLen = Math.min(savedSample.length, from - boundary);
+      const currentSample = await input.read(boundary, sampleLen);
+      if (!bytesEqual(currentSample, savedSample.subarray(0, sampleLen))) {
+        throw new AttachmentTransferError({
+          message: "The attachment changed during upload.",
+        });
+      }
+    }
+  };
+
+  return {
+    sizeBytes,
+    send: async (from, signal) => {
+      try {
+        await assertUnchangedBeforeResume(from);
+      } catch (error) {
+        throw isTransferError(error)
+          ? error
+          : new AttachmentTransferError({
+              message: "The attachment changed or can no longer be read.",
+            });
+      }
+      let offset = from;
+      let unreadable: AttachmentTransferError | undefined;
+      const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
+        {
+          async pull(stream) {
+            try {
+              if (input.verifyUnchanged && !(await input.verifyUnchanged())) {
+                throw new Error("The attachment changed during upload.");
+              }
+              const bytes = await input.read(
+                offset,
+                Math.min(UPLOAD_CHUNK_BYTES, sizeBytes - offset),
+              );
+              if (bytes.length === 0) throw new Error("The file ended early.");
+              recordSamples(offset, bytes);
+              offset += bytes.length;
+              stream.enqueue(bytes);
+              if (offset >= sizeBytes) stream.close();
+            } catch (error) {
+              unreadable = new AttachmentTransferError({
+                message: "The attachment changed or can no longer be read.",
+              });
+              throw error;
+            }
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      try {
+        const response = await input.fetch(`${input.url}?offset=${from}`, {
+          method: "POST",
+          body,
+          signal,
+          headers: {
+            "Content-Type": input.mimeType,
+            "Content-Length": String(sizeBytes - from),
+          },
+          onUploadProgress: (sent) => input.onProgress?.((from + sent) / sizeBytes),
+        });
+        await response.body?.cancel();
+        return response.status;
+      } catch (error) {
+        throw unreadable ?? error;
+      }
+    },
+    received: async (signal) => {
+      const response = await input.fetch(input.url, { signal });
+      if (!response.ok) {
+        // An older server has no such answer and takes the whole file again.
+        await response.body?.cancel();
+        return null;
+      }
+      return Option.match(decodeUploadStatus(await response.json()), {
+        onNone: () => null,
+        onSome: (status) => status.receivedBytes,
+      });
+    },
+  };
+}
+
+/**
+ * The largest file a client that streams from disk may send. A server offers more than the usual
+ * cap only to a connection that can carry it: an encrypted session, or a direct route.
+ */
+export function streamedFileUploadBytes(advertisedMaxUploadBytes: number): number {
+  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES);
+}
+
+/**
+ * Whether a sent video may fetch its preview picture by itself. A direct connection reads only the
+ * start of the file; an encrypted session has to download all of it, so a large one waits for a tap.
+ */
+export function videoPreviewLoadsByItself(
+  sizeBytes: number | undefined,
+  httpBaseUrl: string | null,
+): boolean {
+  return (
+    sizeBytes === undefined ||
+    sizeBytes <= PROVIDER_SEND_TURN_MAX_FILE_BYTES ||
+    httpBaseUrl === null ||
+    pseudoOriginTarget(httpBaseUrl) === null
+  );
+}
+
 /**
  * The effective per-file byte limit for a server that advertises
  * `capabilities.fileAttachments.maxUploadBytes`. The contract caps what a
@@ -217,10 +498,11 @@ export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number)
   return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
 }
 
-/** "3.2 MB" / "48 KB" label for attachment rows. Never shows "0 KB". */
+/** "1.4 GB" / "3.2 MB" / "48 KB" label for attachment rows. Never shows "0 KB". */
 export function formatAttachmentSize(sizeBytes: number): string {
   if (sizeBytes === 0) return "0 bytes";
   const kilobytes = Math.max(1, Math.ceil(sizeBytes / 1024));
+  if (kilobytes >= 1024 * 1024) return `${(sizeBytes / 1024 ** 3).toFixed(1)} GB`;
   return kilobytes >= 1024 ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${kilobytes} KB`;
 }
 
@@ -231,15 +513,17 @@ export function fileAttachmentTooLargeMessage(
   actualSizeBytes?: number,
 ): string {
   const maxUploadSize =
-    maxUploadBytes >= 1024 * 1024 && maxUploadBytes % (1024 * 1024) === 0
-      ? `${maxUploadBytes / (1024 * 1024)} MB`
-      : maxUploadBytes >= 1024 && maxUploadBytes % 1024 === 0
-        ? `${maxUploadBytes / 1024} KB`
-        : `${maxUploadBytes} ${maxUploadBytes === 1 ? "byte" : "bytes"}`;
+    maxUploadBytes >= 1024 ** 3 && maxUploadBytes % 1024 ** 3 === 0
+      ? `${maxUploadBytes / 1024 ** 3} GB`
+      : maxUploadBytes >= 1024 * 1024 && maxUploadBytes % (1024 * 1024) === 0
+        ? `${maxUploadBytes / (1024 * 1024)} MB`
+        : maxUploadBytes >= 1024 && maxUploadBytes % 1024 === 0
+          ? `${maxUploadBytes / 1024} KB`
+          : `${maxUploadBytes} ${maxUploadBytes === 1 ? "byte" : "bytes"}`;
   if (actualSizeBytes === undefined) {
     return `'${name}' exceeds the ${maxUploadSize} attachment limit.`;
   }
-  const actualSize = formatAttachmentSize(actualSizeBytes).replace(/\.0 MB$/, " MB");
+  const actualSize = formatAttachmentSize(actualSizeBytes).replace(/\.0 ([MG]B)$/, " $1");
   const actualLabel = actualSize === maxUploadSize ? `${actualSizeBytes} bytes` : actualSize;
   return `'${name}' is ${actualLabel}; the limit is ${maxUploadSize}.`;
 }

@@ -9,6 +9,7 @@ import {
   sessionGrantsScope,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -29,6 +30,7 @@ import {
 } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
+import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import { executeAuthenticatedEnvironmentHttpRequest } from "./environmentHttpAuth.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
@@ -80,10 +82,10 @@ export function sessionDeniesScope(
 }
 
 /**
- * True when the lookup failed and the host did not say no: the request did not get through,
- * or the host could not answer it (an older host, asked inside an encrypted connection). The
- * lookup retries by itself. Until it answers, nothing that needs a scope is enabled, so a
- * client says so instead of looking read-only.
+ * True when the lookup failed, the host did not say no, and there is no earlier answer to go
+ * by: the request did not get through, or the host could not answer it (an older host, asked
+ * inside an encrypted connection). The lookup retries by itself. Until it answers, nothing that
+ * needs a scope is enabled, so a client says so instead of looking read-only.
  */
 export function sessionLookupFailed(
   result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
@@ -205,7 +207,11 @@ function makeEnvironmentSessionAtoms<R, E>(
         environmentId,
         Stream.unwrap(
           EnvironmentSupervisor.EnvironmentSupervisor.pipe(
-            Effect.map((supervisor) => SubscriptionRef.changes(supervisor.session)),
+            Effect.map((supervisor) =>
+              SubscriptionRef.changes(supervisor.session).pipe(
+                Stream.map(Option.map((session) => ({ supervisor, session }))),
+              ),
+            ),
           ),
         ),
       ),
@@ -213,10 +219,51 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
+  // Which saved login the environment connects with, and whether that login was turned away.
+  // Pairing again or a changed saved computer makes a new supervisor.
+  const loginAtom = Atom.family((environmentId: EnvironmentId) =>
+    runtime.atom(
+      followStreamInEnvironment(
+        environmentId,
+        Stream.unwrap(
+          EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+            Effect.map((supervisor) =>
+              SubscriptionRef.changes(supervisor.state).pipe(
+                Stream.map(
+                  ({ phase, lastFailure }) =>
+                    phase === "blocked" &&
+                    (lastFailure?.reason === "authentication" ||
+                      lastFailure?.reason === "permission"),
+                ),
+                Stream.changes,
+                Stream.map((refused) => ({ supervisor, refused })),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  interface SessionAnswer {
+    readonly session: AuthSessionState;
+    readonly at: number;
+    /** The login whose connection was asked. */
+    readonly supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+    /** The T3 Connect account the connection used, if it used one. */
+    readonly account: string | null;
+  }
+
+  /**
+   * What the host last said this client may do. A lookup that fails on the network keeps that
+   * answer, so a weak connection does not take controls away; the host still checks every
+   * request. A refusal, a sign-out, another account or another login ends it at once.
+   */
   const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
-    return runtime
+    let answer: SessionAnswer | null = null;
+    const lookupAtom = runtime
       .atom((get) => {
         const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
         // Fetch anew for every live socket, even if its prepared identity is
@@ -227,10 +274,15 @@ function makeEnvironmentSessionAtoms<R, E>(
         if (prepared === null || Option.isNone(connection)) {
           return Effect.never;
         }
-        if (connection.value !== backoffConnection) {
-          backoffConnection = connection.value;
+        const { supervisor, session: liveSession } = connection.value;
+        if (liveSession !== backoffConnection) {
+          backoffConnection = liveSession;
           consecutiveFailures = 0;
         }
+        const usesAccount =
+          prepared.target._tag === "RelayConnectionTarget" ||
+          prepared.httpAuthorization?._tag === "Dpop";
+        const account = usesAccount ? (get(managedRelaySessionAtom)?.accountId ?? null) : null;
         return Effect.gen(function* () {
           const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
           const remoteAuthorization = yield* Effect.serviceOption(
@@ -244,11 +296,16 @@ function makeEnvironmentSessionAtoms<R, E>(
             remoteAuthorization,
           }).pipe(Effect.provideService(HttpClient.HttpClient, client.value));
         }).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
+          Effect.tap((session) =>
+            Effect.map(Clock.currentTimeMillis, (at) => {
               consecutiveFailures = 0;
+              answer = { session, at, supervisor, account };
             }),
           ),
+          Effect.tapCause((cause) => {
+            if (isSessionRejection(cause)) answer = null;
+            return Effect.void;
+          }),
           Effect.tapError(() => {
             const delayMs = Math.min(
               SESSION_STATE_RETRY_BASE_MS * 2 ** consecutiveFailures,
@@ -265,8 +322,33 @@ function makeEnvironmentSessionAtoms<R, E>(
       .pipe(
         Atom.swr({ staleTime: 30_000, revalidateOnMount: true }),
         Atom.setIdleTTL(5 * 60_000),
-        Atom.withLabel(`environment-session-state:${environmentId}`),
+        Atom.withLabel(`environment-session-lookup:${environmentId}`),
       );
+    type Result = AsyncResult.AsyncResult<AuthSessionState, Atom.Failure<typeof lookupAtom>>;
+    return Atom.transform(lookupAtom, (get): Result => {
+      const login = Option.getOrNull(AsyncResult.value(get(loginAtom(environmentId))));
+      const lookup = get(lookupAtom);
+      const waiting = lookup.waiting;
+      const account = get(managedRelaySessionAtom)?.accountId ?? null;
+      if (
+        answer !== null &&
+        ((login?.refused === true && login.supervisor === answer.supervisor) ||
+          (answer.account !== null && answer.account !== account))
+      ) {
+        answer = null;
+      }
+      // An answer of another login is only left out, not dropped: the lookup and the login arrive
+      // on their own, and an answer can be here before the login it belongs to.
+      if (answer !== null && (login === null || login.supervisor === answer.supervisor)) {
+        return AsyncResult.success(answer.session, { waiting, timestamp: answer.at });
+      }
+      return lookup._tag === "Failure"
+        ? AsyncResult.failure(lookup.cause, { waiting })
+        : AsyncResult.initial(waiting);
+    }).pipe(
+      Atom.setIdleTTL(5 * 60_000),
+      Atom.withLabel(`environment-session-state:${environmentId}`),
+    );
   });
 
   const sessionStateValueAtom = Atom.family((environmentId: EnvironmentId) =>

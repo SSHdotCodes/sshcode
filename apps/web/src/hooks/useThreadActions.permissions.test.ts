@@ -33,6 +33,7 @@ const state = vi.hoisted(() => ({
   requests: [] as { action: string; environmentId: string; input: { threadId?: string } }[],
   localEffects: [] as string[],
   confirm: vi.fn<(message: string) => Promise<boolean>>(),
+  choose: vi.fn<(message: string) => Promise<string | null>>(),
   toasts: [] as string[],
   afterRequest: undefined as ((action: string) => void) | undefined,
   sessionLookupFails: false,
@@ -62,7 +63,9 @@ vi.mock("../state/use-atom-command", () => ({
         return AsyncResult.failure(Cause.fail(new Error("Server denied the request")));
       }
       state.afterRequest?.(action);
-      return AsyncResult.success(undefined);
+      return AsyncResult.success(
+        action === "refreshStatus" ? { workingTree: { files: [{}, {}] } } : undefined,
+      );
     },
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
@@ -142,6 +145,9 @@ vi.mock("../lib/composerDraftUploads", () => ({
 }));
 vi.mock("../localApi", () => ({
   readLocalApi: () => ({ dialogs: { confirm: state.confirm } }),
+}));
+vi.mock("../confirmDialog", () => ({
+  requestChoiceDialog: (message: string) => state.choose(message),
 }));
 vi.mock("../threadRoutes", () => ({
   resolveThreadRouteRef: () => null,
@@ -227,6 +233,7 @@ beforeEach(() => {
   state.requests = [];
   state.localEffects = [];
   state.confirm.mockReset().mockResolvedValue(true);
+  state.choose.mockReset().mockResolvedValue("delete");
   state.toasts = [];
   state.afterRequest = undefined;
   state.sessionLookupFails = false;
@@ -303,7 +310,7 @@ describe("thread action permissions", () => {
     state.confirm.mockResolvedValue(false);
     await useThreadActions().confirmAndDeleteThread(target, "Preserved conversation");
     expect(state.confirm).toHaveBeenCalledWith(
-      expect.stringContaining('Delete chat "Preserved conversation"?'),
+      expect.stringContaining("Delete chat “Preserved conversation”?"),
       { variant: "destructive" },
     );
     expect(state.requests).toEqual([]);
@@ -343,24 +350,77 @@ describe("thread action permissions", () => {
     expect(state.localEffects).toContain("clear-terminal-ui");
   });
 
+  it.each([
+    { choice: null, requests: ["refreshStatus"] },
+    { choice: "keep", requests: ["refreshStatus", "stopSession", "delete"] },
+    {
+      choice: "delete",
+      requests: ["refreshStatus", "stopSession", "delete", "removeWorktree", "refreshStatus"],
+    },
+  ])("answers the worktree question with $choice", async ({ choice, requests }) => {
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/worktrees/thread";
+    // Cancel, Escape and the backdrop all answer no to a yes-or-no question.
+    state.confirm.mockResolvedValue(choice === "delete");
+    state.choose.mockResolvedValue(choice);
+    await useThreadActions().deleteThread(target);
+    expect(state.requests.map((request) => request.action)).toEqual(requests);
+    expect(state.choose.mock.lastCall?.[0]).toContain("2 files with uncommitted changes");
+  });
+
   it("does not request worktree removal after its grant is revoked during delete", async () => {
     state.scopes
       .get(secondary)!
       .add(AuthOrchestrationOperateScope)
       .add(AuthSourceControlWriteScope);
     state.threads[0]!.worktreePath = "/worktrees/thread";
-    state.afterRequest = () => state.scopes.get(secondary)!.delete(AuthSourceControlWriteScope);
+    state.afterRequest = (action) => {
+      if (action !== "refreshStatus")
+        state.scopes.get(secondary)!.delete(AuthSourceControlWriteScope);
+    };
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       // The thread is already gone, so cleanup reports itself in a toast
       // instead of failing the deletion.
       const result = await useThreadActions().deleteThread(target);
       expect(result._tag).toBe("Success");
-      expect(state.requests.map((request) => request.action)).toEqual(["stopSession", "delete"]);
+      expect(state.requests.map((request) => request.action)).toEqual([
+        "refreshStatus",
+        "stopSession",
+        "delete",
+      ]);
       expect(state.toasts).toContain("Failed to delete worktree");
       expect(state.localEffects).toContain("clear-terminal-ui");
     } finally {
       consoleError.mockRestore();
     }
+  });
+});
+
+describe("deleting a thread's worktree", () => {
+  // upstream #49599: a thread that moved onto the worktree while the dialog was open lost it.
+  it("keeps the worktree another thread joined while the confirmation was open", async () => {
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/worktrees/thread";
+    state.choose.mockImplementation(async () => {
+      if (state.threads.length === 1) {
+        state.threads.push({ ...state.threads[0]!, id: ThreadId.make("late-arrival") });
+      }
+      return "delete";
+    });
+
+    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
+
+    expect(state.requests.map((request) => request.action)).toEqual([
+      "refreshStatus",
+      "stopSession",
+      "delete",
+    ]);
   });
 });

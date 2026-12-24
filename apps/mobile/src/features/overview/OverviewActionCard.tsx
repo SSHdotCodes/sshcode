@@ -3,6 +3,7 @@ import {
   confirmOverviewAction,
   overviewActionCommand,
   overviewActionCopy,
+  type OverviewActionFailure,
   type OverviewOfferedAction,
 } from "@t3tools/client-runtime/overview-actions";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
@@ -13,6 +14,7 @@ import { View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { cn } from "../../lib/cn";
+import { uuidv4 } from "../../lib/uuid";
 import { useThreadShells } from "../../state/entities";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useEnvironmentScope } from "../../state/session";
@@ -40,7 +42,7 @@ export function OverviewActionCard({
   const done = ready && preferences.value.overviewDoneActions?.includes(key) === true;
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<OverviewActionFailure | null>(null);
   const open = useOpenOverviewChat();
   const local = useAtomValue(createdChatShellAtom({ environmentId, threadId: offer.threadId }));
   const remoteShells = useThreadShells(local === null && offer.action === "open");
@@ -61,21 +63,27 @@ export function OverviewActionCard({
     if (!ready || !permitted || command === null || pending.current || done) return;
     pending.current = true;
     setBusy(true);
-    setFailed(false);
     void Haptics.selectionAsync();
     try {
-      const succeeded = await confirmOverviewAction(offer, target, environmentId, {
-        open,
-        start,
-        stop,
-      });
-      if (succeeded)
+      const failed = await confirmOverviewAction(
+        offer,
+        target,
+        environmentId,
+        {
+          open,
+          start,
+          stop,
+          newId: uuidv4,
+        },
+        failure?.attempt,
+      );
+      setFailure(failed);
+      if (failed === null)
         save({
           transform: (current) => ({
             overviewDoneActions: [...new Set([...(current.overviewDoneActions ?? []), key])],
           }),
         });
-      else setFailed(true);
     } finally {
       pending.current = false;
       setBusy(false);
@@ -94,9 +102,9 @@ export function OverviewActionCard({
           onPress={() => void confirm()}
         />
       </View>
-      {failed ? (
+      {failure && !busy ? (
         <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
-          That didn't go through. Try again.
+          {failure.reason ?? "That didn't go through. Try again."}
         </Text>
       ) : null}
     </View>

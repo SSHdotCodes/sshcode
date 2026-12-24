@@ -10,6 +10,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
+import { registerRouterActive } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -115,19 +116,21 @@ it.effect("task_status opts into a team page and keeps the single-task form", ()
       expect(first.structuredContent).toEqual(page);
       const next = yield* invoke({ team: 12 });
       expect(next.isError).toBe(false);
-      expect(cursors).toEqual([0, 12]);
+      // No arguments ask about every child too.
+      expect((yield* invoke({})).structuredContent).toEqual(page);
+      expect(cursors).toEqual([0, 12, 0]);
 
       // A team page never waits, pages a report, or names one task.
       for (const args of [
         { team: true, taskId: "task-a" },
         { team: true, waitForChangeMs: 5_000 },
         { team: 12, summaryOffset: 0 },
-        {},
+        { waitForChangeMs: 5_000 },
       ]) {
         const refused = yield* invoke(args);
         expect(refused.isError, JSON.stringify(args)).toBe(true);
       }
-      expect(cursors).toEqual([0, 12]);
+      expect(cursors).toEqual([0, 12, 0]);
 
       const one = yield* invoke({ taskId: "task-a" });
       expect(one.isError).toBe(false);
@@ -150,7 +153,7 @@ it.effect("task_status opts into a team page and keeps the single-task form", ()
         },
       );
       expect(outside.isError).toBe(true);
-      expect(cursors).toEqual([0, 12]);
+      expect(cursors).toEqual([0, 12, 0]);
     }).pipe(Effect.provide(layerToolkit));
   }).pipe(
     Effect.provide(Layer.mergeAll(McpServer.McpServer.layer, NodeHttpServer.layerTest)),
@@ -171,3 +174,74 @@ it("documents team paging without losing single-task delivery and wait guidance"
   );
   expect(schema.properties.team?.description).toContain("Instead of taskId");
 });
+
+it.effect("delegate_task starts a model Auto would not pick only with a reason", () =>
+  Effect.gen(function* () {
+    const started: Array<string | undefined> = [];
+    const noted: Array<string | undefined> = [];
+    let graded = 0;
+    const layerToolkit = McpHttpServer.toolkitRegistration(
+      OrchestratorToolkit,
+      Handlers.layer,
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          liveThreadsLayer,
+          Layer.mock(ApiKeyStore.ApiKeyStore)({}),
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+          Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+            gradeTasks: () =>
+              Effect.sync(() => {
+                graded++;
+                return { saved: 0, skipped: [] };
+              }),
+            autoObjection: (_scope, input) =>
+              Effect.succeed(input.modelReason === undefined ? "Auto would pick b." : undefined),
+            noteOverruledAuto: (_scope, input, taskId) =>
+              Effect.sync(() => {
+                noted.push(`${taskId}: ${input.modelReason}`);
+              }),
+            delegateTask: (_scope, input) =>
+              Effect.sync(() => {
+                started.push(input.target?.model);
+                return {
+                  taskId: NodeId.make("task-a"),
+                  childThreadId: ThreadId.make("thread-team-child"),
+                  childRunId: null,
+                  status: "running" as const,
+                  workState: "working" as const,
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                };
+              }),
+          }),
+        ),
+      ),
+    );
+    return yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const delegate = (more: Record<string, unknown>) =>
+        server
+          .callTool({ name: "delegate_task", arguments: { task: "Fix it.", ...more } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const named = { target: { model: "a" } };
+      registerRouterActive(() => true);
+      const refused = yield* delegate(named);
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused.content)).toContain("Auto would pick b.");
+      // Nothing happened yet, so the repeated call saves the grades it carries once.
+      expect([started, graded]).toEqual([[], 0]);
+      yield* delegate({ ...named, modelReason: "The user asked for it." });
+      registerRouterActive(() => false);
+      yield* delegate(named);
+      expect(started).toEqual(["a", "a"]);
+      expect(noted).toEqual(["task-a: The user asked for it."]);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => registerRouterActive(() => false))),
+      Effect.provide(layerToolkit.pipe(Layer.provideMerge(McpServer.McpServer.layer))),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);

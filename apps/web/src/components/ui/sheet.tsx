@@ -3,6 +3,7 @@
 import { Dialog as SheetPrimitive } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";
 import type { CSSProperties } from "react";
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 
@@ -74,8 +75,9 @@ function SheetPopup({
       : ({ transitionDuration: `${transitionDurationMs}ms` } satisfies CSSProperties);
   const instant = transitionDurationMs === 0;
 
+  const viewHidden = useKeptViewHidden();
   return (
-    <SheetPortal keepMounted={keepMounted}>
+    <SheetPortal hidden={viewHidden} keepMounted={keepMounted}>
       <SheetBackdrop
         className={
           instant

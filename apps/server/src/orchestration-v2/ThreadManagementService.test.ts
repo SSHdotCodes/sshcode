@@ -19,6 +19,7 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -562,9 +563,10 @@ it.effect.each([
   { label: "still steers a running turn", running: true },
   { label: "checks a disabled account before restoration", running: false, disabled: true },
   { label: "replays an accepted receipt", running: false, replay: true },
+  { label: "asks the sender's limit again before restoration", running: false, refused: true },
 ])(
   "sendToThread with a missing worktree that cannot be recreated $label",
-  ({ running, replay = false, disabled = false }) => {
+  ({ running, replay = false, disabled = false, refused = false }) => {
     const projectId = ProjectId.make("project:thread-management:worktree-gone");
     const threadId = ThreadId.make("thread:thread-management:worktree-gone");
     const dispatched: Array<string> = [];
@@ -662,27 +664,47 @@ it.effect.each([
         });
       }
       const error = yield* Effect.flip(
-        threads.sendToThread({
-          projectId,
-          threadId,
-          commandId,
-          messageId: MessageId.make("message:thread-management:worktree-gone"),
-          text: "Reply with ok.",
-          attachments: [],
-          mode: "auto",
-          createdBy: "agent",
-          creationSource: "mcp",
-        }),
+        threads
+          .sendToThread({
+            projectId,
+            threadId,
+            commandId,
+            messageId: MessageId.make("message:thread-management:worktree-gone"),
+            text: "Reply with ok.",
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(
+            Effect.provideService(
+              DispatchModeLimit,
+              refused
+                ? {
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    recheck: Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "capability_denied",
+                        message: "Shared since.",
+                      }),
+                    ),
+                  }
+                : undefined,
+            ),
+          ),
       );
       // The mock records no message, so a dispatched send ends in the projection read.
       expect(error._tag).toBe(
-        disabled
-          ? "ThreadManagementProviderInstanceDisabledError"
-          : running || replay
-            ? "ThreadManagementDurableRunProjectionError"
-            : "ThreadManagementWorktreeRestoreError",
+        refused
+          ? "OrchestratorDispatchError"
+          : disabled
+            ? "ThreadManagementProviderInstanceDisabledError"
+            : running || replay
+              ? "ThreadManagementDurableRunProjectionError"
+              : "ThreadManagementWorktreeRestoreError",
       );
-      expect(restores).toBe(disabled || running || replay ? 0 : 1);
+      expect(restores).toBe(refused || disabled || running || replay ? 0 : 1);
       expect(dispatched).toEqual(running || replay ? ["message.dispatch"] : []);
     }).pipe(Effect.provide(layerTest));
   },

@@ -305,4 +305,32 @@ describe("sidebar pointer lifecycle", () => {
     expect(previous.onEnd).not.toHaveBeenCalled();
     expect(next.onEnd).toHaveBeenCalledOnce();
   });
+
+  it("waits past touch slop and several moves before starting a touch drag", () => {
+    const callbacks = {
+      onStart: vi.fn(),
+      onMove: vi.fn(),
+      onEnd: vi.fn(),
+      onCancel: vi.fn(),
+      onAbort: vi.fn(),
+      onPending: vi.fn(),
+    };
+    const sensor = new SidebarPointerSensor({
+      active: "thread",
+      event: pointer("pointerdown", { pointerType: "touch" }),
+      options: { distance: 6, onAttach: vi.fn(), onFinish: vi.fn() },
+      ...callbacks,
+    } as unknown as SensorProps<ConstructorParameters<typeof SidebarPointerSensor>[0]["options"]>);
+    sensors.push(sensor);
+
+    for (let i = 1; i <= 4; i += 1) {
+      document.dispatchEvent(
+        pointer("pointermove", { pointerType: "touch", clientY: 10 + 20 + i }),
+      );
+    }
+    expect(callbacks.onStart).not.toHaveBeenCalled();
+
+    document.dispatchEvent(pointer("pointermove", { pointerType: "touch", clientY: 36 }));
+    expect(callbacks.onStart).toHaveBeenCalledOnce();
+  });
 });

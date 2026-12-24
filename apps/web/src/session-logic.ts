@@ -1,4 +1,3 @@
-import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
@@ -27,7 +26,9 @@ import {
 } from "@t3tools/shared/toolActivity";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { cardFromToolItem, type AgentCardToolPresentation } from "@t3tools/shared/cards";
+import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
+import { senderLabelField } from "@t3tools/client-runtime/user-message";
 import { monitorNotificationLabel } from "@t3tools/client-runtime/work-log/monitor-notification";
 import { resumedRestartNoticeIds } from "@t3tools/client-runtime/work-log/restart-notice";
 import {
@@ -420,48 +421,6 @@ function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["to
   }
 }
 
-export function providerErrorPresentation(
-  item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
-): { readonly label: string; readonly detail: string } {
-  const automatic = automaticProviderRetryPresentation(item);
-  if (automatic !== null) return automatic;
-  // Older Codex rows counted network-wait notifications past the retry limit.
-  if (
-    item.retry === undefined ||
-    (item.retry.maxAttempts !== null && item.retry.attempt > item.retry.maxAttempts)
-  ) {
-    return {
-      label:
-        item.failure.class === "usage_limit"
-          ? "Usage limit reached"
-          : item.title?.trim() || "Provider error",
-      detail: item.failure.message,
-    };
-  }
-  const progress =
-    item.retry.maxAttempts === null
-      ? `${item.retry.attempt}`
-      : `${item.retry.attempt}/${item.retry.maxAttempts}`;
-  const label =
-    item.status === "running"
-      ? `Retrying provider (${progress})`
-      : item.status === "completed"
-        ? `Provider recovered (${progress} retries)`
-        : item.status === "failed"
-          ? `${item.failure.class === "usage_limit" ? "Usage limit reached" : "Provider error"} after ${progress} retries`
-          : `Provider retry stopped (${progress})`;
-  const retryDelay =
-    item.status === "running" && item.retry.retryDelayMs !== null && item.retry.retryDelayMs > 0
-      ? item.retry.retryDelayMs < 1_000
-        ? ` Retrying in ${item.retry.retryDelayMs}ms.`
-        : ` Retrying in ${(item.retry.retryDelayMs / 1_000).toFixed(1).replace(/\.0$/u, "")}s.`
-      : "";
-  return {
-    label,
-    detail: `${item.failure.message}${retryDelay}`,
-  };
-}
-
 function projectedWorkEntry(
   row: OrchestrationV2ProjectedTurnItem,
   createdAt: string,
@@ -771,6 +730,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
               createdBy: item.createdBy,
               creationSource: item.creationSource,
               ...(item.senderThreadId !== undefined ? { senderThreadId: item.senderThreadId } : {}),
+              ...senderLabelField(item),
               ...(item.linkedPeer === undefined ? {} : { linkedPeer: item.linkedPeer }),
               ...(item.scheduledTaskId !== undefined
                 ? { scheduledTaskId: item.scheduledTaskId }

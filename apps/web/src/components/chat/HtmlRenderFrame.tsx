@@ -151,7 +151,7 @@ export function HtmlRenderFrame(props: {
                         toastManager.add({
                           type: "error",
                           title: "Page unavailable",
-                          description: "Reconnect to the environment and try again.",
+                          description: "Reconnect to the computer and try again.",
                         });
                     }}
                   />

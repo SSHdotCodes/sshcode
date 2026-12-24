@@ -1,5 +1,6 @@
 import type { ProviderOptionDescriptor, ServerProviderModel } from "@t3tools/contracts";
 import { supportsDefaultChoice } from "@t3tools/shared/harnessDefaults";
+import { RANKED_REASONING_EFFORTS } from "@t3tools/shared/model";
 
 /**
  * What the harness itself is configured to use for a new session: Codex's
@@ -18,7 +19,8 @@ const normalizeModelName = (value: string) =>
   value
     .trim()
     .toLowerCase()
-    .replace(/\[[^\]]*\]$/u, "");
+    .replace(/\[[^\]]*\]$/u, "")
+    .trim();
 
 /** The catalog model a configured name refers to, by slug or alias. */
 export function resolveNativeModel(
@@ -34,20 +36,38 @@ export function resolveNativeModel(
   );
 }
 
-export function withDefaultChoice(
-  descriptor: ProviderOptionDescriptor,
-  value: string | undefined,
-): ProviderOptionDescriptor {
-  if (descriptor.type !== "select" || !supportsDefaultChoice(descriptor, value)) {
-    return descriptor;
-  }
+type Select = Extract<ProviderOptionDescriptor, { type: "select" }>;
+
+function selectDefault(descriptor: Select, value: string | undefined): Select {
+  const { currentValue: _current, ...rest } = descriptor;
   return {
-    ...descriptor,
-    currentValue: value,
+    ...rest,
+    ...(value === undefined ? {} : { currentValue: value }),
     options: descriptor.options.map(({ isDefault: _isDefault, ...option }) =>
       option.id === value ? { ...option, isDefault: true } : option,
     ),
   };
+}
+
+/** Special modes stay selectable. Apply the same rule to older cached catalogs. */
+export function codexNativeEffort(descriptor: Select) {
+  const value = descriptor.currentValue ?? descriptor.options.find((o) => o.isDefault)?.id;
+  if (value && RANKED_REASONING_EFFORTS.has(value) && supportsDefaultChoice(descriptor, value))
+    return descriptor;
+  const fallback = supportsDefaultChoice(descriptor, "medium")
+    ? "medium"
+    : descriptor.options.find((choice) => RANKED_REASONING_EFFORTS.has(choice.id))?.id;
+  if (value === undefined && fallback === undefined) return descriptor;
+  return selectDefault(descriptor, fallback);
+}
+
+export function withDefaultChoice(
+  descriptor: ProviderOptionDescriptor,
+  value: string | undefined,
+): ProviderOptionDescriptor {
+  return descriptor.type === "select" && supportsDefaultChoice(descriptor, value)
+    ? selectDefault(descriptor, value)
+    : descriptor;
 }
 
 /**

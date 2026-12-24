@@ -735,7 +735,7 @@ export function WorkflowsRouteScreen({ route }: StaticScreenProps<Params>) {
     <SettingsScreen title="Workflows">
       {!enabled ? (
         <Text className="p-5 text-foreground-muted">
-          Enable Workflows in Settings → Beta to continue.
+          Enable Workflows in Settings › Beta to continue.
         </Text>
       ) : !environmentId ? (
         <Text className="p-5 text-foreground-muted">

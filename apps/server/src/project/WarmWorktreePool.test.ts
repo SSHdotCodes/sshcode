@@ -452,6 +452,45 @@ testOnly(
     }).pipe(Effect.provide(layer)),
 );
 
+testOnly("subagents started in one step ask Git once which repository they start from", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    let identified = 0;
+    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) =>
+        Effect.suspend(() => {
+          if (input.args.includes("--git-common-dir")) identified += 1;
+          return f.git.execute(input);
+        }),
+    });
+    const pool = yield* f
+      .makePool("1")
+      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+    const sixty = Array.from({ length: 60 }, (_, index) => index);
+    const claims = yield* Effect.forEach(
+      sixty,
+      (index) => pool.claim(f.userRequest(`child-${index}`)),
+      { concurrency: "unbounded" },
+    );
+    assert.isTrue(claims.every((claim) => claim === null));
+    assert.equal(identified, 1);
+    yield* Effect.forEach(sixty, () => pool.noteWorktreeStart({ cwd: f.repo, projectId }), {
+      concurrency: "unbounded",
+      discard: true,
+    });
+    // One read for the source folder, then one for the project's own folder.
+    assert.equal(identified, 3);
+
+    // The demand they noted still earns a spare, for this repository.
+    yield* pool.maintain;
+    assert.equal((yield* f.slots()).length, 1);
+    const claim = yield* pool.claim(f.userRequest("next"));
+    assert.isNotNull(claim);
+    yield* claim!.publish;
+  }).pipe(Effect.provide(layer)),
+);
+
 testOnly("refills the spare after its installed dependencies go missing", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
@@ -639,7 +678,11 @@ testOnly(
       const f = yield* fixture;
       // The installer's descendant connects here once setup is really running, and its
       // connection closes only when that process is gone.
-      const socketDir = yield* f.fs.makeTempDirectoryScoped({ prefix: "t3-warm-sock-" });
+      const platform = yield* HostProcess.Platform;
+      const socketDir = yield* f.fs.makeTempDirectoryScoped({
+        ...(platform === "win32" ? {} : { directory: "/tmp" }),
+        prefix: "t3-warm-",
+      });
       const socketPath = f.path.join(socketDir, "d.sock");
       const connected = yield* Deferred.make<void>();
       const disconnected = yield* Deferred.make<void>();
@@ -650,6 +693,7 @@ testOnly(
             socket.on("close", () => Deferred.doneUnsafe(disconnected, Effect.void));
             socket.on("error", () => {});
           });
+          server.once("error", (error) => resume(Effect.die(error)));
           server.listen(socketPath, () => resume(Effect.succeed(server)));
         }),
         (server) => Effect.sync(() => server.close()),
@@ -1230,67 +1274,65 @@ testOnly("opts a clone-backed repository into two spares and preserves the low-d
   }).pipe(Effect.provide(layer)),
 );
 
-testOnly(
-  "clone-backed spares expand after staggered starts go quiet and persist the cap",
-  () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      yield* f.write(
-        f.repo,
-        "t3.json",
-        JSON.stringify({
-          worktreeSetupCache: { inputs: ["**/pnpm-lock.yaml", "setup.mjs"], copyOnWrite: true },
-          scripts: [{ name: "Setup", command: nodeCommand, runOnWorktreeCreate: true }],
-        }),
-      );
-      yield* f.runGit(f.repo, ["commit", "-qam", "allow clone-backed preparation"]);
-      let setting: number | undefined;
-      const makePool = f
-        .makePool("1", undefined, { setting: () => setting, env: undefined })
-        .pipe(Effect.provideService(HostProcess.Platform, "darwin"));
-      yield* Effect.gen(function* () {
-        const pool = yield* makePool;
-        const misses = yield* Effect.forEach(
-          [0, 19_100, 52_600, 20_000, 20_000, 1_000, 1_000, 1_000],
-          (gap, index) =>
-            TestClock.adjust(`${gap} millis`).pipe(
-              Effect.andThen(pool.claim(f.userRequest(`burst-${index}`))),
-            ),
-        );
-        assert.isTrue(misses.every((lease) => lease === null));
-        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
-      }).pipe(Effect.scoped);
-
+testOnly("clone-backed spares expand after staggered starts go quiet and persist the cap", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    yield* f.write(
+      f.repo,
+      "t3.json",
+      JSON.stringify({
+        worktreeSetupCache: { inputs: ["**/pnpm-lock.yaml", "setup.mjs"], copyOnWrite: true },
+        scripts: [{ name: "Setup", command: nodeCommand, runOnWorktreeCreate: true }],
+      }),
+    );
+    yield* f.runGit(f.repo, ["commit", "-qam", "allow clone-backed preparation"]);
+    let setting: number | undefined;
+    const makePool = f
+      .makePool("1", undefined, { setting: () => setting, env: undefined })
+      .pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+    yield* Effect.gen(function* () {
       const pool = yield* makePool;
-      f.setFree(8 * 1024 ** 3 - 1);
-      yield* TestClock.adjust("5 seconds");
-      yield* pool.tick;
-      assert.deepEqual(yield* f.slots(), []);
-      f.setFree(20 * 1024 ** 3);
-      for (let pass = 0; pass < 7; pass++) yield* pool.tick;
-      assert.lengthOf(yield* f.slots(), 2);
-
-      yield* TestClock.adjust("49 seconds");
-      yield* pool.tick;
-      assert.lengthOf(yield* f.slots(), 2);
-
-      yield* TestClock.adjust("1 second");
-      for (let pass = 0; pass < 7; pass++) yield* pool.tick;
-      assert.lengthOf(yield* f.slots(), 6);
-
-      // A new wave can use the spares prepared during the quiet interval.
+      const misses = yield* Effect.forEach(
+        [0, 19_100, 52_600, 20_000, 20_000, 1_000, 1_000, 1_000],
+        (gap, index) =>
+          TestClock.adjust(`${gap} millis`).pipe(
+            Effect.andThen(pool.claim(f.userRequest(`burst-${index}`))),
+          ),
+      );
+      assert.isTrue(misses.every((lease) => lease === null));
       yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
-      yield* pool.tick;
-      assert.lengthOf(yield* f.slots(), 6);
+    }).pipe(Effect.scoped);
 
-      yield* TestClock.adjust("30 minutes");
-      yield* pool.tick;
-      assert.lengthOf(yield* f.slots(), 2);
+    const pool = yield* makePool;
+    f.setFree(8 * 1024 ** 3 - 1);
+    yield* TestClock.adjust("5 seconds");
+    yield* pool.tick;
+    assert.deepEqual(yield* f.slots(), []);
+    f.setFree(20 * 1024 ** 3);
+    for (let pass = 0; pass < 7; pass++) yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 2);
 
-      setting = 1;
-      yield* pool.maintain;
-      assert.lengthOf(yield* f.slots(), 1);
-    }).pipe(Effect.provide(layer)),
+    yield* TestClock.adjust("49 seconds");
+    yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 2);
+
+    yield* TestClock.adjust("1 second");
+    for (let pass = 0; pass < 7; pass++) yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 6);
+
+    // A new wave can use the spares prepared during the quiet interval.
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 6);
+
+    yield* TestClock.adjust("30 minutes");
+    yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 2);
+
+    setting = 1;
+    yield* pool.maintain;
+    assert.lengthOf(yield* f.slots(), 1);
+  }).pipe(Effect.provide(layer)),
 );
 
 testOnly("a linked project file is not mistaken for a checkout without setup", () =>

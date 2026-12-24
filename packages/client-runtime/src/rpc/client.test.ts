@@ -45,6 +45,7 @@ import {
   RpcPermissionGuard,
   runStream,
   subscribe,
+  subscribeDynamic,
   subscribeDynamicWithSession,
 } from "./client.ts";
 
@@ -1144,6 +1145,323 @@ describe("environment RPC", () => {
         expect(yield* Queue.take(received)).toBe(1);
         expect(yield* Deferred.await(observedFailure)).toBe(expectedError);
         yield* Fiber.interrupt(subFiber);
+      }),
+  );
+
+  it.effect(
+    "prewarms openingSession alongside an active session and hands off buffered items on adoption without resubscribing",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const received = yield* Queue.unbounded<number>();
+        const s1Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Subscribed = yield* Deferred.make<void>();
+        let s2Subscribes = 0;
+
+        const session1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(s1Queue),
+        } as unknown as WsRpcProtocolClient);
+        const session2 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.unwrap(
+              Effect.sync(() => {
+                s2Subscribes += 1;
+              }).pipe(
+                Effect.andThen(Deferred.succeed(s2Subscribed, undefined)),
+                Effect.as(Stream.fromQueue(s2Queue)),
+              ),
+            ),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session1));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(1));
+        expect(yield* Queue.take(received)).toBe(1);
+
+        // Speculative replacement opens while session1 is still active.
+        yield* SubscriptionRef.set(openingSession, Option.some(session2));
+        yield* Deferred.await(s2Subscribed);
+        expect(s2Subscribes).toBe(1);
+
+        // session2 buffers while session1 still delivers undisturbed.
+        yield* Queue.offer(s2Queue, lifecycleMigrationEvent(20));
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(2));
+        expect(yield* Queue.take(received)).toBe(2);
+        yield* Effect.yieldNow;
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        // Adopt session2: buffered item 20 delivers immediately with no second subscribe call.
+        yield* SubscriptionRef.set(activeSession, Option.some(session2));
+        yield* SubscriptionRef.set(openingSession, Option.none());
+        expect(yield* Queue.take(received)).toBe(20);
+        yield* Queue.offer(s2Queue, lifecycleMigrationEvent(21));
+        expect(yield* Queue.take(received)).toBe(21);
+        expect(s2Subscribes).toBe(1);
+
+        yield* Fiber.interrupt(subFiber);
+      }),
+  );
+
+  it.effect(
+    "discards a prewarmed openingSession stream without leaking items if the active session stays live",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const received = yield* Queue.unbounded<number>();
+        const s1Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Subscribed = yield* Deferred.make<void>();
+        const s2Closed = yield* Deferred.make<void>();
+
+        const session1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(s1Queue),
+        } as unknown as WsRpcProtocolClient);
+        const session2 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.unwrap(
+              Deferred.succeed(s2Subscribed, undefined).pipe(
+                Effect.as(
+                  Stream.fromQueue(s2Queue).pipe(
+                    Stream.ensuring(Deferred.succeed(s2Closed, undefined).pipe(Effect.asVoid)),
+                  ),
+                ),
+              ),
+            ),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session1));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(1));
+        expect(yield* Queue.take(received)).toBe(1);
+
+        yield* SubscriptionRef.set(openingSession, Option.some(session2));
+        yield* Deferred.await(s2Subscribed);
+        yield* Queue.offer(s2Queue, lifecycleMigrationEvent(99));
+        yield* Effect.yieldNow;
+
+        // session1 answered its probe; speculative openingSession is cleared.
+        yield* SubscriptionRef.set(openingSession, Option.none());
+        yield* Deferred.await(s2Closed);
+
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(2));
+        expect(yield* Queue.take(received)).toBe(2);
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        yield* Fiber.interrupt(subFiber);
+      }),
+  );
+
+  it.effect(
+    "never claims a prewarmed stream from session B when a different session C becomes active (C2)",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const received = yield* Queue.unbounded<number>();
+        const s1Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s3Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const s2Subscribed = yield* Deferred.make<void>();
+        const s2Closed = yield* Deferred.make<void>();
+        const s3Subscribed = yield* Deferred.make<void>();
+
+        const session1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(s1Queue),
+        } as unknown as WsRpcProtocolClient);
+        const session2 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.unwrap(
+              Deferred.succeed(s2Subscribed, undefined).pipe(
+                Effect.as(
+                  Stream.fromQueue(s2Queue).pipe(
+                    Stream.ensuring(Deferred.succeed(s2Closed, undefined).pipe(Effect.asVoid)),
+                  ),
+                ),
+              ),
+            ),
+        } as unknown as WsRpcProtocolClient);
+        const session3 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.unwrap(
+              Deferred.succeed(s3Subscribed, undefined).pipe(Effect.as(Stream.fromQueue(s3Queue))),
+            ),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session1));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(1));
+        expect(yield* Queue.take(received)).toBe(1);
+
+        // session2 prewarms and buffers item 20.
+        yield* SubscriptionRef.set(openingSession, Option.some(session2));
+        yield* Deferred.await(s2Subscribed);
+        yield* Queue.offer(s2Queue, lifecycleMigrationEvent(20));
+        yield* Effect.yieldNow;
+
+        // A different session3 becomes active instead of session2.
+        yield* SubscriptionRef.set(activeSession, Option.some(session3));
+        yield* Deferred.await(s3Subscribed);
+        yield* Queue.offer(s3Queue, lifecycleMigrationEvent(30));
+        expect(yield* Queue.take(received)).toBe(30);
+
+        yield* SubscriptionRef.set(openingSession, Option.none());
+        yield* Deferred.await(s2Closed);
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        yield* Fiber.interrupt(subFiber);
+      }),
+  );
+
+  it.effect(
+    "interrupts a stuck prewarm makeInput when openingSession changes so a later speculative session still prewarms",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const s1Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const spec1Interrupted = yield* Deferred.make<void>();
+        const spec2Subscribed = yield* Deferred.make<void>();
+        const received = yield* Queue.unbounded<number>();
+
+        const session1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(s1Queue),
+        } as unknown as WsRpcProtocolClient);
+        const spec1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.never,
+        } as unknown as WsRpcProtocolClient);
+        const spec2 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.fromEffect(Deferred.succeed(spec2Subscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.never),
+            ),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session1));
+
+        const subFiber = yield* subscribeDynamic(
+          WS_METHODS.subscribeServerLifecycle,
+          (candidate) =>
+            candidate === spec1
+              ? Effect.never.pipe(
+                  Effect.onInterrupt(() =>
+                    Deferred.succeed(spec1Interrupted, undefined).pipe(Effect.asVoid),
+                  ),
+                )
+              : Effect.succeed({}),
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(1));
+        expect(yield* Queue.take(received)).toBe(1);
+
+        // Speculative session 1 blocks inside makeInput (e.g. hanging initialConfig).
+        yield* SubscriptionRef.set(openingSession, Option.some(spec1));
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+
+        // Withdrawing spec1 must interrupt its stuck starter; spec2 must then prewarm normally.
+        yield* SubscriptionRef.set(openingSession, Option.none());
+        yield* Deferred.await(spec1Interrupted);
+
+        yield* SubscriptionRef.set(openingSession, Option.some(spec2));
+        yield* Deferred.await(spec2Subscribed);
+
+        yield* Fiber.interrupt(subFiber);
+      }),
+  );
+  it.effect(
+    "a claimed prewarm starter is interrupted when the claiming inner stream is switched away",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const s1Queue = yield* Queue.unbounded<ReturnType<typeof lifecycleMigrationEvent>>();
+        const spec1Started = yield* Deferred.make<void>();
+        const spec1Interrupted = yield* Deferred.make<void>();
+        const spec2Subscribed = yield* Deferred.make<void>();
+        const received = yield* Queue.unbounded<number>();
+        const session1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(s1Queue),
+        } as unknown as WsRpcProtocolClient);
+        const spec1 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.never,
+        } as unknown as WsRpcProtocolClient);
+        const spec2 = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.fromEffect(Deferred.succeed(spec2Subscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.never),
+            ),
+        } as unknown as WsRpcProtocolClient);
+        yield* SubscriptionRef.set(activeSession, Option.some(session1));
+        const subFiber = yield* subscribeDynamic(
+          WS_METHODS.subscribeServerLifecycle,
+          (candidate) =>
+            candidate === spec1
+              ? Deferred.succeed(spec1Started, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() =>
+                    Deferred.succeed(spec1Interrupted, undefined).pipe(Effect.asVoid),
+                  ),
+                )
+              : Effect.succeed({}),
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* Queue.offer(s1Queue, lifecycleMigrationEvent(1));
+        expect(yield* Queue.take(received)).toBe(1);
+        // spec1 prewarms and blocks in makeInput (initialConfig not settled).
+        yield* SubscriptionRef.set(openingSession, Option.some(spec1));
+        yield* Deferred.await(spec1Started);
+        // Live session drops: readSession falls back to openingSession=spec1 and claims the starter.
+        yield* SubscriptionRef.set(activeSession, Option.none());
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+        // spec1's route fails; the next route's session spec2 becomes the opening session.
+        yield* SubscriptionRef.set(openingSession, Option.some(spec2));
+        yield* Deferred.await(spec2Subscribed);
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+        const leakedWhileLive = !(yield* Deferred.isDone(spec1Interrupted));
+        yield* Fiber.interrupt(subFiber);
+        const interruptedAtTeardown = yield* Deferred.isDone(spec1Interrupted);
+        expect({ leakedWhileLive, interruptedAtTeardown }).toEqual({
+          leakedWhileLive: false,
+          interruptedAtTeardown: true,
+        });
       }),
   );
 });

@@ -78,7 +78,7 @@ export function ThreadDetailsShowMore({ count, onClick }: { count: number; onCli
     <button
       type="button"
       onClick={onClick}
-      className={`flex h-8 w-full cursor-pointer items-center rounded-lg ${THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS} text-sm font-medium text-muted-foreground/70 transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none hover:bg-black/[0.055] hover:text-foreground/80 active:scale-[0.99] motion-reduce:active:scale-100 dark:hover:bg-white/[0.075]`}
+      className={`flex h-8 w-full cursor-pointer items-center rounded-lg ${THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS} text-sm font-medium text-muted-foreground transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none hover:bg-black/[0.055] hover:text-foreground/80 active:scale-[0.99] motion-reduce:active:scale-100 dark:hover:bg-white/[0.075]`}
     >
       <PlusIcon aria-hidden className="size-4 shrink-0" />
       Show {count} more

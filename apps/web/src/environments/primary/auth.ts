@@ -131,19 +131,43 @@ export interface ServerClientSessionRecord {
   readonly current: boolean;
 }
 
-type ServerAuthGateState =
+export interface PendingUrlPairingState {
+  readonly token: string;
+  readonly alreadyAuthenticated: boolean;
+  readonly autoSubmit: boolean;
+}
+
+export type ServerAuthGateState =
   | { status: "authenticated" }
   | {
       status: "requires-auth";
       auth: AuthSessionState["auth"];
       errorMessage?: string;
+      urlPairing?: PendingUrlPairingState;
     };
+
+interface PendingUrlPairing {
+  readonly token: string;
+  readonly fromPairRoute: boolean;
+  readonly reachedPairRoute: boolean;
+}
 
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
-let explicitPairingRequested = false;
+let pendingUrlPairing: PendingUrlPairing | null = null;
+let pendingUrlPairingPromise: Promise<ServerAuthGateState> | null = null;
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
+
+function isPairPathname(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "") === "/pair";
+}
+
+/** Discards a URL pairing token after the user chooses to keep their current sign-in. */
+export function dismissPendingPairingToken(): void {
+  pendingUrlPairing = null;
+  pendingUrlPairingPromise = null;
+}
 
 export function peekPairingTokenFromUrl(): string | null {
   return getPairingTokenFromUrl(new URL(window.location.href));
@@ -167,15 +191,61 @@ export function takePairingTokenFromUrl(): string | null {
   return token;
 }
 
+function getDesktopPrimaryBootstrap() {
+  const bootstraps = window.desktopBridge?.getLocalEnvironmentBootstraps() ?? [];
+  return bootstraps.find((entry) => entry.id === PRIMARY_LOCAL_ENVIRONMENT_ID) ?? null;
+}
+
+function hasDesktopPrimaryBootstrap(): boolean {
+  return getDesktopPrimaryBootstrap() !== null;
+}
+
 function getDesktopBootstrapCredential(): string | null {
   // Both backends share the same bootstrap token (DesktopBackendConfiguration
   // mints one tokenRef and feeds it to both resolvers), so picking the
   // primary entry is fine even when the WSL backend is also registered.
-  const bootstraps = window.desktopBridge?.getLocalEnvironmentBootstraps() ?? [];
-  const primary = bootstraps.find((entry) => entry.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
+  const primary = getDesktopPrimaryBootstrap();
   return typeof primary?.bootstrapToken === "string" && primary.bootstrapToken.length > 0
     ? primary.bootstrapToken
     : null;
+}
+
+// Wait until main has verified that its own child owns the backend port and
+// released the bootstrap token, so an early renderer never talks to a rogue
+// local listener on that port.
+async function waitForDesktopBootstrapCredential(): Promise<string | null> {
+  const existing = getDesktopBootstrapCredential();
+  if (existing !== null) return existing;
+  const subscribe = window.desktopBridge?.onLocalEnvironmentBootstrapsChanged;
+  if (!subscribe || !hasDesktopPrimaryBootstrap()) return null;
+
+  let startedAt = Date.now();
+  while (true) {
+    const current = getDesktopBootstrapCredential();
+    if (current !== null) return current;
+    const remainingMs = DESKTOP_BOOTSTRAP_RETRY_TIMEOUT_MS - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      const trouble = await window.desktopBridge?.getServerTrouble?.().catch(() => null);
+      if (!trouble) return null;
+      startedAt = Date.now();
+      continue;
+    }
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      };
+      const unsubscribe = subscribe(() => {
+        if (getDesktopBootstrapCredential() !== null) finish();
+      });
+      const timer = setTimeout(finish, Math.min(remainingMs, BOOTSTRAP_RETRY_MAX_STEP_MS));
+      if (getDesktopBootstrapCredential() !== null) finish();
+    });
+  }
 }
 
 export async function fetchSessionState(): Promise<AuthSessionState> {
@@ -276,11 +346,10 @@ const BOOTSTRAP_RETRY_INITIAL_STEP_MS = 50;
 const BOOTSTRAP_RETRY_MAX_STEP_MS = 500;
 
 export async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<T> {
-  const startedAt = Date.now();
-  const timeoutMs =
-    getDesktopBootstrapCredential() === null
-      ? BOOTSTRAP_RETRY_TIMEOUT_MS
-      : DESKTOP_BOOTSTRAP_RETRY_TIMEOUT_MS;
+  let startedAt = Date.now();
+  const timeoutMs = hasDesktopPrimaryBootstrap()
+    ? DESKTOP_BOOTSTRAP_RETRY_TIMEOUT_MS
+    : BOOTSTRAP_RETRY_TIMEOUT_MS;
   let nextDelayMs = BOOTSTRAP_RETRY_INITIAL_STEP_MS;
   while (true) {
     try {
@@ -292,7 +361,11 @@ export async function retryTransientBootstrap<T>(operation: () => Promise<T>): P
 
       const remainingMs = timeoutMs - (Date.now() - startedAt);
       if (remainingMs <= 0) {
-        throw error;
+        // The app says what is wrong with its server and keeps starting it, so the page waits.
+        const trouble = await window.desktopBridge?.getServerTrouble?.().catch(() => null);
+        if (!trouble) throw error;
+        startedAt = Date.now();
+        continue;
       }
 
       await waitForBootstrapRetry(Math.min(nextDelayMs, remainingMs));
@@ -328,13 +401,20 @@ function isUnansweredRequest(cause: unknown): boolean {
   );
 }
 
-async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
+async function bootstrapServerAuth(): Promise<ServerAuthGateState> {
+  if (
+    hasDesktopPrimaryBootstrap() &&
+    getDesktopBootstrapCredential() === null &&
+    window.desktopBridge?.onLocalEnvironmentBootstrapsChanged !== undefined
+  ) {
+    await waitForDesktopBootstrapCredential();
+  }
   const currentSession = await fetchSessionState();
-  if (currentSession.authenticated && !urlCredential) {
+  if (currentSession.authenticated) {
     return { status: "authenticated" };
   }
 
-  const bootstrapCredential = urlCredential ?? getDesktopBootstrapCredential();
+  const bootstrapCredential = getDesktopBootstrapCredential();
   if (!bootstrapCredential) {
     return {
       status: "requires-auth",
@@ -368,7 +448,8 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
   bootstrapPromise = null;
-  explicitPairingRequested = false;
+  pendingUrlPairing = null;
+  pendingUrlPairingPromise = null;
   stripPairingTokenFromUrl();
 }
 
@@ -477,7 +558,7 @@ async function confirmDesktopSignIn(): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     let result: ServerAuthGateState;
     try {
-      result = await bootstrapServerAuth(null);
+      result = await bootstrapServerAuth();
     } catch (error) {
       // Each try already waits out a starting server; a slower start gets another.
       if (attempt >= DESKTOP_CONFIRM_ATTEMPTS) throw error;
@@ -499,56 +580,74 @@ export function confirmedDesktopSignIn(): Promise<void> | null {
 }
 
 export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGateState> {
-  // An explicit pairing link replaces this browser's grant, even when the
-  // current cookie or a cached gate already authenticates it. Keep that intent
-  // after stripping the token, which causes the router to load this gate again.
-  if (window.location.pathname.replace(/\/+$/, "") !== "/pair") {
-    explicitPairingRequested = false;
-  } else if (peekPairingTokenFromUrl()) {
-    explicitPairingRequested = true;
-  }
-  if (explicitPairingRequested) {
-    const currentSession = await fetchSessionState();
-    return { status: "requires-auth", auth: currentSession.auth };
-  }
-
-  const urlCredential = takePairingTokenFromUrl();
-  const previousPromise = bootstrapPromise;
-  if (urlCredential) {
+  const onPairRoute = isPairPathname(window.location.pathname);
+  // Strip any URL token from the address bar and history at once, before any
+  // network call, and hold it in memory so `/pair` can confirm or use it.
+  const peekedToken = peekPairingTokenFromUrl();
+  if (peekedToken) {
+    pendingUrlPairing = {
+      token: peekedToken,
+      fromPairRoute: onPairRoute,
+      reachedPairRoute: onPairRoute,
+    };
+    pendingUrlPairingPromise = null;
     resolvedAuthenticatedGateState = null;
-  } else {
-    if (previousPromise) {
-      return previousPromise;
-    }
-
-    if (resolvedAuthenticatedGateState?.status === "authenticated") {
-      return resolvedAuthenticatedGateState;
-    }
-
-    if (getDesktopBootstrapCredential() !== null && desktopSignedInBefore()) {
-      resolvedAuthenticatedGateState = { status: "authenticated" };
-      desktopSignInConfirmation = confirmDesktopSignIn();
-      // A server that never answers leaves the connection's own retries to report it.
-      desktopSignInConfirmation.catch(() => undefined);
-      return resolvedAuthenticatedGateState;
-    }
+    stripPairingTokenFromUrl();
+  } else if (!onPairRoute && pendingUrlPairing?.reachedPairRoute) {
+    pendingUrlPairing = null;
+    pendingUrlPairingPromise = null;
   }
 
-  const nextPromise = previousPromise
-    ? previousPromise
-        .catch(() => undefined)
-        .then(() => {
-          resolvedAuthenticatedGateState = null;
-          return bootstrapServerAuth(urlCredential);
-        })
-    : bootstrapServerAuth(urlCredential);
+  if (pendingUrlPairing !== null) {
+    if (onPairRoute && !pendingUrlPairing.reachedPairRoute) {
+      pendingUrlPairing = { ...pendingUrlPairing, reachedPairRoute: true };
+    }
+    if (pendingUrlPairingPromise !== null) {
+      return pendingUrlPairingPromise;
+    }
+    const activePairing = pendingUrlPairing;
+    const checkPromise = fetchSessionState().then((currentSession): ServerAuthGateState => ({
+      status: "requires-auth",
+      auth: currentSession.auth,
+      urlPairing: {
+        token: activePairing.token,
+        alreadyAuthenticated: currentSession.authenticated,
+        autoSubmit: !currentSession.authenticated && activePairing.fromPairRoute,
+      },
+    }));
+    pendingUrlPairingPromise = checkPromise;
+    return checkPromise.finally(() => {
+      if (pendingUrlPairingPromise === checkPromise) {
+        pendingUrlPairingPromise = null;
+      }
+    });
+  }
+
+  const previousPromise = bootstrapPromise;
+  if (previousPromise) {
+    return previousPromise;
+  }
+
+  if (resolvedAuthenticatedGateState?.status === "authenticated") {
+    return resolvedAuthenticatedGateState;
+  }
+
+  if (hasDesktopPrimaryBootstrap() && desktopSignedInBefore()) {
+    resolvedAuthenticatedGateState = { status: "authenticated" };
+    desktopSignInConfirmation = confirmDesktopSignIn();
+    // A server that never answers leaves the connection's own retries to report it.
+    desktopSignInConfirmation.catch(() => undefined);
+    return resolvedAuthenticatedGateState;
+  }
+
+  const nextPromise = bootstrapServerAuth();
   bootstrapPromise = nextPromise;
   return nextPromise
     .then((result) => {
       if (bootstrapPromise === nextPromise && result.status === "authenticated") {
         resolvedAuthenticatedGateState = result;
       }
-      if (getDesktopBootstrapCredential() !== null) {
+      if (hasDesktopPrimaryBootstrap()) {
         rememberDesktopSignIn(result.status === "authenticated");
       }
       return result;
@@ -563,6 +662,7 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
 export function __resetServerAuthBootstrapForTests() {
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
-  explicitPairingRequested = false;
+  pendingUrlPairing = null;
+  pendingUrlPairingPromise = null;
   desktopSignInConfirmation = null;
 }

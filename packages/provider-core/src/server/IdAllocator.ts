@@ -190,8 +190,12 @@ export class IdAllocatorV2 extends Context.Service<
 
 const encodePart = (part: string | number): string => encodeURIComponent(String(part));
 
-const joinId = (prefix: string, ...parts: ReadonlyArray<string | number>): string =>
-  [prefix, ...parts.map(encodePart)].join(":");
+// Every streamed update of every agent builds several of these, so no list is made for one.
+const joinId = (prefix: string, ...parts: ReadonlyArray<string | number>): string => {
+  let id = prefix;
+  for (const part of parts) id += `:${encodePart(part)}`;
+  return id;
+};
 
 export function deriveThreadFromProviderThread(input: {
   readonly driver: ProviderDriverKind;
@@ -310,19 +314,17 @@ export const layer: Layer.Layer<IdAllocatorV2> = Layer.succeed(
           parts: ["fixture", input.fixtureName, input.commandName],
           make: CommandId.make,
         })(input),
-      event: (input) =>
-        randomId<EventId, typeof input>({
-          kind: "event",
-          prefix: "event",
-          parts: [
-            ...(input.threadId === undefined ? [] : ["thread", input.threadId]),
-            ...(input.commandId === undefined ? [] : ["command", input.commandId]),
-            ...(input.providerSessionId === undefined
-              ? []
-              : ["provider-session", input.providerSessionId]),
-          ],
-          make: EventId.make,
-        })(input),
+      // Drawing the random part cannot fail, so this skips what `randomId` sets up for that.
+      event: ({ threadId, commandId, providerSessionId }) =>
+        Effect.map(randomUuidV4, (uuid) => {
+          let id = "event";
+          if (threadId !== undefined) id += `:thread:${encodePart(threadId)}`;
+          if (commandId !== undefined) id += `:command:${encodePart(commandId)}`;
+          if (providerSessionId !== undefined) {
+            id += `:provider-session:${encodePart(providerSessionId)}`;
+          }
+          return EventId.make(`${id}:${uuid}`);
+        }),
       rawEvent: (input) =>
         randomId<RawEventId, typeof input>({
           kind: "raw_event",

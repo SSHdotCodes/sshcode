@@ -289,7 +289,10 @@ function createMergedEnvironmentQuery<Input, A>(
       for (const target of targets) {
         const result = get(atomFor(target));
         isPending ||= result.waiting;
-        if (result._tag === "Failure") failures.push(result.cause);
+        if (result._tag === "Failure") {
+          if (Cause.hasInterruptsOnly(result.cause)) isPending = true;
+          else failures.push(result.cause);
+        }
         const value = Option.getOrNull(AsyncResult.value(result));
         if (value !== null) values.push([target.environmentId, value]);
         if (result._tag === "Success") {

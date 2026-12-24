@@ -9,6 +9,7 @@ export const LINK_FOLDER_SECRET_PATTERNS = [
   ".env.*",
   "*.env",
   ".envrc*",
+  ".sshcode/",
   ".t3/",
   // Owner-only snapshots even when the server uses a custom state directory.
   "link-journal/",

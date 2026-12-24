@@ -5,7 +5,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 type Favorite = { readonly provider: string; readonly model: string };
 
 export function pickerFavoriteRefs(
-  sources: ReadonlyArray<ModelRouteSource>,
+  sources: ReadonlyArray<Pick<ModelRouteSource, "driver" | "instanceId" | "slug">>,
   favorites: ReturnType<typeof favoritesByIdentity>,
   localFavorites: ReadonlyArray<Favorite>,
   environmentId: EnvironmentId | null,

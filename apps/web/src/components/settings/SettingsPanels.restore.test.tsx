@@ -74,6 +74,7 @@ describe("restoring V2 settings", () => {
   it.each([
     ["chatBackdropEnabled", "Chat backdrop"],
     ["persistComposerContextStrip", "Composer context"],
+    ["sharedPanelWidth", "Shared panel width"],
     ["autoResumeLimitedThreads", "Continue stopped chats"],
     ["snoozeLimitedThreads", "Snooze limited chats"],
   ] as const)("restores %s when it is the only changed setting", async (key, label) => {

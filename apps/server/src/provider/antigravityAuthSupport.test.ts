@@ -41,6 +41,7 @@ import {
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
+  withAntigravityBrowserShim,
 } from "./antigravityAuthSupport.ts";
 import { AGY_USAGE_ARGS } from "./antigravityCliUsageLimits.ts";
 
@@ -48,6 +49,10 @@ const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code" +
   "&client_id=test-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A46353%2F" +
   "&state=test-opaque-state&code_challenge=test-challenge&code_challenge_method=S256";
+const onboardingUrl = "http://127.0.0.1:1024/onboarding?login=true&acpOnboarding=1";
+const cliGoogleUrl =
+  "https://accounts.google.com/o/oauth2/auth?response_type=code" +
+  "&redirect_uri=http%3A%2F%2Flocalhost%3A65535%2Fauth%2Fcallback";
 const authLine = `${ANTIGRAVITY_AUTH_STDOUT_PREFIX}${authorizationUrl}\n`;
 const encode = (text: string) => new TextEncoder().encode(text);
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
@@ -409,16 +414,112 @@ describe("Antigravity process environment", () => {
       ).toBeGreaterThanOrEqual(260);
     }).pipe(Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerWin32))),
   );
+
+  it.effect(
+    "isolates non-default instances sharing a custom home while keeping default and separate-home controls",
+    () =>
+      Effect.gen(function* () {
+        const hostHome = "/Users/host";
+        const sharedCustomHome = "/Users/custom-shared";
+        const separateHomeA = "/Users/custom-a";
+        const separateHomeB = "/Users/custom-b";
+        const resolve = (
+          id: string,
+          userHome: string,
+          options?: { readonly peerHomes?: ReadonlyArray<string> },
+        ) =>
+          resolveAntigravityInstanceDirectories(
+            "/userdata",
+            ProviderInstanceId.make(id),
+            userHome,
+            options,
+          ).pipe(Effect.provideService(HostProcess.HomeDirectory, hostHome));
+
+        // Two non-default instances sharing an explicit non-host custom home get distinct private CLI roots.
+        const sharedA = yield* resolve("antigravity_a", sharedCustomHome, {
+          peerHomes: [sharedCustomHome, hostHome],
+        });
+        const sharedB = yield* resolve("antigravity_b", sharedCustomHome, {
+          peerHomes: [sharedCustomHome, hostHome],
+        });
+        expect(sharedA.privateCli).toBe(true);
+        expect(sharedB.privateCli).toBe(true);
+        expect(sharedA.cliDataDirectory).toBe(`${sharedA.profile}/antigravity-cli`);
+        expect(sharedB.cliDataDirectory).toBe(`${sharedB.profile}/antigravity-cli`);
+        expect(sharedA.cliDataDirectory).not.toBe(sharedB.cliDataDirectory);
+
+        // Default instance sharing a custom home keeps its normal login; the extra instance isolates.
+        const defaultOnCustom = yield* resolve("antigravity", sharedCustomHome, {
+          peerHomes: [sharedCustomHome],
+        });
+        const extraOnCustom = yield* resolve("antigravity_pro", sharedCustomHome, {
+          peerHomes: [sharedCustomHome],
+        });
+        expect(defaultOnCustom.privateCli).toBe(false);
+        expect(defaultOnCustom.cliDataDirectory).toBe(
+          `${sharedCustomHome}/.gemini/antigravity-cli`,
+        );
+        expect(extraOnCustom.privateCli).toBe(true);
+        expect(extraOnCustom.cliDataDirectory).toBe(`${extraOnCustom.profile}/antigravity-cli`);
+
+        // Controls: default on host home and genuinely separate custom homes stay non-private.
+        const defaultOnHost = yield* resolve("antigravity", hostHome, {
+          peerHomes: [hostHome],
+        });
+        const separateA = yield* resolve("antigravity_sep_a", separateHomeA, {
+          peerHomes: [hostHome, separateHomeB],
+        });
+        const separateB = yield* resolve("antigravity_sep_b", separateHomeB, {
+          peerHomes: [hostHome, separateHomeA],
+        });
+        expect(defaultOnHost.privateCli).toBe(false);
+        expect(defaultOnHost.cliDataDirectory).toBe(`${hostHome}/.gemini/antigravity-cli`);
+        expect(separateA.privateCli).toBe(false);
+        expect(separateA.cliDataDirectory).toBe(`${separateHomeA}/.gemini/antigravity-cli`);
+        expect(separateB.privateCli).toBe(false);
+        expect(separateB.cliDataDirectory).toBe(`${separateHomeB}/.gemini/antigravity-cli`);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerPosix))),
+  );
 });
 
 describe("Antigravity authorization URL", () => {
   it.effect("returns the official Google URL and its owned loopback target", () =>
     Effect.gen(function* () {
       expect(yield* parseAntigravityAuthorizationUrl(authorizationUrl)).toEqual({
+        kind: "google-v2",
         authorizationUrl,
         redirectUri: "http://127.0.0.1:46353/",
         state: "test-opaque-state",
       });
+    }),
+  );
+
+  it.effect("accepts only the CLI onboarding parameters in either order", () =>
+    Effect.gen(function* () {
+      for (const url of [
+        onboardingUrl,
+        "http://127.0.0.1:65535/onboarding?acpOnboarding=1&login=true",
+      ]) {
+        expect(yield* parseAntigravityAuthorizationUrl(url)).toEqual({
+          kind: "onboarding",
+          authorizationUrl: url,
+        });
+      }
+    }),
+  );
+
+  it.effect("accepts agy's Google callback with either loopback host and optional state", () =>
+    Effect.gen(function* () {
+      for (const host of ["localhost", "127.0.0.1"]) {
+        for (const state of ["", "&state=opaque"]) {
+          const url = cliGoogleUrl.replace("localhost", host) + state;
+          expect(yield* parseAntigravityAuthorizationUrl(url)).toEqual({
+            kind: "google",
+            authorizationUrl: url,
+            redirectUri: `http://${host}:65535/auth/callback`,
+          });
+        }
+      }
     }),
   );
 
@@ -427,6 +528,34 @@ describe("Antigravity authorization URL", () => {
     () =>
       Effect.gen(function* () {
         const invalidUrls = [
+          onboardingUrl.replace("http:", "https:"),
+          onboardingUrl.replace("127.0.0.1", "localhost"),
+          onboardingUrl.replace("127.0.0.1", "127.1"),
+          onboardingUrl.replace("127.0.0.1", "user@127.0.0.1"),
+          onboardingUrl.replace("1024", "1023"),
+          onboardingUrl.replace("1024", "65536"),
+          onboardingUrl.replace("onboarding", "other/../onboarding"),
+          onboardingUrl.replace("login=true", "login=false"),
+          onboardingUrl.replace("acpOnboarding=1", "acpOnboarding=0"),
+          onboardingUrl.replace("&acpOnboarding=1", ""),
+          `${onboardingUrl}&login=true`,
+          `${onboardingUrl}&useWebSocket=false`,
+          `${onboardingUrl}#fragment`,
+          cliGoogleUrl.replace("accounts.google.com", "accounts.google.com.example.invalid"),
+          cliGoogleUrl.replace("https:", "http:"),
+          cliGoogleUrl.replace("response_type=code", "response_type=token"),
+          cliGoogleUrl.replace("localhost", "localhost.example.invalid"),
+          cliGoogleUrl.replace("localhost", "127.0.0.2"),
+          cliGoogleUrl.replace("localhost", "user@localhost"),
+          cliGoogleUrl.replace("65535", "1023"),
+          cliGoogleUrl.replace("65535", "65536"),
+          cliGoogleUrl.replace("%2Fauth%2Fcallback", "%2F"),
+          cliGoogleUrl.replace("http%3A", "https%3A"),
+          `${cliGoogleUrl}%3Fextra%3D1`,
+          `${cliGoogleUrl}&state=test&state=another`,
+          `${cliGoogleUrl}&redirect_uri=http://127.0.0.1:5555/auth/callback`,
+          `${cliGoogleUrl}&response_type=code`,
+          authorizationUrl.replace("&state=test-opaque-state", ""),
           authorizationUrl.replace("https:", "http:"),
           authorizationUrl.replace("accounts.google.com", "accounts.google.com.example.invalid"),
           authorizationUrl.replace("accounts.google.com", "secret@accounts.google.com"),
@@ -684,6 +813,63 @@ describe("Antigravity stderr compatibility", () => {
 });
 
 it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "relays both CLI browser opens even when agy discards the opener's stderr",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        for (const platform of ["darwin", "linux"] as const) {
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "agy 'test-" });
+          const profile = yield* prepareAntigravityProfile({
+            profileDirectory: path.join(directory, "profile"),
+            userHome: path.join(directory, "home"),
+            platform,
+          });
+          const initial = buildAntigravityAcpSpawnInput({
+            installation: { executablePath: "/bin/sh", harnessPath: null },
+            profile,
+            cwd: directory,
+            baseEnv: { PATH: "/usr/bin:/bin" },
+          });
+          const opener = platform === "darwin" ? "open" : "xdg-open";
+          const spawn = yield* withAntigravityBrowserShim(
+            {
+              ...initial,
+              args: [
+                "-c",
+                'set -e; test "$(command -v "$1")" = "$2"; "$1" "$3" 2>/dev/null; "$1" "$4" 2>/dev/null',
+                "fake-agy",
+                opener,
+                path.join(directory, "browser", opener),
+                onboardingUrl,
+                cliGoogleUrl,
+              ],
+            },
+            profile,
+            directory,
+          );
+          expect(spawn.env.BROWSER).toBe(profile.browserCommand);
+          expect(initial.env.PATH).toBe("/usr/bin:/bin");
+          const child = yield* spawner.spawn(
+            ChildProcess.make(spawn.command, spawn.args, {
+              env: spawn.env,
+              extendEnv: false,
+              cwd: spawn.cwd,
+            }),
+          );
+          const urls: string[] = [];
+          const handle = makeAntigravityStderrHandler({
+            onAuthorizationUrl: (url) => Effect.sync(() => void urls.push(url)),
+          });
+          yield* child.stderr.pipe(Stream.decodeText(), Stream.runForEach(handle));
+          expect(Number(yield* child.exitCode)).toBe(0);
+          expect(urls).toEqual([onboardingUrl, cliGoogleUrl]);
+        }
+      }),
+  );
+
   const prepareSpawn = Effect.fn(function* (
     bundles: ReadonlyArray<string>,
     baseEnv: NodeJS.ProcessEnv = {},

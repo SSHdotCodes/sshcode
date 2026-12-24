@@ -5,6 +5,8 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
   type ServerConfig,
+  WS_METHODS,
+  WsRpcGroup,
 } from "@t3tools/contracts";
 import { it } from "@effect/vitest";
 import { describe, expect } from "vite-plus/test";
@@ -23,11 +25,13 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
+import { RpcClient, RpcGroup } from "effect/rpc";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import * as E2eClient from "../e2e/client.ts";
 import { fakeMacPrimitives, memoryTrust } from "../e2e/fakeMac.test-fixtures.ts";
+import { generateKeyPair } from "@t3tools/shared/e2e/primitives";
 import * as Introductions from "./introductions.ts";
 import { learnIntroductions } from "./introductions.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -72,6 +76,8 @@ import {
   makeGitHubRoutingPermissions,
 } from "./githubRoutingPermissions.ts";
 import * as RpcSession from "../rpc/session.ts";
+import { subscribe } from "../rpc/client.ts";
+import { awaitSendSession } from "../rpc/pendingSend.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { watchDiscoveredCompatibility } from "./layer.ts";
@@ -162,6 +168,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     readonly prepareError?: ConnectionBlockedError;
     readonly beforeSessionConnect?: (environmentId: EnvironmentId) => Effect.Effect<void>;
     readonly beforeSessionRelease?: (environmentId: EnvironmentId) => Effect.Effect<void>;
+    readonly makeClient?: (
+      prepared: PreparedConnection,
+    ) => Effect.Effect<Partial<RpcSession.RpcSession["client"]>, never, Scope.Scope>;
     readonly beforeRegistrationRegister?: (
       registration: ConnectionRegistration,
     ) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
@@ -173,7 +182,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     /** Runs before preparing a route; may suspend to hold an attempt in flight. */
     readonly beforePrepareRoute?: (
       target: ConnectionTarget,
-    ) => Effect.Effect<ConnectionBlockedError | undefined>;
+    ) => Effect.Effect<ConnectionBlockedError | ConnectionTransientError | undefined>;
     readonly initialDisabled?: ReadonlyArray<EnvironmentId>;
     /** Direct addresses the connected server reports. */
     readonly directEndpoints?: ServerConfig["directEndpoints"];
@@ -430,7 +439,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
       yield* Ref.update(sessions, (current) => [...current, { closed }]);
       const session = yield* Effect.acquireRelease(
         Effect.succeed({
-          client: {} as RpcSession.RpcSession["client"],
+          client: (options?.makeClient
+            ? yield* options.makeClient(prepared)
+            : {}) as RpcSession.RpcSession["client"],
           initialConfig:
             options?.directEndpoints === undefined
               ? Effect.die(new Error("Config is not used by registry tests."))
@@ -877,6 +888,7 @@ describe("EnvironmentRegistry", () => {
             RelayEnvironmentDiscovery.RelayEnvironmentDiscovery.of({
               state: discoveryState,
               refresh: Effect.void,
+              address: () => Effect.succeed(undefined),
             }),
           ),
           Effect.forkScoped,
@@ -1010,6 +1022,7 @@ describe("EnvironmentRegistry", () => {
                   },
                 ),
               refresh: Effect.void,
+              address: () => Effect.succeed(undefined),
             }),
           ),
           Effect.forkScoped,
@@ -1350,6 +1363,7 @@ describe("EnvironmentRegistry", () => {
         const firstObserved = yield* Deferred.make<void>();
         const secondObserved = yield* Deferred.make<void>();
         const labels = yield* Ref.make<ReadonlyArray<string>>([]);
+        const released = yield* Ref.make<ReadonlyArray<string>>([]);
         yield* registry.start;
         yield* awaitConnectionState(
           registry,
@@ -1364,7 +1378,11 @@ describe("EnvironmentRegistry", () => {
               Stream.unwrap(
                 EnvironmentSupervisor.EnvironmentSupervisor.pipe(
                   Effect.map((supervisor) =>
-                    Stream.concat(Stream.succeed(supervisor.target.label), Stream.never),
+                    Stream.concat(Stream.succeed(supervisor.target.label), Stream.never).pipe(
+                      Stream.ensuring(
+                        Ref.update(released, (current) => [...current, supervisor.target.label]),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -1386,11 +1404,80 @@ describe("EnvironmentRegistry", () => {
         yield* Deferred.await(firstObserved).pipe(Effect.timeout("1 second"));
         yield* registry.register(new RelayConnectionRegistration({ target: replacement }));
         yield* Deferred.await(secondObserved).pipe(Effect.timeout("1 second"));
+        expect(yield* Ref.get(released)).toEqual([RELAY_TARGET.label]);
         yield* Fiber.interrupt(subscription);
 
+        expect(Exit.hasInterrupts(yield* Fiber.await(subscription))).toBe(true);
+        expect(yield* Ref.get(released)).toEqual([RELAY_TARGET.label, replacement.label]);
         expect(yield* Ref.get(labels)).toEqual([RELAY_TARGET.label, replacement.label]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
+  );
+
+  it.effect(
+    "keeps a live RPC subscription across re-pairing when the old client interrupts it",
+    () =>
+      Effect.gen(function* () {
+        const method = WsRpcGroup.requests.get(WS_METHODS.harnessDefaultsSubscribe);
+        if (method?._tag !== WS_METHODS.harnessDefaultsSubscribe) throw new Error("Missing RPC");
+        const group = RpcGroup.make(method);
+        const initial = { harnesses: {} };
+        const replacement = { harnesses: { codex: { model: "updated" } } };
+        const harness = yield* makeHarness(
+          [BEARER_TARGET],
+          [BEARER_PROFILE],
+          [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+          {
+            // The real RPC client's scope finalizer interrupts outstanding stream requests.
+            makeClient: (prepared) =>
+              Effect.gen(function* () {
+                const snapshot =
+                  prepared.httpAuthorization?._tag === "Bearer" &&
+                  prepared.httpAuthorization.token === BEARER_CREDENTIAL.token
+                    ? initial
+                    : replacement;
+                const rpc = yield* RpcClient.makeNoSerialization(group, {
+                  onFromClient: ({ message }): Effect.Effect<void> =>
+                    message._tag === "Request"
+                      ? rpc.write({
+                          _tag: "Chunk",
+                          clientId: 0,
+                          requestId: message.id,
+                          values: [snapshot],
+                        })
+                      : Effect.void,
+                });
+                return rpc.client;
+              }),
+          },
+        );
+
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          const observed = yield* Deferred.make<void>();
+          const subscription = yield* registry
+            .followStream(
+              BEARER_TARGET.environmentId,
+              subscribe(WS_METHODS.harnessDefaultsSubscribe, {}),
+            )
+            .pipe(
+              Stream.tap(() => Deferred.succeed(observed, undefined)),
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.forkChild,
+            );
+          yield* Deferred.await(observed);
+          yield* registry.register(
+            new BearerConnectionRegistration({
+              target: BEARER_TARGET,
+              profile: BEARER_PROFILE,
+              credential: new BearerConnectionCredential({ token: "replacement-token" }),
+            }),
+          );
+          expect(yield* Fiber.await(subscription)).toEqual(Exit.succeed([initial, replacement]));
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }),
   );
 
   it.effect("moves prepared credential observers when re-pairing an unchanged environment", () =>
@@ -1480,6 +1567,52 @@ describe("EnvironmentRegistry", () => {
           replacementCredential.token,
         ]);
         expect(yield* Ref.get(followedSupervisors)).toBe(2);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a send waiting on a connection that re-pairing replaced fails at once", () =>
+    Effect.gen(function* () {
+      const dialing = yield* Deferred.make<void>();
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        // The first dial never answers, as over a network that swallows packets.
+        {
+          beforePrepareRoute: () =>
+            Deferred.succeed(dialing, undefined).pipe(
+              Effect.flatMap((first) => (first ? Effect.never : Effect.undefined)),
+            ),
+        },
+      );
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* Deferred.await(dialing);
+        const send = yield* registry
+          .run(BEARER_TARGET.environmentId, awaitSendSession())
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* registry.register(
+          new BearerConnectionRegistration({
+            target: BEARER_TARGET,
+            profile: BEARER_PROFILE,
+            credential: new BearerConnectionCredential({ token: "replacement-token" }),
+          }),
+        );
+        yield* TestClock.adjust("1 second");
+        expect(send.pollUnsafe()).toMatchObject({
+          _tag: "Success",
+          value: { _tag: "EnvironmentRpcUnavailableError" },
+        });
+        // Its sender tries again and gets the new connection.
+        yield* awaitConnectionState(
+          registry,
+          BEARER_TARGET.environmentId,
+          (state) => state.phase === "connected",
+        );
+        yield* registry.run(BEARER_TARGET.environmentId, awaitSendSession());
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );
@@ -1596,6 +1729,92 @@ describe("EnvironmentRegistry", () => {
         ).toBeUndefined();
         // An environment that was never on T3 Connect keeps what it has.
         expect(yield* remembered(BEARER_TARGET.environmentId)).toEqual(key(3));
+      }).pipe(Effect.provide(Layer.provide(harness.layer, layerE2e)), Effect.scoped);
+    }),
+  );
+
+  it.effect("only the user's own Remove forgets a computer's E2E pin", () =>
+    Effect.gen(function* () {
+      // Bug covered: a computer that was reset, removed and paired again was refused for good,
+      // because removal kept the pin from its old enrollment. Dropping the pin on every removal
+      // is worse: the cloud coordinators remove whatever a connected server's status names, so
+      // a tampered status could drop the Mac's pin and a relay could then swap its key on re-add.
+      const { trust } = memoryTrust();
+      const seedPin = (id: EnvironmentId) =>
+        Effect.promise(async () => {
+          const server = generateKeyPair(fakeMacPrimitives);
+          const staged = await trust.prepareEnrollment(id, () =>
+            generateKeyPair(fakeMacPrimitives),
+          );
+          await staged.commit({
+            v: 1,
+            publicKey: server.publicKey,
+            enrolledAt: "2026-12-03",
+            deviceId: "device",
+          });
+          staged.key.privateKey.fill(0);
+          server.privateKey.fill(0);
+          return server.publicKey;
+        });
+      const pinned = (id: EnvironmentId) =>
+        Effect.promise(() => trust.readPin(id)).pipe(Effect.map((pin) => pin?.publicKey));
+      // The key adding or reaching the computer again is checked against.
+      const held = (id: EnvironmentId) =>
+        Effect.promise(() => trust.readAdditionKey(id)).pipe(Effect.map((key) => key?.publicKey));
+      const userRemoved = BEARER_TARGET.environmentId;
+      const cloudForgotten = RELAY_TARGET.environmentId;
+      const signedOut = SECOND_RELAY_TARGET.environmentId;
+      const stillSaved = SECOND_TARGET.environmentId;
+      const userRemovedKey = yield* seedPin(userRemoved);
+      const cloudForgottenKey = yield* seedPin(cloudForgotten);
+      const signedOutKey = yield* seedPin(signedOut);
+      const stillSavedKey = yield* seedPin(stillSaved);
+      yield* Effect.promise(() =>
+        trust.rememberServerKey(userRemoved, userRemovedKey, "2026-12-03"),
+      );
+      const harness = yield* makeHarness(
+        [BEARER_TARGET, RELAY_TARGET, SECOND_RELAY_TARGET, SECOND_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      const layerE2e = E2eClient.layer(
+        {
+          trust,
+          primitives: undefined,
+          enrolledAt: () => "2026-12-03",
+          openSocket: () => {
+            throw new Error("No socket opens in this test.");
+          },
+          client: { surface: "mobile", appVersion: "test" },
+        },
+        globalThis.fetch,
+      );
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        expect(yield* held(userRemoved)).toEqual(userRemovedKey);
+
+        // What a status that names an idle machine leads to.
+        yield* registry.remove(cloudForgotten);
+        // Signing out of T3 Connect removes a computer reached only through it.
+        yield* registry.removeRelayEnvironments();
+        const targets = yield* Ref.get(harness.storedTargets);
+        expect(hasRoutes(targets, cloudForgotten)).toBe(false);
+        expect(hasRoutes(targets, signedOut)).toBe(false);
+        // Re-adding either is still checked against its enrolled key: a swapped one is refused.
+        expect(yield* pinned(cloudForgotten)).toEqual(cloudForgottenKey);
+        expect(yield* held(cloudForgotten)).toEqual(cloudForgottenKey);
+        expect(yield* pinned(signedOut)).toEqual(signedOutKey);
+        expect(yield* held(signedOut)).toEqual(signedOutKey);
+
+        // The user's own Remove: pairing it again starts from nothing this device holds.
+        yield* registry.remove(userRemoved, { forgetPin: true });
+        expect(yield* pinned(userRemoved)).toBeUndefined();
+        expect(yield* Effect.promise(() => trust.readServerKey(userRemoved))).toBeUndefined();
+        expect(yield* held(userRemoved)).toBeUndefined();
+        // A computer that stays saved keeps its pin, so a changed key there is still refused.
+        expect(yield* pinned(stillSaved)).toEqual(stillSavedKey);
+        expect(yield* held(stillSaved)).toEqual(stillSavedKey);
       }).pipe(Effect.provide(Layer.provide(harness.layer, layerE2e)), Effect.scoped);
     }),
   );
@@ -2016,6 +2235,41 @@ describe("EnvironmentRegistry", () => {
         );
         expect(state.phase).toBe("connected");
         expect((yield* registry.state(BEARER_TARGET.environmentId)).phase).toBe("connecting");
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("connects the primary at once when its server is found after failed tries", () =>
+    Effect.gen(function* () {
+      const starting = yield* Ref.make(true);
+      const harness = yield* makeHarness([], [], [], {
+        beforePrepareRoute: () =>
+          Effect.map(Ref.get(starting), (down) =>
+            down
+              ? new ConnectionTransientError({
+                  reason: "remote-unavailable",
+                  detail: "The server is still starting.",
+                })
+              : undefined,
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const failing = (state: SupervisorConnectionState) => state.phase === "backoff";
+        // Shown from its saved chats before the server answers.
+        yield* registry.reconcilePlatform([new PrimaryConnectionRegistration({ target: TARGET })]);
+        yield* awaitConnectionState(registry, TARGET.environmentId, failing);
+
+        yield* Ref.set(starting, false);
+        yield* registry.reconcilePlatform([
+          new PrimaryConnectionRegistration({
+            target: new PrimaryConnectionTarget({ ...TARGET }),
+          }),
+        ]);
+        // Far less than the wait before the next scheduled try.
+        for (let step = 0; step < 10; step += 1) yield* TestClock.adjust("10 millis");
+        expect((yield* registry.state(TARGET.environmentId)).phase).toBe("connected");
+        expect(yield* Ref.get(harness.cacheClears)).toEqual([]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );
@@ -2973,9 +3227,9 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
           "Mac reports a different key for Tower. Nothing changed: this device keeps the key it already trusts.",
         );
         expect(state.introduced.size).toBe(0);
-        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
-          key(5),
-        );
+        expect(
+          yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId)),
+        ).toEqual(key(5));
         // Once shown, the same conflict arriving again raises nothing.
         yield* introductions.dismissConflict(TOWER.environmentId);
         yield* learnIntroductions(
@@ -2986,9 +3240,9 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
         expect((yield* SubscriptionRef.get(introductions.state)).conflicts).toEqual([]);
         // Adding Tower checks it against the key it remembered, never the new one.
         expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
-        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
-          key(5),
-        );
+        expect(
+          yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId)),
+        ).toEqual(key(5));
       }).pipe(Effect.provide(device.layer), Effect.scoped);
     }),
   );
@@ -3050,9 +3304,9 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
           TOWER.environmentId,
         ]);
         expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
-        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
-          key(9),
-        );
+        expect(
+          yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId)),
+        ).toEqual(key(9));
       }).pipe(Effect.provide(device.layer), Effect.scoped);
     }),
   );
@@ -3154,9 +3408,9 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
         const targets = yield* Ref.get(device.harness.storedTargets);
         expect(relayRoutes(targets)).toEqual([]);
         expect(hasRoutes(targets, TOWER.environmentId)).toBe(true);
-        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
-          key(7),
-        );
+        expect(
+          yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId)),
+        ).toEqual(key(7));
         expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
         expect(relayRoutes(yield* Ref.get(device.harness.storedTargets))).toHaveLength(1);
       }).pipe(Effect.provide(device.layer), Effect.scoped);
@@ -3355,9 +3609,9 @@ describe("adding a computer T3 Connect lists (rule K)", () => {
         expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), TOWER.environmentId)).toBe(
           false,
         );
-        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
-          key(7),
-        );
+        expect(
+          yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId)),
+        ).toEqual(key(7));
         expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
       }).pipe(Effect.provide(device.layer), Effect.scoped);
     }),

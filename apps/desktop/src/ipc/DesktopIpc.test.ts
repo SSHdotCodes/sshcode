@@ -260,3 +260,61 @@ it.effect(
       assert.isUndefined(untrustedPending.returnValue);
     }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "lets a chat window call only what is meant for it, and nothing that is not a window",
+  () =>
+    Effect.gen(function* () {
+      const listeners = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
+      const ipc = DesktopIpc.make(
+        makeIpcMain({ handle: (channel, listener) => void listeners.set(channel, listener) }),
+      );
+      const page = (id: number) => {
+        const mainFrame = { url: "t3code://app/#/mac/chat", isDestroyed: () => false };
+        const contents = { id, mainFrame, isDestroyed: () => false };
+        return { sender: contents, senderFrame: mainFrame };
+      };
+      const register = (event: ReturnType<typeof page>, role?: DesktopIpc.DesktopIpcWindowRole) =>
+        ipc.registerWindow(
+          { webContents: event.sender as never as Electron.WebContents, isDestroyed: () => false },
+          { allowedOriginUrl: "t3code://app/", ...(role === undefined ? {} : { role }) },
+        );
+      const main = page(1);
+      const chat = page(2);
+      yield* register(main);
+      yield* register(chat, "chat");
+      const handler = () => Effect.succeed("done");
+      yield* ipc.handle({ channel: "main", handler });
+      yield* ipc.handle({ channel: "any", callers: DesktopIpc.ANY_APP_WINDOW, handler });
+      yield* ipc.handle({ channel: "chat", callers: DesktopIpc.CHAT_WINDOWS_ONLY, handler });
+
+      const allowed = (event: DesktopIpc.DesktopIpcInvokeEvent) =>
+        Effect.promise(async () => {
+          const answered: string[] = [];
+          for (const [channel, listener] of listeners) {
+            try {
+              await listener(event as never, undefined);
+              answered.push(channel);
+            } catch {
+              // Refused.
+            }
+          }
+          return answered;
+        });
+      assert.deepStrictEqual(yield* allowed(main), ["main", "any"]);
+      assert.deepStrictEqual(yield* allowed(chat), ["any", "chat"]);
+
+      // A preview tab or a window something else opened, even at the app's own address.
+      assert.deepStrictEqual(yield* allowed(page(3)), []);
+      // Another page that only shares the chat window's number.
+      assert.deepStrictEqual(yield* allowed(page(2)), []);
+      // A frame inside the chat window, and the window after leaving the app's address.
+      const subFrame = { url: "t3code://app/#/mac/chat", isDestroyed: () => false };
+      assert.deepStrictEqual(
+        yield* allowed({ sender: chat.sender, senderFrame: subFrame } as never),
+        [],
+      );
+      chat.sender.mainFrame.url = "https://example.com/";
+      assert.deepStrictEqual(yield* allowed(chat), []);
+    }).pipe(Effect.scoped),
+);

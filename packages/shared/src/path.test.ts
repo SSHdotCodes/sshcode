@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   fileBasename,
+  foldSearchText,
   workspaceRelativeFilePath,
   isExplicitRelativePath,
   isUncPath,
@@ -108,5 +109,12 @@ describe("workspaceRelativeFilePath", () => {
     ["/repo/project/a.ts", undefined, null],
   ])("relates %s to %s", (path, workspaceRoot, relativePath) => {
     expect(workspaceRelativeFilePath(path, workspaceRoot)).toBe(relativePath);
+  });
+});
+
+describe("foldSearchText", () => {
+  it("folds Latin accents, ligatures, and Greek final sigma", () => {
+    expect(foldSearchText("Café Łódź Straße")).toBe("cafe lodz strasse");
+    expect(foldSearchText("Σ")).toBe(foldSearchText("ς"));
   });
 });

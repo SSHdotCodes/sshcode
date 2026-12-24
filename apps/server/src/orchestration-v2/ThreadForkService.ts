@@ -85,8 +85,13 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
             cause: forkableSourceRunStatusError(input.sourceRun),
           });
         }
-        const { accountTipDismissed: _accountTipDismissed, ...sourceThread } =
-          input.sourceProjection.thread;
+        const {
+          accountTipDismissed: _accountTipDismissed,
+          // Muting belongs to the chat it was chosen for.
+          notificationsMuted: _notificationsMuted,
+          autoModel: _autoModel,
+          ...sourceThread
+        } = input.sourceProjection.thread;
         const targetThread: OrchestrationV2AppThread = {
           ...sourceThread,
           appearance: undefined,

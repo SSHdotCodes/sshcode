@@ -67,7 +67,9 @@ const make = Effect.gen(function* () {
         ),
       );
     const projection = yield* projections
-      .getCheckpointContext(input.threadId)
+      .getThreadRecords(input.threadId, ["checkpointScopes"], {
+        checkpointScopeIds: [input.scopeId],
+      })
       .pipe(
         Effect.mapError(
           (cause) => new RunFinalizationError({ ...input, operation: "refresh-workspace", cause }),

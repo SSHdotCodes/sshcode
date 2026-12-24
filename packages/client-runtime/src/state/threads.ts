@@ -28,13 +28,15 @@ import { Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase } from "../connection/model.ts";
+import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
+import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { subscribeDynamicMapped, subscriptionRetryDelay } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import { restoreThreadTextAppends } from "./threadTextAppends.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
@@ -48,6 +50,7 @@ import {
   clearActiveHistoryLoading,
   EMPTY_THREAD_HISTORY_META,
   isActiveHistoryRequestCursor,
+  keepOlderHistory,
   mergeOlderHistoryIntoProjection,
   type ThreadHistoryMeta,
 } from "./threadHistoryMerge.ts";
@@ -438,15 +441,20 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           error: Option.none(),
         },
   );
-  const setReady = SubscriptionRef.update(state, (current) =>
-    current.status === "live" || current.status === "deleted" || Option.isSome(current.error)
+  const setReady = SubscriptionRef.update(state, (previous) => {
+    // An older page that failed while the connection was away can be asked for again.
+    const current =
+      previous.history.error === null
+        ? previous
+        : { ...previous, history: { ...previous.history, error: null } };
+    return current.status === "live" || current.status === "deleted" || Option.isSome(current.error)
       ? current
       : {
           ...current,
           status: "synchronizing" as const,
           error: Option.none(),
-        },
-  );
+        };
+  });
   const setDisconnected = Effect.gen(function* () {
     yield* Ref.set(awaitingCompletion, false);
     yield* SubscriptionRef.update(state, (current) => ({
@@ -754,20 +762,31 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         item.latestLocalTurnOrdinal !== undefined;
       // Bounded socket fallbacks carry their cursor. Legacy-compatible full
       // snapshots omit these fields and still replace progressive state.
+      const projection = boundedSnapshotProjection(item);
+      const current = yield* SubscriptionRef.get(state);
+      const kept =
+        hasProgressiveHistory && Option.isSome(current.data)
+          ? keepOlderHistory(projection, item.latestLocalTurnOrdinal ?? null, {
+              projection: current.data.value,
+              history: current.history,
+            })
+          : null;
       yield* setThread(
-        boundedSnapshotProjection(item),
-        hasProgressiveHistory
-          ? {
-              history: {
-                historyCursor: item.historyCursor ?? null,
-                hasMoreHistory: item.hasMoreHistory ?? false,
-                loading: false,
-                error: null,
-                expanded: false,
-                latestLocalTurnOrdinal: item.latestLocalTurnOrdinal ?? null,
-              },
-            }
-          : { resetHistory: true },
+        kept?.projection ?? projection,
+        kept
+          ? { history: kept.history }
+          : hasProgressiveHistory
+            ? {
+                history: {
+                  historyCursor: item.historyCursor ?? null,
+                  hasMoreHistory: item.hasMoreHistory ?? false,
+                  loading: false,
+                  error: null,
+                  expanded: false,
+                  latestLocalTurnOrdinal: item.latestLocalTurnOrdinal ?? null,
+                },
+              }
+            : { resetHistory: true },
       );
       return;
     }
@@ -860,7 +879,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     const runLoad = Effect.gen(function* () {
       const preparedOption = yield* SubscriptionRef.get(supervisor.prepared);
       if (Option.isNone(preparedOption) || Option.isNone(httpClient))
-        return yield* failLoad("Environment is not connected.");
+        return yield* failLoad("Computer is not connected.");
 
       const views =
         throughEntryId === undefined ? [undefined] : ["conversation" as const, undefined];
@@ -1035,15 +1054,18 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           Option.isSome(current.data) && hasPendingUserInputWithoutItem(current.data.value);
         if (refreshSavedCopy) markLoad("thread.cached.pending-card-missing", attemptDetail);
 
-        const isOpeningSession =
-          Option.getOrNull(yield* SubscriptionRef.get(supervisor.session)) !== session;
+        const liveSession = Option.getOrNull(yield* SubscriptionRef.get(supervisor.session));
+        const isOpeningSession = liveSession !== session;
+        const prewarmingReplacement = isOpeningSession && liveSession !== null;
         // When we already hold cached/retained data and the socket is still synchronizing
         // initialConfig, pipeline subscribeThread on the first WS RTT instead of waiting
         // behind initialConfig. `holdUntilPublished` keeps frames gated until validated.
         if (isOpeningSession && Option.isSome(current.data) && !refreshSavedCopy) {
-          yield* markSynchronizing;
-          yield* Ref.set(resumingLive, false);
-          yield* Ref.set(awaitingCompletion, true);
+          if (!prewarmingReplacement) {
+            yield* markSynchronizing;
+            yield* Ref.set(resumingLive, false);
+            yield* Ref.set(awaitingCompletion, true);
+          }
           const sequence = yield* SubscriptionRef.get(lastSequence);
           const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
           markLoad("thread.subscribe", {
@@ -1073,22 +1095,101 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           };
         }
 
-        // A cold HTTP result is provisional until config tells us whether the
-        // socket will send a completion marker.
+        // A speculative replacement prewarming while a live session is active must never
+        // flip the live thread to synchronizing, mutate live state, or run HTTP loads.
+        // Wait for its initialConfig and subscribe for a fresh WS snapshot buffered
+        // behind `holdUntilPublished` until the replacement is promoted (or discarded).
+        if (prewarmingReplacement) {
+          const configResult = yield* Effect.result(session.initialConfig);
+          if (Result.isFailure(configResult)) {
+            return yield* Effect.never;
+          }
+          const supportsCompletionMarker =
+            configResult.success.threadResumeCompletionMarker === true;
+          const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
+          markLoad("thread.subscribe", {
+            ...attemptDetail,
+            resume: false,
+            sequence: yield* SubscriptionRef.get(lastSequence),
+            completionMarker: supportsCompletionMarker,
+          });
+          return {
+            threadId,
+            ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
+            ...(acceptBoundedSnapshot
+              ? {
+                  acceptBoundedSnapshot: true as const,
+                  acceptCompactTurnItems: true as const,
+                  ...(isModelManagerThreadId(threadId)
+                    ? { snapshotUserTurnLimit: 1 }
+                    : snapshotLoader.snapshotUserTurnLimit === undefined
+                      ? {}
+                      : { snapshotUserTurnLimit: snapshotLoader.snapshotUserTurnLimit }),
+                  acceptCompactIds: true as const,
+                }
+              : {}),
+            acceptDedupedBodies: true as const,
+            acceptTextAppends: true as const,
+          };
+        }
+
+        const canPrefetchHttpFor = (prepared: PreparedConnection) =>
+          prepared.e2e === true ||
+          prepared.descriptor !== undefined ||
+          addressAuthenticatesByTlsDnsName(prepared.httpBaseUrl);
+        const resolveSessionPrepared = (
+          targetSession: RpcSession,
+        ): Effect.Effect<Option.Option<PreparedConnection>> =>
+          targetSession.prepared !== undefined
+            ? Effect.succeed(Option.some(targetSession.prepared))
+            : SubscriptionRef.get(supervisor.prepared).pipe(
+                Effect.flatMap(
+                  Option.match({
+                    onSome: Effect.succeed,
+                    onNone: () =>
+                      SubscriptionRef.changes(supervisor.prepared).pipe(
+                        Stream.filter(Option.isSome),
+                        Stream.map((value) => value.value),
+                        Stream.runHead,
+                        Effect.map(Option.getOrThrow),
+                      ),
+                  }),
+                ),
+                Effect.map((prepared) =>
+                  targetSession.httpBaseUrl === undefined ||
+                  prepared.httpBaseUrl === targetSession.httpBaseUrl
+                    ? Option.some(prepared)
+                    : Option.none(),
+                ),
+              );
+        // Defense in depth alongside `subscribeDynamicMapped` scope cancellation on session switch.
+        const isSessionStillActive = Effect.gen(function* () {
+          const currentLive = Option.getOrNull(yield* SubscriptionRef.get(supervisor.session));
+          if (currentLive === session) return true;
+          const currentOpening =
+            supervisor.openingSession === undefined
+              ? null
+              : Option.getOrNull(yield* SubscriptionRef.get(supervisor.openingSession));
+          return currentOpening === session;
+        });
+
+        // A cold HTTP result is provisional until config proves identity and tells
+        // us whether the socket will send a completion marker.
         if (Option.isNone(current.data)) yield* Ref.set(awaitingCompletion, true);
-        // The snapshot and config are independent. Start both before waiting
-        // so a cold open does not pay their latency in series.
+        // The snapshot and config are independent. Start both before waiting on
+        // routes whose host identity is already authenticated by TLS DNS, E2E, or
+        // a preflight descriptor, while holding the HTTP result until `initialConfig`
+        // proves the environment identity.
         const configStartedAt = performance.now();
         markLoad("thread.config.wait", attemptDetail);
-        const configFiber = yield* session.initialConfig.pipe(
-          Effect.map((config) => config.threadResumeCompletionMarker === true),
-          Effect.orElseSucceed(() => false),
-          Effect.tap((supported) =>
+        const configFiber = yield* Effect.result(session.initialConfig).pipe(
+          Effect.tap((result) =>
             Effect.sync(() =>
               markLoad("thread.config.ready", {
                 ...attemptDetail,
                 ms: Math.round(performance.now() - configStartedAt),
-                completionMarker: supported,
+                completionMarker:
+                  Result.isSuccess(result) && result.success.threadResumeCompletionMarker === true,
               }),
             ),
           ),
@@ -1097,42 +1198,72 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         yield* markSynchronizing;
         yield* Ref.set(resumingLive, false);
 
-        if (Option.isNone(current.data) || refreshSavedCopy) {
-          const preparedStartedAt = performance.now();
-          markLoad("thread.prepared.wait", attemptDetail);
-          const prepared = yield* SubscriptionRef.get(supervisor.prepared).pipe(
-            Effect.flatMap(
-              Option.match({
-                onSome: Effect.succeed,
-                onNone: () =>
-                  SubscriptionRef.changes(supervisor.prepared).pipe(
-                    Stream.filter(Option.isSome),
-                    Stream.map((value) => value.value),
-                    Stream.runHead,
-                    Effect.map(Option.getOrThrow),
-                  ),
-              }),
-            ),
-          );
-          markLoad("thread.prepared.ready", {
-            ...attemptDetail,
-            ms: Math.round(performance.now() - preparedStartedAt),
-          });
-          const httpStartedAt = performance.now();
+        const needsHttpLoad = Option.isNone(current.data) || refreshSavedCopy;
+        const preparedOpt = needsHttpLoad
+          ? yield* Effect.gen(function* () {
+              const preparedStartedAt = performance.now();
+              markLoad("thread.prepared.wait", attemptDetail);
+              const resolved = yield* resolveSessionPrepared(session);
+              markLoad("thread.prepared.ready", {
+                ...attemptDetail,
+                ms: Math.round(performance.now() - preparedStartedAt),
+              });
+              return resolved;
+            })
+          : Option.none<PreparedConnection>();
+
+        const httpStartedAt = performance.now();
+        let prefetchedHttp: Fiber.Fiber<ThreadSnapshotLoader.ThreadSnapshotLoadResult> | undefined;
+        if (needsHttpLoad && Option.isSome(preparedOpt) && canPrefetchHttpFor(preparedOpt.value)) {
           markLoad("thread.http.start", attemptDetail);
-          let httpResult: ThreadSnapshotLoader.ThreadSnapshotLoadResult =
-            yield* snapshotLoader.load(prepared, threadId, { load: loadId, attempt });
+          prefetchedHttp = yield* snapshotLoader
+            .load(preparedOpt.value, threadId, { load: loadId, attempt })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+        }
+
+        // Never swallow an `initialConfig` failure (including environment mismatch)
+        // and apply/persist/act on a held HTTP snapshot or load from an unproven host.
+        const configResult = yield* Fiber.join(configFiber);
+        if (Result.isFailure(configResult) || !(yield* isSessionStillActive)) {
+          if (prefetchedHttp !== undefined) {
+            yield* Fiber.interrupt(prefetchedHttp);
+          }
+          return yield* Effect.never;
+        }
+        const supportsCompletionMarker = configResult.success.threadResumeCompletionMarker === true;
+
+        if (needsHttpLoad && Option.isSome(preparedOpt)) {
+          const prepared = preparedOpt.value;
+          let httpResult: ThreadSnapshotLoader.ThreadSnapshotLoadResult;
+          if (prefetchedHttp !== undefined) {
+            httpResult = yield* Fiber.join(prefetchedHttp);
+          } else {
+            markLoad("thread.http.start", attemptDetail);
+            httpResult = yield* snapshotLoader.load(prepared, threadId, {
+              load: loadId,
+              attempt,
+            });
+          }
+          if (!(yield* isSessionStillActive)) {
+            return yield* Effect.never;
+          }
           // A thread shown as deleted already waited out the schedule once.
           for (const delay of recheckingMiss ? [] : MISS_RECHECK_DELAYS_MS) {
             if (httpResult._tag !== "missing") break;
             markLoad("thread.http.recheck", { ...attemptDetail, delay });
             yield* Effect.sleep(Duration.millis(delay));
+            if (!(yield* isSessionStillActive)) {
+              return yield* Effect.never;
+            }
             httpResult = yield* snapshotLoader.load(prepared, threadId, { load: loadId, attempt });
           }
           // Still not found: show it deleted (clearing any stale cache) and open
           // no socket subscription. Look again only when this client's creation
           // of the thread reaches the server, or on the next session.
           while (httpResult._tag === "missing") {
+            if (!(yield* isSessionStillActive)) {
+              return yield* Effect.never;
+            }
             // A creation delivered meanwhile skips straight to looking again.
             if (Option.isNone(yield* Queue.poll(missRecheckRequests))) {
               yield* setDeleted("miss");
@@ -1154,6 +1285,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           });
           switch (httpResult._tag) {
             case "present": {
+              if (!(yield* isSessionStillActive)) {
+                return yield* Effect.never;
+              }
               if (canLoadHistory && httpResult.history !== undefined) {
                 yield* Ref.set(acceptsBoundedSocketSnapshots, true);
               }
@@ -1194,7 +1328,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           }
         }
 
-        const supportsCompletionMarker = yield* Fiber.join(configFiber);
         yield* Ref.set(awaitingCompletion, supportsCompletionMarker);
         const sequence = yield* SubscriptionRef.get(lastSequence);
         const canResume = Option.isSome(current.data) && !refreshSavedCopy;
@@ -1297,10 +1430,12 @@ function threadStateChanges(
         );
         if (resumeCache?.snapshot !== undefined || cache.loadThreadFirstScreen === undefined)
           return live;
+        const startedAt = performance.now();
         const preview = yield* cache
           .loadThreadFirstScreen(environmentId, threadId)
           .pipe(Effect.catch(() => Effect.succeedNone));
         if (Option.isNone(preview) || preview.value.projection.thread.id !== threadId) return live;
+        markLoad("thread.preview", { threadId, ms: Math.round(performance.now() - startedAt) });
         // Publish before the full cache starts decoding. Only the complete copy
         // may supply a resume cursor or accept history requests, even offline.
         const first: EnvironmentThreadState = {

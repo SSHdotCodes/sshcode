@@ -1,15 +1,20 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Process lifetime is tied to a private loopback socket.
-import type { ApiKeyDevice, KeyRepo, ProjectKeyAccess, ThreadId } from "@t3tools/contracts";
+import type {
+  ApiKeyDevice,
+  KeyChat,
+  KeyRepo,
+  ProjectKeyAccess,
+  ThreadId,
+} from "@t3tools/contracts";
 import { ApiKeyError } from "@t3tools/contracts";
 import * as NodeTimers from "node:timers";
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as Redacted from "effect/Redacted";
 import type * as Semaphore from "effect/Semaphore";
-import { privateToolChat, onChatPrivacyChange } from "../bots/botsRuntime.ts";
+import { privateToolChat } from "../bots/botsRuntime.ts";
 import type { StoredKey } from "./ApiKeyLedger.ts";
 import type { ApiKeyVault } from "./ApiKeyVault.ts";
 import {
@@ -22,11 +27,13 @@ import {
 } from "./CommandLease.ts";
 import {
   addApprovals,
+  addSavedApproval,
   approvalFor,
   describeCommand,
   invalidProject,
   projectRows,
   removeApprovals,
+  savedForChat,
   validCommand,
   type CommandGrant,
   type CommandKey,
@@ -44,7 +51,6 @@ export type ProjectCaller = ProjectScope & {
   /** Re-read the host's project and thread binding when the local CLI connects. */
   readonly current: () => Promise<boolean>;
 };
-type Once = { id: string; thread: ThreadId; key: CommandKey; until: number };
 const isError = Schema.is(ApiKeyError);
 const asError = (e: unknown) => (isError(e) ? e : invalidProject());
 const check = <T>(fn: () => T) => Effect.try({ try: fn, catch: asError });
@@ -60,17 +66,6 @@ export function makeProjectCommands(input: {
   run: <T>(work: Effect.Effect<T, ApiKeyError>) => Promise<T>;
 }) {
   const { machine, sweep, persist, gate, vault, lock, usage, run } = input;
-  const once = new Map<string, Once>();
-  const privacy = onChatPrivacyChange(() => {
-    for (const [id, item] of once) if (!privateToolChat(item.thread)) once.delete(id);
-  });
-  gate.onClose(() => {
-    privacy();
-    once.clear();
-  });
-  const clean = (now: number) => {
-    for (const [id, entry] of once) if (entry.until <= now) once.delete(id);
-  };
   // Per-install secret in the owner's OS vault. Only that OS user's CLI can
   // read it, so it must exist before a ticket is handed out.
   const launchSecret = Effect.gen(function* () {
@@ -85,7 +80,6 @@ export function makeProjectCommands(input: {
       const now = yield* Clock.currentTimeMillis;
       const next = yield* check(() => removeApprovals(rows, machine, id, now));
       if (next.some((r, i) => r !== rows[i])) yield* persist(next);
-      for (const [ref, item] of once) if (item.id === id) once.delete(ref);
     }).pipe(lock.withPermits(1));
 
   const approve = (thread: ThreadId, access: ProjectKeyAccess, repo?: KeyRepo) =>
@@ -94,15 +88,21 @@ export function makeProjectCommands(input: {
       const id = NodeCrypto.randomUUID();
       const rows = yield* sweep;
       const now = yield* Clock.currentTimeMillis;
-      clean(now);
-      const single = access.keys.filter((k) => k.once);
-      if (once.size + single.length > 512 || (repo && single.length === access.keys.length))
-        return yield* invalidProject();
       const next = yield* check(() => addApprovals(rows, thread, access, repo, machine, id, now));
       if (next.some((r, i) => r !== rows[i])) yield* persist(next);
-      for (const key of single)
-        once.set(id + "." + key.id, { id, thread, key, until: now + 10 * 60_000 });
       return id;
+    }).pipe(lock.withPermits(1));
+
+  /** Saving an all-chat key from a chat's card also approves it for that chat. */
+  const approveSaved = (chat: KeyChat, id: string) =>
+    Effect.gen(function* () {
+      if (!privateToolChat(chat.id)) return yield* invalidProject();
+      const rows = yield* sweep;
+      const now = yield* Clock.currentTimeMillis;
+      const next = yield* check(() =>
+        addSavedApproval(rows, chat, id, machine, NodeCrypto.randomUUID(), now),
+      );
+      if (next?.some((r, i) => r !== rows[i])) yield* persist(next);
     }).pipe(lock.withPermits(1));
 
   const issue = (caller: ProjectCaller, grants: readonly CommandGrant[]) =>
@@ -256,18 +256,11 @@ export function makeProjectCommands(input: {
         return yield* invalidProject();
       const rows = projectRows(yield* sweep, thread);
       const access = yield* check(() => describeCommand(rows, caller, names));
-      const now = yield* Clock.currentTimeMillis;
-      clean(now);
       const missing: CommandKey[] = [];
       const grants: CommandGrant[] = [];
-      const consume: string[] = [];
       for (const key of access.keys) {
         const active = approvalFor(rows, caller, key);
-        const single = key.once
-          ? [...once].find(([, r]) => r.thread === thread && Equal.equals(key, r.key))
-          : undefined;
-        if (!active && !single) missing.push(key);
-        if (single) consume.push(single[0]);
+        if (!active && !savedForChat(rows, key)) missing.push(key);
         grants.push({ key, ...(active ? { approvalId: active.id } : {}) });
       }
       if (missing.length) {
@@ -276,9 +269,7 @@ export function makeProjectCommands(input: {
       }
       if (!prepare) return { ready: true } as const;
       yield* launchSecret;
-      const ticket = yield* issue(caller, grants);
-      for (const ref of consume) once.delete(ref);
-      return { ticket } as const;
+      return { ticket: yield* issue(caller, grants) } as const;
     }).pipe(lock.withPermits(1));
   const inherited = (scope: ProjectScope) =>
     sweep.pipe(
@@ -293,6 +284,6 @@ export function makeProjectCommands(input: {
       ]),
       lock.withPermits(1),
     );
-  return { machine, approve, revoke, request, inherited };
+  return { machine, approve, approveSaved, revoke, request, inherited };
 }
 export type ProjectCommands = ReturnType<typeof makeProjectCommands>;

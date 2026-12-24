@@ -13,8 +13,10 @@ import {
   executeAuthenticatedEnvironmentHttpRequest,
   withOrchestrationProtocolHeader,
 } from "./environmentHttpAuth.ts";
+import { readOrchestrationResponse } from "./orchestrationHttpResponse.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { markLoad } from "../loadMarks.ts";
+import { decodeThreadBoundedSnapshotFastEffect } from "../rpc/fastCodec.ts";
 
 // Match the full snapshot budget. A complete user turn can still be large;
 // timing out a slow but healthy response downloads it again over the socket.
@@ -59,10 +61,13 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
     url: (urls) => urls.threadBoundedSnapshot(endpoint),
     timeoutMs: input.timeoutMs ?? DEFAULT_BOUNDED_THREAD_SNAPSHOT_TIMEOUT_MS,
     request: ({ client, headers }) =>
-      client.threadBoundedSnapshot({
-        ...endpoint,
-        headers: withOrchestrationProtocolHeader(headers),
-      }),
+      client
+        .threadBoundedSnapshot({
+          ...endpoint,
+          headers: withOrchestrationProtocolHeader(headers),
+          responseMode: "response-only",
+        })
+        .pipe(Effect.flatMap(readOrchestrationResponse(decodeThreadBoundedSnapshotFastEffect))),
   }).pipe(
     // Drop the marker with the restore so nothing can restore twice.
     Effect.map(({ turnItemsOmitLocalVisible, ...snapshot }) => {

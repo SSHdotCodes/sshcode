@@ -178,6 +178,142 @@ describe("cross-device drafts", () => {
     await vi.runAllTimersAsync();
     expect(b.text()).toBe("");
   });
+  it.each([true, null])(
+    "does not bring back a sent message whose files were added while its text was syncing (reply %s)",
+    async (reply) => {
+      let answer = (_accepted: boolean | null) => {};
+      const a = device(
+        "",
+        "",
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      a.receive("");
+      a.edit("first line");
+      await vi.advanceTimersByTimeAsync(360);
+      expect(a.write).toHaveBeenCalledOnce();
+      a.edit(null);
+      a.receive("first line");
+      answer(reply);
+      await vi.advanceTimersByTimeAsync(0);
+      a.edit("");
+      expect(a.text()).toBe("");
+      expect(a.write).toHaveBeenLastCalledWith({
+        target: id,
+        text: "",
+        base: draftFingerprint("first line"),
+      });
+    },
+  );
+  it("keeps newer writing from another device when a message with files is sent", async () => {
+    const a = device();
+    a.receive("");
+    a.edit("first line");
+    await vi.advanceTimersByTimeAsync(360);
+    a.edit(null);
+    a.receive("first line");
+    a.receive("written on the Mac");
+    a.edit("");
+    expect(a.text()).toBe("written on the Mac");
+  });
+  it("does not bring back a sent message when its in-flight write drops, retries, and then lands on reconnect", async () => {
+    let answer = (_accepted: boolean | null) => {};
+    let attempt = 0;
+    const a = device("", "", () =>
+      ++attempt === 1
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : Promise.resolve(true),
+    );
+    a.receive("");
+    a.edit("already sent");
+    await vi.advanceTimersByTimeAsync(360);
+    expect(a.write).toHaveBeenCalledTimes(1);
+    // User sends while the write is still in flight; the socket drops right after the server
+    // committed "already sent", so the client gets a transport failure (null).
+    a.edit("");
+    answer(null);
+    // Retry timer fires before the reconnect snapshot arrives.
+    await vi.advanceTimersByTimeAsync(2000);
+    // Socket reconnects and delivers the server's snapshot containing "already sent".
+    a.receive("already sent");
+    expect(a.text()).toBe("");
+    expect(a.write).toHaveBeenLastCalledWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("already sent"),
+    });
+  });
+  it("does not bring back a sent message if the app restarts before its in-flight write echoes back", async () => {
+    const a = device("", "", () => new Promise(() => {}));
+    a.receive("");
+    a.edit("sent before restart");
+    await vi.advanceTimersByTimeAsync(360);
+    a.edit(null);
+    a.edit("");
+    const savedReceipts = a.receipts();
+    a.sync.stop();
+
+    const restarted = device("", savedReceipts);
+    restarted.receive("sent before restart");
+    expect(restarted.text()).toBe("");
+    expect(restarted.write).toHaveBeenLastCalledWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("sent before restart"),
+    });
+  });
+  it("does not bring back an earlier revision that committed before a newer revision was sent", async () => {
+    let attempt = 0;
+    const a = device("", "", async () => {
+      attempt += 1;
+      // 1st write ("draft v1") commits on server right before the reply drops (null);
+      // 2nd write ("draft v2") fails CAS (false) because the server holds "draft v1";
+      // 3rd write (clear with base=H("draft v1")) succeeds.
+      return attempt === 1 ? null : attempt !== 2;
+    });
+    a.receive("");
+    a.edit("draft v1");
+    await vi.advanceTimersByTimeAsync(360);
+    a.edit("draft v2");
+    await vi.advanceTimersByTimeAsync(360);
+    a.edit("");
+    // Subscription / reconnect snapshot delivers the earlier "draft v1" revision.
+    a.receive("draft v1");
+    expect(a.text()).toBe("");
+    expect(a.write).toHaveBeenLastCalledWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("draft v1"),
+    });
+  });
+  it("does not bring back the first words of a message finished and sent offline", async () => {
+    // The first write lands but its reply is lost with the connection. Every pause while
+    // writing on offline fails another one.
+    const a = device("", "", async () => null);
+    a.receive("");
+    const words = "the first words land and the rest is written and sent without a connection";
+    let text = "";
+    for (const word of words.split(" ")) {
+      text += (text && " ") + word;
+      a.edit(text);
+      await vi.advanceTimersByTimeAsync(400);
+    }
+    a.edit("");
+    a.sync.stop();
+
+    const restarted = device("", a.receipts());
+    restarted.receive("the");
+    expect(restarted.text()).toBe("");
+    expect(restarted.write).toHaveBeenLastCalledWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("the"),
+    });
+  });
   it("retries transport failure without dropping more recent edits", async () => {
     let attempts = 0;
     const b = device("", "", async () => (++attempts === 1 ? null : true));

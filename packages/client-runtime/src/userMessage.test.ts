@@ -2,7 +2,12 @@ import { ScheduledTaskId } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
-import { agentMessagePreview, resolveUserMessagePresentation } from "./userMessage.ts";
+import {
+  agentMessagePreview,
+  resolveUserMessagePresentation,
+  userMessageDeliveryStatus,
+  userMessageIntent,
+} from "./userMessage.ts";
 
 describe("resolveUserMessagePresentation", () => {
   const legacyText = "[Triggered by schedule task: Daily audit]\n\nCheck for crashes.\n";
@@ -212,5 +217,23 @@ describe("resolveUserMessagePresentation with stored link provenance", () => {
         linkedPeer: peer,
       }),
     ).toEqual({ text, attribution: "agent", scheduledTaskId: undefined });
+  });
+});
+
+describe("how a message reached the agent", () => {
+  it("marks queued and steered messages, but not ones that found the agent waiting", () => {
+    expect(userMessageIntent({ inputIntent: "queued_turn" })?.label).toBe("From queue");
+    expect(userMessageIntent({ inputIntent: "steer" })?.label).toBe("Steer");
+    expect(userMessageIntent({ inputIntent: "promoted_queued_to_steer" })?.label).toBe("Steer");
+    expect(userMessageIntent({ inputIntent: "turn_start" })).toBeNull();
+    expect(userMessageIntent({})).toBeNull();
+    expect(userMessageIntent({ inputIntent: "steer", agentWasWaiting: true })).toBeNull();
+  });
+
+  it("shows a status only for a message that did not simply arrive", () => {
+    expect(userMessageDeliveryStatus("failed")).toBe("failed");
+    expect(userMessageDeliveryStatus("cancelled")).toBe("cancelled");
+    for (const status of ["completed", "pending", "waiting", undefined] as const)
+      expect(userMessageDeliveryStatus(status)).toBeNull();
   });
 });

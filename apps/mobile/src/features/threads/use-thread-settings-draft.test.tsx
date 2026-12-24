@@ -35,11 +35,19 @@ let root: Root;
 let draft: ReturnType<typeof useThreadSettingsDraft>;
 let threadSelection = selection;
 let threadRuntimeMode: "full-access" | "approval-required" = "full-access";
-function Probe({ prompt, existing = false }: { prompt?: string; existing?: boolean } = {}) {
+function Probe({
+  prompt,
+  existing = false,
+  options,
+}: {
+  prompt?: string;
+  existing?: boolean;
+  options?: ReadonlyArray<ProviderOptionDescriptor>;
+} = {}) {
   const state = useThreadSettingsDraft({
     applyImmediately: existing,
     selectedModel: threadSelection,
-    optionDescriptors: prompt === undefined ? descriptors : [effort],
+    optionDescriptors: options ?? (prompt === undefined ? descriptors : [effort]),
     runtimeMode: threadRuntimeMode,
     onSelectModel,
     onUpdateOptionSelections,
@@ -215,6 +223,45 @@ it("saves Default without an effort option and clears a typed effort prefix", ()
   expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([], {
     model: "current",
     effort: { id: "effort", value: null, pickedAt: expect.any(Number) },
+  });
+});
+
+it("shows the harness level immediately when clearing Persistent before Save", () => {
+  const id = "reasoningEffort";
+  const speed = { id: "serviceTier", value: "priority" };
+  const astra = {
+    ...selection,
+    model: "gpt-6.3-astra",
+    options: [speed, { id, value: "persistent" }],
+  };
+  threadSelection = astra;
+  act(() =>
+    root.render(
+      <Probe
+        options={[
+          {
+            id,
+            type: "select",
+            label: "Reasoning",
+            currentValue: "persistent",
+            effortSource: "harness",
+            nativeValue: "medium",
+            options: [
+              { id: "persistent", label: "Persistent" },
+              { id: "xhigh", label: "Extra High", isDefault: true },
+            ],
+          },
+        ]}
+      />,
+    ),
+  );
+  act(() => draft.applyOptionChange(id, ""));
+  expect(draft.descriptors[0]?.currentValue).toBe("xhigh");
+  expect(draft.selection?.options).toEqual([speed]);
+  act(() => draft.save(draft.runtimeMode));
+  expect(onUpdateOptionSelections).toHaveBeenCalledWith([speed], {
+    model: astra.model,
+    effort: { id, value: null, pickedAt: expect.any(Number) },
   });
 });
 

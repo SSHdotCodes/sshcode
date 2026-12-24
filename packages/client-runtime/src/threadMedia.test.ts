@@ -183,6 +183,13 @@ describe("threadMediaIndex", () => {
       { type: "url", url: "https://cdn.test/image.png?a=1&b=2" },
     ]);
   });
+  it("finds a video link however its address is written, and none among ordinary links", () => {
+    const names = (text: string) => index([{ ...assistant, text }]).map(({ name }) => name);
+    expect(names("[clip](https://cdn.example/CLIP.MP4?x=1)")).toEqual(["CLIP.MP4"]);
+    expect(names("[clip](https://cdn.example/clip%2Emp4)")).toEqual(["clip.mp4"]);
+    expect(names("[clip](https://cdn.example/clip&#46;mp4)")).toEqual(["clip.mp4"]);
+    expect(names("[docs](https://example.test/a) and [file](src/a.ts), `a<b[0](c)`")).toEqual([]);
+  });
   it("never invents metadata for withheld output from an older server", () => {
     expect(index([{ ...tool, viewedImagePath: undefined, outputImages: undefined }])).toEqual([]);
   });

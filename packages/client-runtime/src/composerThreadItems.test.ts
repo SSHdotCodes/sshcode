@@ -56,6 +56,24 @@ describe("matchComposerThreadItems", () => {
   });
 });
 
+it("matches and names an untitled chat by what its row shows, not its stored placeholder", () => {
+  const shells = [shell("untitled", "New thread")];
+  const items = (query: string) =>
+    matchComposerThreadItems({ shells, environmentId: env, excludeThreadId: null, query });
+  // "thread" contains "read", which used to put the untitled chat above a file named read me.md.
+  expect(items("read")).toEqual([]);
+  expect(items("new chat").map((item) => item.label)).toEqual(["New chat"]);
+  expect(
+    rankComposerChatMentions({
+      shells,
+      environmentId: env,
+      excludeThreadId: null,
+      query: "",
+      matches: [],
+    }).map((item) => item.label),
+  ).toEqual(["New chat"]);
+});
+
 it("offers other machines' chats when the caller names them", () => {
   const items = matchComposerThreadItems({
     shells: [
@@ -72,7 +90,7 @@ it("offers other machines' chats when the caller names them", () => {
   });
   expect(items.map((item) => [item.thread.threadId, item.description])).toEqual([
     ["mac", "Chat on MacBook"],
-    ["here", "Thread"],
+    ["here", "Chat"],
   ]);
 });
 
@@ -135,6 +153,38 @@ describe("a chat described in brackets", () => {
       [env, "Review Nadir Model Quality"],
     ]);
     expect(items[0]?.description).toContain("Mac Studio");
+  });
+
+  it("offers a live chat before the archived chat it moved from", () => {
+    const hit = {
+      environmentId: env,
+      messageCreatedAt: null,
+      title: "Moss report",
+      literal: true,
+      matchStrength: 1,
+    };
+    const rankMoved = (moves: {
+      readonly live?: { readonly movedFrom: { environmentId: EnvironmentId; threadId: ThreadId } };
+      readonly original?: { environmentId: EnvironmentId; threadId: ThreadId };
+    }) =>
+      rankComposerChatMentions({
+        shells: [shell("live", "Moss report", { source: moves.live })],
+        environmentId: env,
+        excludeThreadId: null,
+        query: "moss report",
+        matches: [
+          {
+            ...hit,
+            threadId: ThreadId.make("original"),
+            ...(moves.original === undefined ? {} : { movedTo: moves.original }),
+          },
+          { ...hit, threadId: ThreadId.make("live") },
+        ],
+      }).map((item) => item.thread.threadId);
+    const ref = (id: string) => ({ environmentId: env, threadId: ThreadId.make(id) });
+    expect(rankMoved({})).toEqual(["original", "live"]);
+    expect(rankMoved({ live: { movedFrom: ref("original") } })).toEqual(["live", "original"]);
+    expect(rankMoved({ original: ref("live") })).toEqual(["live", "original"]);
   });
 
   it("does not offer partial title matches when nothing qualifies", () => {

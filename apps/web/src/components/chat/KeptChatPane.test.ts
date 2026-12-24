@@ -74,4 +74,27 @@ describe("kept chat pane registry", () => {
     await settle();
     expect(mounted()).toBe(false);
   });
+
+  it("holds a shown chat's atoms while the area around it is hidden", async () => {
+    const { registry, source, derived, mounted } = fixture();
+    const area = createPaneRegistry(registry);
+    const chat = createPaneRegistry(area.registry);
+    const seen: number[] = [];
+    const release = chat.registry.subscribe(derived, (next) => seen.push(next.value));
+    registry.get(derived);
+    seen.length = 0;
+
+    // Settings opens over the chat: only the outer pane is told.
+    area.setHidden(true);
+    release();
+    await settle();
+    expect(mounted()).toBe(true);
+    registry.set(source, 2);
+    expect(seen).toEqual([]);
+
+    area.setHidden(false);
+    area.releaseHeld();
+    await settle();
+    expect(mounted()).toBe(false);
+  });
 });

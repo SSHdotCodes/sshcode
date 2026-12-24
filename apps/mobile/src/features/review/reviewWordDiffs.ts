@@ -16,7 +16,7 @@ interface ReviewDiffHighlightRange {
 const REVIEW_MAX_WORD_ALT_LINE_LENGTH = 1_000;
 
 function cleanLineEnding(value: string): string {
-  return value.endsWith("\n") ? value.slice(0, -1) : value;
+  return value.replace(/\r?\n$|\r$/, "");
 }
 
 function pushOrJoinSpan(input: {

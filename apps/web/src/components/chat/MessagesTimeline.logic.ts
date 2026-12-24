@@ -7,6 +7,7 @@ export { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setu
 import { isLiveSubagentTurnItem } from "@t3tools/client-runtime/state/subagentRuntime";
 import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execution";
 import {
+  isMovedWake,
   mergeMonitorUpdates,
   monitorUpdateContinues,
 } from "@t3tools/client-runtime/work-log/monitor-notification";
@@ -20,6 +21,7 @@ import { shallow } from "zustand/vanilla/shallow";
 import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import { secretAnswerNoticeIds } from "@t3tools/client-runtime/secret-request";
+import { runStops } from "@t3tools/client-runtime/state/chat-dividers";
 import {
   isNewerRunningTool,
   liveActivityToolStatus,
@@ -816,6 +818,10 @@ type MessagesTimelineRowContent =
       projectedItem: OrchestrationV2ProjectedTurnItem;
       subagents?: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
       resourceSummary?: boolean;
+      /** On an interrupt marker a Stop asked for: that Stop's reason. Absent otherwise. */
+      stopReason?: string;
+      /** The interrupt only moved the work to another account; the work goes on. */
+      stopForAccountMove?: true;
     }
   | {
       kind: "proposed-plan";
@@ -959,6 +965,14 @@ function deriveAssistantReplyEnds(timelineEntries: ReadonlyArray<TimelineEntry>)
 
   for (const timelineEntry of timelineEntries) {
     if (timelineEntry.kind !== "message") {
+      if (
+        timelineEntry.kind === "work" &&
+        isMovedWake(
+          timelineEntry.entry.projectedItem?.item ?? timelineEntry.entry.structuredPayload,
+        )
+      ) {
+        nullTurnResponseIndex += 1;
+      }
       continue;
     }
     const { message } = timelineEntry;
@@ -1815,6 +1829,12 @@ export function deriveMessagesTimelineRows(input: {
 }): MessagesTimelineRow[] {
   // Repeated subagent notices are marked once the folds are known, below.
   let timelineEntries = timelineRowEntries(input.timelineEntries);
+  // Requests are hidden rows, but they tell a Stop's marker from a run cut short some other way.
+  const stops = runStops(
+    input.timelineEntries
+      .filter((entry) => entry.kind === "event")
+      .map((entry) => entry.projectedItem.item),
+  );
   // Keep turn boundaries intact even when the receipt replaces a key card.
   const redundantSecretRows = secretAnswerNoticeIds(
     timelineEntries.flatMap((entry) =>
@@ -2382,11 +2402,18 @@ export function deriveMessagesTimelineRows(input: {
         };
         continue;
       }
+      const stop =
+        timelineEntry.projectedItem.item.type === "run_interrupt_result" &&
+        timelineEntry.projectedItem.item.runId !== null
+          ? stops.get(timelineEntry.projectedItem.item.runId)
+          : undefined;
       nextRows.push({
         kind: "event",
         id: timelineEntry.id,
         createdAt: timelineEntry.createdAt,
         projectedItem: timelineEntry.projectedItem,
+        ...(stop === undefined ? {} : { stopReason: stop.reason }),
+        ...(stop?.forAccountMove ? { stopForAccountMove: true as const } : {}),
       });
       continue;
     }
@@ -3157,6 +3184,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.projectedItem === (b as typeof a).projectedItem &&
         a.resourceSummary === (b as typeof a).resourceSummary &&
+        a.stopReason === (b as typeof a).stopReason &&
+        a.stopForAccountMove === (b as typeof a).stopForAccountMove &&
         Equal.equals(a.subagents, (b as typeof a).subagents)
       );
 
@@ -3220,8 +3249,11 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
   }
 }
 
-const MAX_COLLAPSED_USER_MESSAGE_LINES = 8;
-const MAX_COLLAPSED_USER_MESSAGE_LENGTH = 600;
+/** A prompt folds past these; a subagent's brief is background and folds sooner. */
+const COLLAPSED_MESSAGE_LIMITS = {
+  message: { lines: 8, length: 600 },
+  brief: { lines: 4, length: 360 },
+} as const;
 const MARKDOWN_LINK = /!?\[([^\]\n]*)\]\((?:<[^>\n]*>|[^\s)]*)\)/g;
 
 function visibleUserMessageText(text: string): string {
@@ -3235,16 +3267,29 @@ function visibleUserMessageText(text: string): string {
   return visible + linkLabels(text.slice(cursor));
 }
 
-export function shouldCollapseUserMessage(text: string): boolean {
+export function shouldCollapseUserMessage(
+  text: string,
+  kind: keyof typeof COLLAPSED_MESSAGE_LIMITS = "message",
+): boolean {
   const visible = visibleUserMessageText(text);
   if (visible.trim().length === 0) {
     return false;
   }
 
-  return (
-    visible.length > MAX_COLLAPSED_USER_MESSAGE_LENGTH ||
-    visible.split("\n").length > MAX_COLLAPSED_USER_MESSAGE_LINES
-  );
+  const limit = COLLAPSED_MESSAGE_LIMITS[kind];
+  return visible.length > limit.length || visible.split("\n").length > limit.lines;
+}
+
+/** The message a chat opens on when an agent started it: its brief. */
+export function openingBriefMessageId(entries: ReadonlyArray<TimelineEntry>): MessageId | null {
+  const first = entries.find((entry) => entry.kind === "message");
+  return first?.kind === "message" &&
+    first.message.role === "user" &&
+    // A linked chat's message is conversation, wherever it lands.
+    first.message.linkedPeer === undefined &&
+    resolveUserMessagePresentation(first.message).attribution === "agent"
+    ? first.message.id
+    : null;
 }
 
 function localDayKey(date: Date): string {

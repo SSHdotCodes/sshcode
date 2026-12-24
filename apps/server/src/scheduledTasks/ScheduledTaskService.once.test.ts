@@ -5,6 +5,8 @@ import { expect, it } from "@effect/vitest";
 import { ScheduledTaskUpsertInput, type ScheduledTaskId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -38,6 +40,10 @@ const makeHarness = (
     readonly raceAtClaim?: boolean;
     readonly targetAlreadyUsed?: boolean;
     readonly nonGit?: boolean;
+    /** Runs in place of a send until it is cleared, like a dispatch the server is still working on. */
+    readonly holdSend?: Ref.Ref<Effect.Effect<void> | null>;
+    /** What the target chat holds, for the look at its queue before a repeating send. */
+    readonly records?: Ref.Ref<object>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -63,11 +69,18 @@ const makeHarness = (
       Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         sendToThread: (send) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
+            const hold = options.holdSend === undefined ? null : yield* Ref.get(options.holdSend);
+            if (hold !== null) yield* hold;
             sends.push(send);
             acceptedReceipts.add(send.commandId);
             acceptedMessages.add(send.messageId);
-          }).pipe(Effect.as({} as never)),
+            return {} as never;
+          }),
+        getThreadRecords: () =>
+          (options.records === undefined
+            ? Effect.succeed({ runs: [], messages: [] })
+            : Ref.get(options.records)) as never,
         hasReceipt: (commandId, settings) =>
           Effect.succeed(
             acceptedReceipts.has(commandId) ||
@@ -505,4 +518,162 @@ it.effect("records the scheduled time and skipped outcome for a missed fixed-tim
       expect(h.sends).toHaveLength(0);
     }).pipe(Effect.provide(h.layer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a message scheduled from a new chat on Auto picks its model when it is sent", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const asked: unknown[] = [];
+      const pick = {
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-6" },
+      } as never;
+      yield* tasks.useAutoModel((question) =>
+        Effect.sync(() => {
+          asked.push(question);
+          return pick;
+        }),
+      );
+      const { task } = yield* tasks.upsert({
+        ...input,
+        autoModel: true,
+        schedule: { type: "once", runAt: "2027-01-15T14:30:00.000Z", prepareWorkspace: true },
+      });
+      expect(task.autoModel).toBe(true);
+      // Its model is only what it falls back to; nothing is picked before it is time.
+      expect(task.modelSelection).toEqual(input.modelSelection);
+      // An older client saves the task without knowing about Auto: it stays on it until that
+      // client gives it a model.
+      const edit = {
+        ...input,
+        commandId: undefined,
+        id: task.id,
+        requireExisting: true,
+        schedule: task.schedule as never,
+      };
+      expect((yield* tasks.upsert(edit)).task.autoModel).toBe(true);
+      const model = { ...input.modelSelection, model: "another-model" };
+      expect((yield* tasks.upsert({ ...edit, modelSelection: model })).task).not.toHaveProperty(
+        "autoModel",
+      );
+      yield* tasks.upsert({ ...edit, autoModel: true });
+      yield* TestClock.setTime(Date.parse("2027-01-15T14:30:05.000Z"));
+      yield* h.tick;
+      expect(h.launches[0]).toMatchObject({ threadId: "thread:test", reuseExistingThread: true });
+      expect(asked).toEqual([]);
+      expect(yield* h.launches[0]!.pickModel!).toBe(pick);
+      expect(asked).toMatchObject([{ text: input.prompt, fallback: input.modelSelection }]);
+
+      const named = yield* tasks.upsert({
+        ...input,
+        commandId: undefined,
+        schedule: { type: "once", runAt: "2027-01-16T14:30:00.000Z", prepareWorkspace: true },
+      });
+      expect(named.task).not.toHaveProperty("autoModel");
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
+const everyHour = { type: "interval", everyMs: 3_600_000 } as const;
+
+it.effect.each([
+  ["stop", daily],
+  ["kill", daily],
+  ["stop", everyHour],
+  ["kill", everyHour],
+] as const)(
+  "a repeating run cut by a server %s is sent once the server is back",
+  ([how, schedule]) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const reached = yield* Deferred.make<void>();
+      const holdSend = yield* Ref.make<Effect.Effect<void> | null>(
+        Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)),
+      );
+      const h = yield* makeHarness({ holdSend });
+      let due = "";
+      const cut = yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        const { task } = yield* tasks.upsert({ ...input, schedule });
+        due = task.nextRunAt!;
+        yield* TestClock.setTime(Date.parse(due) + 1_000);
+        const tick = yield* h.tick.pipe(Effect.forkScoped);
+        yield* Deferred.await(reached);
+        const [row] = yield* sql`SELECT * FROM scheduled_tasks`;
+        yield* Fiber.interrupt(tick);
+        return row!;
+      }).pipe(Effect.provide(h.layer), Effect.scoped);
+      expect(cut.last_run_status).toBe("running");
+      // Nothing the server did while stopping reached the disk.
+      if (how === "kill") yield* sql`UPDATE scheduled_tasks SET ${sql.update(cut)}`;
+      else
+        expect(yield* sql`SELECT last_run_error FROM scheduled_tasks`).toEqual([
+          { last_run_error: "Run was interrupted by a server restart." },
+        ]);
+      expect(h.sends).toHaveLength(0);
+
+      yield* Ref.set(holdSend, null);
+      yield* TestClock.setTime(Date.parse(due) + 60_000);
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        yield* h.tick;
+        yield* h.tick;
+        expect(h.sends.map((send) => send.commandId)).toEqual([
+          `scheduled-task:${cut.task_id}:${due}:scheduled`,
+        ]);
+        const [task] = (yield* tasks.list()).tasks;
+        expect(task).toMatchObject({ lastRunStatus: "succeeded", lastRunError: null, runCount: 1 });
+        expect(Date.parse(task!.nextRunAt!)).toBeGreaterThan(Date.parse(due));
+        expect((yield* tasks.listRuns({ id: task!.id })).runs).toMatchObject([
+          { scheduledAt: due, dispatchStatus: "dispatched", error: null },
+        ]);
+      }).pipe(Effect.provide(h.layer));
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect(
+  "a repeating run whose message went out before the crash is not reported as skipped",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const records = yield* Ref.make<object>({ runs: [], messages: [] });
+      const h = yield* makeHarness({ records });
+      const due = yield* Effect.gen(function* () {
+        const { task } = yield* (yield* ScheduledTasks.ScheduledTaskService).upsert({
+          ...input,
+          schedule: everyHour,
+        });
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
+        yield* h.tick;
+        return task.nextRunAt!;
+      }).pipe(Effect.provide(h.layer));
+      // Crash window: the chat was busy and queued the message, the task's completion did not commit.
+      yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running', run_count = 0, next_run_at = ${due}`;
+      const [sent] = h.sends;
+      yield* Ref.set(records, {
+        runs: [{ id: "run:waiting", status: "queued", userMessageId: sent!.messageId }],
+        messages: [{ id: sent!.messageId, scheduledTaskId: sent!.scheduledTaskId, runId: null }],
+      });
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        yield* h.tick;
+        // The same command again, which the chat answers from its receipt.
+        expect(h.sends.map((send) => send.commandId)).toEqual([sent!.commandId, sent!.commandId]);
+        expect(h.acceptedMessages.size).toBe(1);
+        const [task] = (yield* tasks.list()).tasks;
+        expect(task).toMatchObject({ lastRunStatus: "succeeded", lastRunError: null, runCount: 1 });
+        expect((yield* (yield* ScheduledTaskState.ScheduledTaskState).read).runs).toMatchObject([
+          { scheduledAt: due, dispatchStatus: "dispatched", error: null },
+        ]);
+        // The next hour still waits behind it.
+        yield* TestClock.setTime(Date.parse(task!.nextRunAt!) + 1_000);
+        yield* h.tick;
+        expect(h.sends).toHaveLength(2);
+      }).pipe(Effect.provide(h.layer));
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );

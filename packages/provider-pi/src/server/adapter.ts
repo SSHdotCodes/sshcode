@@ -43,6 +43,7 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderRef,
   type OrchestrationV2ProviderRetry,
+  type PlanId,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2Subagent,
   type OrchestrationV2ProviderThread,
@@ -128,6 +129,16 @@ import {
   PI_T3_PREPARED_COMPACTION_COMMAND,
   piApprovalPrompt,
 } from "./mcpExtensionSource.ts";
+
+/** Pi offers only models whose provider is signed in, so this also covers a sign-in that ended. */
+class PiModelSelectionError extends Schema.TaggedError<PiModelSelectionError>()(
+  "PiModelSelectionError",
+  { label: Schema.String, model: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `${this.label} does not offer the model "${this.model}". Check that its provider is signed in, or choose another model, then retry.`;
+  }
+}
 
 export const PI_PROVIDER = PI_FLAVOR.kind;
 const PI_DRIVER_KIND = PI_PROVIDER;
@@ -467,6 +478,8 @@ const makeItemPosition = (
   nextOrdinal: input.providerTurnOrdinal * 100 + 1,
 });
 
+const STEP_TASK_TOOLS = new Set(["task_create", "task_update", "task_list"]);
+
 interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurn: OrchestrationV2ProviderTurn;
@@ -480,6 +493,8 @@ interface ActivePiTurn {
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly openSubagents: Map<string, Map<string, OpenPiSubagent>>;
   readonly toolArgs: Map<string, unknown>;
+  /** The plan that carries Step Code's to-do list in this turn. */
+  taskPlanId?: PlanId;
   /**
    * First-seen time per `toolCallId`. Later update/end events reuse it so a
    * tool keeps one start timestamp and reports a real duration.
@@ -525,7 +540,7 @@ interface ActivePiTurn {
   failure: ReturnType<typeof makeProviderFailure> | null;
   /** Native retry can recover its work without accepting a rejected joining prompt. */
   /** Pi reads queued steering at the next step boundary in prompt order. */
-  readonly unreadSteers: Map<MessageId, "sent" | "queued">;
+  readonly unreadSteers: Map<MessageId, { readonly text: string; readonly queued: boolean }>;
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   /** Session-tree refs read just before Stop terminates Pi, when no read is possible later. */
   stopTreeRefs?: PiTurnTreeRefs | null;
@@ -618,7 +633,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
   const capabilities = stepCode
     ? {
         ...PiProviderCapabilitiesV2,
-        planning: { ...PiProviderCapabilitiesV2.planning, emitsProposedPlan: true },
+        planning: {
+          ...PiProviderCapabilitiesV2.planning,
+          emitsProposedPlan: true,
+          emitsTodoList: true,
+        },
       }
     : PiProviderCapabilitiesV2;
 
@@ -820,6 +839,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // A status snapshot can precede the tool result identifying its owner.
       let latestAsyncRuns: ReadonlyArray<unknown> = [];
       const openTools = new Map<string, ActivePiTurn>();
+      /** Step Code's to-do list, by task id. It lives as long as Step's session does. */
+      const stepTasks = new Map<string, { readonly text: string; readonly status: string }>();
       const hasOutlivedOpenTools = (providerThreadId?: OrchestrationV2ProviderThread["id"]) => {
         for (const owner of openTools.values()) {
           if (owner === threadState?.activeTurn) continue;
@@ -941,15 +962,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           status,
           ...(atPromptStart ? { atPromptStart: true } : {}),
         });
-      const queuedSteer = (turn: ActivePiTurn, messageId: MessageId, data: unknown) => {
-        // A user message can reach the event pump before its correlated ack returns.
-        if (!turn.unreadSteers.has(messageId)) return Effect.void;
-        if (recordString(data, "disposition") !== "queued") {
-          turn.unreadSteers.delete(messageId);
-          return Effect.void;
-        }
-        turn.unreadSteers.set(messageId, "queued");
+      const markSteerQueued = (turn: ActivePiTurn, messageId: MessageId) => {
+        const steer = turn.unreadSteers.get(messageId);
+        if (steer === undefined || steer.queued) return Effect.void;
+        turn.unreadSteers.set(messageId, { ...steer, queued: true });
         return emitSteerStatus(turn, messageId, "pending");
+      };
+      const queuedSteer = (turn: ActivePiTurn, messageId: MessageId, data: unknown) => {
+        const disposition = recordString(data, "disposition");
+        if (disposition === "queued") return markSteerQueued(turn, messageId);
+        // Step Code and older Pi versions leave it out; their `queue_update` tells what waits.
+        if (disposition !== undefined) turn.unreadSteers.delete(messageId);
+        return Effect.void;
       };
 
       const updateProviderSession = (
@@ -1457,6 +1481,83 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
 
       // ── tools ─────────────────────────────────────────────
 
+      /**
+       * Step Code keeps its to-do list through tools. `task_update` and `task_list` return the
+       * whole list; `task_create` returns only the task it added.
+       */
+      const emitStepTasks = Effect.fnUntraced(function* (turn: ActivePiTurn, event: PiRpcRecord) {
+        const toolCallId = recordString(event, "toolCallId");
+        const details = recordField(event["result"], "details");
+        const listed = Array.isArray(details)
+          ? details
+          : (recordField(details, "plan") ?? recordField(details, "tasks"));
+        if (Array.isArray(listed)) {
+          stepTasks.clear();
+          for (const task of listed) {
+            const id = recordString(task, "id");
+            const text = recordString(task, "subject")?.trim();
+            if (id !== undefined && text)
+              stepTasks.set(id, { text, status: recordString(task, "status") ?? "pending" });
+          }
+        } else {
+          const id = recordString(details, "id");
+          const text = recordString(details, "subject")?.trim();
+          if (id === undefined || !text) return;
+          const args = toolCallId === undefined ? undefined : turn.toolArgs.get(toolCallId);
+          const startsList = recordString(args, "newPlan") !== undefined || id === "1";
+          if (startsList) stepTasks.clear();
+          // A reopened chat learns its earlier tasks from the next update.
+          else if (stepTasks.size === 0) return;
+          stepTasks.set(id, { text, status: recordString(details, "status") ?? "pending" });
+        }
+        const steps = Array.from(stepTasks, ([id, task]) => ({
+          id: `${turn.providerTurn.id}:task:${id}`,
+          text: task.text,
+          status:
+            task.status === "completed"
+              ? ("completed" as const)
+              : task.status === "in_progress"
+                ? ("running" as const)
+                : ("pending" as const),
+        }));
+        const emittedAt = yield* DateTime.now;
+        const nativeId = `tasks:${turn.providerTurn.id}`;
+        const base = baseItemFields(turn, nativeId, emittedAt, emittedAt);
+        turn.taskPlanId ??= yield* idAllocator.allocate.plan({
+          driver,
+          threadId: turn.turnInput.threadId,
+          runId: turn.turnInput.runId,
+        });
+        const planId = turn.taskPlanId;
+        yield* emitItemNode(turn, nativeId, "todo_list", "completed", emittedAt, emittedAt);
+        yield* emit({
+          type: "plan.updated",
+          driver,
+          plan: {
+            id: planId,
+            threadId: base.threadId,
+            runId: base.runId,
+            nodeId: base.nodeId,
+            kind: "todo_list",
+            status: steps.every((step) => step.status === "completed") ? "completed" : "active",
+            steps,
+          },
+        });
+        yield* emit({
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            ...base,
+            status: "completed",
+            completedAt: emittedAt,
+            type: "todo_list",
+            title: null,
+            planId,
+            steps,
+          },
+        });
+      });
+
       const emitToolItem = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         event: PiRpcRecord,
@@ -1476,6 +1577,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         turn.toolStartedAt.set(toolCallId, startedAt);
         const completed = phase === "end";
         const isError = event["isError"] === true;
+        // The list itself shows these; only one that failed gets a row of its own.
+        if (
+          stepCode &&
+          STEP_TASK_TOOLS.has(toolName) &&
+          recordString(event, "parentToolCallId") === undefined &&
+          !(completed && isError)
+        ) {
+          if (completed) yield* emitStepTasks(turn, event);
+          return;
+        }
         const resultRecord = completed ? event["result"] : event["partialResult"];
         const outputText = contentText(recordField(resultRecord, "content"));
         // A Stop aborts in-flight tools, and pi reports those as error ends.
@@ -2343,7 +2454,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         };
       });
 
-      const finalizeTurn = Effect.fnUntraced(function* (state: PiThreadState, readUsage = true) {
+      const finalizeTurn = Effect.fnUntraced(function* (
+        state: PiThreadState,
+        processEnded = false,
+      ) {
         customAnswerFollowUps.clear();
         const turn = state.activeTurn;
         if (turn === null) return;
@@ -2370,15 +2484,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn.activeProviderRetry = null;
           }
         }
-        // Stop clears Pi's unread queue. An ordinary settlement consumes it.
-        for (const [messageId, state] of turn.unreadSteers) {
-          if (state !== "queued") continue;
+        // Stop clears Pi's unread queue. An ordinary settlement consumes it. A Pi that died
+        // never read it, so it stays unread for the chat to queue again.
+        for (const [messageId, steer] of turn.unreadSteers) {
+          if (!steer.queued || (processEnded && !interrupted)) continue;
           yield* emitSteerStatus(turn, messageId, interrupted ? "cancelled" : "completed");
         }
         yield* cancelPendingPrompts(completedAt);
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
-        const tokenUsage = readUsage
+        const tokenUsage = !processEnded
           ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
@@ -2682,9 +2797,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               const first = turn.unreadSteers.entries().next().value;
               if (first !== undefined) {
                 turn.unreadSteers.delete(first[0]);
-                if (first[1] === "queued")
-                  yield* emitSteerStatus(turn, first[0], "completed", true);
+                if (first[1].queued) yield* emitSteerStatus(turn, first[0], "completed", true);
               }
+            }
+            return;
+          }
+          case "queue_update": {
+            const waiting = event["steering"];
+            if (turn === null || !Array.isArray(waiting)) return;
+            for (const [messageId, steer] of turn.unreadSteers) {
+              if (waiting.includes(steer.text)) yield* markSteerQueued(turn, messageId);
             }
             return;
           }
@@ -2816,6 +2938,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn.activeCompaction = null;
             turn.compactionCancelled = event["aborted"] === true;
             const result = event["result"];
+            // Pi says the summary's retries are over, but only this event says how they ended.
+            if (turn.activeProviderRetry !== null && turn.failure === null) {
+              yield* emitProviderRetry(
+                turn,
+                turn.activeProviderRetry,
+                result != null ? "completed" : event["aborted"] === true ? "cancelled" : "failed",
+                observedAt,
+              );
+              turn.activeProviderRetry = null;
+            }
             if (result === null || result === undefined) {
               if (event["aborted"] === true) {
                 yield* emitCompaction(turn, compaction, "cancelled");
@@ -2827,7 +2959,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               const errorMessage =
                 recordString(event, "errorMessage") ?? "Pi context compaction failed.";
               yield* emitCompaction(turn, compaction, "failed", {
-                summary: errorMessage.slice(0, 1_000),
+                summary: (
+                  makeProviderFailure({ message: errorMessage, class: "provider_error" }).summary ??
+                  errorMessage
+                ).slice(0, 1_000),
               });
               if (turn.settleWhenIdle || !turn.sawAgentActivity) {
                 yield* scheduleSettleProbe(turn, turn.settleWhenIdle);
@@ -2855,14 +2990,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             return;
           }
-          case "auto_retry_start": {
+          case "auto_retry_start":
+          // The summary request of a compaction retries by itself, without an agent-level retry.
+          case "summarization_retry_scheduled": {
             if (turn === null) return;
             const emittedAt = yield* DateTime.now;
             const attempt = Math.max(1, Math.trunc(recordNumber(event, "attempt") ?? 1));
-            const maxAttempts = Math.max(
-              attempt,
-              Math.trunc(recordNumber(event, "maxAttempts") ?? attempt),
-            );
+            const reportedMaximum = Math.trunc(recordNumber(event, "maxAttempts") ?? attempt);
+            // Step Code reports 0 for a retry it never gives up on.
+            const maxAttempts = reportedMaximum <= 0 ? null : Math.max(attempt, reportedMaximum);
             const retryDelayMs = Math.max(0, Math.trunc(recordNumber(event, "delayMs") ?? 0));
             const failure = makeProviderFailure({
               message:
@@ -2917,7 +3053,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const providerRetry = {
               retry: {
                 attempt,
-                maxAttempts: current?.retry.maxAttempts ?? attempt,
+                maxAttempts: current === null ? attempt : current.retry.maxAttempts,
                 retryDelayMs: current?.retry.retryDelayMs ?? null,
               },
               failure,
@@ -2949,6 +3085,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               return;
             }
             if (turn !== null) {
+              // Step Code's verdict on a run that gave no usable answer: a repeat guard stopped it,
+              // or it ended with neither text nor a tool call. No message or stop reason says so.
+              const verdict = recordField(event, "failure");
+              const verdictMessage = recordString(verdict, "message");
+              if (verdictMessage !== undefined && turn.failure === null) {
+                turn.failure = makeProviderFailure({
+                  message: verdictMessage,
+                  code: recordString(verdict, "reason"),
+                  class: "provider_error",
+                });
+              }
               turn.nativeAborted = event["aborted"] === true;
               turn.settleWhenIdle = true;
               turn.settleProbeGeneration += 1;
@@ -3204,7 +3351,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                       message: `${flavor.label} process exited unexpectedly.`,
                       class: "transport_error",
                     });
-                yield* finalizeTurn(state, false);
+                yield* finalizeTurn(state, true);
               } else {
                 yield* cancelPendingPrompts(yield* DateTime.now);
               }
@@ -3706,9 +3853,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const needsNewSession = resumeId == null && registrationAttempted;
         registrationAttempted = true;
         // Re-attaching the live file reloads every extension and loses its in-flight work.
-        // The first get_state also waits for startup hooks, just like a session switch.
+        // The first get_state also waits for startup hooks, just like a session switch. Step Code
+        // downloads its page tool there the first time.
         let stateData =
-          resumeId != null || initialActivationPending
+          !needsNewSession || initialActivationPending
             ? yield* request({ type: "get_state" }, PI_SESSION_TIMEOUT_MS)
             : undefined;
         const attached = recordString(stateData, "sessionFile");
@@ -3933,6 +4081,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const selectedModel = yield* request(
             { type: "set_model", provider: parsed.provider, modelId: parsed.modelId },
             PI_SESSION_TIMEOUT_MS,
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "PiRpcError" && cause.detail?.startsWith("Model not found: ")
+                ? new PiModelSelectionError({ label: flavor.label, model: slug, cause })
+                : cause,
+            ),
           );
           thinkingModel =
             typeof recordField(selectedModel, "reasoning") === "boolean"
@@ -4404,12 +4558,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   };
                   if (!payload.message.trimStart().startsWith("/")) {
                     const reply = yield* connection.beginRequest(prompt, PI_REQUEST_TIMEOUT_MS);
-                    turn.unreadSteers.set(steerInput.message.messageId, "sent");
+                    turn.unreadSteers.set(steerInput.message.messageId, {
+                      text: payload.message,
+                      queued: false,
+                    });
                     turn.settleProbeGeneration += 1;
                     return reply;
                   }
                   yield* connection.send(prompt);
-                  turn.unreadSteers.set(steerInput.message.messageId, "sent");
+                  turn.unreadSteers.set(steerInput.message.messageId, {
+                    text: payload.message,
+                    queued: false,
+                  });
                   pendingPromptResponses.push({
                     providerTurnId: turn.providerTurn.id,
                     messageId: steerInput.message.messageId,

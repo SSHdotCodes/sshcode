@@ -6,10 +6,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
-  appendTerminalOutput,
-  EMPTY_TERMINAL_OUTPUT,
   normalizeTerminalOutput,
-  type TerminalOutputState,
   TERMINAL_OUTPUT_TAIL_CHARS,
   terminalOutputResumeText,
 } from "@t3tools/shared/terminalOutput";
@@ -23,6 +20,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { CommandOutputTail } from "./Adapters/CommandOutputTail.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -140,13 +138,13 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   // Insertion order doubles as recency: every write re-inserts its entry.
-  const tails = new Map<string, TerminalOutputState>();
-  const finished = new Map<string, TerminalOutputState>();
+  const tails = new Map<string, CommandOutputTail>();
+  const finished = new Map<string, CommandOutputTail>();
   const subscribers = new Map<string, Set<Subscriber>>();
 
-  const wakeAll = (key: string, chunk: string) =>
+  const wakeAll = (watching: ReadonlySet<Subscriber>, chunk: string) =>
     Effect.forEach(
-      subscribers.get(key) ?? [],
+      watching,
       (subscriber) => {
         if (!subscriber.needsReplace) {
           subscriber.pendingAppend += chunk;
@@ -165,7 +163,8 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => {
       if (chunk.length === 0) return Effect.void;
       const key = commandKey(target);
-      const tail = appendTerminalOutput(tails.get(key) ?? EMPTY_TERMINAL_OUTPUT, chunk);
+      const tail = tails.get(key) ?? new CommandOutputTail();
+      tail.append(chunk);
       setBounded(tails, key, tail, MAX_LIVE_COMMANDS, (oldest) => {
         // Its viewers no longer share the hub's state; resync them on the next frame.
         for (const subscriber of subscribers.get(oldest) ?? []) {
@@ -173,7 +172,8 @@ export const make = Effect.gen(function* () {
           subscriber.pendingAppend = "";
         }
       });
-      return wakeAll(key, chunk);
+      const watching = subscribers.get(key);
+      return watching === undefined ? Effect.void : wakeAll(watching, chunk);
     });
 
   const finish: CommandOutputHubShape["finish"] = (target) =>
@@ -281,7 +281,7 @@ export const make = Effect.gen(function* () {
           lastFrameAt = yield* Clock.currentTimeMillis;
           throttle = COMMAND_OUTPUT_FRAME_INTERVAL_MS;
           // A finished tail still shows until the settled item arrives.
-          const tail = tails.get(key) ?? finished.get(key);
+          const tail = (tails.get(key) ?? finished.get(key))?.read();
           if (settled !== undefined) {
             if (settled.output === undefined && tail !== undefined) {
               return {

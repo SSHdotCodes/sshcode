@@ -18,7 +18,14 @@ import { resolveShortcutCommand, type ShortcutEventLike } from "./keybindings";
 import { detectChatMentionTrigger, isComposerWhitespace } from "@t3tools/shared/composerTrigger";
 
 export type ComposerTriggerKind = "path" | "chat" | "pull-request" | "slash-command" | "skill";
-export type ComposerSlashCommand = "model" | "plan" | "default" | "debug" | "workflow";
+export type ComposerSlashCommand =
+  | "model"
+  | "secret"
+  | "plan"
+  | "default"
+  | "debug"
+  | "workflow"
+  | "fork";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 
 export interface ComposerTrigger {
@@ -56,7 +63,7 @@ function composerRequiresModifier(
   );
 }
 
-export function composerSubmissionIntentForKey(input: {
+interface ComposerKeyInput {
   event: ShortcutEventLike & { isComposing?: boolean; keyCode?: number; repeat?: boolean };
   keybindings: ResolvedKeybindingsConfig;
   platform?: string;
@@ -65,12 +72,11 @@ export function composerSubmissionIntentForKey(input: {
   isRunning?: boolean;
   sendShortcut?: ClientSettings["sendShortcut"];
   prompt?: string;
-}): ComposerSubmissionIntent | null {
+}
+
+function composerShortcutCommand(input: ComposerKeyInput) {
   const { event } = input;
-  if (event.isComposing || event.keyCode === 229 || event.repeat) return null;
-  if (input.isSoftwareKeyboardOpen && event.key === "Enter" && !event.metaKey && !event.ctrlKey)
-    return null;
-  const command = resolveShortcutCommand(event, input.keybindings, {
+  return resolveShortcutCommand(event, input.keybindings, {
     ...(input.platform === undefined ? {} : { platform: input.platform }),
     ...(event.key === "Enter"
       ? {}
@@ -86,6 +92,24 @@ export function composerSubmissionIntentForKey(input: {
       turnRunning: input.isRunning === true,
     }),
   });
+}
+
+/**
+ * Whether an Enter combination is a shortcut of the app. One with nothing to do right now
+ * (⌘⇧Enter without a waiting message to steer) still must not add a line to the prompt.
+ */
+export function isComposerEnterShortcut(input: ComposerKeyInput): boolean {
+  return input.event.key === "Enter" && composerShortcutCommand(input) !== null;
+}
+
+export function composerSubmissionIntentForKey(
+  input: ComposerKeyInput,
+): ComposerSubmissionIntent | null {
+  const { event } = input;
+  if (event.isComposing || event.keyCode === 229 || event.repeat) return null;
+  if (input.isSoftwareKeyboardOpen && event.key === "Enter" && !event.metaKey && !event.ctrlKey)
+    return null;
+  const command = composerShortcutCommand(input);
   if (command === "composer.sendAlternate" && input.isRunning) return "alternate";
   if (command === "composer.sendBackground" && input.isDraftThread) return "background";
   if (command === "composer.sendAndNewThread" && !input.isDraftThread) return "background";

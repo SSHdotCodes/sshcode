@@ -127,7 +127,15 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.promise(() =>
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    readResponse,
+    supervisor,
+  };
 });
 
 describe("readFile", () => {
@@ -268,6 +276,36 @@ describe("writeFile metadata", () => {
         "/repo/foo",
         "/repo/./foo",
       ]);
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("writeFile during a reconnect", () => {
+  it.effect("saves an editor's change once the computer is back", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const session = yield* SubscriptionRef.get(h.supervisor.session);
+      yield* SubscriptionRef.set(h.supervisor.session, Option.none());
+      yield* SubscriptionRef.update(h.supervisor.state, (state) => ({
+        ...state,
+        desired: true,
+        phase: "connecting" as const,
+      }));
+      const input = { cwd: "/repo", relativePath: "foo", contents: "typed during a restart" };
+      const save = (resendAfterSocketLoss: boolean) =>
+        Effect.promise(() =>
+          h.commands.writeFile.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { ...input, resendAfterSocketLoss },
+          }),
+        );
+      // Any other write answers right away that the computer is not connected.
+      expect((yield* save(false))._tag).toBe("Failure");
+
+      const editorSave = yield* Effect.forkChild(save(true));
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(h.supervisor.session, session);
+      expect(yield* Fiber.join(editorSave)).toMatchObject({ _tag: "Success" });
     }).pipe(Effect.scoped),
   );
 });

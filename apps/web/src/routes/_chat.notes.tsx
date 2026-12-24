@@ -1,4 +1,5 @@
 import { DefaultHarnessMascot } from "../components/DefaultHarnessMascot";
+import { NoteAddField } from "../components/NoteAddField";
 import { useAtomValue } from "@effect/atom-react";
 import {
   DndContext,
@@ -36,18 +37,24 @@ import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
-import { Input } from "../components/ui/input";
 import { SidebarInset } from "../components/ui/sidebar";
 import { Skeleton } from "../components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useKeptText } from "../hooks/useKeptText";
 import { useScratchProject } from "../hooks/useScratchProject";
+import { readLocalApi } from "../localApi";
 import { cn, randomUUID } from "../lib/utils";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
+
+/** Deleted ideas cannot be brought back, so every delete asks first. */
+async function confirmDelete(message: string) {
+  return (await readLocalApi()?.dialogs.confirm(message, { variant: "destructive" })) ?? false;
+}
 
 function NoteRow({
   item,
@@ -171,7 +178,12 @@ function NoteRow({
           size="icon-sm"
           disabled={!canEdit}
           aria-label={`Delete ${item.text}`}
-          onClick={() => void mutate({ type: "delete", id: item.id })}
+          onClick={async () => {
+            const firstLine = item.text.split("\n", 1)[0]!.slice(0, 120);
+            if (await confirmDelete(`Delete this idea?\n${firstLine}`)) {
+              void mutate({ type: "delete", id: item.id });
+            }
+          }}
         >
           <Trash2Icon className="size-4" />
         </Button>
@@ -193,7 +205,7 @@ function EnvironmentNotes({
   const runMutation = useAtomCommand(serverEnvironment.mutateNotes, { reportFailure: false });
   const { openScratchProject } = useScratchProject();
   const newThread = useNewThreadHandler();
-  const [text, setText] = useState("");
+  const [text, setText] = useKeptText(`note:${environmentId}`);
   const [error, setError] = useState<string | null>(null);
   const [doneOpen, setDoneOpen] = useState(false);
   const startingChat = useRef(false);
@@ -239,9 +251,12 @@ function EnvironmentNotes({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="mx-auto w-full max-w-4xl px-5 pt-6 sm:px-6">
-        <form
-          onSubmit={async (event) => {
-            event.preventDefault();
+        <NoteAddField
+          inputRef={inputRef}
+          value={text}
+          disabled={!canEdit}
+          onChange={setText}
+          onAdd={async () => {
             const idea = text.trim();
             if (!idea || !canEdit) return;
             setText("");
@@ -251,17 +266,7 @@ function EnvironmentNotes({
               setText((current) => (current ? `${idea} ${current}` : idea));
             }
           }}
-        >
-          <Input
-            ref={inputRef}
-            aria-label="Add an idea"
-            placeholder="Add an idea…"
-            maxLength={10_000}
-            value={text}
-            disabled={!canEdit}
-            onChange={(event) => setText(event.target.value)}
-          />
-        </form>
+        />
         {error || query.error ? (
           <p role="alert" className="mt-3 text-sm text-destructive">
             {error ?? query.error}
@@ -361,7 +366,12 @@ function EnvironmentNotes({
                   variant="ghost"
                   size="sm"
                   disabled={!canEdit}
-                  onClick={() => void mutate({ type: "clearDone" })}
+                  onClick={async () => {
+                    const what = done.length === 1 ? "1 done idea" : `${done.length} done ideas`;
+                    if (await confirmDelete(`Delete ${what}?`)) {
+                      void mutate({ type: "clearDone" });
+                    }
+                  }}
                 >
                   Clear done
                 </Button>
@@ -400,7 +410,7 @@ function NotesPage() {
         <h1 className="text-sm font-medium">Notes</h1>
         {environments.length > 1 ? (
           <select
-            aria-label="Notes environment"
+            aria-label="Computer for notes"
             className="ml-auto rounded-md border border-border/70 bg-card px-2 py-1 text-xs text-foreground"
             value={environment?.environmentId}
             onChange={(event) => setSelected(event.target.value as EnvironmentId)}
@@ -422,7 +432,7 @@ function NotesPage() {
       ) : (
         <div className="flex flex-1 items-center justify-center p-6 text-center">
           <p className="text-sm text-muted-foreground">
-            Connect to an environment to keep your ideas in sync.
+            Connect to a computer to keep your ideas in sync.
           </p>
         </div>
       )}

@@ -1,10 +1,21 @@
 import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
+  type OrchestrationV2TurnItemStatus,
+  type OrchestrationV2UserMessageInputIntent,
   ScheduledTaskId,
   type ThreadLinkPeer,
 } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+
+/** The name a row shows for a sending chat that has no thread on this computer. */
+export function senderLabelField(item: {
+  readonly senderLabel?: string | undefined;
+  readonly awaySender?: { readonly title?: string | undefined } | undefined;
+}): { readonly senderLabel?: string } {
+  const senderLabel = item.senderLabel ?? item.awaySender?.title;
+  return senderLabel === undefined ? {} : { senderLabel };
+}
 
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n\r?\n/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
@@ -24,6 +35,7 @@ export function resolveUserMessagePresentation(message: {
   readonly createdBy?: OrchestrationV2Actor;
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly senderLabel?: string | undefined;
   readonly linkedPeer?: ThreadLinkPeer | undefined;
 }): {
   readonly text: string;
@@ -34,7 +46,7 @@ export function resolveUserMessagePresentation(message: {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
   }
-  if (message.linkedPeer !== undefined) {
+  if (message.linkedPeer !== undefined || message.senderLabel !== undefined) {
     return { text: message.text, attribution: "agent", scheduledTaskId: undefined };
   }
   const text =
@@ -71,6 +83,42 @@ export function resolveUserMessagePresentation(message: {
           : "agent",
     scheduledTaskId: undefined,
   };
+}
+
+/**
+ * How a message reached the agent, when it did more than start a turn. One sent while the agent
+ * only waited on background work started a new reply, so it says nothing.
+ */
+export function userMessageIntent(message: {
+  readonly inputIntent?: OrchestrationV2UserMessageInputIntent | undefined;
+  readonly agentWasWaiting?: boolean | undefined;
+}): { readonly label: "From queue" | "Steer"; readonly explanation: string } | null {
+  if (message.agentWasWaiting) return null;
+  switch (message.inputIntent) {
+    case "queued_turn":
+      return { label: "From queue", explanation: "Queued while the agent was busy" };
+    case "steer":
+      return { label: "Steer", explanation: "Steered the active turn" };
+    case "promoted_queued_to_steer":
+      return {
+        label: "Steer",
+        explanation: "Originally queued, then promoted to steer the active turn",
+      };
+    default:
+      return null;
+  }
+}
+
+/** The status a sent message shows. One that arrived, or is still on its way, shows none. */
+export function userMessageDeliveryStatus(
+  status: OrchestrationV2TurnItemStatus | undefined,
+): OrchestrationV2TurnItemStatus | null {
+  return status === undefined ||
+    status === "completed" ||
+    status === "pending" ||
+    status === "waiting"
+    ? null
+    : status;
 }
 
 // Delegated tasks open with this role line (OrchestratorMcpService); the task follows it.

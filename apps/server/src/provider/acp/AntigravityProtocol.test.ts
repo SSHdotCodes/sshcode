@@ -982,14 +982,50 @@ describe("Antigravity media-limit stops", () => {
     `${reply.trim()}\nI downscaled the screenshots and will try again.`,
     `\`\`\`\n${reply.trim()}\n\`\`\``,
     `> ${reply.trim()}`,
-    "⚠ agent executor error: generating and executing: request media exceeds limit 25165824",
-    "⚠ agent executor error: mediaresolve: request inline media budget exceeded",
     detail,
   ])("leaves %j to the generic handling", (replyText) => {
     expect(antigravityMediaLimitReply(replyText)).toBeUndefined();
     expect(
       antigravityPromptStopFailure({ stopReason: "end_turn", replyText, now }),
     ).toBeUndefined();
+  });
+
+  it.each([
+    "⚠ agent executor error: generating and executing: request media exceeds limit 25165824",
+    "⚠ agent executor error: mediaresolve: request inline media budget exceeded",
+  ])("fails %j without retiring the session", (replyText) => {
+    expect(antigravityMediaLimitReply(replyText)).toBeUndefined();
+    const failure = antigravityPromptStopFailure({ stopReason: "end_turn", replyText, now });
+    expect(failure).toBeDefined();
+    expect(failure?.code).not.toBe(ANTIGRAVITY_MEDIA_LIMIT_CODE);
+  });
+
+  // Whole replies recorded from agy 1.6.3, each on an ordinary end_turn.
+  it.each([
+    [
+      "\n⚠ agent executor error: generating and executing: A response attempt was blocked by content safety filters\nOutput retries exhausted after 4 attempts\n",
+      {
+        class: "provider_error",
+        code: "SAFETY",
+        message:
+          "A response attempt was blocked by content safety filters\nOutput retries exhausted after 4 attempts",
+        summary:
+          "Google's safety filter blocked every reply to this message. Try wording it differently.",
+        retryable: false,
+      },
+    ],
+    [
+      "\n⚠ agent executor error: generating and executing: Error 503, Message: The model is overloaded. Please try again later., Status: UNAVAILABLE, Details: []\n",
+      { code: "UNAVAILABLE", message: "The model is overloaded. Please try again later." },
+    ],
+    [
+      "⚠ agent executor error: pre-invocation hook: exit status 1\nError ID: 4deb0bab-0266-4e73-b09c",
+      { class: "provider_error", message: "pre-invocation hook: exit status 1" },
+    ],
+  ])("fails a turn that agy ends with its own error line: %j", (replyText, expected) => {
+    expect(antigravityPromptStopFailure({ stopReason: "end_turn", replyText, now })).toMatchObject(
+      expected,
+    );
   });
 
   it("maps JSON-RPC prompt errors carrying agy's media limit and leaves other RPC errors alone", () => {

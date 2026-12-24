@@ -9,6 +9,8 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
+
 const MAX_BYTES = 25 * 1024 * 1024;
 const Manifest = Schema.Struct({
   baseCommit: Schema.String,
@@ -198,6 +200,9 @@ export const make = Effect.gen(function* () {
           };
           const diffArgs = [
             "--binary",
+            "--no-color",
+            // `git apply` drops one folder, so the user's diff.noprefix would lose a real one.
+            ...PATCH_RENDER_PREFIX_ARGS,
             "--full-index",
             "--no-ext-diff",
             "--no-textconv",

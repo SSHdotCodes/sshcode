@@ -1,8 +1,7 @@
 import {
   EFFORT_MODEL_ID,
   EFFORT_LEVEL,
-  type HarnessDefaultsState,
-  type ProviderInstanceId,
+  type ProviderDriverKind,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
@@ -14,11 +13,14 @@ import {
 import * as DateTime from "effect/DateTime";
 import {
   isPersonalPickerThread,
-  configuredModelEffort,
   effortModelKey,
   supportsDefaultChoice,
 } from "@t3tools/shared/harnessDefaults";
-import { isReasoningSelectDescriptor } from "@t3tools/shared/model";
+import {
+  getProviderOptionCurrentValue,
+  isReasoningSelectDescriptor,
+  RANKED_REASONING_EFFORTS,
+} from "@t3tools/shared/model";
 import { isOwnerSession } from "../auth/ownerAccess.ts";
 
 type PickCommand =
@@ -125,28 +127,12 @@ function isHumanMessage(send: SendCommand) {
   );
 }
 
-/** The level a send without an explicit effort would run at on this model now. */
-export function omittedEffort(
-  model: ServerProviderModel,
-  instanceId: ProviderInstanceId,
-  state: HarnessDefaultsState,
-) {
-  const descriptor = model.capabilities?.optionDescriptors?.find(isReasoningSelectDescriptor);
-  if (!descriptor) return;
-  return (
-    configuredModelEffort(model, instanceId, state)?.value ??
-    descriptor.nativeValue ??
-    descriptor.currentValue ??
-    descriptor.options.find((choice) => choice.isDefault)?.id
-  );
-}
-
 /**
  * The level in effect when the owner sent a message from their own client: the
  * explicit level on the run this send created, never the chat's later selection.
  * Guests, MCP clients, controllers and startup-link or dev-token tabs are not the
- * owner. `current` is what an omitted level resolves to now; a send at that level
- * teaches nothing, so ordinary sends do not rewrite or resync the defaults.
+ * owner. Compare with the same projected model the picker receives. A special
+ * Codex mode can only be learned through a verified tap in personalEffort.
  */
 export function sentEffort(
   session: Parameters<typeof isOwnerSession>[0],
@@ -155,7 +141,7 @@ export function sentEffort(
     | Pick<OrchestrationV2Run, "threadId" | "userMessageId" | "modelSelection" | "requestedAt">
     | undefined,
   model: ServerProviderModel,
-  current: string | undefined,
+  driver: ProviderDriverKind,
 ) {
   const messageId = "type" in send ? send.messageId : send.initialMessage?.messageId;
   if (
@@ -175,7 +161,8 @@ export function sentEffort(
   if (
     matches.length !== 1 ||
     typeof value !== "string" ||
-    value === current ||
+    value === getProviderOptionCurrentValue(descriptor) ||
+    (driver === "codex" && !RANKED_REASONING_EFFORTS.has(value)) ||
     !EFFORT_LEVEL.test(value) ||
     descriptor.promptInjectedValues?.includes(value) ||
     !supportsDefaultChoice(descriptor, value)

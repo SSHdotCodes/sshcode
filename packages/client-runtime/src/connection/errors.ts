@@ -14,6 +14,22 @@ import {
   ConnectionTransientError,
 } from "./model.ts";
 
+/** What T3 Connect's edge answers when a computer's tunnel (530) or its server (502) is down. */
+const COMPUTER_AWAY_STATUSES: ReadonlySet<number> = new Set([502, 530]);
+
+/**
+ * Whether T3 Connect itself answered and only the computer behind it is away, as while its server
+ * restarts. A failure of T3 Connect hits every client at once; this one only the computer's own.
+ */
+export function isComputerAwayBehindRelay(error: ConnectionAttemptError): boolean {
+  return (
+    error._tag === "ConnectionTransientError" &&
+    ((error.httpStatus !== undefined && COMPUTER_AWAY_STATUSES.has(error.httpStatus)) ||
+      error.relayCode === "environment_endpoint_unavailable" ||
+      error.relayReason === "managed_endpoint_allocation_not_ready")
+  );
+}
+
 export function profileMissingError(connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "configuration",
@@ -34,7 +50,7 @@ export function environmentMismatchError(input: {
 }): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "configuration",
-    detail: `Connected environment ${input.actual} does not match ${input.expected}.`,
+    detail: `Connected computer ${input.actual} does not match ${input.expected}.`,
   });
 }
 
@@ -157,20 +173,20 @@ export function mapRemoteEnvironmentError(
         reason: "authentication",
         ...(connectionMethod === "direct" && error.pairingExpired === true
           ? { pairingExpired: true, detail: "The saved pairing has expired." }
-          : { detail: "The environment credential is invalid." }),
+          : { detail: "The sign-in to this computer is no longer valid." }),
         traceId: error.traceId,
       });
     case "EnvironmentScopeRequiredError":
     case "EnvironmentOperationForbiddenError":
       return new ConnectionBlockedError({
         reason: "permission",
-        detail: "The environment credential does not grant the required access.",
+        detail: "The sign-in to this computer does not allow this.",
         traceId: error.traceId,
       });
     case "EnvironmentRequestInvalidError":
       return new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The environment rejected the authentication request.",
+        detail: "This computer refused the sign-in.",
         traceId: error.traceId,
       });
     case "EnvironmentResourceNotFoundError":
@@ -179,7 +195,7 @@ export function mapRemoteEnvironmentError(
       // snapshot). Treat it as a configuration issue with the endpoint.
       return new ConnectionBlockedError({
         reason: "configuration",
-        detail: "The environment endpoint could not be found.",
+        detail: "This computer's address could not be found.",
         traceId: error.traceId,
       });
     case "RemoteEnvironmentAuthTimeoutError":
@@ -195,7 +211,7 @@ export function mapRemoteEnvironmentError(
     case "EnvironmentInternalError":
       return new ConnectionTransientError({
         reason: "remote-unavailable",
-        detail: "The environment could not authorize the connection.",
+        detail: "This computer could not authorize the connection.",
         traceId: error.traceId,
       });
     case "RemoteEnvironmentAuthInvalidJsonError":
@@ -203,6 +219,11 @@ export function mapRemoteEnvironmentError(
       return new ConnectionTransientError({
         reason: "remote-unavailable",
         detail: error.message,
+        ...(connectionMethod === "relay" &&
+        "status" in error &&
+        COMPUTER_AWAY_STATUSES.has(error.status)
+          ? { httpStatus: error.status }
+          : {}),
       });
   }
 }
@@ -220,7 +241,10 @@ export function mapRemoteDpopEnvironmentError(
   if (error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential") {
     return new ConnectionBlockedError({
       reason: "authentication",
-      detail: dpopFailureMessage("The environment credential is invalid.", error.dpopFailureReason),
+      detail: dpopFailureMessage(
+        "The sign-in to this computer is no longer valid.",
+        error.dpopFailureReason,
+      ),
       traceId: error.traceId,
     });
   }

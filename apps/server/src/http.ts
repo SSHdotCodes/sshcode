@@ -1,11 +1,20 @@
 import { hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 import { ROUTE_PREFIX as DEBUG_LOG_ROUTE_PREFIX } from "./debug/DebugLog.ts";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as Mime from "effect/http/Mime";
 import {
+  type AttachmentUploadStatus,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
+import {
+  computeDesktopBackendProof,
+  DESKTOP_BACKEND_CHALLENGE_HEADER,
+  DESKTOP_BACKEND_PROOF_HEADER,
+  isValidDesktopBackendChallenge,
+} from "@t3tools/shared/desktopBootstrapToken";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
 import { redactHttpTelemetry } from "@t3tools/shared/httpObservability";
@@ -17,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { cast } from "effect/Function";
 import {
@@ -28,6 +38,7 @@ import {
   HttpServerRequest,
   HttpServerRespondable,
 } from "effect/http";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
@@ -39,7 +50,7 @@ import {
   routeMiddleware,
   type RouteDispatch,
 } from "./http/routeRegistry.ts";
-import { isLoopbackHostname } from "./requestProvenance.ts";
+import { isDirectNetworkRequest, isLoopbackHostname } from "./requestProvenance.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
 import {
@@ -50,11 +61,13 @@ import {
 } from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
+  attachmentUploadReceivedBytes,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as E2eRequestSession from "./auth/E2eRequestSession.ts";
 import * as E2eRequire from "./e2e/E2eRequire.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
@@ -80,6 +93,7 @@ import {
   sha256EtagToken,
   weakFileEtag,
 } from "./httpConditional.ts";
+import { allowLongUpload } from "./httpResponseErrorGuard.ts";
 import { routedPath } from "./auth/mcpOAuthHttp.ts";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
@@ -416,17 +430,48 @@ const authenticateRawRouteWithScope = (
     }
   });
 
+/** Computes the desktop backend proof header when both the bootstrap secret and a valid challenge are present. */
+export function desktopBackendProofHeader(
+  desktopBootstrapSecret: string | undefined,
+  challengeHeader: unknown,
+): Record<string, string> | undefined {
+  if (
+    desktopBootstrapSecret === undefined ||
+    typeof challengeHeader !== "string" ||
+    !isValidDesktopBackendChallenge(challengeHeader)
+  ) {
+    return undefined;
+  }
+  return {
+    [DESKTOP_BACKEND_PROOF_HEADER]: computeDesktopBackendProof(
+      desktopBootstrapSecret,
+      challengeHeader,
+    ),
+  };
+}
+
 export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    const serverConfig = yield* ServerConfig.ServerConfig;
     // Read once, as the socket route is mounted once: the two must agree until a restart.
     const withSessionCapability = yield* E2eRequire.sessionCapability;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const proofHeaders = desktopBackendProofHeader(
+          serverConfig.desktopBootstrapSecret,
+          request.headers[DESKTOP_BACKEND_CHALLENGE_HEADER],
+        );
+        if (proofHeaders !== undefined) {
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(HttpServerResponse.setHeaders(response, proofHeaders)),
+          );
+        }
         return withSessionCapability(yield* serverEnvironment.getDescriptor);
       }, traceRelayRequest),
     );
@@ -604,40 +649,87 @@ export const layerAssetRoute = registerRoute(
   }).pipe(HttpMiddleware.withLoggerDisabled),
 );
 
+/** The signed upload a request names, or the response that refuses it. */
+const requestedAttachmentUpload = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const url = HttpServerRequest.toURL(request);
+  if (Option.isNone(url)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  const token = url.value.pathname.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+  const claims = token ? yield* validateAttachmentUploadToken(token) : null;
+  if (!claims) return HttpServerResponse.text("Not Found", { status: 404 });
+  return { claims, offset: url.value.searchParams.get("offset") };
+});
+
+/** Tells a client whose upload broke off how many bytes to skip when it sends the rest. */
+export const layerAttachmentUploadStatusRoute = registerRoute(
+  "attachmentUploadStatus",
+  "GET",
+  `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
+  Effect.gen(function* () {
+    const upload = yield* requestedAttachmentUpload;
+    if (HttpServerResponse.isHttpServerResponse(upload)) return upload;
+    return HttpServerResponse.jsonUnsafe(
+      {
+        receivedBytes: yield* attachmentUploadReceivedBytes(upload.claims),
+      } satisfies AttachmentUploadStatus,
+      { headers: { "cache-control": "no-store" } },
+    );
+  }),
+);
+
 export const layerAttachmentUploadRoute = registerRoute(
   "attachmentUpload",
   "POST",
   `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const url = HttpServerRequest.toURL(request);
-    if (Option.isNone(url)) {
-      return HttpServerResponse.text("Bad Request", { status: 400 });
-    }
-
-    const token = url.value.pathname.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
-    if (!token) {
-      return HttpServerResponse.text("Not Found", { status: 404 });
-    }
-    const claims = yield* validateAttachmentUploadToken(token);
-    if (!claims) {
-      return HttpServerResponse.text("Not Found", { status: 404 });
+    const upload = yield* requestedAttachmentUpload;
+    if (HttpServerResponse.isHttpServerResponse(upload)) return upload;
+    const { claims } = upload;
+    const offset = upload.offset === null ? undefined : Number(upload.offset);
+    if (
+      offset !== undefined &&
+      (!/^\d{1,15}$/.test(upload.offset!) || offset >= claims.sizeBytes)
+    ) {
+      return HttpServerResponse.text("The offset is outside the upload.", { status: 400 });
     }
 
     const contentLengthHeader = request.headers["content-length"];
     if (
       contentLengthHeader !== undefined &&
-      (!Number.isInteger(Number(contentLengthHeader)) ||
-        Number(contentLengthHeader) !== claims.sizeBytes)
+      (!/^\d{1,15}$/.test(contentLengthHeader) ||
+        Number(contentLengthHeader) !== claims.sizeBytes - (offset ?? 0))
     ) {
       return HttpServerResponse.text("Content-Length must match the upload size.", {
         status: 400,
       });
     }
 
-    // Keep the request stream in the route scope until the response is sent.
-    const bodyPull = yield* Stream.toPull(request.stream);
-    const stored = yield* storeAttachmentUpload(claims, Stream.fromPull(Effect.succeed(bodyPull)));
+    const large = claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+    const encrypted = yield* E2eRequestSession.isInside;
+    // A tunnel limits one plain request's body. An encrypted session sends small records instead.
+    if (large && !encrypted && !isDirectNetworkRequest(request)) {
+      return HttpServerResponse.text("This connection accepts files up to 50 MB.", {
+        status: 413,
+      });
+    }
+
+    // The store reads the body only after it accepts the upload, so a refused upload is not read
+    // and keeps its time limit. The request stream stays in the route scope until the response
+    // is sent.
+    const scope = yield* Effect.scope;
+    const stored = yield* storeAttachmentUpload(
+      claims,
+      Stream.fromPull(
+        Effect.suspend(() => {
+          if (large && !encrypted) {
+            allowLongUpload(NodeHttpServerRequest.toIncomingMessage(request));
+          }
+          return Stream.toPull(request.stream);
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      ),
+      offset,
+    );
     return stored.ok
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.text(stored.detail, { status: stored.status });
@@ -824,9 +916,14 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     const headers: Record<string, string> = {
       "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
       // The app's pages approve agents and pair devices with the owner's cookie,
-      // so no other site may frame them (relay hosts share a registrable domain).
+      // so no other site may frame them or retain an opener handle to them;
+      // allow-popups keeps same-origin chat pop-outs and OAuth sign-in popups working.
       ...(isHtml
-        ? { "Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" }
+        ? {
+            "Content-Security-Policy": "frame-ancestors 'none'",
+            "X-Frame-Options": "DENY",
+            "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
+          }
         : {}),
     };
     // Deployments can preserve HTML size and mtime while changing its bundle URLs.

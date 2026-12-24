@@ -258,7 +258,7 @@ describe("summarizeToolGroup", () => {
           label: "Created thread",
         }),
       ]).summary,
-    ).toBe("Ran 1 command and created 1 thread");
+    ).toBe("Ran 1 command and created 1 chat");
   });
 
   it("deduplicates named sources ahead of ordinary actions", () => {
@@ -356,7 +356,7 @@ describe("resolveWorkEntryToolPresentation", () => {
       expect(resolveWorkEntryToolPresentation(failed)?.displayName, tool).toMatch(/^Failed to /);
       expect(summarizeToolGroup([failed]).hasFailure, tool).toBe(true);
       expect(summarizeToolGroup([failed]).summary, tool).toMatch(
-        /^(?:Tried to |Requested thread creation)/,
+        /^(?:Tried to |Asked for new chats)/,
       );
     }
   });
@@ -364,7 +364,7 @@ describe("resolveWorkEntryToolPresentation", () => {
   it("presents merged calls with action-specific lifecycle labels", () => {
     for (const [name, input, expected] of [
       ["t3_queue", { action: "cancel" }, "Requested cancellation of a queued run"],
-      ["t3_thread_configure", {}, "Read thread configuration"],
+      ["t3_thread_configure", {}, "Read chat settings"],
       ["schedule_task", { scheduledTaskId: "schedule-1" }, "Updated a scheduled task"],
     ] as const) {
       expect(
@@ -381,11 +381,11 @@ describe("resolveWorkEntryToolPresentation", () => {
     ["t3_project_list", "Listing projects", "Listed projects"],
     ["t3_project_clone", "Cloning a repository", "Cloned a repository"],
     ["t3_project_create", "Registering a project", "Registered a project"],
-    ["t3_thread_launch", "Launching a project thread", "Launched a project thread"],
+    ["t3_thread_launch", "Starting a project chat", "Started a project chat"],
     ["t3_queue_edit", "Editing a queued message", "Edited a queued message"],
     ["t3_pending_request_respond", "Answering pending questions", "Answered pending questions"],
-    ["t3_thread_configure", "Setting thread model", "Set thread model"],
-    ["t3_thread_fork", "Forking this thread", "Requested a fork of this thread"],
+    ["t3_thread_configure", "Setting the chat's model", "Set the chat's model"],
+    ["t3_thread_fork", "Forking this chat", "Asked to fork this chat"],
     ["t3_thread_send_attachments", "Sending attachments", "Sent attachments"],
     ["run_scheduled_task_now", "Running a scheduled task", "Requested a run of a scheduled task"],
     ["t3_workflow_stop", "Stopping a workflow", "Requested a stop for a workflow"],
@@ -437,7 +437,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         },
       ]),
     ).toEqual({
-      summary: "Requested stops for 2 workflows and requested interrupts for 1 thread",
+      summary: "Requested stops for 2 workflows and requested interrupts for 1 chat",
       hasFailure: false,
     });
   });
@@ -601,8 +601,8 @@ describe("resolveWorkEntryToolPresentation", () => {
     ["t3_thread_send", "Sending to a chat", "Sent to a chat"],
     [
       "t3_worktree_handoff",
-      "Handing off thread to a git worktree",
-      "Handed off thread to a git worktree",
+      "Handing off a chat to its own worktree",
+      "Handed off a chat to its own worktree",
     ],
   ])("preserves verb forms and the rest of %s's label", (tool, running, completed) => {
     const entry = { label: `t3-code.${tool}` };
@@ -621,7 +621,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         label: "mcp__t3_code__task_status",
         toolTitle: "Check the child task",
       }),
-    ).toEqual({ displayName: "Getting delegated task status", icon: "t3-code" });
+    ).toEqual({ displayName: "Checking on a subagent", icon: "t3-code" });
   });
 
   it("does not brand unknown tools or another server's matching tool name", () => {

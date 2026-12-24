@@ -27,9 +27,11 @@ export interface AgentTokenEstimate {
   readonly tokensPct: number;
   /** Extra plan usage, weighting tokens the way plans bill them, in percent. */
   readonly usagePct: number;
-  /** When it was measured (ISO date) and on how many task runs. */
+  /** Date and sample size of the paired task runs behind the percentages. */
   readonly measuredAt: string;
   readonly runs: number;
+  /** Fixed context size used for the drift check, measured independently of task usage. */
+  readonly budgetBytes: number;
 }
 
 /**
@@ -52,21 +54,58 @@ export const AGENT_TOKEN_ESTIMATES: Partial<
   Record<AgentTokenLevel, Partial<Record<AgentTokenHarness, AgentTokenEstimate>>>
 > = {
   low: {
-    claudeCode: { tokensPct: -3, usagePct: -1, measuredAt: "2026-11-27", runs: 6 },
-    codex: { tokensPct: -17, usagePct: -8, measuredAt: "2026-11-27", runs: 6 },
-    antigravity: { tokensPct: 8, usagePct: 7, measuredAt: "2026-11-27", runs: 6 },
+    // Claude and Codex fixed bytes remeasured 2026-12-20 after the SSHCode naming change.
+    claudeCode: {
+      tokensPct: -3,
+      usagePct: -1,
+      measuredAt: "2026-11-27",
+      runs: 6,
+      budgetBytes: 4012,
+    },
+    codex: { tokensPct: -17, usagePct: -8, measuredAt: "2026-11-27", runs: 6, budgetBytes: 4012 },
+    antigravity: {
+      tokensPct: 8,
+      usagePct: 7,
+      measuredAt: "2026-11-27",
+      runs: 6,
+      budgetBytes: 4685,
+    },
   },
   default: {
-    claudeCode: { tokensPct: 21, usagePct: 11, measuredAt: "2026-11-27", runs: 6 },
-    codex: { tokensPct: 21, usagePct: 13, measuredAt: "2026-11-27", runs: 6 },
+    claudeCode: {
+      tokensPct: 21,
+      usagePct: 11,
+      measuredAt: "2026-11-27",
+      runs: 6,
+      budgetBytes: 57782,
+    },
+    codex: { tokensPct: 21, usagePct: 13, measuredAt: "2026-11-27", runs: 6, budgetBytes: 60656 },
     // Re-measured after the 12-19 trims on scripts/agent-quality (9 paired tasks, Neon).
-    antigravity: { tokensPct: 1, usagePct: 7, measuredAt: "2026-12-19", runs: 9 },
+    antigravity: {
+      tokensPct: 1,
+      usagePct: 7,
+      measuredAt: "2026-12-19",
+      runs: 9,
+      budgetBytes: 37876,
+    },
   },
   high: {
-    claudeCode: { tokensPct: 17, usagePct: 14, measuredAt: "2026-11-27", runs: 6 },
-    codex: { tokensPct: 6, usagePct: 0, measuredAt: "2026-11-27", runs: 6 },
+    claudeCode: {
+      tokensPct: 17,
+      usagePct: 14,
+      measuredAt: "2026-11-27",
+      runs: 6,
+      budgetBytes: 57978,
+    },
+    codex: { tokensPct: 6, usagePct: 0, measuredAt: "2026-11-27", runs: 6, budgetBytes: 60852 },
     // Re-measured after the 12-19 trims on scripts/agent-quality (9 paired tasks, Neon).
-    antigravity: { tokensPct: 2, usagePct: 3, measuredAt: "2026-12-19", runs: 9 },
+    antigravity: {
+      tokensPct: 2,
+      usagePct: 3,
+      measuredAt: "2026-12-19",
+      runs: 9,
+      budgetBytes: 40358,
+    },
   },
 };
 

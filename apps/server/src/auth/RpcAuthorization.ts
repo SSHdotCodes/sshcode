@@ -5,6 +5,8 @@ import {
   clientRpcRequiredScopes,
   authScopeRequiredResponse,
   AssetCreateUrlInput,
+  AssetCreateUrlsInput,
+  type AssetResource,
   AuthAccessReadScope,
   ServerSettingsPatch,
   ProviderInstanceMutation,
@@ -130,6 +132,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetResourceTelemetryHistory]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverRetryResourceTelemetry]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverGetUsageSummary]: AuthDiagnosticsReadScope,
+  // Also needs chat read: see requiredScopesForRpcCall.
   [WS_METHODS.serverGetThreadUsage]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverGetAgentTokenCost]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverRefreshUsageRates]: AuthDiagnosticsReadScope,
@@ -190,6 +193,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
   [WS_METHODS.assetsCreateUrl]: AuthOrchestrationReadScope,
+  [WS_METHODS.assetsCreateUrls]: AuthOrchestrationReadScope,
   [WS_METHODS.assetsPersistChatAttachments]: AuthOrchestrationOperateScope,
   [WS_METHODS.attachmentsCreateUploadUrl]: AuthOrchestrationOperateScope,
   [WS_METHODS.attachmentsDelete]: AuthOrchestrationOperateScope,
@@ -257,6 +261,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetBenchmarkFeed]: AuthOrchestrationReadScope,
   [WS_METHODS.serverRecordAutoModelFeedback]: AuthSettingsWriteScope,
   [WS_METHODS.serverDecideAutoModelTask]: AuthSettingsWriteScope,
+  [WS_METHODS.serverPrepareAutoModel]: AuthOrchestrationOperateScope,
+  [WS_METHODS.serverGetAutoModelReport]: AuthSettingsWriteScope,
   [WS_METHODS.subscribeServerConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,
@@ -285,9 +291,10 @@ const SettingsUpdate = Schema.Struct({
   patch: ServerSettingsPatch,
   providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
 });
+const decodeSettingsUpdate = Schema.decodeUnknownSync(SettingsUpdate);
 
 const requiredScopesForSettingsUpdate = (payload: unknown) => {
-  const input = Schema.decodeUnknownSync(SettingsUpdate)(payload);
+  const input = decodeSettingsUpdate(payload);
   const scopes = requiredScopesForServerSettingsPatch(input.patch);
   if (input.providerInstanceMutation === undefined) return scopes;
   // An atomic provider mutation carries an empty patch unless it also changes settings.
@@ -297,6 +304,18 @@ const requiredScopesForSettingsUpdate = (payload: unknown) => {
 };
 
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
+const decodeAssetCreateUrlInput = Schema.decodeUnknownSync(AssetCreateUrlInput);
+const decodeAssetCreateUrlsInput = Schema.decodeUnknownSync(AssetCreateUrlsInput);
+
+const assetUrlScope = (resource: AssetResource): AuthEnvironmentScope => {
+  if (resource._tag === "attachment" && isThreadPictureAssetId(resource.attachmentId))
+    return AuthOrchestrationOperateScope;
+  return resource._tag === "workspace-file" ||
+    resource._tag === "media-file" ||
+    resource._tag === "draft-workspace-file"
+    ? AuthFilesystemReadScope
+    : AuthOrchestrationReadScope;
+};
 
 export const requiredScopesForRpcCall = (
   method: string,
@@ -306,21 +325,19 @@ export const requiredScopesForRpcCall = (
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
   if (method === WS_METHODS.assetsCreateUrl) {
-    const { resource } = Schema.decodeUnknownSync(AssetCreateUrlInput)(payload);
-    if (resource._tag === "attachment" && isThreadPictureAssetId(resource.attachmentId))
-      return [AuthOrchestrationOperateScope];
-    return [
-      resource._tag === "workspace-file" ||
-      resource._tag === "media-file" ||
-      resource._tag === "draft-workspace-file"
-        ? AuthFilesystemReadScope
-        : AuthOrchestrationReadScope,
-    ];
+    return [assetUrlScope(decodeAssetCreateUrlInput(payload).resource)];
+  }
+  // Everything asked for together needs every scope the parts need on their own.
+  if (method === WS_METHODS.assetsCreateUrls) {
+    return [...new Set(decodeAssetCreateUrlsInput(payload).resources.map(assetUrlScope))];
   }
   if (method === WS_METHODS.serverUpdateSettings) return requiredScopesForSettingsUpdate(payload);
   if (method === WS_METHODS.projectsMutate) {
     return requiredScopesForProjectMutation(decodeProjectMutation(payload));
   }
+  // One chat's usage tells about the chat too. Apps ask without checking first, so only here.
+  if (method === WS_METHODS.serverGetThreadUsage)
+    return [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
   const guarded = clientRpcRequiredScopes(method, payload);
   if (guarded.length > 0) return guarded;
   return [requiredScopeForRpcMethod(method)];
@@ -347,6 +364,9 @@ export const directOwnerMethods: ReadonlySet<string> = new Set([
   WS_METHODS.ownerPhonesList,
   WS_METHODS.ownerPhonesRemove,
   WS_METHODS.ownerPhonesStartPairing,
+  WS_METHODS.ownerPhonesSync,
+  WS_METHODS.ownerPhonesEncryptedOnlyGet,
+  WS_METHODS.ownerPhonesEncryptedOnlySet,
   WS_METHODS.serverGetProcessDiagnostics,
   WS_METHODS.serverGetTraceDiagnostics,
   WS_METHODS.serverSignalProcess,

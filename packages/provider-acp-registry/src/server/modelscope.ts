@@ -32,9 +32,9 @@ export const MODELSCOPE_MAX_RESPONSE_BYTES = 1024 * 1024;
 /** Neutral generic client User-Agent (not a browser string, app name, or owner identity). */
 export const MODELSCOPE_GENERIC_USER_AGENT = "http-client/1.0";
 
-export const MODELSCOPE_NOT_SET_UP_MESSAGE = `Not set up. Paste your ModelScope API key in Settings → Providers → Shared keys under "${MODELSCOPE_SHARED_KEY_ID}".`;
+export const MODELSCOPE_NOT_SET_UP_MESSAGE = `Not set up. Paste your ModelScope API key in Settings › Providers › Shared keys under "${MODELSCOPE_SHARED_KEY_ID}".`;
 
-export const MODELSCOPE_AUTH_REJECTED_MESSAGE = `ModelScope rejected the API key. Update the "${MODELSCOPE_SHARED_KEY_ID}" key in Settings → Providers → Shared keys.`;
+export const MODELSCOPE_AUTH_REJECTED_MESSAGE = `ModelScope rejected the API key. Update the "${MODELSCOPE_SHARED_KEY_ID}" key in Settings › Providers › Shared keys.`;
 
 export interface ModelScopeEndpointConfig {
   readonly inferenceBaseUrl: string;

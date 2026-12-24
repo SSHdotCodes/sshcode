@@ -19,12 +19,13 @@ import {
   useRef,
 } from "react";
 
+import { appHasAttention, motionResumed, subscribeAppAttention } from "../../appAttention";
 import "./sessionAura.css";
 
 export type SessionAuraTone = "asking" | "working" | "failed" | "unread" | "quiet";
 
 /**
- * Pauses every aura while the window is hidden or in the background. Installed once, on the
+ * Pauses every aura while nobody can be watching the window. Installed once, on the
  * first aura drawn.
  */
 let pauseInstalled = false;
@@ -32,13 +33,13 @@ function installAuraPause() {
   if (pauseInstalled || typeof window === "undefined") return;
   pauseInstalled = true;
   const sync = () => {
-    const paused = document.visibilityState !== "visible" || !document.hasFocus();
-    if (paused) document.documentElement.dataset.auraPaused = "";
-    else delete document.documentElement.dataset.auraPaused;
+    if (!appHasAttention()) document.documentElement.dataset.auraPaused = "";
+    else {
+      delete document.documentElement.dataset.auraPaused;
+      motionResumed();
+    }
   };
-  window.addEventListener("focus", sync);
-  window.addEventListener("blur", sync);
-  document.addEventListener("visibilitychange", sync);
+  subscribeAppAttention(sync);
   sync();
 }
 
@@ -57,6 +58,7 @@ function getOffscreenObserver(): IntersectionObserver | null {
           const target = entry.target as HTMLElement;
           if (entry.isIntersecting) {
             delete target.dataset.auraOffscreen;
+            motionResumed();
           } else {
             target.dataset.auraOffscreen = "";
           }
@@ -214,7 +216,16 @@ function Stars({
   );
 }
 
-function Nebula({ density, seed }: LayerProps) {
+function NebulaBase({ density, seed }: LayerProps) {
+  return (
+    <>
+      <Stars seed={seed} density={density} group="a" />
+      <Stars seed={seed} density={density} group="b" />
+    </>
+  );
+}
+
+function Nebula({ seed }: LayerProps) {
   const extras = useMemo(() => {
     const [meteor, ...flares] = auraSparks(seed, "nebula", 3);
     return { meteor: meteor!, flares };
@@ -223,8 +234,6 @@ function Nebula({ density, seed }: LayerProps) {
     <>
       <span data-aura="cloud cloud-1" />
       <span data-aura="cloud cloud-2" />
-      <Stars seed={seed} density={density} group="a" />
-      <Stars seed={seed} density={density} group="b" />
       {extras.flares.map((flare, index) => (
         <span
           key={index}
@@ -248,6 +257,10 @@ function Nebula({ density, seed }: LayerProps) {
   );
 }
 
+function EmbersBase() {
+  return <span data-aura="heat" />;
+}
+
 function Embers({ density, seed }: LayerProps) {
   const embers = useMemo(
     () => auraSparks(seed, "embers", Math.round(14 * density)),
@@ -255,7 +268,6 @@ function Embers({ density, seed }: LayerProps) {
   );
   return (
     <>
-      <span data-aura="heat" />
       {embers.map((ember, index) => (
         <span
           key={index}
@@ -273,18 +285,23 @@ function Embers({ density, seed }: LayerProps) {
   );
 }
 
-function Rain({ seed }: LayerProps) {
-  const storm = useMemo(() => auraSparks(seed, "storm", 1)[0]!, [seed]);
+function RainBase() {
   return (
     <>
       <span data-aura="mist" />
-      <span
-        data-aura="flash sheet"
-        style={vars({ "--x": `${Math.max(storm.x, 60)}%`, "--d": `${storm.delay}s` })}
-      />
       <span data-aura="rain rain-far" />
       <span data-aura="rain rain-near" />
     </>
+  );
+}
+
+function Rain({ seed }: LayerProps) {
+  const storm = useMemo(() => auraSparks(seed, "storm", 1)[0]!, [seed]);
+  return (
+    <span
+      data-aura="flash sheet"
+      style={vars({ "--x": `${Math.max(storm.x, 60)}%`, "--d": `${storm.delay}s` })}
+    />
   );
 }
 
@@ -295,7 +312,7 @@ const WAVE = (height: number, amplitude: number) => {
   return `M0 ${height} ${half(0)} ${half(100)} ${half(200)} ${half(300)}`;
 };
 
-function Waves({ density, seed }: LayerProps) {
+function WavesBase({ seed }: LayerProps) {
   const shape = useMemo(() => {
     const random = auraRandom(`${seed}:waves`);
     return [
@@ -304,10 +321,6 @@ function Waves({ density, seed }: LayerProps) {
       { part: "wave wave-front", d: WAVE(43 + random() * 3, 3 + random() * 2) },
     ];
   }, [seed]);
-  const glints = useMemo(
-    () => auraSparks(seed, "glints", Math.round(7 * density)),
-    [seed, density],
-  );
   return (
     <>
       {shape.map((wave) => (
@@ -315,6 +328,17 @@ function Waves({ density, seed }: LayerProps) {
           <path d={wave.d} />
         </svg>
       ))}
+    </>
+  );
+}
+
+function Waves({ density, seed }: LayerProps) {
+  const glints = useMemo(
+    () => auraSparks(seed, "glints", Math.round(7 * density)),
+    [seed, density],
+  );
+  return (
+    <>
       {glints.map((glint, index) => (
         <span
           key={index}
@@ -396,16 +420,25 @@ function Prism() {
   );
 }
 
-function Grid() {
+function GridBase() {
   return (
-    <>
-      <span data-aura="horizon" />
-      <span data-aura="plane">
-        <span data-aura="plane-lines" />
-      </span>
-    </>
+    <span data-aura="plane">
+      <span data-aura="plane-lines" />
+    </span>
   );
 }
+
+function Grid() {
+  return <span data-aura="horizon" />;
+}
+
+const BASE_LAYERS: Partial<Record<SessionAuraEffect, (props: LayerProps) => ReactNode>> = {
+  nebula: NebulaBase,
+  embers: EmbersBase,
+  rain: RainBase,
+  waves: WavesBase,
+  grid: GridBase,
+};
 
 const LAYERS: Record<SessionAuraEffect, (props: LayerProps) => ReactNode> = {
   lightning: Lightning,
@@ -455,6 +488,7 @@ export const SessionAura = memo(function SessionAura({
   useAuraPause(rootRef, rendered, presence === "live");
   const look = useMemo(() => (rendered ? auraLook(seed) : null), [rendered, seed]);
   if (!rendered || look === null) return null;
+  const BaseLayers = BASE_LAYERS[effect];
   const Layers = LAYERS[effect];
   return (
     <span
@@ -486,12 +520,15 @@ export const SessionAura = memo(function SessionAura({
       <span data-aura="tint" />
       {presence === "live" ? (
         <span data-aura="live">
-          {emblem ? (
-            <span data-aura="emblem" style={vars({ "--emblem": `url("${emblem}")` })} />
-          ) : null}
-          <span data-aura="light" />
-          <Layers seed={seed} look={look} density={tune.density} />
-          <span data-aura="sheen" />
+          {BaseLayers ? <BaseLayers seed={seed} look={look} density={tune.density} /> : null}
+          <span data-aura="blend">
+            {emblem ? (
+              <span data-aura="emblem" style={vars({ "--emblem": `url("${emblem}")` })} />
+            ) : null}
+            <span data-aura="light" />
+            <Layers seed={seed} look={look} density={tune.density} />
+            <span data-aura="sheen" />
+          </span>
           <span data-aura="rim" />
         </span>
       ) : null}

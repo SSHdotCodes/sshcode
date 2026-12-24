@@ -124,8 +124,10 @@ function fold(text) {
 function tokens(text) {
   return text.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
 }
+// Chips and quotes read as their names, and are named before the cut so no half link is left.
+const chipLink = /!?\[([^\]\n]*)\]\(t3-(?:context|citation):[^)\s]*\)/g;
 function snippet(text, query) {
-  text = text.replace(/\s+/g, ' ').trim();
+  text = text.replace(chipLink, '$1').replace(/\s+/g, ' ').trim();
   if (text.length <= 240) return text;
   const lower = text.toLowerCase();
   const phrase = query.toLowerCase().replace(/\s+/g, ' ');
@@ -391,6 +393,32 @@ function semantic(vector, limit, cancel) {
     }];
   });
 }
+function removeThread(threadId) {
+  threadMetadata.delete(threadId);
+  for (const {messageId} of db.prepare('SELECT messageId FROM documents WHERE threadId=?').all(threadId)) {
+    forget(messageId);
+    db.prepare('DELETE FROM chunks WHERE messageId=?').run(messageId);
+  }
+  db.prepare('DELETE FROM documents WHERE threadId=?').run(threadId);
+  db.prepare('DELETE FROM threads WHERE threadId=?').run(threadId);
+}
+function upsertThread(t, keepModelMetadata) {
+  threadMetadata.set(t.threadId, {
+    activityAt: t.activityAt,
+    context: t.context?.slice(0, 24).map(term => term.slice(0, 200)),
+    firstUserMessageId: t.firstUserMessageId,
+    ...(keepModelMetadata ? {model: t.model?.slice(0, 128), harness: t.harness?.slice(0, 128)} : {}),
+  });
+  const old = db.prepare('SELECT title,projectId,archived FROM threads WHERE threadId=?').get(t.threadId);
+  if (old && old.title === t.title && old.projectId === t.projectId && !!old.archived === t.archived) return;
+  db.prepare('INSERT INTO threads VALUES(?,?,?,?) ON CONFLICT(threadId) DO UPDATE SET projectId=excluded.projectId,title=excluded.title,archived=excluded.archived').run(t.threadId,t.projectId,t.title,Number(t.archived));
+  if (!old || old.title !== t.title) {
+    for (const {messageId} of db.prepare('SELECT messageId FROM documents WHERE threadId=?').all(t.threadId)) forget(messageId);
+    db.prepare('UPDATE chunks SET vector=NULL WHERE messageId IN (SELECT messageId FROM documents WHERE threadId=?)').run(t.threadId);
+    db.prepare('UPDATE documents SET title=? WHERE threadId=?').run(t.title,t.threadId);
+    db.prepare('INSERT OR REPLACE INTO documents VALUES(?,?,?,?,?,?,?)').run('title:'+t.threadId,t.threadId,t.title,t.title,'user',null,'');
+  }
+}
 function run(op, input, cancel) {
   // An unlinked cache is reopened on the next operation; deleting it is always safe.
   if (workerData.filename !== ':memory:' && !fs.existsSync(workerData.filename)) { db.close(); releaseVectors(false); open(); }
@@ -404,30 +432,14 @@ function run(op, input, cancel) {
     case 'threads': return transaction(() => {
       const alive = new Set(input.map(t => t.threadId));
       threadMetadata.clear();
-      for (const [i, t] of input.entries()) {
-        threadMetadata.set(t.threadId, {
-          activityAt: t.activityAt,
-          context: t.context?.slice(0, 24).map(term => term.slice(0, 200)),
-          firstUserMessageId: t.firstUserMessageId,
-          ...(i < maxThreadMetadata ? {model: t.model?.slice(0, 128), harness: t.harness?.slice(0, 128)} : {}),
-        });
+      for (const {threadId} of db.prepare('SELECT threadId FROM threads').all()) {
+        if (!alive.has(threadId)) removeThread(threadId);
       }
-      for (const {threadId} of db.prepare('SELECT threadId FROM threads').all()) if(!alive.has(threadId)) {
-        for (const {messageId} of db.prepare('SELECT messageId FROM documents WHERE threadId=?').all(threadId)) { forget(messageId); db.prepare('DELETE FROM chunks WHERE messageId=?').run(messageId); }
-        db.prepare('DELETE FROM documents WHERE threadId=?').run(threadId);
-        db.prepare('DELETE FROM threads WHERE threadId=?').run(threadId);
-      }
-      for (const t of input) {
-        const old = db.prepare('SELECT title,projectId,archived FROM threads WHERE threadId=?').get(t.threadId);
-        if(old && old.title === t.title && old.projectId === t.projectId && !!old.archived === t.archived) continue;
-        db.prepare('INSERT INTO threads VALUES(?,?,?,?) ON CONFLICT(threadId) DO UPDATE SET projectId=excluded.projectId,title=excluded.title,archived=excluded.archived').run(t.threadId,t.projectId,t.title,Number(t.archived));
-        if (!old || old.title !== t.title) {
-          for (const {messageId} of db.prepare('SELECT messageId FROM documents WHERE threadId=?').all(t.threadId)) forget(messageId);
-          db.prepare('UPDATE chunks SET vector=NULL WHERE messageId IN (SELECT messageId FROM documents WHERE threadId=?)').run(t.threadId);
-          db.prepare('UPDATE documents SET title=? WHERE threadId=?').run(t.title,t.threadId);
-          db.prepare('INSERT OR REPLACE INTO documents VALUES(?,?,?,?,?,?,?)').run('title:'+t.threadId,t.threadId,t.title,t.title,'user',null,'');
-        }
-      }
+      for (const [i, t] of input.entries()) upsertThread(t, i < maxThreadMetadata);
+    });
+    case 'patchThreads': return transaction(() => {
+      for (const threadId of input.remove) removeThread(threadId);
+      for (const t of input.upsert) upsertThread(t, true);
     });
     case 'activity': {
       const metadata = threadMetadata.get(input.threadId);
@@ -592,6 +604,10 @@ export const openSearchIndex = Effect.fnUntraced(function* (
     ),
     syncThreads: (threads: ReadonlyArray<SearchThread>) =>
       request("threads", threads).pipe(Effect.asVoid),
+    patchThreads: (patch: {
+      readonly upsert: ReadonlyArray<SearchThread>;
+      readonly remove: ReadonlyArray<string>;
+    }) => request("patchThreads", patch).pipe(Effect.asVoid),
     upsert: (documents: ReadonlyArray<SearchDocument>) =>
       request("documents", documents).pipe(Effect.asVoid),
     removeMessage: (messageId: string) => request("removeMessage", messageId).pipe(Effect.asVoid),

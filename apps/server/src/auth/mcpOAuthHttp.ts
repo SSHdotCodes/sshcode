@@ -24,7 +24,7 @@ import * as OutsideAgents from "./OutsideAgents.ts";
 import { renderErrorPage } from "./mcpOAuthHtml.ts";
 
 const OFF_DESCRIPTION =
-  "Outside agents are off in SSHCode. Turn them on in Settings → Connections → Outside agents, then sign in again.";
+  "Outside agents are off in SSHCode. Turn them on in Settings › Connections › Outside agents, then sign in again.";
 
 /** Where the approval page lives in the web app. */
 const APPROVAL_PAGE_PATH = "/connect-agent";
@@ -100,7 +100,7 @@ export const layer = HttpApiBuilder.group(
         : Effect.fail(
             new AuthMcpApprovalError({
               message:
-                "Outside agents are off in SSHCode. Turn them on in Settings → Connections → Outside agents, then start the sign-in again from the agent.",
+                "Outside agents are off in SSHCode. Turn them on in Settings › Connections › Outside agents, then start the sign-in again from the agent.",
             }),
           ),
     );

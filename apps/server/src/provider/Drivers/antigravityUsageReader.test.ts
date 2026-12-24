@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Tracer from "effect/Tracer";
 
+import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 
 import {
@@ -773,7 +774,7 @@ describe("readAntigravityUsage", () => {
   const stepUsage = (responseId: string) =>
     new Uint8Array(protoBytes(9, [...protoNumber(2, 10), ...protoText(11, responseId)]));
 
-  it.effect("reads one Antigravity generation or one page of steps per statement", () =>
+  it.effect("reads small Antigravity rows many at a time and large ones in small pages", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
       const dir = yield* tempDir;
@@ -792,7 +793,13 @@ describe("readAntigravityUsage", () => {
           for (let idx = 0; idx < 3; idx++) {
             yield* db.run("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", [
               idx,
-              antigravityGeneration(`g-${idx}`),
+              // The middle one carries a long context, so it is read on its own.
+              idx === 1
+                ? new Uint8Array([
+                    ...antigravityGeneration(`g-${idx}`),
+                    ...protoBytes(30, Array.from<number>({ length: 1_100_000 }).fill(0)),
+                  ])
+                : antigravityGeneration(`g-${idx}`),
             ]);
           }
           // A run of steps without metadata sits between steps with usage.
@@ -831,17 +838,17 @@ describe("readAntigravityUsage", () => {
       assert.deepStrictEqual(
         spans.flatMap((span) => {
           const query = span.attributes.get("db.query.text");
-          return typeof query === "string" && query.includes("rowid > ?") ? [query] : [];
+          return typeof query === "string" && query.includes("rowid BETWEEN") ? [query] : [];
         }),
         [],
       );
       // Every row, with metadata or not, comes back through a bounded statement.
       for (const [table, total, most] of [
-        ["steps", 250, 64],
+        ["steps", 250, 250],
         ["gen_metadata", 3, 1],
       ] as const) {
         const rows = reads
-          .filter((read) => read.sql.includes(`FROM ${table} `))
+          .filter((read) => read.sql.includes(`FROM ${table} WHERE rowid BETWEEN`))
           .map((read) => read.rows);
         assert.strictEqual(
           rows.reduce((sum, count) => sum + count, 0),
@@ -922,7 +929,7 @@ describe("readAntigravityUsage", () => {
           ["antigravity:11:r-new"],
         );
         // Mutating the returned array must not corrupt the merged cache.
-        narrow.files[0]?.records.pop();
+        (narrow.files[0]?.records as UsageRecord[]).pop();
 
         const wide = yield* readAntigravityUsage(dir, 0, cache);
         assert.deepStrictEqual(
@@ -977,7 +984,7 @@ describe("readAntigravityUsage", () => {
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped();
         const cacheDir = yield* fs.makeTempDirectoryScoped();
-        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v1.json");
+        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v2");
         const genAt = (responseId: string, seconds: number) =>
           Uint8Array.from(
             protoBytes(1, [
@@ -1062,7 +1069,7 @@ describe("readAntigravityUsage", () => {
         const dirA = yield* fs.makeTempDirectoryScoped();
         const dirB = yield* fs.makeTempDirectoryScoped();
         const cacheDir = yield* fs.makeTempDirectoryScoped();
-        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v1.json");
+        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v2");
         const genAt = (responseId: string, tokens: number, seconds: number) =>
           Uint8Array.from(
             protoBytes(1, [
@@ -1110,18 +1117,22 @@ describe("readAntigravityUsage", () => {
         const loadedCount = yield* loadAntigravityUsageDiskCache(cachePath, mergedCache);
         assert.strictEqual(loadedCount, 2);
 
-        // Corrupt dbA's entry in the cache file with candidates: [null] while keeping its real fingerprint.
+        // Corrupt dbA's file with candidates: [null] while keeping its real fingerprint.
         const canonicalA = yield* fs.realPath(dbA);
-        const rawJson = yield* fs.readFileString(cachePath);
-        const parsed = JSON.parse(rawJson) as {
-          version: number;
-          entries: Array<[string, { fingerprint: string; data: unknown }]>;
-        };
-        assert.isFalse(rawJson.includes('"reportedCostUsd"'));
-        const entryA = parsed.entries.find(([k]) => k === canonicalA);
-        assert.isDefined(entryA);
-        entryA![1].data = { candidates: [null], models: [] };
-        yield* fs.writeFileString(cachePath, JSON.stringify(parsed));
+        let corrupted = 0;
+        for (const name of yield* fs.readDirectory(cachePath)) {
+          const file = path.join(cachePath, name);
+          const raw = yield* fs.readFileString(file);
+          assert.isFalse(raw.includes('"reportedCostUsd"'));
+          const [canonical, entry] = JSON.parse(raw) as [string, { fingerprint: string }];
+          if (canonical !== canonicalA) continue;
+          corrupted += 1;
+          yield* fs.writeFileString(
+            file,
+            JSON.stringify([canonical, { ...entry, data: { candidates: [null], models: [] } }]),
+          );
+        }
+        assert.strictEqual(corrupted, 1);
 
         // Loading must reject the corrupt dbA entry while preserving valid dbB, and reading re-reads dbA from SQLite.
         const recoveredCache = makeAntigravityUsageCache();
@@ -1157,5 +1168,77 @@ describe("readAntigravityUsage", () => {
           [333],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("writes only the conversations that changed and moves the old single file over", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const state = yield* fs.makeTempDirectoryScoped();
+      const directory = path.join(state, "usage-antigravity-cache-v2");
+      const legacy = path.join(state, "usage-antigravity-cache-v1.json");
+      const seed = (name: string, idx: number) =>
+        seedDatabase(path.join(dir, name), (db) =>
+          Effect.gen(function* () {
+            if (idx === 0) yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              idx,
+              antigravityGeneration(`${name}-${idx}`),
+            ]);
+          }),
+        );
+      yield* seed("a.db", 0);
+      yield* seed("b.db", 0);
+      const cache = makeAntigravityUsageCache();
+      yield* readAntigravityUsage(dir, 0, cache);
+      yield* saveAntigravityUsageDiskCache(directory, cache);
+      const contents = Effect.gen(function* () {
+        const found = new Map<string, string>();
+        for (const name of yield* fs.readDirectory(directory)) {
+          const raw = yield* fs.readFileString(path.join(directory, name));
+          found.set(path.basename((JSON.parse(raw) as [string])[0]), raw);
+        }
+        return found;
+      });
+      const before = yield* contents;
+      assert.deepStrictEqual([...before.keys()].sort(), ["a.db", "b.db"]);
+
+      // The same databases as the old file held them: read once, then replaced by the folder.
+      yield* fs.remove(directory, { recursive: true });
+      yield* fs.writeFileString(
+        legacy,
+        `{"version":2,"entries":[${[...before.values()].join(",")}]}`,
+      );
+      const moved = makeAntigravityUsageCache();
+      assert.strictEqual(yield* loadAntigravityUsageDiskCache(directory, moved), 2);
+      assert.strictEqual((yield* readAntigravityUsage(dir, 0, moved)).changed, false);
+      yield* saveAntigravityUsageDiskCache(directory, moved);
+      assert.deepStrictEqual(yield* contents, before);
+      assert.isFalse(yield* fs.exists(legacy));
+
+      // One conversation grows: only its file is written again. A removed one loses its file.
+      const reloaded = makeAntigravityUsageCache();
+      yield* loadAntigravityUsageDiskCache(directory, reloaded);
+      const writes: string[] = [];
+      yield* seed("a.db", 1);
+      yield* readAntigravityUsage(dir, 0, reloaded);
+      for (const name of yield* fs.readDirectory(directory)) {
+        const file = path.join(directory, name);
+        yield* fs.utimes(file, 1, 1);
+      }
+      yield* saveAntigravityUsageDiskCache(directory, reloaded);
+      for (const name of yield* fs.readDirectory(directory)) {
+        const file = path.join(directory, name);
+        const { mtime } = yield* fs.stat(file);
+        if (mtime._tag === "Some" && mtime.value.getTime() > 1000)
+          writes.push(path.basename((JSON.parse(yield* fs.readFileString(file)) as [string])[0]));
+      }
+      assert.deepStrictEqual(writes, ["a.db"]);
+      yield* fs.remove(path.join(dir, "b.db"));
+      yield* readAntigravityUsage(dir, 0, reloaded);
+      yield* saveAntigravityUsageDiskCache(directory, reloaded);
+      assert.deepStrictEqual([...(yield* contents).keys()], ["a.db"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

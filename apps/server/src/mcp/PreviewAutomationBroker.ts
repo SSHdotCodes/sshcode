@@ -43,6 +43,12 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
+/**
+ * The environment's own browser may first have to install and start Chromium. It says itself after
+ * 45 seconds that the download goes on; this is for an open that hangs elsewhere, and stays under
+ * the 60 seconds after which common MCP clients give a silent call up.
+ */
+const SERVER_OPEN_TIMEOUT_MS = 55_000;
 
 export interface PreviewAutomationInvokeInput {
   /** Preview tabs belong to a thread, so only thread callers reach the broker. */
@@ -83,6 +89,8 @@ export class PreviewAutomationBroker extends Context.Service<
     readonly respond: (
       response: PreviewAutomationResponse,
     ) => Effect.Effect<void, PreviewAutomationError>;
+    /** Whether a caller still waits for this request; false once it timed out or was stopped. */
+    readonly awaits: (requestId: PreviewAutomationResponse["requestId"]) => Effect.Effect<boolean>;
     readonly invoke: <A = unknown>(
       request: PreviewAutomationInvokeInput,
     ) => Effect.Effect<A, PreviewAutomationError>;
@@ -279,6 +287,19 @@ const classifyResponseError = (
         "reason" in error.detail &&
         isTimeoutReason(error.detail.reason)
           ? { reason: error.detail.reason }
+          : {}),
+        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID &&
+        typeof error.detail === "object" &&
+        error.detail !== null &&
+        "unmet" in error.detail &&
+        typeof error.detail.unmet === "string"
+          ? { unmet: error.detail.unmet.slice(0, MAX_REASON_CHARS) }
+          : {}),
+        ...(typeof error.detail === "object" &&
+        error.detail !== null &&
+        "notRun" in error.detail &&
+        error.detail.notRun === true
+          ? { notRun: true }
           : {}),
       });
     case "PreviewAutomationControlInterruptedError": {
@@ -530,6 +551,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     }
   });
 
+  const awaits: PreviewAutomationBroker["Service"]["awaits"] = (requestId) =>
+    SynchronizedRef.get(state).pipe(Effect.map(({ pending }) => pending.has(requestId)));
+
   const invoke = Effect.fn("PreviewAutomationBroker.invoke")(function* <A = unknown>(
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError> {
@@ -598,10 +622,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         if (!hasLiveAssignment) assignments.delete(assignmentKey);
         return [undefined, { ...current, assignments }] as const;
       }
-      // The environment host may install Chromium on its first open (up to
-      // ten minutes). Keep that request alive without replaying its effects.
       const timeoutMs =
-        input.timeoutMs ?? (input.operation === "open" && connection.preferred ? 660_000 : 15_000);
+        input.timeoutMs ??
+        (input.operation === "open" && connection.preferred ? SERVER_OPEN_TIMEOUT_MS : 15_000);
       const canReuseAssignedTab =
         assigned !== undefined &&
         assigned.connectionId === connection.connectionId &&
@@ -743,7 +766,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     return result;
   });
 
-  return PreviewAutomationBroker.of({ connect, focusHost, respond, invoke });
+  return PreviewAutomationBroker.of({ connect, focusHost, respond, awaits, invoke });
 }).pipe(Effect.withSpan("PreviewAutomationBroker.make"));
 
 export const layer = Layer.effect(PreviewAutomationBroker, make);

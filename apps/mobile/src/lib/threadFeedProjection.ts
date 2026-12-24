@@ -9,6 +9,7 @@ import {
 } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { turnItemIsWorkspacePreparation } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import { isMovedWake } from "@t3tools/client-runtime/work-log/monitor-notification";
 import { isNewerRunningTool } from "@t3tools/client-runtime/work-log/presentation";
 import { cardFromToolItem, cardPresentationsEqual } from "@t3tools/shared/cards";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
@@ -508,6 +509,9 @@ function summarizeFeed(feed: ReadonlyArray<ThreadFeedEntry>) {
   const replyCountByRun = new Map<string, number>();
   const terminalIdsByReply = new Map<string, string>();
   const openReplyIdByRun = new Map<string, string>();
+  // Replies that came with a moved chat have no run here: the next user message or wake ends them.
+  let runlessReplyCount = 0;
+  let openRunlessReplyId: string | undefined;
   const assistantIdsBeforeUserBubble = new Set<string>();
   const messageIds = new Set<string>();
   let firstUserIndex = -1;
@@ -516,11 +520,20 @@ function summarizeFeed(feed: ReadonlyArray<ThreadFeedEntry>) {
   for (const [index, entry] of feed.entries()) {
     hasContent ||= entry.type !== "thinking";
     hasHtmlRenders ||= entry.type === "html-render";
+    if (
+      entry.type === "activity-group" &&
+      entry.activities.some(({ projectedItem }) => isMovedWake(projectedItem.item))
+    ) {
+      runlessReplyCount += 1;
+      openRunlessReplyId = undefined;
+    }
     if (entry.type !== "message") continue;
     const { message } = entry;
     messageIds.add(message.id);
     if (message.role === "user") {
       if (firstUserIndex < 0) firstUserIndex = index;
+      runlessReplyCount += 1;
+      openRunlessReplyId = undefined;
       if (message.agentWasWaiting === true && message.runId) {
         replyCountByRun.set(message.runId, (replyCountByRun.get(message.runId) ?? 0) + 1);
         openReplyIdByRun.delete(message.runId);
@@ -535,7 +548,11 @@ function summarizeFeed(feed: ReadonlyArray<ThreadFeedEntry>) {
       }
       continue;
     }
-    if (!message.runId) continue;
+    if (!message.runId) {
+      terminalIdsByReply.set(`:${runlessReplyCount}`, entry.id);
+      openRunlessReplyId = entry.id;
+      continue;
+    }
     terminalIdsByReply.set(`${message.runId}:${replyCountByRun.get(message.runId) ?? 0}`, entry.id);
     openReplyIdByRun.set(message.runId, entry.id);
   }
@@ -548,6 +565,8 @@ function summarizeFeed(feed: ReadonlyArray<ThreadFeedEntry>) {
     terminalAssistantMessageIds: new Set(terminalIdsByReply.values()),
     /** Per run, the last agent message of its latest reply. */
     openReplyIdByRun,
+    /** The latest reply, when it belongs to no run. */
+    openRunlessReplyId,
     /** Agent messages directly above a user bubble, which spaces itself off them. */
     assistantIdsBeforeUserBubble,
     failedRunIds: failedFeedRunIds(feed, null),
@@ -591,14 +610,20 @@ export function threadFeedFailedRunIds(
 /**
  * Agent messages that end a finished reply, which show copy, fork and pin. Only
  * the reply the agent is still working on waits; a run held open by background
- * work alone (a timer, a monitor) has finished its reply.
+ * work alone (a timer, a monitor) has finished its reply. `runlessWork` says the
+ * agent works without a run of this app, as a provider's own subagent does.
  */
 export function threadFeedFinalAssistantMessageIds(
   summary: ReturnType<typeof threadFeedSummary>,
   workingRunId: string | null,
+  runlessWork = false,
 ): ReadonlySet<string> {
   const openReplyId =
-    workingRunId === null ? undefined : summary.openReplyIdByRun.get(workingRunId);
+    workingRunId !== null
+      ? summary.openReplyIdByRun.get(workingRunId)
+      : runlessWork
+        ? summary.openRunlessReplyId
+        : undefined;
   if (openReplyId === undefined) return summary.terminalAssistantMessageIds;
   const ids = new Set(summary.terminalAssistantMessageIds);
   ids.delete(openReplyId);

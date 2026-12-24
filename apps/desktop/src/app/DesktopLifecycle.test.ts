@@ -10,6 +10,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as Electron from "electron";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -22,6 +23,7 @@ function layerElectronApp(
   appListeners: Map<string, (...args: readonly unknown[]) => void>,
   quit: Effect.Effect<void> = Effect.void,
   exit: (code: number) => Effect.Effect<void> = () => Effect.void,
+  relaunch: Effect.Effect<void> = Effect.void,
 ) {
   const registerListener = (eventName: string, listener: (...args: readonly unknown[]) => void) =>
     Effect.acquireRelease(
@@ -42,7 +44,7 @@ function layerElectronApp(
     requestSingleInstanceLock: Effect.succeed(true),
     quit,
     exit,
-    relaunch: () => Effect.void,
+    relaunch: () => relaunch,
     setPath: () => Effect.void,
     setName: () => Effect.void,
     setAboutPanelOptions: () => Effect.void,
@@ -58,6 +60,8 @@ function layerElectronApp(
       registerListener(eventName, listener as unknown as (...args: readonly unknown[]) => void),
   } satisfies ElectronApp.ElectronApp["Service"]);
 }
+
+const layerElectronDialog = Layer.mock(ElectronDialog.ElectronDialog)({});
 
 const layerElectronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
   shouldUseDarkColors: Effect.succeed(false),
@@ -87,6 +91,7 @@ function layerElectronWindow(
 function layerDesktopWindow(
   input: {
     readonly activate?: Effect.Effect<void>;
+    readonly revealLastUsed?: Effect.Effect<boolean>;
     readonly flushMainWindowBounds?: Effect.Effect<void>;
   } = {},
 ) {
@@ -99,6 +104,9 @@ function layerDesktopWindow(
     showConnectingSplash: Effect.void,
     handleBackendReady: () => Effect.void,
     handleBackendNotReady: Effect.void,
+    chatWindows: {
+      revealLastUsed: input.revealLastUsed ?? Effect.succeed(false),
+    } as DesktopWindow.DesktopWindow["Service"]["chatWindows"],
     flushMainWindowBounds: input.flushMainWindowBounds ?? Effect.void,
     prepareCaptureReveal: Effect.void,
     dispatchMenuAction: () => Effect.void,
@@ -123,6 +131,7 @@ describe("DesktopLifecycle", () => {
       const layer = DesktopLifecycle.layer.pipe(
         Layer.provideMerge(layerElectronApp(appListeners)),
         Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronDialog),
         Layer.provideMerge(
           layerElectronWindow(
             Effect.sync(() => {
@@ -201,6 +210,7 @@ describe("DesktopLifecycle", () => {
       const layer = DesktopLifecycle.layer.pipe(
         Layer.provideMerge(layerElectronApp(appListeners, quit)),
         Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronDialog),
         Layer.provideMerge(
           layerElectronWindow(destroyAll, {
             isDestroyed: () => false,
@@ -253,6 +263,83 @@ describe("DesktopLifecycle", () => {
     }),
   );
 
+  it.effect.each(["settings restart", "SIGTERM"] as const)(
+    "saves what the window still holds before a %s",
+    (way) =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const done = yield* Deferred.make<void>();
+        const finish = Effect.suspend(() => {
+          events.push("exit");
+          return Deferred.succeed(done, undefined);
+        }).pipe(Effect.asVoid);
+        const layer = DesktopLifecycle.layer.pipe(
+          Layer.provideMerge(layerElectronApp(new Map(), finish, () => finish)),
+          Layer.provideMerge(layerElectronTheme),
+          Layer.provideMerge(layerElectronDialog),
+          Layer.provideMerge(
+            layerElectronWindow(
+              Effect.sync(() => {
+                events.push("destroy");
+              }),
+              {
+                isDestroyed: () => false,
+                webContents: {
+                  isDestroyed: () => false,
+                  executeJavaScript: async () => {
+                    events.push("renderer flush");
+                  },
+                  session: { flushStorageData: () => events.push("storage flush") },
+                },
+              } as unknown as Electron.BrowserWindow,
+            ),
+          ),
+          Layer.provideMerge(layerDesktopWindow()),
+          Layer.provideMerge(
+            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+              platform: "darwin",
+              isDevelopment: false,
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
+          ),
+          Layer.provideMerge(
+            Layer.succeed(DesktopShutdown.DesktopShutdown, {
+              request: Effect.sync(() => {
+                events.push("stop servers");
+              }),
+              awaitRequest: Effect.never,
+              markComplete: Effect.void,
+              awaitComplete: Effect.void,
+              isComplete: Effect.succeed(true),
+            }),
+          ),
+          Layer.provideMerge(DesktopState.layer),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+            const before = new Set(process.listeners("SIGTERM"));
+            yield* lifecycle.register;
+            if (way === "SIGTERM") {
+              const listener = process.listeners("SIGTERM").find((entry) => !before.has(entry));
+              listener?.("SIGTERM");
+            } else {
+              yield* lifecycle.relaunch("test");
+            }
+            yield* Deferred.await(done);
+          }),
+        ).pipe(Effect.provide(layer));
+
+        assert.deepEqual(events, [
+          "renderer flush",
+          "storage flush",
+          "destroy",
+          "stop servers",
+          "exit",
+        ]);
+      }),
+  );
+
   it.effect("does not wait indefinitely for an unresponsive renderer", () =>
     Effect.gen(function* () {
       let storageFlushed = false;
@@ -290,6 +377,7 @@ describe("DesktopLifecycle", () => {
       const layer = DesktopLifecycle.layer.pipe(
         Layer.provideMerge(layerElectronApp(appListeners, Effect.void, exit)),
         Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronDialog),
         Layer.provideMerge(layerElectronWindow()),
         Layer.provideMerge(layerDesktopWindow()),
         Layer.provideMerge(layerEnvironment),
@@ -329,6 +417,49 @@ describe("DesktopLifecycle", () => {
     }),
   );
 
+  it.effect.each([
+    // A click on the Dock icon, or on the alert of a chat that has its own window.
+    { name: "returns to the chat window used last", main: true, lastUsed: true, opened: 0 },
+    { name: "goes to the main window after that was used", main: true, lastUsed: false, opened: 1 },
+    { name: "opens a closed main window", main: false, lastUsed: true, opened: 1 },
+  ])("on app activation $name", ({ main, lastUsed, opened }) =>
+    Effect.gen(function* () {
+      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+      let activationCount = 0;
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(layerElectronApp(appListeners)),
+        Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(
+          layerElectronWindow(Effect.void, main ? ({} as Electron.BrowserWindow) : null),
+        ),
+        Layer.provideMerge(
+          layerDesktopWindow({
+            activate: Effect.sync(() => {
+              activationCount += 1;
+            }),
+            revealLastUsed: Effect.succeed(lastUsed),
+          }),
+        ),
+        Layer.provideMerge(layerElectronDialog),
+        Layer.provideMerge(
+          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+            platform: "darwin",
+            isDevelopment: false,
+          } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        ),
+        Layer.provideMerge(DesktopShutdown.layer),
+        Layer.provideMerge(DesktopState.layer),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* (yield* DesktopLifecycle.DesktopLifecycle).register;
+          appListeners.get("activate")?.();
+          assert.equal(activationCount, opened);
+        }),
+      ).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("ignores app activation while quitting", () =>
     Effect.gen(function* () {
       const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
@@ -343,6 +474,7 @@ describe("DesktopLifecycle", () => {
       const layer = DesktopLifecycle.layer.pipe(
         Layer.provideMerge(layerElectronApp(appListeners)),
         Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronDialog),
         Layer.provideMerge(layerElectronWindow()),
         Layer.provideMerge(layerDesktopWindow({ activate })),
         Layer.provideMerge(layerEnvironment),
@@ -362,6 +494,134 @@ describe("DesktopLifecycle", () => {
           assert.equal(activationCount, 0);
         }),
       ).pipe(Effect.provide(layer));
+    }),
+  );
+
+  // A quit takes some seconds while the servers stop, long enough to change one's mind.
+  it.effect.each([
+    { quit: "the user", installing: false, expected: ["start again", "quit"] },
+    { quit: "an update", installing: true, expected: ["quit"] },
+  ])("opens the app again when it was opened during a quit by $quit", ({ installing, expected }) =>
+    Effect.gen(function* () {
+      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+      const events: string[] = [];
+      const done = yield* Deferred.make<void>();
+      const allowShutdown = yield* Deferred.make<void>();
+      const shutdownRequested = yield* Deferred.make<void>();
+      const quit = Effect.suspend(() => {
+        events.push("quit");
+        return Deferred.succeed(done, undefined);
+      }).pipe(Effect.asVoid);
+      const relaunch = Effect.sync(() => {
+        events.push("start again");
+      });
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(layerElectronApp(appListeners, quit, undefined, relaunch)),
+        Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronDialog),
+        Layer.provideMerge(layerElectronWindow()),
+        Layer.provideMerge(layerDesktopWindow()),
+        Layer.provideMerge(
+          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+            platform: "darwin",
+            isDevelopment: false,
+          } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(DesktopShutdown.DesktopShutdown, {
+            request: Deferred.succeed(shutdownRequested, undefined).pipe(Effect.asVoid),
+            awaitRequest: Effect.never,
+            markComplete: Effect.void,
+            awaitComplete: Deferred.await(allowShutdown),
+            isComplete: Effect.succeed(false),
+          }),
+        ),
+        Layer.provideMerge(DesktopState.layer),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+          const state = yield* DesktopState.DesktopState;
+          yield* lifecycle.register;
+          yield* Ref.set(state.quitting, installing);
+          appListeners.get("before-quit")?.({ preventDefault: () => undefined });
+          yield* Deferred.await(shutdownRequested);
+          appListeners.get("activate")?.();
+          yield* Deferred.succeed(allowShutdown, undefined);
+          yield* Deferred.await(done);
+        }),
+      ).pipe(Effect.provide(layer));
+
+      assert.deepEqual(events, expected);
+    }),
+  );
+
+  it.effect.each([
+    {
+      problem: "the servers never stop",
+      relaunchFails: false,
+      expected: ["start again", "exit 0"],
+    },
+    {
+      problem: "the app can't be started again",
+      relaunchFails: true,
+      expected: ["start again", "SSHCode couldn't restart: Please open it again.", "exit 1"],
+    },
+  ])("ends a restart when $problem", ({ relaunchFails, expected }) =>
+    Effect.gen(function* () {
+      const events: string[] = [];
+      const done = yield* Deferred.make<void>();
+      const destroyed = yield* Deferred.make<void>();
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(
+          layerElectronApp(
+            new Map(),
+            Effect.void,
+            (code) =>
+              Effect.suspend(() => {
+                events.push(`exit ${code}`);
+                return Deferred.succeed(done, undefined);
+              }).pipe(Effect.asVoid),
+            Effect.sync(() => {
+              events.push("start again");
+              if (relaunchFails) throw new Error("no such file");
+            }),
+          ),
+        ),
+        Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(
+          Layer.mock(ElectronDialog.ElectronDialog)({
+            showErrorBox: (title, content) =>
+              Effect.sync(() => {
+                events.push(`${title}: ${content}`);
+              }),
+          }),
+        ),
+        Layer.provideMerge(
+          layerElectronWindow(Deferred.succeed(destroyed, undefined).pipe(Effect.asVoid)),
+        ),
+        Layer.provideMerge(layerDesktopWindow()),
+        Layer.provideMerge(
+          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+            platform: "darwin",
+            isDevelopment: false,
+          } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        ),
+        // Nothing marks this shutdown complete, so it stays pending.
+        Layer.provideMerge(DesktopShutdown.layer),
+        Layer.provideMerge(DesktopState.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        yield* (yield* DesktopLifecycle.DesktopLifecycle).relaunch("test");
+        yield* Deferred.await(destroyed);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("30 seconds");
+        yield* Deferred.await(done);
+      }).pipe(Effect.provide(layer));
+
+      assert.deepEqual(events, expected);
     }),
   );
 });

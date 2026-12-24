@@ -1,4 +1,11 @@
+import {
+  AuthEnvironmentScopes,
+  AuthSessionId,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -6,6 +13,8 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
+import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { DESKTOP_BOOTSTRAP_SUBJECT } from "../auth/PairingGrantStore.ts";
 import * as OwnerSession from "../auth/OwnerSession.ts";
 import * as Devices from "../e2e/E2eDeviceStore.ts";
 import * as Enrollment from "../e2e/E2eEnrollment.ts";
@@ -65,6 +74,22 @@ type DeviceManagement = {
 const decodeRequire = Schema.decodeUnknownOption(Schema.Struct({ require: Schema.Boolean }), {
   onExcessProperty: "error",
 });
+const decodeLocalAuthInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    scopes: AuthEnvironmentScopes,
+    subject: Schema.optional(Schema.String.check(Schema.isBetweenLength(1, 128))),
+    ttlMs: Schema.optional(
+      Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 365 * 24 * 60 * 60 * 1_000 })),
+    ),
+    label: Schema.optional(Schema.String.check(Schema.isBetweenLength(1, 160))),
+  }),
+  { onExcessProperty: "error" },
+);
+
+export type LocalControlAuth = Pick<
+  EnvironmentAuth.EnvironmentAuth["Service"],
+  "createPairingLink" | "issueSession"
+>;
 
 const deviceRoute = Effect.fnUntraced(
   function* (
@@ -180,13 +205,15 @@ const deviceRoute = Effect.fnUntraced(
       Effect.succeed(
         reason === "not-found" ? notFound() : reason === "invalid" ? invalid() : unavailable(),
       ),
-    DeviceStoreError: ({ reason }) =>
+    DeviceStoreError: ({ reason, message }) =>
       Effect.succeed(
         reason === "invalid-device"
           ? invalid()
           : reason === "key-conflict"
             ? HttpServerResponse.empty({ status: 409 })
-            : unavailable(),
+            : reason === "no-encrypted-client"
+              ? HttpServerResponse.jsonUnsafe({ message }, { status: 409 })
+              : unavailable(),
       ),
   }),
 );
@@ -213,6 +240,8 @@ export const makeHandler = (
   management?: DeviceManagement,
   /** Chats with an agent working (`countWorkingThreads`), for `restart.sh` and the desktop app. */
   localActivity?: Effect.Effect<number, SqlError.SqlError>,
+  /** Local owner-only credential issuance on the live server (for `sshcode auth` / `sshcode pair`). */
+  localAuth?: LocalControlAuth,
 ) =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -251,6 +280,60 @@ export const makeHandler = (
           Effect.map((working) => HttpServerResponse.jsonUnsafe({ working })),
           Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 500 })),
         );
+      }
+      if (localAuth && method === "POST" && url === "/local/pair") {
+        const input = decodeLocalAuthInput(yield* readBody(request));
+        if (Option.isNone(input)) return invalid();
+        const subject = input.value.subject ?? "one-time-token";
+        if (subject === DESKTOP_BOOTSTRAP_SUBJECT || subject === "cloud-connect") return invalid();
+        return yield* localAuth
+          .createPairingLink({
+            scopes: input.value.scopes as ReadonlyArray<AuthEnvironmentScope>,
+            subject,
+            ...(input.value.ttlMs !== undefined ? { ttl: Duration.millis(input.value.ttlMs) } : {}),
+            ...(input.value.label !== undefined ? { label: input.value.label } : {}),
+          })
+          .pipe(
+            Effect.map((issued) =>
+              HttpServerResponse.jsonUnsafe({
+                id: issued.id,
+                credential: issued.credential,
+                scopes: issued.scopes,
+                subject: issued.subject,
+                ...(issued.label !== undefined ? { label: issued.label } : {}),
+                createdAt: DateTime.formatIso(issued.createdAt),
+                expiresAt: DateTime.formatIso(issued.expiresAt),
+              }),
+            ),
+            Effect.orElseSucceed(() => unavailable()),
+          );
+      }
+      if (localAuth && method === "POST" && url === "/local/connect-session") {
+        const input = decodeLocalAuthInput(yield* readBody(request));
+        if (Option.isNone(input)) return invalid();
+        const subject = input.value.subject;
+        if (subject === DESKTOP_BOOTSTRAP_SUBJECT || subject === "cloud-connect") return invalid();
+        return yield* localAuth
+          .issueSession({
+            scopes: input.value.scopes as ReadonlyArray<AuthEnvironmentScope>,
+            ...(subject !== undefined ? { subject } : {}),
+            ...(input.value.ttlMs !== undefined ? { ttl: Duration.millis(input.value.ttlMs) } : {}),
+            ...(input.value.label !== undefined ? { label: input.value.label } : {}),
+          })
+          .pipe(
+            Effect.map((issued) =>
+              HttpServerResponse.jsonUnsafe({
+                sessionId: issued.sessionId as AuthSessionId,
+                token: issued.token,
+                method: issued.method,
+                scopes: issued.scopes,
+                subject: issued.subject,
+                client: issued.client,
+                expiresAt: DateTime.formatIso(issued.expiresAt),
+              }),
+            ),
+            Effect.orElseSucceed(() => unavailable()),
+          );
       }
       if (method === "POST" && url === "/e2e/enroll-key") {
         return desktop ? notFound() : notAvailable();

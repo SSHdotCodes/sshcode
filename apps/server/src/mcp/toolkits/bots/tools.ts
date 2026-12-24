@@ -105,8 +105,6 @@ const UnwatchChatsTool = Tool.make("unwatch_chats", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
-export const MessageBotToolkit = Toolkit.make(MessageBotTool);
-export const BotChatToolkit = Toolkit.make(BotMemoryTool, WatchChatsTool, UnwatchChatsTool);
 export const BotToolkit = Toolkit.make(
   MessageBotTool,
   BotMemoryTool,

@@ -136,9 +136,9 @@ describe("provider requests", () => {
     const api = { ...remote, kind: "api" as const, tool: "api", variable: "API_KEY" };
     expect(validateConnection(api, "CUSTOM")).toBe(true);
     expect(validateConnection(api, "OPENROUTER_API_KEY")).toBe(false);
-    expect(validateConnection(api, "GEMINI_API_KEY_ULTRA")).toBe(false);
+    expect(validateConnection(api, "GEMINI_API_KEY_AUTO")).toBe(false);
     expect(
-      apiKeyProvider({ name: "GEMINI_API_KEY_ULTRA", connections: [api] }, "Remote"),
+      apiKeyProvider({ name: "GEMINI_API_KEY_AUTO", connections: [api] }, "Remote"),
     ).toBeUndefined();
     expect(apiKeyProvider({ name: "OPENROUTER_API_KEY", connections: [api] }, "Remote")).toBe(
       "https://openrouter.ai",
@@ -1243,7 +1243,13 @@ describe("owner-approved destinations", () => {
     const rowA = { ...key, id: "a", name: "KEY_A", connections: [cmdBinding] };
     const rowB = { ...key, id: "b", name: "KEY_B", connections: [cmdBinding] };
     expect(
-      selectToolBindings([rowA], { kind: "command", tool: "demo" }, [exe, ...noopArgs], "Remote", 10),
+      selectToolBindings(
+        [rowA],
+        { kind: "command", tool: "demo" },
+        [exe, ...noopArgs],
+        "Remote",
+        10,
+      ),
     ).toHaveLength(1);
     expect(() =>
       selectToolBindings(
@@ -1463,6 +1469,51 @@ describe("owner-approved destinations", () => {
     expect(aborted).toBe(2);
     expect(calls).toEqual(["POST:init", "POST:call", "POST:init"]);
   });
+});
+
+it("accepts the handle in each provider SDK's own auth header", async () => {
+  const marker = "private-fixture-example";
+  for (const [provider, target, inbound, wanted] of [
+    [
+      "ELEVENLABS_API_KEY",
+      "https://api.elevenlabs.io",
+      (token: string) => ({ "xi-api-key": token }),
+      { "xi-api-key": marker },
+    ],
+    [
+      "FAL_KEY",
+      "https://queue.fal.run",
+      (token: string) => ({ authorization: "Key " + token }),
+      { authorization: "Key " + marker },
+    ],
+    [
+      "WANDB_API_KEY",
+      "https://api.wandb.ai",
+      (token: string) => ({
+        authorization: "Basic " + Buffer.from("api:" + token).toString("base64"),
+      }),
+      { authorization: "Basic " + Buffer.from("api:" + marker).toString("base64") },
+    ],
+  ] as const) {
+    const gate = gateWith(async (url, init) => {
+      expect(url.origin).toBe(target);
+      const headers = new Headers(init.headers);
+      for (const [name, value] of Object.entries(wanted)) expect(headers.get(name)).toBe(value);
+      return new Response("ok");
+    });
+    const { base, token } = await gate.oneRequest(
+      { thread: working, target, provider, use: async () => marker, valid: () => true },
+      60_000,
+    );
+    const response = await fetch(base + "/example", { headers: inbound(token) });
+    expect(response.status).toBe(200);
+    await response.text();
+    const other = await fetch(base + "/example", {
+      headers: inbound("0".repeat(64)),
+    });
+    expect(other.status).toBe(403);
+    await other.text();
+  }
 });
 
 it("authenticates provider-specific project requests and redacts each returned part", async () => {

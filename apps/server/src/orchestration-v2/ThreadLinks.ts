@@ -4,6 +4,7 @@ import {
   resolveT3McpToolId,
   T3_MCP_DISPATCH_TOOL,
 } from "@t3tools/shared/t3McpToolPresentation";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as ProjectionStore from "./ProjectionStore.ts";
@@ -43,6 +44,7 @@ export const LINK_PEER_REPLY_NOTICE = "Replies come through explicit peer sends.
 export const LINK_PEER_TEXT_ONLY = "Linked chats can send text only.";
 export const LINK_SUBAGENT_DENIED = "Only the linked chat itself reaches its linked chat.";
 export const LINK_PEER_RESTART_DENIED = "Linked chats send with mode auto, queue or steer.";
+export const LINK_ATTACHED_SEND_NOTICE = "Sent. Its reply won’t come here.";
 export const LINK_FILES_TOOL = "t3_link_files";
 
 type LinkHolder<L> = {
@@ -153,12 +155,33 @@ export function sharedLink(
   );
 }
 
-export function linkedPeers(
-  left: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
-  right: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
+/**
+ * Whether another person's agent may be behind what `thread` writes: it is linked to their
+ * computer, or locally linked (over any number of hops) to a chat that is, or to a peer that
+ * cannot be read.
+ */
+export const reachesOtherPerson = Effect.fnUntraced(function* <E>(
+  thread: Pick<OrchestrationV2ThreadShell, "id" | "threadLink" | "threadLinks">,
+  getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
 ) {
-  return sharedLink(left, right) !== undefined;
-}
+  const now = yield* Clock.currentTimeMillis;
+  const seen = new Set<ThreadId>([thread.id]);
+  let chats: ReadonlyArray<typeof thread> = [thread];
+  while (chats.length > 0) {
+    const links = chats.flatMap((chat) => bindingLinksOf(chat, now));
+    if (links.some((link) => link.remote?.audience === "other")) return true;
+    const peers = links
+      .flatMap((link) => (link.remote === undefined ? link.memberIds : []))
+      .filter((id) => !seen.has(id) && seen.add(id));
+    if (peers.length === 0) break;
+    const loaded = yield* Effect.forEach(peers, (id) =>
+      getThreadShell(id).pipe(Effect.orElseSucceed(() => null)),
+    );
+    if (loaded.some((chat) => chat === null)) return true;
+    chats = loaded.filter((chat): chat is OrchestrationV2ThreadShell => chat !== null);
+  }
+  return false;
+});
 
 /** Whether `actor` is any of `target`'s linked peers. */
 export function isLinkedMember(
@@ -458,9 +481,11 @@ export function quietPeerPrompt(
   return { text: prompts.join("\n"), count: prompts.length };
 }
 
-/** Puts held linked-chat messages ahead of the owner's next message. */
-export function quietHistoryFrame(history: string) {
-  return `Earlier linked messages:\n${history}\n\nUser:\n`;
+/** Puts held linked-chat messages ahead of the next message. */
+export function quietHistoryFrame(history: string, user = true) {
+  return user
+    ? `Earlier linked messages:\n${history}\n\nUser:\n`
+    : `Earlier linked messages:\n${history}\n\n`;
 }
 
 export class ThreadLinkDeliveryBlocked extends Schema.TaggedError<ThreadLinkDeliveryBlocked>()(

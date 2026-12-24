@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { videoMimeType } from "./video.ts";
+import { fileMimeType, videoMimeType } from "./video.ts";
 
 describe("videoMimeType", () => {
   it("recognizes a saved video with a generic picker MIME type", () => {
@@ -21,6 +21,15 @@ describe("videoMimeType", () => {
       expect(videoMimeType({ name, mimeType: "application/octet-stream" })).toBeNull();
     },
   );
+
+  it.each([
+    ["server.test.ts", "video/mp2t"],
+    ["index.mts", "model/vnd.mts"],
+    ["Index.CTS", "video/mp2t"],
+  ])("takes %s for TypeScript, whatever a file picker calls it", (name, mimeType) => {
+    expect(videoMimeType({ name, mimeType })).toBeNull();
+    expect(fileMimeType({ name, mimeType })).toBe("text/plain");
+  });
 
   it("keeps a declared non-video MIME type instead of inferring from the extension", () => {
     expect(videoMimeType({ name: "recording.mp4", mimeType: "application/pdf" })).toBeNull();

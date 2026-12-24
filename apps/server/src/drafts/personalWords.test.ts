@@ -1,26 +1,79 @@
-import { describe, expect, it } from "vite-plus/test";
-import { countPersonalWords } from "./personalWords.ts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Statement from "effect/sql/Statement";
+import * as Tracer from "effect/Tracer";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import { countPersonalWords, makePersonalWordsReader } from "./personalWords.ts";
 
 describe("countPersonalWords", () => {
-  it("counts words the owner types at least twice, lowercased", () => {
-    expect(countPersonalWords(["have agy check Kubo", "agy and kubo again", "once only"])).toEqual([
-      { word: "agy", count: 2 },
-      { word: "kubo", count: 2 },
-    ]);
-  });
+  it.effect("counts words the owner types at least twice, lowercased", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* countPersonalWords(["have agy check Kubo", "agy and kubo again", "once only"]),
+      ).toEqual([
+        { word: "agy", count: 2 },
+        { word: "kubo", count: 2 },
+      ]);
+    }),
+  );
 
-  it("skips code, links, paths and emails", () => {
-    const texts = [
-      "run `pnpm exec vitest` then ```\nconst foo = bar\n``` see https://example.com/path",
-      "run `pnpm exec vitest` in ~/repo/apps and mail someone@example.com",
-    ];
-    expect(countPersonalWords(texts)).toEqual([{ word: "run", count: 2 }]);
-  });
+  it.effect("skips code, links, paths and emails", () =>
+    Effect.gen(function* () {
+      const texts = [
+        "run `pnpm exec vitest` then ```\nconst foo = bar\n``` see https://example.com/path",
+        "run `pnpm exec vitest` in ~/repo/apps and mail someone@example.com",
+      ];
+      expect(yield* countPersonalWords(texts)).toEqual([{ word: "run", count: 2 }]);
+    }),
+  );
 
-  it("keeps apostrophes inside words but not trailing ones", () => {
-    expect(countPersonalWords(["don't stop", "don't the dogs' bowls", "dogs"])).toEqual([
-      { word: "dogs", count: 2 },
-      { word: "don't", count: 2 },
-    ]);
-  });
+  it.effect("keeps apostrophes inside words but not trailing ones", () =>
+    Effect.gen(function* () {
+      expect(yield* countPersonalWords(["don't stop", "don't the dogs' bowls", "dogs"])).toEqual([
+        { word: "dogs", count: 2 },
+        { word: "don't", count: 2 },
+      ]);
+    }),
+  );
+
+  it.effect("lets other work go on while it counts thousands of messages", () =>
+    Effect.gen(function* () {
+      let turns = 0;
+      const other = yield* Effect.forkChild(
+        Effect.forever(
+          Effect.andThen(
+            Effect.sync(() => (turns += 1)),
+            Effect.yieldNow,
+          ),
+        ),
+      );
+      const words = yield* countPersonalWords(Array(2_000).fill("kubo ".repeat(200)));
+      yield* Fiber.interrupt(other);
+      expect(words).toEqual([{ word: "kubo", count: 400_000 }]);
+      // Two million characters. In one go, nothing else had more than its first turn.
+      expect(turns).toBeGreaterThan(10);
+    }),
+  );
 });
+
+it.effect("windows that connect share one count of the owner's words", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === "sqlite") reads += 1;
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    // Each connection makes its own reader. Two ask at once, one comes later.
+    const ask = Effect.flatten(makePersonalWordsReader);
+    yield* Effect.all([ask, ask], { concurrency: "unbounded" }).pipe(
+      Effect.andThen(ask),
+      Effect.withTracer(tracer),
+      Effect.provideService(Statement.SpanPropagationEnabled, true),
+    );
+    // What the owner typed, and what agents replied.
+    expect(reads).toBe(2);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);

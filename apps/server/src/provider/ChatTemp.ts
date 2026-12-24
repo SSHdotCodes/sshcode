@@ -9,8 +9,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
-import * as Semaphore from "effect/Semaphore";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ServerConfig from "../config.ts";
 import * as Settings from "../serverSettings.ts";
 
@@ -32,14 +32,16 @@ export class ChatTemp extends Context.Service<
   }
 >()("t3/provider/ChatTemp") {}
 
-const latestModification = async (directory: string): Promise<number> => {
-  const info = await NodeFSP.lstat(directory);
-  let latest = info.mtimeMs;
-  if (!info.isDirectory() || info.isSymbolicLink()) return latest;
-  for (const entry of await NodeFSP.readdir(directory)) {
-    latest = Math.max(latest, await latestModification(NodePath.join(directory, entry)));
+/** The first change found after `since`, or undefined when nothing in the tree is newer. */
+const modifiedAfter = async (path: string, since: number): Promise<number | undefined> => {
+  const info = await NodeFSP.lstat(path);
+  if (info.mtimeMs > since) return info.mtimeMs;
+  if (!info.isDirectory() || info.isSymbolicLink()) return undefined;
+  for (const entry of await NodeFSP.readdir(path)) {
+    const found = await modifiedAfter(NodePath.join(path, entry), since);
+    if (found !== undefined) return found;
   }
-  return latest;
+  return undefined;
 };
 
 const make = Effect.gen(function* () {
@@ -50,9 +52,15 @@ const make = Effect.gen(function* () {
   const root = NodePath.resolve(
     env.T3CODE_CHAT_TEMP_ROOT?.trim() || NodePath.join(config.stateDir, "tmp"),
   );
-  const lock = yield* Semaphore.make(1);
+  const keepIdleMs = 3 * 24 * 60 * 60 * 1000;
+  // Per chat folder: cleaning one up must not race its own chat's next process. Every start
+  // passes here, so one lock for all of them made sixty starts wait for each other's disk calls.
+  const folders = yield* KeyedLock.make<string>();
   const leases = new Map<string, number>();
   const revisions = new Map<string, number>();
+  // A sweep follows every agent process that ends, and one scratch folder can hold a whole
+  // checkout. A change seen in it keeps it for `keepIdleMs`, so it is not walked again before.
+  const keptUntil = new Map<string, number>();
   let nextRevision = 0;
   const released = yield* PubSub.unbounded<void>();
   yield* Effect.addFinalizer(() => PubSub.shutdown(released));
@@ -65,7 +73,8 @@ const make = Effect.gen(function* () {
       const name = chatTempName(input.threadId);
       const directory = NodePath.join(root, name);
       yield* Effect.acquireRelease(
-        lock.withPermits(1)(
+        folders.withLock(
+          name,
           Effect.tryPromise(async () => {
             await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
             if (!(await NodeFSP.lstat(root)).isDirectory())
@@ -85,7 +94,8 @@ const make = Effect.gen(function* () {
           }),
         ),
         () =>
-          lock.withPermits(1)(
+          folders.withLock(
+            name,
             Effect.sync(() => {
               const count = (leases.get(name) ?? 1) - 1;
               if (count === 0) leases.delete(name);
@@ -113,6 +123,8 @@ const make = Effect.gen(function* () {
       if (rootInfo === null || !rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return;
       const byName = new Map(states.map((state) => [chatTempName(state.threadId), state]));
       const names = yield* Effect.tryPromise(() => NodeFSP.readdir(root));
+      const present = new Set(names);
+      for (const name of keptUntil.keys()) if (!present.has(name)) keptUntil.delete(name);
       for (const name of names) {
         if (!/^[a-f0-9]{12}$/.test(name) || leases.has(name)) continue;
         const state = byName.get(name);
@@ -122,14 +134,19 @@ const make = Effect.gen(function* () {
         yield* Effect.gen(function* () {
           const info = yield* Effect.tryPromise(() => NodeFSP.lstat(directory));
           if (!info.isDirectory() || info.isSymbolicLink()) return;
-          // Walking a large inactive tree must not hold up new provider processes.
-          if (
-            !state?.removed &&
-            now - (yield* Effect.tryPromise(() => latestModification(directory))) <
-              3 * 24 * 60 * 60 * 1000
-          )
-            return;
-          yield* lock.withPermits(1)(
+          if (!state?.removed) {
+            if (now < (keptUntil.get(name) ?? 0)) return;
+            // Walking a large inactive tree must not hold up new provider processes.
+            const modifiedAt = yield* Effect.tryPromise(() =>
+              modifiedAfter(directory, now - keepIdleMs),
+            );
+            if (modifiedAt !== undefined) {
+              keptUntil.set(name, Math.min(modifiedAt, now) + keepIdleMs);
+              return;
+            }
+          }
+          yield* folders.withLock(
+            name,
             Effect.tryPromise(async () => {
               // A short-lived process may have opened and closed during the walk.
               if (leases.has(name) || revisions.get(name) !== revision) return;

@@ -1,4 +1,4 @@
-import { TAG_BYTES } from "./primitives.ts";
+import { copyBytes, TAG_BYTES } from "./primitives.ts";
 
 export const MAX_RECORD_DATA_BYTES = 16_384;
 const HEADER_BYTES = 6;
@@ -68,16 +68,18 @@ export function decodeRecord(bytes: Uint8Array): RecordFrame {
   if (
     pad >= BLOCK_BYTES ||
     dataEnd < HEADER_BYTES ||
-    dataEnd - HEADER_BYTES > MAX_RECORD_DATA_BYTES ||
-    bytes.subarray(dataEnd, bytes.length - 1).some((byte) => byte !== 0)
+    dataEnd - HEADER_BYTES > MAX_RECORD_DATA_BYTES
   ) {
     throw new Error("Invalid record padding");
+  }
+  for (let i = dataEnd; i < bytes.length - 1; i++) {
+    if (bytes[i] !== 0) throw new Error("Invalid record padding");
   }
   return {
     kind,
     flags,
     streamId: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(2),
-    data: Uint8Array.from(bytes.subarray(HEADER_BYTES, dataEnd)),
+    data: copyBytes(bytes, HEADER_BYTES, dataEnd),
   };
 }
 
@@ -115,5 +117,5 @@ export function unprefixRecord(bytes: Uint8Array): Uint8Array {
   ) {
     throw new Error("Invalid record length prefix");
   }
-  return Uint8Array.from(bytes.subarray(2));
+  return copyBytes(bytes, 2);
 }

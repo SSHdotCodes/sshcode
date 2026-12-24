@@ -22,6 +22,14 @@ import {
   type ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
 
+/** The items with text a search can find, and the question cards that show answers. */
+export const SEARCHED_ITEM_TYPES = [
+  "user_message",
+  "assistant_message",
+  "proposed_plan",
+  "user_input_request",
+] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
+
 interface FindRow {
   readonly position: number;
   readonly visibility: OrchestrationV2ProjectedTurnItem["visibility"];
@@ -334,11 +342,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const sequence = yield* readRevision(sourceThreadIds);
       const candidates = index
         .map((row, position) => ({ ...row, position }))
-        .filter((row) =>
-          ["user_message", "assistant_message", "proposed_plan", "user_input_request"].includes(
-            row.item.type,
-          ),
-        );
+        .filter((row) => SEARCHED_ITEM_TYPES.some((type) => type === row.item.type));
       const payloads: FindPayload[] = [];
       for (let start = 0; start < candidates.length; start += 128) {
         payloads.push(...(yield* load(threadId, candidates.slice(start, start + 128))));

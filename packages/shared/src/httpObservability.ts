@@ -19,9 +19,13 @@ const sensitiveQueryName = (name: string) => {
   );
 };
 
+const URL_MARKER = /\/api\/|:\/\/|[?&]/iu;
+
 /** Safe for relative request targets and absolute outgoing signed URLs. */
-export const redactHttpUrl = (value: string): string =>
-  value
+export const redactHttpUrl = (value: string): string => {
+  // Span names, IDs and most SQL carry none of what the replacements below look for.
+  if (!URL_MARKER.test(value)) return value;
+  return value
     .replace(
       /(\/api\/(?:assets|attachments\/upload|webhooks|debug-log)\/)[^/?#\s]+/gi,
       "$1[REDACTED]",
@@ -32,6 +36,7 @@ export const redactHttpUrl = (value: string): string =>
     .replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, separator: string, name: string) =>
       sensitiveQueryName(name) ? `${separator}${name}=[REDACTED]` : match,
     );
+};
 
 /** Redact before handing attributes to either the local tracer or its OTLP delegate. */
 export const redactHttpAttribute = (

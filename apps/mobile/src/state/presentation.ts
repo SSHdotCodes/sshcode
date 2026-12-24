@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import type {
+  EnvironmentConnectionPhase,
+  EnvironmentPresentation,
+} from "@t3tools/client-runtime/connection";
+import { createFavoriteConfigsAtomFamily } from "@t3tools/client-runtime/model-favorites";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
@@ -17,9 +21,16 @@ export const environmentPresentations = createEnvironmentPresentationAtoms({
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 
-export const { connectedEnvironmentIdsAtom } = createEnvironmentSummaryAtoms({
-  catalogValueAtom: environmentCatalog.catalogValueAtom,
-  presentationAtom: environmentPresentations.presentationAtom,
+export const { connectedEnvironmentIdsAtom, shownPhaseAtom, shownPhasesAtom } =
+  createEnvironmentSummaryAtoms({
+    catalogValueAtom: environmentCatalog.catalogValueAtom,
+    presentationAtom: environmentPresentations.presentationAtom,
+  });
+
+/** The computers whose stars a model picker counts, by the picker's own computer. */
+export const favoriteConfigsAtom = createFavoriteConfigsAtomFamily({
+  configsAtom: environmentServerConfigsAtom,
+  connectedEnvironmentIdsAtom,
 });
 
 export const threadListEnvironmentsAtom = createThreadListEnvironmentsAtom(
@@ -42,4 +53,13 @@ export function useEnvironmentPresentation(environmentId: EnvironmentId | null) 
     isReady: catalog.isReady,
     presentation,
   };
+}
+
+const NO_SHOWN_PHASE_ATOM = Atom.make<EnvironmentConnectionPhase | null>(null);
+
+/** The phase for labels. A drop that recovers within two seconds stays "connected" here. */
+export function useShownConnectionPhase(environmentId: EnvironmentId | null | undefined) {
+  return (
+    useAtomValue(environmentId ? shownPhaseAtom(environmentId) : NO_SHOWN_PHASE_ATOM) ?? undefined
+  );
 }

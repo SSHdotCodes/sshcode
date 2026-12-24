@@ -7,7 +7,7 @@ import { SettingsRow } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 
 /**
- * Settings → `sshcode` command: puts the desktop app's bundled CLI on PATH, or takes
+ * Settings › `sshcode` command: puts the desktop app's bundled CLI on PATH, or takes
  * it off again. Hidden where the desktop build has no launcher to install.
  */
 export function CliCommandSettingsRow() {

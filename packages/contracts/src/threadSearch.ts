@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import {
+  EnvironmentId,
   IsoDateTime,
   MessageId,
   ProjectId,
@@ -50,6 +51,8 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
   messageId: Schema.optionalKey(Schema.NullOr(MessageId)),
   title: Schema.optionalKey(Schema.String),
   archived: Schema.optionalKey(Schema.Boolean),
+  /** The chat this one became when it moved to another computer. */
+  movedTo: Schema.optionalKey(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
   matchedModel: Schema.optionalKey(Schema.String),
   matchedHarness: Schema.optionalKey(Schema.String),
   titleCorrection: Schema.optionalKey(Schema.String),

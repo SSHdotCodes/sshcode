@@ -21,6 +21,7 @@ export function useThreadVisit(props: {
   const focused = useIsFocused();
   const [active, setActive] = useState(() => AppState.currentState === "active");
   const lastDispatched = useRef<string | null>(null);
+  const failedDispatch = useRef<string | null>(null);
   const lastDispatch = useRef({ threadKey: props.threadKey, at: 0 });
   const canVisit = useEffectEvent(
     () => props.showContent && navigation.isFocused() && AppState.currentState === "active",
@@ -72,12 +73,26 @@ export function useThreadVisit(props: {
       if (!canVisit()) return;
       lastDispatched.current = dispatchKey;
       lastDispatch.current = { threadKey, at: Date.now() };
-      void visitThread({ environmentId, input: { threadId, visitedAt: updatedAt } });
+      const allowRetry = () => {
+        if (lastDispatched.current !== dispatchKey) return;
+        lastDispatched.current = null;
+        failedDispatch.current = dispatchKey;
+      };
+      void Promise.resolve(
+        visitThread({ environmentId, input: { threadId, visitedAt: updatedAt } }),
+      ).then((result) => {
+        if (result && typeof result === "object" && "_tag" in result && result._tag === "Failure") {
+          allowRetry();
+        }
+      }, allowRetry);
     };
-    // Completions clear immediately; streaming updates use a trailing throttle.
+    // Completions clear immediately; streaming updates use a trailing throttle. So does a failed
+    // visit: taking it back changes these props, and retrying at once would loop while offline.
     const completedAtMs = completedAt ? Date.parse(completedAt) : NaN;
     const unseenCompletion =
-      !Number.isNaN(completedAtMs) && (Number.isNaN(visitedAtMs) || completedAtMs > visitedAtMs);
+      failedDispatch.current !== dispatchKey &&
+      !Number.isNaN(completedAtMs) &&
+      (Number.isNaN(visitedAtMs) || completedAtMs > visitedAtMs);
     const previous = lastDispatch.current;
     const elapsed = Date.now() - previous.at;
     if (previous.threadKey !== threadKey || unseenCompletion || elapsed >= 10_000) {

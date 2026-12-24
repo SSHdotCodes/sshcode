@@ -488,6 +488,86 @@ const history = {
 };
 
 it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
+  // Events recorded from OpenCode 2.6.7 with an API that answers 503.
+  it.effect.each(["recovered", "stopped", "failed"] as const)(
+    "shows OpenCode's API retries and how they ended (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const error = {
+          type: "provider.internal",
+          message: "overloaded",
+          status: 503,
+          response: { body: '{"error":{"message":"overloaded"}}' },
+        };
+        const scheduled = (attempt: number) =>
+          event("session.retry.scheduled", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_answer",
+            attempt,
+            at: 1798012369150,
+            error,
+          });
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.started", { sessionID: SESSION }),
+          scheduled(2),
+          scheduled(3),
+          ...(outcome === "recovered"
+            ? [
+                event("session.text.started", {
+                  sessionID: SESSION,
+                  assistantMessageID: "msg_answer",
+                  ordinal: 0,
+                }),
+                event("session.text.ended", {
+                  sessionID: SESSION,
+                  assistantMessageID: "msg_answer",
+                  ordinal: 0,
+                  text: "Done.",
+                }),
+                event("session.execution.succeeded", { sessionID: SESSION }),
+              ]
+            : outcome === "stopped"
+              ? [event("session.execution.interrupted", { sessionID: SESSION, reason: "user" })]
+              : [event("session.execution.failed", { sessionID: SESSION, error })]),
+        ]);
+        const collected = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const events = yield* Fiber.join(collected);
+        const retries = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "error"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          retries.map((item) => [item.status, item.retry?.attempt, item.failure.message]),
+          [
+            ["running", 1, "overloaded"],
+            ["running", 2, "overloaded"],
+            ...(outcome === "recovered"
+              ? [["completed", 2, "overloaded"]]
+              : outcome === "stopped"
+                ? [["interrupted", 2, "overloaded"]]
+                : []),
+          ],
+        );
+        assert.equal(new Set(retries.map((item) => item.id)).size, 1);
+        const terminal = events.at(-1);
+        if (terminal?.type !== "turn.terminal") return yield* Effect.die("Missing terminal");
+        assert.equal(
+          terminal.status,
+          outcome === "recovered" ? "completed" : outcome === "stopped" ? "interrupted" : "failed",
+        );
+        // The failed row keeps the count it reached.
+        if (terminal.status === "failed") assert.equal(terminal.retry?.attempt, 2);
+      }),
+  );
+
   it.effect.each([
     {
       source: "subagent",
@@ -1718,35 +1798,46 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("keeps a background child's question open past its parent's turn end", () =>
-    Effect.gen(function* () {
-      const form = { ...colorForm, sessionID: CHILD };
-      const { runtime, thread } = yield* resumed([
-        ...launchedAndRunning,
-        event("form.created", { form }),
-        event("session.execution.succeeded", { sessionID: SESSION }),
-      ]);
-      const requested = yield* requestOf(runtime).pipe(Effect.forkScoped);
-      const ended = yield* runtime.events.pipe(
-        Stream.filter(
-          (event) =>
-            event.type === "turn.terminal" ||
-            (event.type === "provider_turn.updated" && event.providerTurn.status === "completed"),
-        ),
-        Stream.take(2),
-        Stream.runCollect,
-        Effect.forkScoped,
-      );
-      yield* runtime.startTurn(withLineage(thread));
-      const request = yield* Fiber.join(requested);
-      assert.equal(request?.nativeRequestRef?.nativeId, form.id);
-      for (const terminal of yield* Fiber.join(ended)) {
-        assert.deepEqual(
-          "retainedRuntimeRequestIds" in terminal ? terminal.retainedRuntimeRequestIds : undefined,
-          [request!.id],
+  it.effect.each(["completed", "failed"] as const)(
+    "keeps a background child's question open past its parent's %s turn",
+    (status) =>
+      Effect.gen(function* () {
+        const form = { ...colorForm, sessionID: CHILD };
+        const { runtime, thread } = yield* resumed([
+          ...launchedAndRunning,
+          event("form.created", { form }),
+          status === "failed"
+            ? event("session.execution.failed", {
+                sessionID: SESSION,
+                error: { type: "provider", message: "failed" },
+              })
+            : event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const requested = yield* requestOf(runtime).pipe(Effect.forkScoped);
+        const ended = yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn.terminal" ||
+              (event.type === "provider_turn.updated" && event.providerTurn.status === status),
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkScoped,
         );
-      }
-    }).pipe(Effect.scoped),
+        yield* runtime.startTurn(withLineage(thread));
+        const request = yield* Fiber.join(requested);
+        assert.equal(request?.nativeRequestRef?.nativeId, form.id);
+        for (const terminal of yield* Fiber.join(ended)) {
+          assert.deepEqual(
+            "retainedRuntimeRequestIds" in terminal
+              ? terminal.retainedRuntimeRequestIds
+              : undefined,
+            [request!.id],
+          );
+          if (terminal.type === "turn.terminal" && terminal.status === "failed")
+            assert.isTrue(terminal.childTurnsContinue);
+        }
+      }).pipe(Effect.scoped),
   );
 
   // A cancel without a message aborts the asking session's step, so the child would never report.
@@ -3838,7 +3929,8 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         ),
         "An earlier turn's answer.",
       );
-      assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "interrupted" });
+      // Nobody stopped it: the server lost it.
+      assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "failed" });
     }).pipe(Effect.scoped),
   );
 
@@ -5012,7 +5104,12 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         // The exit at 1s cuts the stalled read; the retry 2s later borrows the restarted server.
         yield* TestClock.adjust("3 seconds");
         yield* Deferred.await(cancelled);
-        assert.equal((yield* Fiber.join(terminal))?.status, "interrupted");
+        const ended = yield* Fiber.join(terminal);
+        assert.equal(ended?.status, "failed");
+        assert.include(
+          ended?.status === "failed" ? ended.failure.message : "",
+          "stopped before it finished this turn",
+        );
         assert.equal(runtime.providerSession.status, "ready");
       }).pipe(Effect.scoped),
   );
@@ -6378,6 +6475,97 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         assert.isTrue(Exit.isSuccess(rollback));
       }
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  const steerInboxId = `msg_t3_steer_${SESSION}:message:opencode2-adapter:steer`;
+  it.effect.each([
+    {
+      until: "OpenCode reads it",
+      wire: [
+        event("session.inbox.delivered", { sessionID: SESSION, inboxID: steerInboxId }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ],
+      terminal: "completed",
+      settled: [{ status: "completed", atPromptStart: true }],
+    },
+    {
+      // OpenCode answers it in an execution of its own, so it is not sent again.
+      until: "the turn fails",
+      wire: [
+        event("session.execution.failed", {
+          sessionID: SESSION,
+          error: { type: "provider.invalid-request", message: "bad request" },
+        }),
+      ],
+      terminal: "failed",
+      settled: [{ status: "completed", unconfirmed: true }],
+    },
+    {
+      // Left unread, so the chat queues it again.
+      until: "its server dies",
+      wire: [
+        { type: "runtime_exit", status: "success" } as const,
+        out("event.subscribe"),
+        out("session.active"),
+        replyData("session.active", {}),
+        out("message.list", { sessionID: SESSION, order: "desc", limit: "50" }),
+        reply("message.list", { data: [], cursor: {} }),
+      ],
+      terminal: "failed",
+      settled: [],
+    },
+  ] as const)("reports a steer unread until $until", ({ wire, terminal, settled }) =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["after-steer"]);
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.started", { sessionID: SESSION }),
+          out("session.prompt", { sessionID: SESSION, id: steerInboxId, delivery: "steer" }),
+          replyData("session.prompt", {
+            id: steerInboxId,
+            sessionID: SESSION,
+            time: { created: 1790656601500 },
+            type: "user",
+            payload: { text: "Also say STEERED." },
+            delivery: "steer",
+          }),
+          event("session.usage.updated", { sessionID: SESSION }, "after-steer"),
+          ...wire,
+        ],
+        { replayGate: gate },
+      );
+      const collected = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const messageId = MessageId.make("message:opencode2-adapter:steer");
+      const runId = RunId.make("run:opencode2-adapter");
+      yield* runtime.steerTurn({
+        threadId,
+        runId,
+        providerThread: thread,
+        providerTurnId: yield* providerTurnId,
+        message: { ...turnInput(thread).message, messageId, text: "Also say STEERED." },
+      });
+      gate.release("after-steer");
+      const events = yield* Fiber.join(collected);
+      assert.deepInclude(events.at(-1), { type: "turn.terminal", status: terminal });
+      assert.deepEqual(
+        events.filter((event) => event.type === "steer.updated"),
+        [{ status: "pending" }, ...settled].map((report) => ({
+          type: "steer.updated" as const,
+          driver: OPENCODE_PROVIDER,
+          threadId,
+          runId,
+          messageId,
+          ...report,
+        })),
+      );
+    }).pipe(Effect.scoped),
   );
 
   it.effect("takes back a stranded steer again when its first cancel failed", () =>

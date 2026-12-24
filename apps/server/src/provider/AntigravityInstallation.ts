@@ -14,6 +14,7 @@ import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -54,6 +55,8 @@ import {
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const DOWNLOAD_TIMEOUT = "45 minutes";
+// The update runner's deadline outlasts the download's own budget, then unpacking and checks.
+const UPDATE_TIMEOUT_MS = Duration.toMillis(DOWNLOAD_TIMEOUT) + 10 * 60_000;
 const VALIDATION_TIMEOUT = "90 seconds";
 const FREE_SPACE_MARGIN = 256 * 1024 * 1024;
 const RECORD_MAX_BYTES = 8 * 1024;
@@ -1204,6 +1207,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           executable: "Antigravity",
           args: [],
           lockKey: `antigravity:${managedDirectory}`,
+          timeoutMs: UPDATE_TIMEOUT_MS,
           run: gate.withPermit(
             Effect.gen(function* () {
               if (isRunning(yield* SubscriptionRef.get(state)))

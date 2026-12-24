@@ -1,4 +1,5 @@
-import { CommandId, MessageId } from "@t3tools/contracts";
+import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -6,7 +7,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
-import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -92,7 +92,9 @@ export const layer = Layer.effectDiscard(
     const monitors = yield* MonitorService.MonitorService;
     const engine = yield* Orchestrator.OrchestratorV2;
     const scope = yield* Effect.scope;
-    const lock = yield* Semaphore.make(1);
+    // One chat's messages go out in order. Another chat's never wait for them: a chat takes
+    // none while it restores files or runs another long command.
+    const lock = yield* KeyedLock.make<ThreadId>();
     const states = new Map<string, MonitorDeliveryState>();
 
     const dispatch = (
@@ -156,7 +158,8 @@ export const layer = Layer.effectDiscard(
             // Claim progress under the same lock that lets an exit take over its retry batch.
             const retry = terminal
               ? send.pipe(Effect.andThen(acknowledgeAll))
-              : lock.withPermits(1)(
+              : lock.withLock(
+                  event.threadId,
                   Effect.gen(function* () {
                     if (!state.retrying.has(events)) return;
                     yield* send;
@@ -202,7 +205,8 @@ export const layer = Layer.effectDiscard(
       });
 
     const handle = (event: MonitorService.MonitorEvent) =>
-      lock.withPermits(1)(
+      lock.withLock(
+        event.threadId,
         Effect.gen(function* () {
           if (!monitors.canDeliver(event)) return yield* monitors.acknowledge(event);
           const key = `${event.threadId}\u0000${event.monitorId}`;
@@ -245,7 +249,8 @@ export const layer = Layer.effectDiscard(
                 );
           state.timer = yield* Effect.sleep(delay).pipe(
             Effect.andThen(
-              lock.withPermits(1)(
+              lock.withLock(
+                event.threadId,
                 Effect.gen(function* () {
                   if (states.get(key) !== state || state.held.length === 0) return;
                   yield* deliverHeld(state, yield* Clock.currentTimeMillis);
@@ -257,7 +262,13 @@ export const layer = Layer.effectDiscard(
         }),
       );
 
-    yield* monitors.events.pipe(Stream.runForEach(handle), Effect.forkScoped);
+    // Started at once, so each event is in its chat's line before the next is read.
+    yield* monitors.events.pipe(
+      Stream.runForEach((event) =>
+        handle(event).pipe(Effect.forkIn(scope, { startImmediately: true })),
+      ),
+      Effect.forkScoped,
+    );
 
     // Monitors the last server left running come back once startup recovery has
     // settled runs and the server is ready, or after two minutes regardless.

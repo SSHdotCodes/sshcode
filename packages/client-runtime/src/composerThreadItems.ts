@@ -1,5 +1,11 @@
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
-import { threadSearchMatchKey, type EnvironmentThreadSearchMatch } from "./state/threadSearch.ts";
+import { displayThreadTitle } from "./privacy.ts";
+import {
+  placeLiveChatsFirst,
+  threadSearchMatchKey,
+  type EnvironmentThreadSearchMatch,
+  type ThreadSearchMoves,
+} from "./state/threadSearch.ts";
 
 const COMPOSER_THREAD_RESULT_LIMIT = 5;
 
@@ -15,6 +21,7 @@ export interface ComposerThreadCandidate {
   readonly modelSelection?: { readonly model: string } | null | undefined;
   /** Says whether an agent started the chat as its subagent. */
   readonly lineage?: { readonly relationshipToParent: string | null } | undefined;
+  readonly source?: ThreadSearchMoves | undefined;
 }
 
 export interface ComposerThreadItem {
@@ -59,7 +66,8 @@ export function matchComposerThreadItems(input: {
         shell.id !== input.excludeThreadId &&
         shell.archivedAt === null &&
         shell.deletedAt == null &&
-        shell.title.toLowerCase().includes(query),
+        // What the row shows: an untitled chat must not match the letters of its stored placeholder.
+        displayThreadTitle(shell.title).toLowerCase().includes(query),
     )
     .sort(
       (left, right) =>
@@ -72,13 +80,13 @@ export function matchComposerThreadItems(input: {
       id: `thread:${shell.environmentId}:${shell.id}`,
       type: "thread",
       thread: { environmentId: shell.environmentId, threadId: shell.id },
-      label: shell.title,
+      label: displayThreadTitle(shell.title),
       description:
         shell.environmentId !== input.environmentId
           ? `Chat on ${otherLabel(shell.environmentId)}`
           : input.workingThreadIds?.has(shell.id)
             ? "Working chat"
-            : "Thread",
+            : "Chat",
     }));
 }
 
@@ -248,50 +256,6 @@ export function rankChatsByTitleSearch<T>(
     .map(({ item }) => item);
 }
 
-const NAMED_CHATS_ADDED_LIMIT = 20;
-
-/**
- * Puts the chats a search names ahead of the ones that only talk about its words.
- * `results` is the list as found (title matches, then what was said in each chat), which
- * cannot see what a chat ran on: "muse wonder full black hole" found the two Muse Wonder
- * Full black hole chats eleventh and sixteenth, behind chats that mention those words.
- *
- * A chat is named when its title and model carry at least half the words, one of them in
- * the title; its model alone names it only when it carries every word ("muse wonder full").
- * More words named come first, and the found order settles the rest. `others` are chats no
- * search returned, in list order: those the title helps name are added.
- */
-export function liftNamedChats<T>(input: {
-  readonly query: string;
-  readonly results: ReadonlyArray<T>;
-  readonly chatOf: (result: T) => NameableChat | null;
-  readonly others?: ReadonlyArray<T> | undefined;
-}): T[] {
-  const words = chatMentionWords(input.query);
-  if (words.length === 0) return [...input.results];
-  const naming = (result: T) => {
-    const chat = input.chatOf(result);
-    return chat ? chatNaming(words, chat) : null;
-  };
-  const ranked = input.results.map((result, index) => {
-    const name = naming(result);
-    const isNamed =
-      name !== null && name.share >= 0.5 && (name.inTitle > 0 || name.covered === words.length);
-    return { result, index, named: isNamed ? name.named : 0 };
-  });
-  let added = 0;
-  for (const other of input.others ?? []) {
-    if (added >= NAMED_CHATS_ADDED_LIMIT) break;
-    const name = naming(other);
-    if (name === null || name.share < 0.5 || name.inTitle === 0) continue;
-    ranked.push({ result: other, index: ranked.length, named: name.named });
-    added += 1;
-  }
-  return ranked
-    .sort((left, right) => right.named - left.named || left.index - right.index)
-    .map((entry) => entry.result);
-}
-
 /** Combines immediate title matches with indexed messages, including chats outside the loaded lists. */
 export function rankComposerChatMentions(input: {
   shells: ReadonlyArray<ComposerThreadCandidate>;
@@ -308,6 +272,7 @@ export function rankComposerChatMentions(input: {
       | "matchStrength"
       | "activityAt"
       | "messageCreatedAt"
+      | "movedTo"
     >
   >;
   otherEnvironmentLabel?: (environmentId: EnvironmentId) => string | null;
@@ -348,7 +313,7 @@ export function rankComposerChatMentions(input: {
       )
         return [];
       const { named, inTitle, covered } = chatNaming(words, {
-        title: shell.title,
+        title: displayThreadTitle(shell.title),
         model: shell.modelSelection?.model,
         providerInstanceId: shell.providerInstanceId,
       });
@@ -380,7 +345,17 @@ export function rankComposerChatMentions(input: {
         working(right.shell) - working(left.shell) ||
         right.shell.updatedAt.localeCompare(left.shell.updatedAt),
     );
-  return ranked.slice(0, input.limit ?? CHAT_MENTION_RESULT_LIMIT).map(({ shell, machine }) => {
+  const placed = placeLiveChatsFirst(ranked, ({ shell }) => {
+    const key = keyOf(shell);
+    const movedFrom = shell.source?.movedFrom;
+    const movedTo = shell.source?.movedTo ?? matchesByKey.get(key)?.match.movedTo;
+    return {
+      key,
+      movedFrom: movedFrom && threadSearchMatchKey(movedFrom),
+      movedTo: movedTo && threadSearchMatchKey(movedTo),
+    };
+  });
+  return placed.slice(0, input.limit ?? CHAT_MENTION_RESULT_LIMIT).map(({ shell, machine }) => {
     // Chats often share a title (the same task given to several models), so each row says
     // what it ran on and when: the two things a description picks between.
     const model = shell.modelSelection?.model
@@ -400,7 +375,7 @@ export function rankComposerChatMentions(input: {
       id: `thread:${shell.environmentId}:${shell.id}`,
       type: "thread",
       thread: { environmentId: shell.environmentId, threadId: shell.id },
-      label: shell.title,
+      label: displayThreadTitle(shell.title),
       description: description || "Chat",
     };
   });

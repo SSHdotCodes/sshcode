@@ -595,4 +595,92 @@ it.layer(layerTest)("CodexDriver", (it) => {
       }).pipe(Effect.scoped),
     { skip: windowsHost },
   );
+
+  it.effect(
+    "reuses cached ready status on background checks while binary and auth files are unchanged and invalidates on auth write, explicit refresh, or invalidateCaches",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-stat-cache-" });
+        const binPath = NodePath.join(tempDir, "codex");
+        const homePath = NodePath.join(tempDir, "codex-home");
+        const countFile = NodePath.join(tempDir, "spawns.log");
+        yield* fs.makeDirectory(homePath, { recursive: true });
+        yield* fs.writeFileString(
+          binPath,
+          [
+            `#!${process.execPath}`,
+            'const fs = require("node:fs");',
+            'const readline = require("node:readline");',
+            `fs.appendFileSync(${JSON.stringify(countFile)}, "1\\n");`,
+            'const rl = readline.createInterface({ input: process.stdin });',
+            'rl.on("line", (line) => {',
+            '  if (!line.trim()) return;',
+            '  const req = JSON.parse(line);',
+            '  if (req.id === undefined) return;',
+            '  let result = {};',
+            '  if (req.method === "initialize") result = { userAgent: "codex/0.153.4", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" };',
+            '  else if (req.method === "account/read") result = { account: { type: "apiKey" }, requiresOpenaiAuth: false };',
+            '  else if (req.method === "model/list") result = { data: [], nextCursor: null };',
+            '  else if (req.method === "skills/list") result = { data: [] };',
+            '  else if (req.method === "config/read") result = { config: {}, origins: {} };',
+            '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
+            '});',
+          ].join("\n") + "\n",
+        );
+        yield* fs.chmod(binPath, 0o755);
+        yield* fs.writeFileString(
+          NodePath.join(homePath, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: "sk-test-1" }),
+        );
+        yield* fs.writeFileString(NodePath.join(homePath, "config.toml"), 'model = "gpt-5.4"\n');
+
+        const readSpawns = () =>
+          fs.readFileString(countFile).pipe(
+            Effect.map((text) => text.trim().split("\n").filter(Boolean).length),
+            Effect.orElseSucceed(() => 0),
+          );
+
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-stat-cache"),
+          displayName: "Codex stat cache",
+          enabled: true,
+          environment: [],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            binaryPath: binPath,
+            homePath,
+          },
+        });
+
+        // Wait for initial check to finish via refreshBackground (joins/runs once).
+        const first = yield* instance.snapshot.refreshBackground!;
+        expect(first.status).toBe("ready");
+        const afterFirst = yield* readSpawns();
+        expect(afterFirst).toBeGreaterThanOrEqual(1);
+
+        // Unchanged binary + auth.json + config.toml: background refresh reuses cached status (0 spawns).
+        const second = yield* instance.snapshot.refreshBackground!;
+        expect(second.status).toBe("ready");
+        expect(yield* readSpawns()).toBe(afterFirst);
+
+        // Explicit refresh always bypasses the stat cache.
+        yield* instance.snapshot.refresh;
+        expect(yield* readSpawns()).toBe(afterFirst + 1);
+
+        // Modifying auth.json invalidates the stat cache on the next background check.
+        yield* fs.writeFileString(
+          NodePath.join(homePath, "auth.json"),
+          JSON.stringify({ OPENAI_API_KEY: "sk-test-2-updated" }),
+        );
+        yield* instance.snapshot.refreshBackground!;
+        expect(yield* readSpawns()).toBe(afterFirst + 2);
+
+        // Explicit invalidateCaches also clears the stat cache.
+        yield* instance.invalidateCaches!;
+        yield* instance.snapshot.refreshBackground!;
+        expect(yield* readSpawns()).toBe(afterFirst + 3);
+      }).pipe(Effect.scoped),
+    { skip: windowsHost },
+  );
 });

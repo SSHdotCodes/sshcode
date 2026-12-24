@@ -1,18 +1,21 @@
 import {
   scheduledMessageInstant,
   scheduledMessageLocalDateTime,
+  scheduledMessageUnavailableReason,
 } from "@t3tools/client-runtime/scheduled-message";
 import type {
   ModelSelection,
   ServerConfig,
   ProjectId,
+  ProviderInteractionMode,
   RuntimeMode,
   ScheduledTask,
+  ScheduledTaskUpsertInput,
   ScheduledTaskUpsertSchedule,
   ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts";
 
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, MAX_WEBHOOK_DELIVERY_AGE_MINUTES } from "@t3tools/contracts";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   resolveProjectSettings,
@@ -253,4 +256,95 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
         : true,
     runtimeMode: task.runtimeMode,
   };
+}
+
+/** What saving a draft sends, or why it cannot be saved yet. */
+export function scheduledTaskInput(
+  draft: ScheduledTaskDraft & { readonly interactionMode?: ProviderInteractionMode },
+  current: {
+    readonly config: Pick<ServerConfig, "scheduledMessages"> | null;
+    /** The task as the server has it now, not as it was when the form opened. */
+    readonly task: ScheduledTask | undefined;
+    readonly projects: ReadonlyArray<{ readonly id: ProjectId }>;
+  },
+):
+  | { readonly input: ScheduledTaskUpsertInput }
+  | { readonly problem: { readonly title: string; readonly message: string } } {
+  const stop = (title: string, message: string) => ({ problem: { title, message } });
+  if (draft.schedule.mode === "once") {
+    const unavailable = scheduledMessageUnavailableReason(current.config);
+    if (unavailable) return stop("Update required", unavailable);
+  }
+  // Signatures are edited on desktop and web, so a newer edit there survives.
+  const live = current.task?.schedule;
+  const schedule = scheduleFromDraft(
+    draft.schedule.mode === "webhook" && live?.type === "webhook"
+      ? { ...draft.schedule, signature: live.signature }
+      : draft.schedule,
+  );
+  if (
+    draft.schedule.mode === "webhook" &&
+    parseMaxDeliveryAge(draft.schedule.maxDeliveryAgeMinutes) === undefined
+  )
+    return stop(
+      "Invalid age limit",
+      `Enter whole minutes from 1 to ${MAX_WEBHOOK_DELIVERY_AGE_MINUTES}, or leave it blank.`,
+    );
+  if (
+    !draft.title.trim() ||
+    !draft.prompt.trim() ||
+    !draft.projectId ||
+    !draft.modelSelection ||
+    !schedule ||
+    (draft.workspace === "existing_worktree" && !draft.checkoutPath.trim())
+  )
+    return stop(
+      "Incomplete task",
+      "Add a name, prompt, project, model, valid schedule, and checkout path if needed.",
+    );
+  if (!current.projects.some((project) => project.id === draft.projectId))
+    return stop("Project unavailable", "Choose a project in this environment.");
+  const { task } = draft;
+  // An account picked by name stays picked until the draft moves to another account.
+  const accountPinned =
+    task?.accountPinned === true &&
+    task.modelSelection.instanceId === draft.modelSelection.instanceId;
+  return {
+    input: {
+      ...(task ? { id: task.id, requireExisting: true } : {}),
+      title: draft.title.trim(),
+      prompt: draft.prompt.trim(),
+      projectId: draft.projectId,
+      modelSelection: draft.modelSelection,
+      ...(accountPinned ? { accountPinned } : {}),
+      schedule,
+      enabled: draft.enabled,
+      threadId: task?.threadId ?? null,
+      workspaceStrategy:
+        draft.workspace === "root"
+          ? { type: "root" }
+          : draft.workspace === "existing_worktree"
+            ? { type: "existing_worktree", worktreePath: draft.checkoutPath.trim() }
+            : {
+                type: "worktree",
+                baseRef: draft.baseRef.trim() || "main",
+                startFromOrigin: draft.startFromOrigin,
+              },
+      runtimeMode: draft.runtimeMode,
+      interactionMode: draft.interactionMode ?? task?.interactionMode ?? "default",
+      creationSource: task?.creationSource ?? "mobile",
+    },
+  };
+}
+
+/** "9", "9:30", "9:30 pm" or "21:30" as the "HH:MM" a task stores; null when it is no time. */
+export function parseTimeOfDay(text: string): string | null {
+  const match = /^\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\s*$/i.exec(text);
+  if (!match) return null;
+  const half = match[3]?.toLowerCase()[0];
+  let hours = Number(match[1]);
+  const minutes = Number(match[2] ?? 0);
+  if (minutes > 59 || hours > 23 || (half && (hours < 1 || hours > 12))) return null;
+  if (half) hours = (hours % 12) + (half === "p" ? 12 : 0);
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }

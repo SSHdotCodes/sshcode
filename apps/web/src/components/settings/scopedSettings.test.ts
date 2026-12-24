@@ -256,7 +256,7 @@ describe("scoped settings writes", () => {
     const unsupported = [
       {
         label: server.label,
-        message: "This environment does not support this setting. Update SSHCode on it.",
+        message: "Update SSHCode on this computer to use this setting.",
       },
     ];
 
@@ -470,7 +470,7 @@ describe("scoped settings writes", () => {
       planScopedSettingsPatch(project, environments, { enableProviderUpdateChecks: false }),
     ).toMatchObject({
       serverWrites: [],
-      unavailableReason: "This setting is environment-wide and cannot be overridden by a project.",
+      unavailableReason: "This setting is for the whole computer, so a project can’t change it.",
     });
     const legacy = environment("Server", { projectOverrides: false });
     expect(

@@ -4,16 +4,19 @@ import {
   type OrchestrationV2ArchivedShellSnapshot,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { v2ThreadShell, v2ShellSnapshot } from "./orchestrationV2TestFixtures.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   archiveLoadNotice,
+  createArchiveChangesAtomFamily,
   createArchivedThreadSnapshotsAtomFamily,
   makeArchivedThreadsEnvironmentKey,
   parseArchivedThreadsEnvironmentKey,
 } from "./archivedThreads.ts";
+import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
 
 it("round-trips environment keys in sorted order", () => {
   const envA = EnvironmentId.make("env-a");
@@ -66,6 +69,76 @@ it("keeps helpers out of web and phone archived chat snapshots", () => {
     v2ThreadShell.id,
   ]);
   registry.dispose();
+});
+
+describe("an archive list open while another device changes it", () => {
+  const environmentId = EnvironmentId.make("archive-env");
+  const archivedId = ThreadId.make("thread-archived");
+  const archivedChat = { ...v2ThreadShell, id: archivedId };
+  const shellAt = (
+    snapshotSequence: number,
+    threads: typeof v2ShellSnapshot.threads,
+    removedAt: EnvironmentShellState["removedAt"] = EMPTY_SHELL_STATE.removedAt,
+  ): EnvironmentShellState => ({
+    ...EMPTY_SHELL_STATE,
+    status: "live",
+    snapshot: Option.some({ ...v2ShellSnapshot, snapshotSequence, threads }),
+    removedAt,
+  });
+  const archiveAt = (snapshotSequence: number, threads: typeof v2ShellSnapshot.threads) =>
+    AsyncResult.success<OrchestrationV2ArchivedShellSnapshot, Error>({
+      schemaVersion: 1,
+      snapshotSequence,
+      projects: v2ShellSnapshot.projects,
+      threads,
+    });
+  const makeView = (archive: ReturnType<typeof archiveAt>, initial: EnvironmentShellState) => {
+    const shell = Atom.make(initial).pipe(Atom.keepAlive);
+    const view = createArchivedThreadSnapshotsAtomFamily<Error>({
+      getSnapshotAtom: () => Atom.make(archive),
+      getShellStateAtom: () => shell,
+      labelPrefix: "test:follow",
+    })(makeArchivedThreadsEnvironmentKey([environmentId]));
+    const registry = AtomRegistry.make();
+    registry.mount(view);
+    const ids = () => registry.get(view).snapshots[0]?.snapshot.threads.map((thread) => thread.id);
+    return { shell, view, registry, ids };
+  };
+
+  it("drops a chat that was brought back elsewhere", () => {
+    const { shell, registry, ids } = makeView(archiveAt(10, [archivedChat]), shellAt(10, []));
+    expect(ids()).toEqual([archivedId]);
+    registry.set(shell, shellAt(11, [archivedChat]));
+    expect(ids()).toEqual([]);
+    registry.dispose();
+  });
+
+  it("keeps a chat that a chat list from before the archive read still shows", () => {
+    const { registry, ids } = makeView(archiveAt(10, [archivedChat]), shellAt(9, [archivedChat]));
+    expect(ids()).toEqual([archivedId]);
+    registry.dispose();
+  });
+
+  it("does not redraw for list changes that leave the archive alone", () => {
+    const { shell, view, registry } = makeView(archiveAt(10, [archivedChat]), shellAt(10, []));
+    const before = registry.get(view);
+    registry.set(shell, shellAt(12, [v2ThreadShell]));
+    expect(registry.get(view)).toBe(before);
+    registry.dispose();
+  });
+
+  it("changes its re-read signal only when a chat leaves the list", () => {
+    const shell = Atom.make(shellAt(10, [v2ThreadShell])).pipe(Atom.keepAlive);
+    const signal = createArchiveChangesAtomFamily(() => shell)(environmentId);
+    const registry = AtomRegistry.make();
+    registry.mount(signal);
+    const before = registry.get(signal);
+    registry.set(shell, shellAt(11, [{ ...v2ThreadShell, title: "Renamed" }]));
+    expect(registry.get(signal)).toBe(before);
+    registry.set(shell, shellAt(12, [], new Map([[v2ThreadShell.id, 12]])));
+    expect(registry.get(signal)).not.toBe(before);
+    registry.dispose();
+  });
 });
 
 describe("archiveLoadNotice", () => {

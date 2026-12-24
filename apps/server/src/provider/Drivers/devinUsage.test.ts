@@ -11,6 +11,7 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import { makeDevinUsageReader } from "./devinUsage.ts";
 
@@ -135,5 +136,160 @@ describe("devinUsageReader", () => {
       ]);
       NodeFS.rmSync(dataHome, { recursive: true, force: true });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reuses cached Devin snapshot across wider windows and marks changed DB as refreshing when not awaiting",
+    () =>
+      Effect.gen(function* () {
+        const dataHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "devin-usage-cache-"));
+        makeDatabase(dataHome);
+        const reader = makeDevinUsageReader();
+        if (reader.kind !== "scan") throw new Error("Devin usage is a scan reader");
+        const first = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: (SECOND - 3600) * 1000,
+          retentionCutoffMs: (SECOND - 3600) * 1000,
+          awaitRefresh: true,
+        });
+        expect(first[0]?.files?.[0]?.records).toHaveLength(2);
+
+        // Widening windowStartMs to 0 still includes the older reply from the full cached snapshot.
+        const wider = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: false,
+        });
+        expect(wider[0]?.refreshing).toBeUndefined();
+        expect(wider[0]?.files?.[0]?.records).toHaveLength(3);
+
+        // Unchanged read with windowStartMs = 0 reuses the exact cached array reference.
+        const widerAgain = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: false,
+        });
+        expect(widerAgain[0]?.files?.[0]?.records).toBe(wider[0]?.files?.[0]?.records);
+
+        // Append a new reply and advance TestClock past REFRESH_INTERVAL_MS.
+        const dbPath = NodePath.join(dataHome, "devin", "cli", "sessions.db");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        db.prepare(
+          "INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES (?, ?, ?, ?)",
+        ).run(
+          "session-c",
+          9,
+          JSON.stringify({
+            role: "assistant",
+            content: "new",
+            metadata: {
+              generation_model: "swe-2-high",
+              metrics: { input_tokens: 10, output_tokens: 5 },
+            },
+          }),
+          SECOND + 120,
+        );
+        db.close();
+        yield* TestClock.adjust("65 seconds");
+
+        const stale = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: false,
+        });
+        expect(stale[0]?.refreshing).toBe(true);
+        expect(stale[0]?.files?.[0]?.records).toHaveLength(3);
+
+        const fresh = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        });
+        expect(fresh[0]?.refreshing).toBeUndefined();
+        expect(fresh[0]?.files?.[0]?.records).toHaveLength(4);
+        NodeFS.rmSync(dataHome, { recursive: true, force: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "answers cold non-awaiting Devin scans immediately with refreshing:true and falls back to full scan when DB is replaced",
+    () =>
+      Effect.gen(function* () {
+        const dataHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "devin-usage-cold-"));
+        makeDatabase(dataHome);
+        const reader = makeDevinUsageReader();
+        if (reader.kind !== "scan") throw new Error("Devin usage is a scan reader");
+
+        const cold = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: false,
+        });
+        expect(cold[0]?.refreshing).toBe(true);
+        expect(cold[0]?.files).toEqual([]);
+
+        const settled = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        });
+        expect(settled[0]?.refreshing).toBeUndefined();
+        expect(settled[0]?.files?.[0]?.records).toHaveLength(3);
+
+        // Replace the database with a different single-row history (anchor no longer matches).
+        const dbPath = NodePath.join(dataHome, "devin", "cli", "sessions.db");
+        NodeFS.rmSync(dbPath, { force: true });
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        db.exec(`CREATE TABLE message_nodes (
+          row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          node_id INTEGER NOT NULL,
+          parent_node_id INTEGER,
+          chat_message TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          metadata TEXT
+        )`);
+        db.prepare(
+          "INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES (?, ?, ?, ?)",
+        ).run(
+          "session-replaced",
+          1,
+          JSON.stringify({
+            role: "assistant",
+            content: "replaced",
+            metadata: {
+              generation_model: "swe-2-high",
+              metrics: { input_tokens: 7, output_tokens: 3 },
+            },
+          }),
+          SECOND + 300,
+        );
+        db.close();
+
+        const replaced = yield* reader.scan({
+          instances: [instance("devin", dataHome)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        });
+        expect(replaced[0]?.files?.[0]?.records.map((r) => r.sessionId)).toEqual([
+          "session-replaced",
+        ]);
+        NodeFS.rmSync(dataHome, { recursive: true, force: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

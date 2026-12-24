@@ -25,7 +25,7 @@ import {
   makeXAiPromptCompletionRuntime,
   normalizeXAiAcpToolCallState,
   registerXAiBackgroundTaskTracking,
-  registerXAiSubagentFinished,
+  registerXAiSessionUpdates,
   resolveXAiAcpToolTitle,
   xAiBackgroundTaskLifecycleMutation,
   xAiPromptCompleteFromSessionUpdate,
@@ -1785,9 +1785,14 @@ describe("XAiAcpExtension", () => {
       const notices: Array<unknown> = [];
       // Registered after the wrapper, as the adapter does: it must not replace
       // the wrapper's prompt completion on the shared method.
-      yield* registerXAiSubagentFinished(runtime, (notice) =>
-        Effect.sync(() => notices.push(notice)),
-      );
+      yield* registerXAiSessionUpdates({
+        runtime,
+        endReply: () => Effect.void,
+        finishSubagent: (notice) => Effect.sync(() => void notices.push(notice)),
+        reportCompaction: () => Effect.void,
+        reportNotice: () => Effect.void,
+        reportProviderRetry: () => Effect.void,
+      });
       const sessionNotification = handlers.get("_x.ai/session_notification")!;
       yield* sessionNotification({
         sessionId: "root-session",
@@ -1822,6 +1827,28 @@ describe("XAiAcpExtension", () => {
       const response = yield* Fiber.join(promptFiber);
       expect(response.stopReason).toBe("end_turn");
       expect(notices).toHaveLength(1);
+    }),
+  );
+
+  it.effect("ends the reply on response_completed, so the answer to a steer is a new message", () =>
+    Effect.gen(function* () {
+      let notify: ((notification: unknown) => Effect.Effect<void>) | undefined;
+      const ended: Array<string> = [];
+      yield* registerXAiSessionUpdates({
+        runtime: {
+          handleExtNotification: (_method, _schema, handler) =>
+            Effect.sync(() => {
+              notify = handler as (notification: unknown) => Effect.Effect<void>;
+            }),
+        },
+        endReply: ({ sessionId }) => Effect.sync(() => void ended.push(sessionId)),
+        finishSubagent: () => Effect.void,
+        reportCompaction: () => Effect.void,
+        reportNotice: () => Effect.void,
+        reportProviderRetry: () => Effect.void,
+      });
+      yield* notify!({ sessionId: "session", update: { sessionUpdate: "response_completed" } });
+      expect(ended).toEqual(["session"]);
     }),
   );
 

@@ -70,7 +70,7 @@ export function e2eConnectionError(
             );
           return new ConnectionBlockedError({
             reason: "unsupported",
-            detail: outcome.message ?? `Update T3 Code on ${label} to connect.`,
+            detail: outcome.message ?? `Update SSHCode on ${label} to connect.`,
           });
         case "enrollment-required":
           return blocked("Scan this Mac's code to connect.");
@@ -113,7 +113,7 @@ export function e2eConnectionError(
           return blocked(`${label} doesn't know this device. Scan the Mac's code to add it.`);
         case "web-origin-not-allowed":
           return blocked(
-            `${label} doesn't allow web browsers from this site. Allow it on the Mac in Settings → Connections.`,
+            `${label} doesn't allow web browsers from this site. Allow it on the Mac in Settings › Connections.`,
           );
       }
     }

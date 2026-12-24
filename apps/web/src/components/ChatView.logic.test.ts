@@ -84,6 +84,7 @@ import {
   projectVisibleUserItems,
   hasCompactableConversation,
   deriveServerAcknowledgedUserMessageIds,
+  backgroundLineStopsTurn,
   resolveBackgroundWorkBannerStops,
   deriveComposerSendState,
   deriveLockedProvider,
@@ -1178,6 +1179,20 @@ describe("deriveServerAcknowledgedUserMessageIds", () => {
   );
 });
 
+it("moves Stop to the background line while an open turn only waits for its own work", () => {
+  const command = { taskId: "command" };
+  const held = { taskId: "child", held: { runId: "run", since: "2026-12-22T00:00:00.000Z" } };
+  const stops = (
+    waitingOnBackgroundWork: boolean,
+    tasks: Parameters<typeof backgroundLineStopsTurn>[0]["tasks"],
+  ) => backgroundLineStopsTurn({ waitingOnBackgroundWork, tasks });
+  expect(stops(true, [command, held])).toBe(true);
+  expect(stops(false, [command])).toBe(false);
+  // Without a line that can stop anything, the composer keeps its Stop.
+  expect(stops(true, [])).toBe(false);
+  expect(stops(true, [held])).toBe(false);
+});
+
 describe("resolveBackgroundWorkBannerStops", () => {
   it("has no running-work stop when only held messages remain", () => {
     expect(
@@ -1427,6 +1442,18 @@ describe("resolveThreadSwitchTimeline", () => {
         lastReady: held,
       }),
     ).toEqual({ entries: ["a1", "a2"], displayThreadKey: "env-1:thread-a" });
+  });
+
+  it("waits for its own entries in a view that never showed another thread", () => {
+    expect(
+      resolveThreadSwitchTimeline({
+        loading: true,
+        mountedForActive: true,
+        activeThreadKey: "env-1:thread-b",
+        nextEntries: [],
+        lastReady: held,
+      }),
+    ).toEqual({ entries: [], displayThreadKey: "env-1:thread-b" });
   });
 
   it("shows the new thread once its detail is ready", () => {
@@ -1791,7 +1818,6 @@ describe("resolveComposerProviderSelection", () => {
       itemCount: 1,
     });
   }
-
 
   it("shows the model a chat switched to, not the provider session still idling", () => {
     // Real case: the chat ran Opus on Max 2, then Gemini 4 Neon on Google Ultra was picked.

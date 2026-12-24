@@ -110,6 +110,16 @@ it("keeps restart guidance when a note includes earlier provider loss", () => {
   assert.include(note, "- monitor: CI");
 });
 
+it("mentions durable jobs only when something that can be one was lost", () => {
+  const subagent = { kind: "subagent" as const, label: "Audit" };
+  assert.notInclude(restartCancelledBackgroundWorkNote([subagent]), "Durable jobs");
+  for (const kind of ["shell", "monitor", "task"] as const)
+    assert.include(
+      restartCancelledBackgroundWorkNote([subagent, { kind, label: "build" }]),
+      "Durable jobs",
+    );
+});
+
 it("bounds the note so it cannot crowd out the turn's context", () => {
   const work = Array.from({ length: 25 }, (_, index) => ({
     kind: "shell" as const,

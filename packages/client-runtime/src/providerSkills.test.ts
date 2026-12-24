@@ -378,6 +378,44 @@ describe("workspace provider snapshots", () => {
     expect(resolveProviderSlashCommandsForCwd(provider, null)).toEqual(provider.slashCommands);
   });
 
+  it("offers the agent's compact in a folder whose own list lacks it", () => {
+    const compact = { name: "compact", description: "Compact the conversation" };
+    const inFolder = (slashCommands: ServerProvider["slashCommands"]) =>
+      resolveProviderSlashCommandsForCwd(
+        {
+          ...provider,
+          slashCommands: [compact, { name: "review" }],
+          workspaceSnapshots: provider.workspaceSnapshots.map((snapshot) => ({
+            ...snapshot,
+            slashCommands,
+            slashCommandsPending: true,
+          })),
+        },
+        "/workspace/project-a",
+      );
+    expect(inFolder([])).toEqual([compact]);
+    expect(inFolder([{ name: "deploy" }])).toEqual([compact, { name: "deploy" }]);
+    expect(inFolder([{ name: "deploy" }, { name: "compact" }])).toEqual([
+      { name: "deploy" },
+      { name: "compact" },
+    ]);
+    // An agent that cannot compact is not given the command.
+    expect(resolveProviderSlashCommandsForCwd(provider, "/workspace/project-a")).toEqual([
+      { name: "project" },
+    ]);
+  });
+
+  it("keeps compact when a skill shares its name", () => {
+    const skill = { name: "compact", path: "/skills/compact/SKILL.md", enabled: true };
+    expect(
+      getProviderSlashCommandsForSlashMenu(
+        [{ name: "compact" }, { name: "deploy" }],
+        [skill, { ...skill, name: "deploy" }],
+        provider.driver,
+      ),
+    ).toEqual([{ name: "compact" }]);
+  });
+
   it("uses partial workspace skills and commands while keeping discovery retryable", () => {
     const partial = {
       ...provider,

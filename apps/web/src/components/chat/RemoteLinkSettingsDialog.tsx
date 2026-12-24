@@ -8,6 +8,7 @@ import {
   threadLinkEntryById,
 } from "@t3tools/client-runtime/thread-links";
 import { randomUUID } from "~/lib/utils";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -95,7 +96,7 @@ export function RemoteLinkSettingsDialog({
   }) => {
     if (linkId === null || busy) return;
     setBusy(true);
-    await remoteCommand({
+    const result = await remoteCommand({
       environmentId,
       input: {
         action: "set-policy",
@@ -106,6 +107,7 @@ export function RemoteLinkSettingsDialog({
       },
     });
     setBusy(false);
+    toastCommandFailure(result, "Could not change this link");
   };
 
   const unlink = async () => {

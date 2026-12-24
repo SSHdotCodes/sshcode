@@ -28,7 +28,7 @@ const REPO_ROOT = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "../..",
 );
-const DEFAULT_DB_PATH = NodePath.join(NodeOS.homedir(), ".t3/userdata/statev2.sqlite");
+const DEFAULT_DB_PATH = NodePath.join(NodeOS.homedir(), ".sshcode/userdata/statev2.sqlite");
 const DEFAULT_DICT_PATH = NodePath.join(
   REPO_ROOT,
   "apps/web/public/autocorrect/frequency_dictionary_en_82_765.txt",
@@ -38,8 +38,8 @@ const MAX_DB_MESSAGES = 10_000;
 const MAX_HISTORY_ASSISTANT_MESSAGES = 12_000;
 const CONTEXT_WINDOW_CHARS = 380;
 const MAX_EXAMPLE_PAIRS = 30;
-const SAMPLE_EXAMPLE = "i checked the other account. of course, nothing, i swiycjed ot nacl";
-const SAMPLE_EXPECTED = "i checked the other account. of course, nothing, i switched it back";
+const SAMPLE_EXAMPLE = "i looked behind the shelf. of course, nothing, i swiycjed ot nacl";
+const SAMPLE_EXPECTED = "i looked behind the shelf. of course, nothing, i switched it back";
 
 type EvalSplit = "dev" | "test";
 type ContextMode = "space" | "full";
@@ -718,8 +718,8 @@ async function main(): Promise<void> {
 
   // Warmup pass so reported p50/p90 exclude one-time ONNX graph JIT/allocation.
   await loaded.scorer.logProbs([
-    "i checked the other account. of course, nothing, i swiycjed",
-    "i checked the other account. of course, nothing, i switched",
+    "i looked behind the shelf. of course, nothing, i swiycjed",
+    "i looked behind the shelf. of course, nothing, i switched",
   ]);
 
   const cache = args.sweep ? new Map<string, readonly number[]>() : null;

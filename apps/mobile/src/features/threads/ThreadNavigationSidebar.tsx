@@ -49,7 +49,7 @@ import { useNavigationThreadShells, useProjects } from "../../state/entities";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { usePendingThreadOrder } from "../../state/thread-order";
-import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { shownPhasesAtom, threadListEnvironmentsAtom } from "../../state/presentation";
 import { usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useWorkspaceState } from "../../state/workspace";
@@ -166,16 +166,7 @@ function ThreadNavigationSidebarPane(
         : threads.filter((thread) => thread.environmentId === selectedMachine),
     [threads, selectedMachine],
   );
-  const connectionPhases = useMemo(
-    () =>
-      new Map(
-        workspaceEnvironments.map((environment) => [
-          environment.environmentId,
-          environment.connectionState,
-        ]),
-      ),
-    [workspaceEnvironments],
-  );
+  const connectionPhases = useAtomValue(shownPhasesAtom);
   const chatTabs = useHomeChatTabs(machineThreads, connectionPhases, selectedMachine);
   const searching = props.searchQuery.trim().length > 0;
   const listThreads = useMemo(

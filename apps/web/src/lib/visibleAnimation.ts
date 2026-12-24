@@ -1,3 +1,5 @@
+import { motionResumed } from "../appAttention";
+
 interface ObservedAnimation {
   element: HTMLElement | SVGElement;
   intersecting: boolean;
@@ -16,6 +18,7 @@ function updateAnimation(animation: ObservedAnimation) {
     "--visible-animation-will-change",
     running ? "transform" : "auto",
   );
+  if (running) motionResumed();
   animation.onVisibility?.(visible);
 }
 

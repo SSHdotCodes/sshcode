@@ -1,5 +1,6 @@
 import {
   AGENT_MODEL_NOTICE_PREFIX,
+  SCHEDULE_PAUSE_NOTICE_PREFIX,
   SUBAGENTS_MOVED_NOTICE_PREFIX,
   CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
@@ -21,11 +22,13 @@ import {
   type OrchestrationV2TurnItem,
   type OrchestrationV2Subagent,
   OrchestrationV2StoredEvent,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  type ScheduledTaskId,
   NodeId,
   type TurnItemId,
   type ProjectId,
@@ -33,17 +36,24 @@ import {
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link ids only; the sink layer has no Crypto service and adding one changes every layer that builds it.
 import * as NodeCrypto from "node:crypto";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 
 import {
   chatPrivacyChanged,
@@ -51,15 +61,20 @@ import {
   unregisterThreadLinkAndLineageCheck,
 } from "../bots/botsRuntime.ts";
 
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import { ResourceCleanupService } from "./ResourceCleanupService.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import {
   boundCommandOutputForStorage,
   boundToolOutputForStorage,
-  projectDomainEventForWire,
+  projectStoredEventForWire,
 } from "./WireProjection.ts";
-import { retrySqliteTransaction } from "../persistence/retrySqliteFull.ts";
+import {
+  isStorageCauseFor,
+  ProviderStorageRetry,
+  retrySqliteInLine,
+} from "../persistence/retrySqliteFull.ts";
 
 import {
   activeLinkAfterOwnerInput,
@@ -90,6 +105,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { isStreamedRowEvent, type StreamedRowEvent } from "./StreamedRows.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 const isThreadLinkError = Schema.is(ThreadLinkError);
@@ -128,6 +144,27 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
+/** Committed with the run, so a restart in between cannot lose the check. */
+const scheduledRunEndEffects = (sql: SqlClient.SqlClient, run: OrchestrationV2Run) =>
+  sql<{ readonly task_id: ScheduledTaskId | null }>`
+    SELECT json_extract(payload_json, '$.scheduledTaskId') AS task_id
+    FROM orchestration_v2_projection_messages WHERE message_id = ${run.userMessageId}
+  `.pipe(
+    Effect.map((rows): ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> => {
+      const taskId = rows[0]?.task_id ?? null;
+      if (taskId === null) return [];
+      const id = `scheduled-run-ended:${run.id}`;
+      return [
+        {
+          id: `effect:${id}`,
+          commandId: CommandId.make(`command:${id}`),
+          threadId: run.threadId,
+          request: { type: "scheduled-run.ended", runId: run.id, taskId },
+        },
+      ];
+    }),
+  );
+
 const statusWrites = new WeakMap<OrchestrationV2ProviderThread, boolean>();
 
 /**
@@ -145,6 +182,22 @@ export const providerThreadStatusWrite = <Thread extends OrchestrationV2Provider
   return payload;
 };
 
+const delegatedCompletionWrites = new WeakSet<OrchestrationV2Run>();
+
+/**
+ * Copies a run to change only its record of subagent results. The run itself belongs to its
+ * turn, which can move on or end after the writer read it, so every EventSink write applies
+ * the record to the run as stored. Pass the returned object itself in the event.
+ */
+export const delegatedCompletionWrite = (
+  run: OrchestrationV2Run,
+  delegatedCompletion: NonNullable<OrchestrationV2Run["delegatedCompletion"]>,
+): OrchestrationV2Run => {
+  const payload = { ...run, delegatedCompletion };
+  delegatedCompletionWrites.add(payload);
+  return payload;
+};
+
 const decodeQuietPeerMessage = Schema.decodeUnknownOption(
   Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
 );
@@ -158,6 +211,17 @@ export interface RemoteLinkChange {
   readonly items?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** Cancel the queued runs this link's messages started (the link ended). */
   readonly cancelQueuedOf?: CommandId;
+}
+
+/** Work a Stop calls off in the same commit. */
+export interface CancelUnsettledEffects {
+  readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
+  readonly reason: string;
+  /**
+   * The attempt it ended without seeing a provider turn. A turn recorded since the command
+   * read the chat is interrupted too, or it would work on after the Stop.
+   */
+  readonly stoppedAttemptId?: RunAttemptId;
 }
 
 /**
@@ -309,10 +373,7 @@ export interface EventSinkV2Shape {
     };
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
-    readonly cancelUnsettledEffects?: {
-      readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+    readonly cancelUnsettledEffects?: CancelUnsettledEffects;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -356,6 +417,13 @@ export interface EventSinkV2Shape {
     readonly afterSequence?: number;
     /** Filter before queuing live events so a busy worker retains only the events it handles. */
     readonly eventType?: OrchestrationV2DomainEvent["type"];
+    /** Multi-type filter applied at publish time so workers ignore streaming deltas. */
+    readonly eventTypes?: ReadonlyArray<OrchestrationV2DomainEvent["type"]>;
+    /**
+     * Synchronous predicate checked at publish time before queuing for this subscriber. With
+     * `bounded` it can see an event twice, so there it must not depend on earlier calls.
+     */
+    readonly filter?: (event: OrchestrationV2DomainEvent) => boolean;
     /** Bound RPC subscribers; internal workers must not drop their subscription under load. */
     readonly bounded?: boolean;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
@@ -365,11 +433,39 @@ export interface EventSinkV2Shape {
   readonly readByCommandId: (input: {
     readonly commandId: CommandId;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
+  /**
+   * For a server that stops: writes no longer wait for a full disk, which would hold up the
+   * stop until it is ended by force. The next start recovers what could not be saved.
+   */
+  readonly stopWaitingForStorage: Effect.Effect<void>;
 }
 
 export class EventSinkV2 extends Context.Service<EventSinkV2, EventSinkV2Shape>()(
   "t3/orchestration-v2/EventSink/EventSinkV2",
 ) {}
+
+/**
+ * How many times as long as the last group took to save the next one waits, while several chats
+ * write. Tests that need the same commits in every run set 0.
+ */
+export const GroupCommitSpacing = Context.Reference<number>(
+  "t3/orchestration-v2/EventSink/GroupCommitSpacing",
+  { defaultValue: () => 3 },
+);
+
+/**
+ * What agents stream, stored as it comes. Some of the others need a look at what is stored first:
+ * a question its answer, a notice its run, a Stop's result an account move.
+ */
+const STREAMED_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
+  "assistant_message",
+  "reasoning",
+  "command_execution",
+  "file_change",
+  "file_search",
+  "web_search",
+  "dynamic_tool",
+]);
 
 /**
  * IMPLEMENTATIONS
@@ -466,20 +562,98 @@ const layerBase: Layer.Layer<
       lineageOf: (threadId: string) => threadLineages.get(threadId),
     };
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+    let unfilteredLiveSubscribers = 0;
+    const subscribeUnfilteredLive = () =>
+      Effect.acquireRelease(
+        PubSub.subscribe(liveEvents).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              unfilteredLiveSubscribers += 1;
+            }),
+          ),
+        ),
+        () =>
+          Effect.sync(() => {
+            unfilteredLiveSubscribers = Math.max(0, unfilteredLiveSubscribers - 1);
+          }),
+      );
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
     >();
+    // Per-type queue sets so multi-type subscribers only wake when a matching event arrives.
+    interface FilteredTypeSubscriber {
+      readonly queue: Queue.Queue<OrchestrationV2StoredEvent>;
+      /** May keep state, so it sees each event once, in order. */
+      readonly filter: ((event: OrchestrationV2DomainEvent) => boolean) | undefined;
+      /** What arrived while the subscriber still reads older events, not filtered yet. */
+      early: Array<OrchestrationV2StoredEvent> | undefined;
+      /** The last event it read from storage. */
+      after: number;
+      /** Its filter threw. */
+      broken?: true;
+    }
+    const takesEvent = (sub: FilteredTypeSubscriber, stored: OrchestrationV2StoredEvent) => {
+      if (sub.broken === true || stored.sequence <= sub.after) return false;
+      if (sub.filter === undefined) return true;
+      try {
+        return sub.filter(stored.event);
+      } catch (defect) {
+        // Only this subscriber stops. The write and everyone else go on.
+        sub.broken = true;
+        Queue.failCauseUnsafe(sub.queue, Cause.die(defect));
+        return false;
+      }
+    };
+    const typeQueues = new Map<OrchestrationV2DomainEvent["type"], Set<FilteredTypeSubscriber>>();
+    const subscribeEventTypes = (
+      types: ReadonlyArray<OrchestrationV2DomainEvent["type"]>,
+      filter?: (event: OrchestrationV2DomainEvent) => boolean,
+    ) =>
+      Effect.acquireRelease(
+        Queue.unbounded<OrchestrationV2StoredEvent>().pipe(
+          Effect.map((queue): FilteredTypeSubscriber => ({ queue, filter, early: [], after: 0 })),
+          Effect.tap((sub) =>
+            Effect.sync(() => {
+              for (const type of types) {
+                let set = typeQueues.get(type);
+                if (set === undefined) {
+                  set = new Set();
+                  typeQueues.set(type, set);
+                }
+                set.add(sub);
+              }
+            }),
+          ),
+        ),
+        (sub) =>
+          Effect.sync(() => {
+            for (const type of types) {
+              const set = typeQueues.get(type);
+              set?.delete(sub);
+              if (set?.size === 0) typeQueues.delete(type);
+            }
+          }).pipe(Effect.andThen(Queue.shutdown(sub.queue))),
+      );
     type ThreadChannel = {
       readonly type: OrchestrationV2DomainEvent["type"] | undefined;
+      readonly types: ReadonlySet<OrchestrationV2DomainEvent["type"]> | undefined;
       readonly events: PubSub.PubSub<OrchestrationV2StoredEvent>;
     };
     const threadChannels = new Map<ThreadId, Set<ThreadChannel>>();
-    const subscribeThread = (threadId: ThreadId, type: ThreadChannel["type"]) =>
+    const subscribeThread = (
+      threadId: ThreadId,
+      type: ThreadChannel["type"],
+      types?: ReadonlyArray<OrchestrationV2DomainEvent["type"]>,
+    ) =>
       Effect.acquireRelease(
         PubSub.unbounded<OrchestrationV2StoredEvent>().pipe(
           Effect.map((events) => {
-            const channel = { type, events };
+            const channel: ThreadChannel = {
+              type,
+              types: types === undefined ? undefined : new Set(types),
+              events,
+            };
             const channels = threadChannels.get(threadId) ?? new Set<ThreadChannel>();
             channels.add(channel);
             threadChannels.set(threadId, channels);
@@ -495,23 +669,85 @@ const layerBase: Layer.Layer<
       ).pipe(Effect.flatMap((channel) => PubSub.subscribe(channel.events)));
     const publishLiveEvents = (events: ReadonlyArray<OrchestrationV2StoredEvent>) =>
       Effect.gen(function* () {
-        yield* PubSub.publishAll(liveEvents, events);
-        for (const [type, pubsub] of liveEventsByType) {
-          yield* PubSub.publishAll(
-            pubsub,
-            events.filter((stored) => stored.event.type === type),
-          );
+        if (events.length === 0) return;
+        if (unfilteredLiveSubscribers > 0) {
+          yield* PubSub.publishAll(liveEvents, events);
+        }
+        if (liveEventsByType.size > 0) {
+          let byType:
+            | Map<OrchestrationV2DomainEvent["type"], Array<OrchestrationV2StoredEvent>>
+            | undefined;
+          for (const stored of events) {
+            if (!liveEventsByType.has(stored.event.type)) continue;
+            byType ??= new Map();
+            let list = byType.get(stored.event.type);
+            if (list === undefined) {
+              list = [];
+              byType.set(stored.event.type, list);
+            }
+            list.push(stored);
+          }
+          if (byType !== undefined) {
+            for (const [type, matching] of byType) {
+              const pubsub = liveEventsByType.get(type);
+              if (pubsub !== undefined) yield* PubSub.publishAll(pubsub, matching);
+            }
+          }
+        }
+        if (typeQueues.size > 0) {
+          let matchedByQueue:
+            | Map<Queue.Queue<OrchestrationV2StoredEvent>, Array<OrchestrationV2StoredEvent>>
+            | undefined;
+          for (const stored of events) {
+            const subs = typeQueues.get(stored.event.type);
+            if (subs === undefined) continue;
+            for (const sub of subs) {
+              if (sub.early !== undefined) {
+                sub.early.push(stored);
+                continue;
+              }
+              if (!takesEvent(sub, stored)) continue;
+              matchedByQueue ??= new Map();
+              let list = matchedByQueue.get(sub.queue);
+              if (list === undefined) {
+                list = [];
+                matchedByQueue.set(sub.queue, list);
+              }
+              list.push(stored);
+            }
+          }
+          if (matchedByQueue !== undefined) {
+            for (const [queue, matched] of matchedByQueue) {
+              Queue.offerAllUnsafe(queue, matched);
+            }
+          }
         }
         // Preserve global publication order. Only group batches for threads with viewers.
         if (threadChannels.size === 0) return;
-        for (const [id, batch] of Map.groupBy(events, (stored) => stored.event.threadId)) {
+        let byThread: Map<ThreadId, Array<OrchestrationV2StoredEvent>> | undefined;
+        for (const stored of events) {
+          if (!threadChannels.has(stored.event.threadId)) continue;
+          byThread ??= new Map();
+          let list = byThread.get(stored.event.threadId);
+          if (list === undefined) {
+            list = [];
+            byThread.set(stored.event.threadId, list);
+          }
+          list.push(stored);
+        }
+        if (byThread === undefined) return;
+        for (const [id, batch] of byThread) {
           const channels = threadChannels.get(id);
           if (!channels) continue;
           for (const channel of channels) {
             const matching =
-              channel.type === undefined
+              channel.type === undefined && channel.types === undefined
                 ? batch
-                : batch.filter((stored) => stored.event.type === channel.type);
+                : batch.filter(
+                    (stored) =>
+                      (channel.type === undefined || stored.event.type === channel.type) &&
+                      (channel.types === undefined || channel.types.has(stored.event.type)),
+                  );
             if (matching.length) yield* PubSub.publishAll(channel.events, matching);
           }
         }
@@ -574,12 +810,220 @@ const layerBase: Layer.Layer<
         ? Effect.void
         : linkFiles.remember(threads);
     };
-    const publishStoredEvents = (events: ReadonlyArray<OrchestrationV2StoredEvent>) =>
-      rememberLinkFiles(events).pipe(
-        Effect.andThen(commitObservers.get(events) ?? Effect.void),
-        Effect.andThen(eventStore.publishCommitted(events)),
-        Effect.andThen(publishLiveEvents(events)),
+    /** The write is saved: a subscriber's fault is not the writer's failure. */
+    const announce = (publish: () => Effect.Effect<void>) =>
+      Effect.catchCause(Effect.suspend(publish), (cause) =>
+        Effect.logError("Could not announce a saved write", { cause }),
       );
+    const publishStoredEvents = (events: ReadonlyArray<OrchestrationV2StoredEvent>) =>
+      // Each stage by itself: one that breaks must not keep the news from the others.
+      Effect.forEach(
+        [
+          () => rememberLinkFiles(events),
+          () => commitObservers.get(events) ?? Effect.void,
+          () => eventStore.publishCommitted(events),
+          () => publishLiveEvents(events),
+        ],
+        announce,
+        { discard: true },
+      );
+
+    // Every write waits in one line, so writes land in the order they were asked for: a
+    // subagent's last text must be stored before the chat it wakes, and a finished item must not
+    // be followed by an older "running" one. A write that meets a short storage problem keeps
+    // its place.
+    //
+    // Plain streaming writes next to each other in the line share a transaction. While several
+    // chats write, each group waits a few times as long as the last one took to save, so they
+    // share more the busier the server is. A chat writing alone never waits. Callers hear back
+    // only after COMMIT.
+    const groupCommitSpacing = yield* GroupCommitSpacing;
+    const GROUP_COMMIT_MAX_WAIT_MS = 25;
+    const GROUP_COMMIT_MAX_WRITES = 64;
+    const GROUP_COMMIT_MAX_EVENTS = 128;
+
+    interface GroupWrite {
+      readonly input: Parameters<EventSinkV2Shape["write"]>[0];
+      readonly threadId: ThreadId;
+    }
+    interface Place {
+      /** Set for a write that may share a transaction. */
+      group: GroupWrite | undefined;
+      /** Its turn: what a neighbour's transaction stored for it, or undefined to go ahead. */
+      readonly turn: Deferred.Deferred<ReadonlyArray<OrchestrationV2StoredEvent> | undefined>;
+      /** Set while a neighbour's transaction is saving it. Ends when that is settled. */
+      saving: Deferred.Deferred<void> | undefined;
+      /** Whether the line was busy when it came. */
+      readonly waited: boolean;
+      /** When its turn came, and the chat whose writes it landed when that was one chat. */
+      startedAt: number;
+      landed: ThreadId | undefined;
+    }
+    /** The writes that wait, in order. */
+    const line: Array<Place> = [];
+    /** The write whose turn it is. It works in its own caller's fiber. */
+    let holder: Place | undefined;
+    let nextGroupAt = 0;
+    /** The chat whose writes landed last, when it was one chat. */
+    let lastWriter: ThreadId | undefined;
+    let groupTimer: ReturnType<typeof setTimeout> | undefined;
+    /** When a write last found the line free, or the line last let other work in. */
+    let lineBusySince = 0;
+    const LINE_SLICE_MS = 8;
+    /**
+     * The same while something other than streamed text waits, such as a Stop. Letting other work
+     * in takes a busy server 100 ms, and it would wait that long behind every group before it.
+     */
+    const COMMAND_SLICE_MS = 40;
+    /** Until then no write keeps its place while it waits for storage. */
+    let impatientUntil = 0;
+    const stopping = yield* Deferred.make<void>();
+    const STORAGE_IMPATIENCE_MS = 30_000;
+
+    const insideTransaction = (context: Context.Context<never>) =>
+      Option.isSome(Context.getOption(context, sql.transactionService));
+
+    /** The writes at the head of the line that fit one transaction next to `count` others. */
+    const sharersAtHead = (count: number, events: number) => {
+      let sharers = 0;
+      let full = false;
+      for (const { group } of line) {
+        full =
+          group === undefined ||
+          count === GROUP_COMMIT_MAX_WRITES ||
+          (count > 0 && events + group.input.events.length > GROUP_COMMIT_MAX_EVENTS);
+        if (full) break;
+        events += group!.input.events.length;
+        count += 1;
+        sharers += 1;
+      }
+      return {
+        sharers,
+        full: full || count === GROUP_COMMIT_MAX_WRITES || events >= GROUP_COMMIT_MAX_EVENTS,
+      };
+    };
+
+    // The line moves in single steps that no fiber can be stopped in: whoever joins or leaves
+    // hands the turn on itself. So there is no moment with a free turn and nobody to take it.
+    const moveLine = () => {
+      if (holder !== undefined) return;
+      const first = line[0];
+      if (first?.group !== undefined) {
+        const wait = nextGroupAt - performance.now();
+        // Anything that is not a group write closes the waiting group and goes right after it.
+        if (
+          wait > 0 &&
+          line.some(({ group }) => group?.threadId !== lastWriter) &&
+          !sharersAtHead(0, 0).full
+        ) {
+          // @effect-diagnostics-next-line globalTimers:off -- Real time, so a test clock never stalls a write.
+          groupTimer ??= setTimeout(() => {
+            groupTimer = undefined;
+            nextGroupAt = 0;
+            moveLine();
+          }, wait);
+          return;
+        }
+      }
+      clearTimeout(groupTimer);
+      groupTimer = undefined;
+      if (first === undefined) return;
+      line.shift();
+      holder = first;
+      first.startedAt = performance.now();
+      const go = () => {
+        Deferred.doneUnsafe(first.turn, Exit.succeed(undefined));
+      };
+      // Not from here: that would run the next write inside the one that just ended, and a long
+      // line would be one deep stack. A line that never empties lets other work in now and then.
+      const commandWaits =
+        first.group === undefined || line.some(({ group }) => group === undefined);
+      const sliceMs = commandWaits ? COMMAND_SLICE_MS : LINE_SLICE_MS;
+      if (first.startedAt - lineBusySince < sliceMs) queueMicrotask(go);
+      else {
+        setImmediate(() => {
+          lineBusySince = performance.now();
+          go();
+        });
+      }
+    };
+    const enterLine = (group: GroupWrite | undefined): Place => {
+      const waited = holder !== undefined || line.length > 0;
+      if (!waited) lineBusySince = performance.now();
+      const place: Place = {
+        group,
+        waited,
+        turn: Deferred.makeUnsafe(),
+        saving: undefined,
+        startedAt: 0,
+        landed: group?.threadId,
+      };
+      line.push(place);
+      moveLine();
+      return place;
+    };
+    /** Ends a turn, or gives the place up. May run more than once. */
+    const leaveLine = (place: Place): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        // Its write may still land, and its caller must not go on before that is known.
+        // The transaction already has the writer, so this ends.
+        if (place.saving !== undefined) {
+          return Effect.andThen(Deferred.await(place.saving), leaveLine(place));
+        }
+        if (holder === place) {
+          const now = performance.now();
+          const space = () => {
+            if (place.group === undefined) return;
+            nextGroupAt =
+              now +
+              Math.min(GROUP_COMMIT_MAX_WAIT_MS, (now - place.startedAt) * groupCommitSpacing);
+            lastWriter = place.landed;
+          };
+          // Whoever waited for a write that found the line free goes right after it. Only a line
+          // that stays busy gathers its writes.
+          if (!place.waited) {
+            holder = undefined;
+            moveLine();
+            space();
+          } else {
+            space();
+            holder = undefined;
+            moveLine();
+          }
+        } else {
+          const index = line.indexOf(place);
+          if (index !== -1) {
+            line.splice(index, 1);
+            moveLine();
+          }
+        }
+        return Effect.void;
+      });
+
+    const awaitTurn = (place: Place) =>
+      holder === place
+        ? Effect.undefined
+        : Effect.withSpan(Deferred.await(place.turn), "orchestrationV2.EventSink.waitForTurn");
+
+    /** Runs `write` when its turn comes. */
+    const inLine = <A, E, R>(write: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => enterLine(undefined)),
+        (place) => Effect.andThen(awaitTurn(place), write),
+        leaveLine,
+      );
+
+    /**
+     * A transaction whose caller may give up while it waits for the writer, though not once it
+     * has saved. Whoever has the writer can be the one that is stopping this caller.
+     */
+    const cancellableWait = <A, E, R>(
+      restore: Context.Service.Shape<typeof NodeSqliteClient.WriterWait>,
+      transaction: Effect.Effect<A, E, R>,
+    ) =>
+      sql
+        .withTransaction(Effect.provideService(transaction, NodeSqliteClient.WriterWait, undefined))
+        .pipe(Effect.provideService(NodeSqliteClient.WriterWait, restore));
 
     // Transactions commit one at a time, but each writer publishes after its
     // commit. If a writer is descheduled in between, a later commit reaches
@@ -589,9 +1033,13 @@ const layerBase: Layer.Layer<
     // waits, so a writer that holds the transaction while it waits for the
     // lane is not blocked for long.
     const publishLane = yield* Semaphore.make(1);
-    const commitThenPublish = <A, E, R>(
+    const saveThenPublish = <A, E, R>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      settled?: {
+        readonly saved: (committed: A) => void;
+        readonly rolledBack: (cause: Cause.Cause<unknown>) => void;
+      },
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -613,14 +1061,88 @@ const layerBase: Layer.Layer<
         // Cancellation may roll back the transaction's work. Once it commits,
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
-        return sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)).pipe(
+        return cancellableWait(
+          restore,
+          Effect.tap(restore(transaction), () => takeLane),
+        ).pipe(
           // Effect SQL reports COMMIT failures as defects. Only failures
           // from the transaction are eligible for a retry.
           Effect.sandbox,
-          Effect.tap(publish),
+          Effect.tapError((cause) =>
+            Effect.sync(() => {
+              turnItemPositions.resetCache?.();
+              settled?.rolledBack(cause);
+            }),
+          ),
+          Effect.tap((committed) =>
+            Effect.andThen(
+              announce(() => publish(committed)),
+              Effect.sync(() => settled?.saved(committed)),
+            ),
+          ),
           Effect.ensuring(Effect.suspend(() => (holdsLane ? publishLane.release(1) : Effect.void))),
         );
-      }).pipe(retrySqliteTransaction);
+      });
+    const commitThenPublish = <A, E, R>(
+      transaction: Effect.Effect<A, E, R>,
+      publish: (committed: A) => Effect.Effect<void>,
+      /** Set when the caller already has its turn. */
+      place?: Place,
+      /** Saves this write with its neighbours. Undefined when it has none. */
+      shared?: () => Effect.Effect<A, Cause.Cause<unknown>, R> | undefined,
+    ): Effect.Effect<A, E | SqlError, R> =>
+      Effect.withFiber((fiber) => {
+        const single = saveThenPublish(transaction, publish);
+        let mayShare = true;
+        const attempt = Effect.suspend(() => {
+          const together = mayShare ? shared?.() : undefined;
+          mayShare = false;
+          if (together === undefined) return single;
+          // Nothing was saved when this fails. A neighbour can be the reason, so this write
+          // goes alone at once, unless its caller waits for storage first.
+          return Effect.catch(together, (cause) =>
+            isStorageCauseFor(fiber.getRef(ProviderStorageRetry), cause)
+              ? Effect.fail(cause as Cause.Cause<E | SqlError>)
+              : single,
+          );
+        });
+        if (insideTransaction(fiber.context)) {
+          // Part of its caller's transaction, which holds the only writer: it must not wait for
+          // others, wait for storage, or remember what the caller may still roll back. Nothing
+          // in the server does this; `prepareEvents` puts more work into a write's transaction.
+          return attempt.pipe(
+            Effect.catch((cause) => Effect.failCause(cause)),
+            Effect.ensuring(Effect.sync(() => turnItemPositions.resetCache?.())),
+          );
+        }
+        const clock = fiber.getRef(Clock.Clock);
+        return retrySqliteInLine(attempt, {
+          hold: (attempts) =>
+            place === undefined
+              ? inLine(attempts)
+              : attempts.pipe(Effect.ensuring(leaveLine(place))),
+          patient: () => clock.currentTimeMillisUnsafe() >= impatientUntil,
+          // Storage was away for longer than a place is kept. Whether it is a full disk or one
+          // bad page, the next writes in line must not each hold up all chats as long again.
+          gaveUpPlace: () => {
+            impatientUntil = clock.currentTimeMillisUnsafe() + STORAGE_IMPATIENCE_MS;
+          },
+          again: inLine(attempt),
+          stopping,
+        });
+      });
+
+    /** A transaction with nothing to announce, which must still see every write before it. */
+    const takeTurn = <A, E, R>(transaction: Effect.Effect<A, E, R>) =>
+      Effect.withFiber<A, E | SqlError, R>((fiber) =>
+        insideTransaction(fiber.context)
+          ? sql.withTransaction(transaction)
+          : inLine(
+              Effect.uninterruptibleMask((restore) =>
+                cancellableWait(restore, restore(transaction)),
+              ),
+            ),
+      );
 
     // A user can answer after terminal normalization reads the pending request.
     // Recheck inside the write transaction so stale cleanup cannot erase answers.
@@ -666,6 +1188,63 @@ const layerBase: Layer.Layer<
           }
         });
       });
+
+    /**
+     * The run that ended last speaks for the chat, so no run ends before one already saved. When
+     * the computer's clock went back meanwhile, the run moves behind that one, as long as it was.
+     */
+    const endAfterEarlierRuns = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      const { completedAt, startedAt } = run;
+      if (completedAt === null) return run;
+      const end = DateTime.formatIso(completedAt);
+      const [saved] = yield* sql<{ readonly latest: string | null; readonly own: string | null }>`
+        SELECT MAX(CASE WHEN run_id <> ${run.id} THEN completed_at END) AS latest,
+          MAX(CASE WHEN run_id = ${run.id} THEN completed_at END) AS own
+        FROM orchestration_v2_projection_runs
+          INDEXED BY orchestration_v2_projection_runs_dispatch_idx
+        WHERE thread_id = ${run.threadId} AND completed_at >= ${end}
+      `;
+      if (saved?.latest == null || saved.latest === end || saved.own === end) return run;
+      const moved = DateTime.add(DateTime.makeUnsafe(saved.latest), { milliseconds: 1 });
+      return {
+        ...run,
+        completedAt: moved,
+        startedAt:
+          startedAt === null || DateTime.isGreaterThan(startedAt, completedAt)
+            ? startedAt
+            : DateTime.subtractDuration(moved, DateTime.distance(startedAt, completedAt)),
+      };
+    });
+
+    /** Applies `delegatedCompletionWrite` payloads to the run as this write finds it. */
+    const keepRunProgress = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+      const earlier = new Map<RunId, OrchestrationV2Run>();
+      return Effect.forEach(
+        events,
+        (event) =>
+          Effect.gen(function* () {
+            if (event.type !== "run.created" && event.type !== "run.updated") return event;
+            let payload = event.payload;
+            if (delegatedCompletionWrites.has(payload)) {
+              let current = earlier.get(payload.id);
+              if (current === undefined) {
+                const rows = yield* sql<{ readonly payload_json: string }>`
+                  SELECT payload_json FROM orchestration_v2_projection_runs
+                  WHERE run_id = ${payload.id}
+                `;
+                if (rows[0] !== undefined)
+                  current = yield* ProjectionStore.decodeRunPayload(rows[0].payload_json);
+              }
+              if (current !== undefined)
+                payload = { ...current, delegatedCompletion: payload.delegatedCompletion };
+            }
+            if (event.type === "run.updated") payload = yield* endAfterEarlierRuns(payload);
+            earlier.set(payload.id, payload);
+            return payload === event.payload ? event : { ...event, payload };
+          }),
+        { concurrency: 1 },
+      );
+    };
 
     /** Reconciles status writes and late session usage with the stored native session. */
     const keepStoredNativeState = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
@@ -854,7 +1433,9 @@ const layerBase: Layer.Layer<
               : Effect.succeed(true),
           )
         : input;
-      const activity = yield* linkEventsForActivity(yield* keepStoredNativeState(visible));
+      const activity = yield* linkEventsForActivity(
+        yield* keepStoredNativeState(yield* keepRunProgress(visible)),
+      );
       const events = yield* linkEventsForDelivery(activity, effects, admittingMessage);
       const runOrdinals = new Map(
         events.flatMap((event) =>
@@ -863,6 +1444,7 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
+      for (const [runId, ordinal] of runOrdinals) turnItemPositions.noteRun?.(runId, ordinal);
       return yield* Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
@@ -884,7 +1466,8 @@ const layerBase: Layer.Layer<
             item.type === "system_notice" &&
             (item.id.startsWith("link:") ||
               item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX) ||
-              item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX))
+              item.id.startsWith(SUBAGENTS_MOVED_NOTICE_PREFIX) ||
+              item.id.startsWith(SCHEDULE_PAUSE_NOTICE_PREFIX))
               ? sql<{ ordinal: number }>`
                   SELECT ordinal FROM orchestration_v2_projection_runs
                   WHERE thread_id = ${item.threadId} ORDER BY ordinal DESC LIMIT 1
@@ -905,14 +1488,11 @@ const layerBase: Layer.Layer<
       );
     });
 
-    const applyStoredEvents = (
+    const finishAppliedEvents = (
       storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
       effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> = [],
     ) =>
       Effect.gen(function* () {
-        yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
-          concurrency: 1,
-        });
         const sequence = storedEvents.at(-1)?.sequence;
         if (sequence !== undefined) {
           const now = DateTime.formatIso(yield* DateTime.now);
@@ -944,6 +1524,8 @@ const layerBase: Layer.Layer<
           for (const completion of yield* threadSendCompletionEffects(sql, event.payload)) {
             pending.push(completion);
           }
+          if (event.payload.status === "completed")
+            pending.push(...(yield* scheduledRunEndEffects(sql, event.payload)));
         }
         if (pending.length > 0) yield* effectOutbox.enqueue(pending);
         const attachmentThreads = events.flatMap((event) =>
@@ -962,9 +1544,6 @@ const layerBase: Layer.Layer<
           ...(projectionStore.prepareSubagentRankings
             ? [yield* projectionStore.prepareSubagentRankings(events)]
             : []),
-          ...(projectionStore.prepareFirstSubagentAsk
-            ? [yield* projectionStore.prepareFirstSubagentAsk(events)]
-            : []),
           ...(projectionStore.prepareMessageBoxInvalidation
             ? [yield* projectionStore.prepareMessageBoxInvalidation(events)]
             : []),
@@ -973,10 +1552,68 @@ const layerBase: Layer.Layer<
           commitObservers.set(storedEvents, Effect.all(saves, { discard: true }));
       });
 
+    const applyStoredEvents = (
+      storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> = [],
+    ) =>
+      Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
+        concurrency: 1,
+      }).pipe(Effect.andThen(finishAppliedEvents(storedEvents, effects)));
+
+    type StreamedWrite = Pick<GroupWrite["input"], "commandId" | "events">;
+    const applyNow = projectionStore.apply.now;
+    const appendNow = eventStore.append.now;
+    const normalizeNow = turnItemPositions.normalize.now;
+    /**
+     * Whether a write is only rows an agent streams, and none that `normalizeEvents` has to look
+     * something up for. It then needs no more than its statements.
+     */
+    const isStreamedWrite = ({ events }: StreamedWrite) =>
+      events.every(
+        (event) =>
+          isStreamedRowEvent(event) &&
+          !possibleLinks.has(event.threadId) &&
+          (event.type !== "turn-item.updated" || STREAMED_ITEM_TYPES.has(event.payload.type)),
+      );
+    /** `normalizeEvents`, `append` and `apply` for streamed writes, without the steps between. */
+    const saveStreamed =
+      applyNow === undefined || appendNow === undefined || normalizeNow === undefined
+        ? undefined
+        : (writes: ReadonlyArray<StreamedWrite>) =>
+            NodeSqliteClient.direct(
+              sql,
+              (db) => {
+                const slices = writes.map(({ commandId, events }) =>
+                  appendNow(db, {
+                    ...(commandId === undefined ? {} : { commandId }),
+                    events: events.map((event) => {
+                      if (event.type !== "turn-item.updated") return event;
+                      const payload = normalizeNow(
+                        db,
+                        boundToolOutputForStorage(boundCommandOutputForStorage(event.payload)),
+                      );
+                      return payload === event.payload ? event : { ...event, payload };
+                    }),
+                  }),
+                );
+                const rows: Array<StreamedRowEvent> = [];
+                for (const slice of slices)
+                  for (const { event } of slice) if (isStreamedRowEvent(event)) rows.push(event);
+                applyNow(db, rows);
+                return slices;
+              },
+              identity,
+            );
+
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] & {
         readonly unlessMovedRunId?: RunId;
         readonly prepareEvents?: Parameters<EventSinkV2Shape["write"]>[0]["prepareEvents"];
+        /** Set when the caller already has its turn. */
+        readonly place?: Place;
+        readonly shared?: () =>
+          | Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, Cause.Cause<unknown>>
+          | undefined;
       },
     ) {
       yield* Effect.annotateCurrentSpan({
@@ -994,6 +1631,11 @@ const layerBase: Layer.Layer<
             (yield* EffectOutbox.movedRun(effectOutbox, input.unlessMovedRunId))
           )
             return [];
+          if (input.shared !== undefined && saveStreamed !== undefined && isStreamedWrite(input)) {
+            const [stored = []] = yield* saveStreamed([input]);
+            yield* finishAppliedEvents(stored);
+            return stored;
+          }
           const events =
             input.prepareEvents === undefined ? input.events : yield* input.prepareEvents;
           const normalized = yield* normalizeEvents(
@@ -1015,8 +1657,138 @@ const layerBase: Layer.Layer<
           Effect.withTracerEnabled(false),
         ),
         publishStoredEvents,
+        input.place,
+        input.shared,
       );
     });
+
+    const toWriteError = (
+      input: Parameters<EventSinkV2Shape["write"]>[0],
+      cause: unknown,
+    ): EventSinkV2Error =>
+      new EventSinkWriteError({
+        eventCount: input.events.length,
+        ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+        cause,
+      });
+
+    /** The writes from `start` on that `saveStreamed` may take, up to the first it may not. */
+    const streamedFrom = (writes: ReadonlyArray<GroupWrite>, start: number) => {
+      let end = start;
+      while (end < writes.length && isStreamedWrite(writes[end]!.input)) end += 1;
+      return writes.slice(start, end).map(({ input }) => input);
+    };
+
+    /** Saves the write whose turn it is, and those right behind it that fit, together. */
+    const saveShared = Effect.fn("orchestrationV2.EventSink.writeBatch")(function* (
+      place: Place,
+      first: GroupWrite,
+    ) {
+      const others: Array<Place> = [];
+      const settled = Deferred.makeUnsafe<void>();
+      const settle = () => {
+        for (const other of others) other.saving = undefined;
+        Deferred.doneUnsafe(settled, Exit.void);
+      };
+      const { slices } = yield* saveThenPublish(
+        Effect.gen(function* () {
+          // Chosen once the writer is free, so what arrived meanwhile comes along. They stay in
+          // the line until they are saved: if this fails or is stopped, nothing has happened.
+          const { sharers } = sharersAtHead(1, first.input.events.length);
+          const writes = [first];
+          for (const other of line.slice(0, sharers)) {
+            other.saving = settled;
+            others.push(other);
+            writes.push(other.group!);
+          }
+          const slices: Array<ReadonlyArray<OrchestrationV2StoredEvent>> = [];
+          const allCommitted: Array<OrchestrationV2StoredEvent> = [];
+          for (let index = 0; index < writes.length;) {
+            const streamed = streamedFrom(writes, index);
+            if (saveStreamed !== undefined && streamed.length > 0) {
+              index += streamed.length;
+              for (const stored of yield* saveStreamed(streamed)) {
+                slices.push(stored);
+                for (const row of stored) allCommitted.push(row);
+              }
+              continue;
+            }
+            const { input } = writes[index++]!;
+            const normalized = yield* normalizeEvents(
+              input.guardPendingUserInputCancellations === true
+                ? yield* guardUserInputCancellations(input.events)
+                : input.events,
+              input,
+            );
+            const committed = yield* eventStore.append({
+              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+              events: normalized,
+            });
+            yield* Effect.forEach(committed, (stored) => projectionStore.apply(stored.event), {
+              concurrency: 1,
+            });
+            slices.push(committed);
+            for (const stored of committed) allCommitted.push(stored);
+          }
+          yield* finishAppliedEvents(allCommitted, []);
+          return { slices, allCommitted };
+        }).pipe(Effect.withTracerEnabled(false)),
+        ({ allCommitted }) => publishStoredEvents(allCommitted),
+        {
+          saved: ({ slices }) => {
+            if (others.some(({ group }) => group!.threadId !== place.landed)) {
+              place.landed = undefined;
+            }
+            line.splice(0, others.length);
+            others.forEach((other, index) => {
+              Deferred.doneUnsafe(other.turn, Exit.succeed(slices[index + 1]!));
+            });
+            settle();
+          },
+          rolledBack: (cause) => {
+            // One bad write must not fail the others, so each goes by itself, still in order.
+            if (!Cause.hasInterruptsOnly(cause)) {
+              for (const other of others) other.group = undefined;
+            }
+            settle();
+          },
+        },
+      );
+      return slices[0]!;
+    });
+
+    const writeGrouped = (
+      input: Parameters<EventSinkV2Shape["write"]>[0],
+    ): Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error> => {
+      const threadId = input.events[0]?.threadId;
+      if (threadId === undefined) return Effect.succeed([]);
+      const save = (place?: Place) =>
+        writeEffect({
+          ...input,
+          effects: [],
+          ...(place === undefined
+            ? {}
+            : {
+                place,
+                shared: () =>
+                  place.group !== undefined && line[0]?.group !== undefined
+                    ? saveShared(place, place.group)
+                    : undefined,
+              }),
+        }).pipe(Effect.mapError((cause) => toWriteError(input, cause)));
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.withFiber((fiber) => {
+          if (insideTransaction(fiber.context)) return restore(save());
+          const place = enterLine({ input, threadId });
+          return restore(awaitTurn(place)).pipe(
+            Effect.flatMap((stored) =>
+              stored === undefined ? restore(save(place)) : Effect.succeed(stored),
+            ),
+            Effect.ensuring(leaveLine(place)),
+          );
+        }),
+      );
+    };
 
     const writeIfRunCurrentEffect = Effect.fn("orchestrationV2.EventSink.writeIfRunCurrent")(
       function* (input: Parameters<EventSinkV2Shape["writeIfRunCurrent"]>[0]) {
@@ -1863,6 +2635,44 @@ const layerBase: Layer.Layer<
       ];
     });
 
+    const interruptStartedTurn = Effect.fnUntraced(function* (
+      command: { readonly commandId: CommandId; readonly threadId: ThreadId },
+      attemptId: RunAttemptId,
+    ) {
+      const turns = yield* sql<{
+        readonly turn_id: string;
+        readonly provider_thread_id: string;
+        readonly session_id: string | null;
+      }>`
+        SELECT turn.provider_turn_id AS turn_id, turn.provider_thread_id,
+          json_extract(owner.payload_json, '$.providerSessionId') AS session_id
+        FROM orchestration_v2_projection_provider_turns AS turn
+        JOIN orchestration_v2_projection_provider_threads AS owner
+          ON owner.provider_thread_id = turn.provider_thread_id
+        WHERE turn.thread_id = ${command.threadId} AND turn.run_attempt_id = ${attemptId}
+          AND turn.status = 'running'
+      `;
+      const interrupts = turns.flatMap((turn): Array<EffectOutbox.PendingOrchestrationEffectV2> =>
+        turn.session_id === null
+          ? []
+          : [
+              {
+                id: `effect:${command.commandId}:provider-turn.interrupt:${turn.turn_id}`,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                request: {
+                  type: "provider-turn.interrupt",
+                  providerSessionId: ProviderSessionId.make(turn.session_id),
+                  providerThreadId: ProviderThreadId.make(turn.provider_thread_id),
+                  providerTurnId: ProviderTurnId.make(turn.turn_id),
+                },
+              },
+            ],
+      );
+      yield* effectOutbox.enqueue(interrupts);
+      return interrupts.length;
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0] & {
         readonly linkCommand?: ThreadLinkCommand;
@@ -1913,7 +2723,12 @@ const layerBase: Layer.Layer<
           });
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            return {
+              ...existing,
+              committed: false as const,
+              cancelledEffectIds: [],
+              interrupts: 0,
+            };
           }
 
           if (input.linkActor !== undefined && possibleLinks.has(input.threadId)) {
@@ -1955,6 +2770,45 @@ const layerBase: Layer.Layer<
               event === failedCapture ? { ...failedCapture, payload } : event,
             );
           }
+          // The start marks its thread active on its own, often after this Stop read the chat.
+          const stoppedRun =
+            input.cancelUnsettledEffects?.stoppedAttemptId === undefined
+              ? undefined
+              : currentEvents.find(
+                  (event): event is Extract<OrchestrationV2DomainEvent, { type: "run.updated" }> =>
+                    event.type === "run.updated" && event.payload.status === "interrupted",
+                );
+          if (stoppedRun !== undefined && stoppedRun.payload.providerThreadId !== null) {
+            const rows = yield* sql<{ readonly payload_json: string }>`
+              SELECT payload_json FROM orchestration_v2_projection_provider_threads
+              WHERE provider_thread_id = ${stoppedRun.payload.providerThreadId}
+            `;
+            for (const row of rows) {
+              const started = yield* ProjectionStore.decodeProviderThreadPayload(row.payload_json);
+              if (
+                started.status !== "active" ||
+                started.lastRunOrdinal !== stoppedRun.payload.ordinal
+              )
+                continue;
+              currentEvents = [
+                ...currentEvents,
+                {
+                  id: EventId.make(`${input.commandId}:idle:${started.id}`),
+                  type: "provider-thread.updated",
+                  threadId: input.threadId,
+                  runId: stoppedRun.payload.id,
+                  driver: started.driver,
+                  providerInstanceId: stoppedRun.payload.providerInstanceId,
+                  occurredAt: stoppedRun.occurredAt,
+                  payload: providerThreadStatusWrite({
+                    ...started,
+                    status: "idle",
+                    updatedAt: stoppedRun.occurredAt,
+                  }),
+                },
+              ];
+            }
+          }
           const normalized = yield* normalizeEvents(currentEvents, {
             effects: input.effects,
             admittingMessage: input.commandType === "message.dispatch",
@@ -1992,11 +2846,23 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
                 });
-          return { receipt, storedEvents, committed: true as const, cancelledEffectIds };
+          const stoppedAttemptId = input.cancelUnsettledEffects?.stoppedAttemptId;
+          const interrupts =
+            stoppedAttemptId === undefined
+              ? 0
+              : yield* interruptStartedTurn(input, stoppedAttemptId);
+          return {
+            receipt,
+            storedEvents,
+            committed: true as const,
+            cancelledEffectIds,
+            interrupts,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+            if (result.interrupts > 0) yield* effectOutbox.notifyAvailable(result.interrupts);
             if (result.committed) yield* publishStoredEvents(result.storedEvents);
           }),
       );
@@ -2011,7 +2877,7 @@ const layerBase: Layer.Layer<
     const commitRejectedCommandEffect = Effect.fn(
       "orchestrationV2.EventSink.commitRejectedCommand",
     )(function* (input: Parameters<EventSinkV2Shape["commitRejectedCommand"]>[0]) {
-      return yield* sql.withTransaction(
+      return yield* takeTurn(
         Effect.gen(function* () {
           const sequence = yield* eventStore.latestSequence({ threadId: input.threadId });
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
@@ -2076,7 +2942,7 @@ const layerBase: Layer.Layer<
     const commitRejectedProjectCommandEffect = Effect.fn(
       "orchestrationV2.EventSink.commitRejectedProjectCommand",
     )(function* (input: Parameters<EventSinkV2Shape["commitRejectedProjectCommand"]>[0]) {
-      return yield* sql.withTransaction(
+      return yield* takeTurn(
         Effect.gen(function* () {
           const receipt: CommandReceiptStore.ProjectCommandReceiptV2 = {
             commandId: input.commandId,
@@ -2101,39 +2967,41 @@ const layerBase: Layer.Layer<
       readonly eventType?: OrchestrationV2DomainEvent["type"];
     }): Stream.Stream<OrchestrationV2StoredEvent, unknown> => {
       const pageSize = 256;
-      const loop = (afterSequence: number): Stream.Stream<OrchestrationV2StoredEvent, unknown> =>
-        Stream.unwrap(
-          eventStore
-            .read({
-              afterSequence,
-              throughSequence: input.throughSequence,
-              ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
-              ...(input.eventType === undefined ? {} : { eventType: input.eventType }),
-              limit: pageSize,
-            })
-            .pipe(
-              Stream.runCollect,
-              Effect.map((chunk) => Array.from(chunk)),
-              Effect.map((events) => {
-                if (events.length === 0) {
-                  return Stream.empty;
-                }
-                const current = Stream.fromIterable(events);
-                const last = events.at(-1)?.sequence ?? input.throughSequence;
-                return events.length < pageSize || last >= input.throughSequence
-                  ? current
-                  : Stream.concat(current, loop(last));
-              }),
-            ),
-        );
-      return loop(input.afterSequence);
+      // Paginate, not recursive concat: a concat chain keeps every page it has
+      // read alive until the stream ends, and these streams go on to tail live.
+      return Stream.paginate(input.afterSequence, (afterSequence) =>
+        eventStore
+          .read({
+            afterSequence,
+            throughSequence: input.throughSequence,
+            ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+            ...(input.eventType === undefined ? {} : { eventType: input.eventType }),
+            limit: pageSize,
+          })
+          .pipe(
+            Stream.runCollect,
+            Effect.map((chunk) => {
+              const events = Array.from(chunk);
+              const last = events.at(-1)?.sequence ?? input.throughSequence;
+              return [
+                events,
+                events.length < pageSize || last >= input.throughSequence
+                  ? Option.none<number>()
+                  : Option.some(last),
+              ] as const;
+            }),
+          ),
+      );
     };
 
     const stream = (input?: Parameters<EventSinkV2Shape["stream"]>[0]) => {
       const afterSequence = input?.afterSequence ?? 0;
+      const eventTypesSet = input?.eventTypes === undefined ? undefined : new Set(input.eventTypes);
       const matches = (stored: OrchestrationV2StoredEvent) =>
         (input?.threadId === undefined || stored.event.threadId === input.threadId) &&
-        (input?.eventType === undefined || stored.event.type === input.eventType);
+        (input?.eventType === undefined || stored.event.type === input.eventType) &&
+        (eventTypesSet === undefined || eventTypesSet.has(stored.event.type)) &&
+        (input?.filter === undefined || input.filter(stored.event));
       const replay = (throughSequence: number) =>
         catchUp({
           afterSequence,
@@ -2143,21 +3011,45 @@ const layerBase: Layer.Layer<
         }).pipe(Stream.filter(matches));
       return Stream.unwrap(
         Effect.gen(function* () {
-          let pubsub = liveEvents;
-          if (input?.threadId === undefined && input?.eventType !== undefined) {
-            const existing = liveEventsByType.get(input.eventType);
-            if (existing !== undefined) {
-              pubsub = existing;
-            } else {
+          if (
+            input?.threadId === undefined &&
+            input?.eventType === undefined &&
+            input?.eventTypes !== undefined &&
+            input.bounded !== true
+          ) {
+            const sub = yield* subscribeEventTypes(input.eventTypes, input.filter);
+            const highWater = yield* eventStore.latestSequence();
+            const live = Stream.suspend(() => {
+              // From here on the publisher checks the filter, right after these.
+              const early = sub.early ?? [];
+              sub.early = undefined;
+              sub.after = Math.max(highWater, afterSequence);
+              Queue.offerAllUnsafe(
+                sub.queue,
+                early.filter((stored) => takesEvent(sub, stored)),
+              );
+              return Stream.fromQueue(sub.queue);
+            });
+            return Stream.concat(replay(highWater), live);
+          }
+          let subscribe: Effect.Effect<
+            PubSub.Subscription<OrchestrationV2StoredEvent>,
+            never,
+            Scope.Scope
+          >;
+          if (input?.threadId !== undefined) {
+            subscribe = subscribeThread(input.threadId, input.eventType, input.eventTypes);
+          } else if (input?.eventType !== undefined) {
+            let pubsub = liveEventsByType.get(input.eventType);
+            if (pubsub === undefined) {
               const created = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
               pubsub = liveEventsByType.get(input.eventType) ?? created;
               liveEventsByType.set(input.eventType, pubsub);
             }
+            subscribe = PubSub.subscribe(pubsub);
+          } else {
+            subscribe = subscribeUnfilteredLive();
           }
-          const subscribe =
-            input?.threadId === undefined
-              ? PubSub.subscribe(pubsub)
-              : subscribeThread(input.threadId, input.eventType);
           if (input?.bounded === true) {
             return replayAndBufferProjectedLiveEvents({
               subscribe,
@@ -2165,7 +3057,7 @@ const layerBase: Layer.Layer<
               afterSequence,
               filter: matches,
               replay,
-              project: (stored) => ({ ...stored, event: projectDomainEventForWire(stored.event) }),
+              project: projectStoredEventForWire,
             });
           }
           const subscription = yield* subscribe;
@@ -2180,21 +3072,19 @@ const layerBase: Layer.Layer<
     };
 
     return EventSinkV2.of({
+      stopWaitingForStorage: Deferred.succeed(stopping, undefined).pipe(Effect.asVoid),
       mayHaveThreadLink: (threadId) =>
         Effect.sync(() =>
           threadId === undefined ? possibleLinks.size > 0 : possibleLinks.has(threadId),
         ),
       write: (input) =>
-        writeEffect({ ...input, effects: [] }).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events.length,
-                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-                cause,
-              }),
-          ),
-        ),
+        input.prepareEvents === undefined &&
+        input.unlessMovedRunId === undefined &&
+        input.moveTurnItemToEnd === undefined
+          ? writeGrouped(input)
+          : writeEffect({ ...input, effects: [] }).pipe(
+              Effect.mapError((cause) => toWriteError(input, cause)),
+            ),
       writeWithEffects: (input) =>
         writeEffect(input).pipe(
           Effect.mapError(
@@ -2271,6 +3161,7 @@ const layerBase: Layer.Layer<
             const message = Option.getOrUndefined(decodeQuietPeerMessage(row.payload_json));
             if (message?.linkedPeer === undefined) continue;
             const link = linkById(target, message.linkedPeer.linkId);
+            if (link === undefined || quietLinkTarget(target, link.id)) continue;
             if (message.senderThreadId === undefined) {
               if (
                 message.linkedPeer.remote === true &&
@@ -2280,7 +3171,7 @@ const layerBase: Layer.Layer<
                 entries.push({ runId: row.run_id, peer: message.linkedPeer, text: message.text });
               continue;
             }
-            if (link === undefined || !link.memberIds.includes(message.senderThreadId)) continue;
+            if (!link.memberIds.includes(message.senderThreadId)) continue;
             if (!senders.has(message.senderThreadId))
               senders.set(message.senderThreadId, yield* readLinkThread(message.senderThreadId));
             const sender = senders.get(message.senderThreadId);

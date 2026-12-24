@@ -142,7 +142,7 @@ export function ProjectSettingsPanel({
   if (members.length === 0)
     return (
       <p className="p-8 text-sm text-muted-foreground">
-        This checkout is no longer available in the selected project and environment.
+        This checkout is no longer available in the selected project on this computer.
       </p>
     );
   const scopedGroup = {
@@ -224,7 +224,7 @@ function ProjectDetail({
       const result = AsyncResult.failure<void, Error>(
         Cause.fail(
           new Error(
-            `This connection cannot change projects in ${denied.environmentLabel ?? "this environment"}.`,
+            `This connection cannot change projects on ${denied.environmentLabel ?? "this computer"}.`,
           ),
         ),
       );
@@ -253,7 +253,7 @@ function ProjectDetail({
       });
       if (unavailable) {
         const error = new Error(
-          `Connect ${unavailable.environmentLabel ?? "the selected environment"} and try again.`,
+          `Connect ${unavailable.environmentLabel ?? "the selected computer"} and try again.`,
         );
         const result: AtomCommandResult<void, unknown> = AsyncResult.failure(Cause.fail(error));
         reportFailure(failureTitle, result);
@@ -274,7 +274,7 @@ function ProjectDetail({
           // write. Name the environment so the user knows where it stopped.
           reportFailure(
             group.memberProjects.length > 1
-              ? `${failureTitle} on ${member.environmentLabel ?? "the current environment"}`
+              ? `${failureTitle} on ${member.environmentLabel ?? "the current computer"}`
               : failureTitle,
             result,
           );
@@ -353,14 +353,12 @@ function ProjectDetail({
               ? [
                   `Path: ${singleMember.workspaceRoot}`,
                   ...(singleMember.environmentLabel
-                    ? [`Environment: ${singleMember.environmentLabel}`]
+                    ? [`Computer: ${singleMember.environmentLabel}`]
                     : []),
                 ]
               : [`This removes ${members.length} grouped project entries.`]),
             ...(projectThreads.length > 0
-              ? [
-                  "This permanently clears conversation history for those chats and any archived chats.",
-                ]
+              ? ["Those conversations and any archived ones are deleted. This can’t be undone."]
               : ["This permanently clears any archived conversation history."]),
             isWholeGroup && !hasOtherMembers
               ? "This removes only the project entries, not the files on disk."
@@ -428,7 +426,7 @@ function ProjectDetail({
       {group.memberProjects.map((member) => (
         <SettingsRow
           key={member.physicalProjectKey}
-          title={member.environmentLabel ?? "Environment"}
+          title={member.environmentLabel ?? "Computer"}
           description={member.workspaceRoot}
           control={
             <Button
@@ -551,9 +549,9 @@ function ProjectDetail({
             }
             description={
               hasOtherMembers
-                ? "Deletes the selected machine's checkout entries and their chats. Other machines and files on disk are not touched."
+                ? "Deletes the selected computer's checkout entries and their chats. Other computers and files on disk are not touched."
                 : group.memberProjects.length > 1
-                  ? `Deletes all ${group.memberProjects.length} checkout entries and their chats on every machine. Files on disk are not touched.`
+                  ? `Deletes all ${group.memberProjects.length} checkout entries and their chats on every computer. Files on disk are not touched.`
                   : "Deletes the project entry and its chats. Files on disk are not touched."
             }
             control={

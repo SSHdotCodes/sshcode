@@ -1,5 +1,6 @@
 import { resolveTurnModelSelection, applyHarnessDefaults } from "../harnessDefaults.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -73,6 +74,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   options: {
     readonly config?: Partial<AntigravitySettings>;
     readonly enabled?: boolean;
+    readonly cliInstance?: { readonly id: string; readonly home: string };
     readonly environment?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
   } = {},
 ) {
@@ -83,8 +85,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const nodePath = yield* HostProcess.ExecutablePath;
   const baseEnv = yield* HostProcess.Environment;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-driver-" });
-  const home = path.join(root, "home");
-  const instanceId = ProviderInstanceId.make(path.basename(root));
+  const cliInstance = options.cliInstance;
+  const home = cliInstance?.home ?? path.join(root, "home");
+  const instanceId = ProviderInstanceId.make(cliInstance?.id ?? path.basename(root));
   const mockAgentPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
   );
@@ -97,10 +100,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     name: string,
     options: {
       readonly loginRequired?: boolean;
+      readonly browserUrls?: readonly string[];
       /** `data` of the agent's "Internal error" response to `session/new`. */
       readonly newSessionErrorData?: unknown;
       readonly omitModelOptions?: boolean;
       readonly initialMode?: string;
+      /** Answers a model it does not know as agy does: invalid params. */
+      readonly refusesModels?: boolean;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -113,8 +119,27 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       executablePath,
       [
         "#!/bin/sh",
+        ...(cliInstance
+          ? [
+              'if [ "$1" = --version ]; then echo 1.5.32; exit; fi',
+              'if [ "$1" = -p ] && [ "$2" = /usage ]; then',
+              `  if [ "$HOME" != ${shellQuote(home)} ]; then`,
+              '    [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = true ] || exit 2',
+              "  fi",
+              '  exec cat "$HOME/.gemini/antigravity-cli/usage.json"',
+              "fi",
+            ]
+          : []),
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
+          : []),
+        ...(options.browserUrls
+          ? [
+              `opener=$(command -v ${hostPlatform === "darwin" ? "open" : "xdg-open"})`,
+              // Never fall through to an actual desktop opener if the shim is missing.
+              'case "$opener" in "$TMPDIR"/browser/*) ;; *) exit 3 ;; esac',
+              ...options.browserUrls.map((url) => `"$opener" ${shellQuote(url)} 2>/dev/null`),
+            ]
           : []),
         ...(options.newSessionErrorData === undefined
           ? []
@@ -131,6 +156,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         ...(options.initialMode === undefined
           ? []
           : [`export T3_ACP_INITIAL_MODE=${shellQuote(options.initialMode)}`]),
+        ...(options.refusesModels ? ["export T3_ACP_FAIL_SET_CONFIG_OPTION=1"] : []),
         `exec ${shellQuote(nodePath)} ${shellQuote(mockAgentPath)} "$@"`,
         "",
       ].join("\n"),
@@ -156,7 +182,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     beforeAcquire: Effect.Effect<void>;
     afterRelease: Effect.Effect<void>;
   } = {
-    selected: first,
+    selected: cliInstance ? { ...first, harnessPath: null } : first,
     failResolution: false,
     beforeAcquire: Effect.void,
     afterRelease: Effect.void,
@@ -166,6 +192,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const released = yield* Queue.unbounded<string | null>();
   const launches: Array<{
     command: string;
+    path: string | undefined;
     args: ReadonlyArray<string>;
     cwd: string | undefined;
     extendEnv: boolean | undefined;
@@ -225,6 +252,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       const environment = command.options.env ?? {};
       launches.push({
         command: command.command,
+        path: environment.PATH,
         args: command.args,
         cwd: command.options.cwd,
         extendEnv: command.options.extendEnv,
@@ -352,6 +380,232 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  it.effect.skipIf(hostPlatform !== "darwin" && hostPlatform !== "linux")(
+    "only prepends the private browser shim for explicit agy sign-in and removes it afterwards",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const onboarding = "http://127.0.0.1:51233/onboarding?login=true&acpOnboarding=1";
+        const google =
+          "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=http://localhost:51234/auth/callback";
+        h.controls.selected = {
+          ...(yield* h.makeExecutable("signed out agy", { browserUrls: [onboarding, google] })),
+          harnessPath: null,
+        };
+        const auth = h.instance.auth!;
+        yield* auth.start("settings");
+        const states = yield* auth.subscribe("settings").pipe(
+          Stream.takeUntil((state) => state.phase === "succeeded" || state.phase === "failed"),
+          Stream.runCollect,
+        );
+        expect(states.flatMap((state) => state.authorizationUrl ?? [])).toEqual([
+          `${onboarding}&useWebSocket=false`,
+          google,
+        ]);
+        expect(states.at(-1)?.phase).toBe("succeeded");
+        const signIn = h.launches.find((launch) => launch.args.includes("acp"));
+        const directory = signIn?.path?.split(":")[0];
+        expect(directory).toBeTruthy();
+        expect(directory).not.toBe(h.instancePath.split(":")[0]);
+        expect(signIn?.path).toBe(`${directory}:${h.instancePath}`);
+        expect(yield* h.fs.exists(directory!)).toBe(false);
+
+        h.controls.selected = { ...h.first, harnessPath: null };
+        yield* h.refresh();
+        expect(h.launches.at(-1)?.path).toBe(h.instancePath);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "keeps Google CLI usage and sign-in separate when instances share a host home",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "agy-shared-home-" });
+        const account = (id: string) =>
+          makeHarness({ cliInstance: { id, home } }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+          );
+        const personal = yield* account("antigravity");
+        const other = yield* account("antigravity_pro");
+        const signIn = (geminiDir: string, remaining: number) =>
+          Effect.gen(function* () {
+            const dir = path.join(geminiDir, "antigravity-cli");
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(path.join(dir, "antigravity-oauth-token"), "fixture");
+            const buckets = [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: remaining },
+            ];
+            yield* fs.writeFileString(
+              path.join(dir, "usage.json"),
+              JSON.stringify({
+                status: "SUCCESS",
+                command: { name: "usage", data: { groups: [{ buckets }] } },
+              }),
+            );
+          });
+        const read = (h: typeof personal) =>
+          Effect.gen(function* () {
+            yield* h.instance.snapshot.refreshUsage!;
+            return (yield* h.instance.snapshot.getSnapshot).usageLimits?.windows.map(
+              (window) => window.usedPercent,
+            );
+          });
+        yield* signIn(path.join(home, ".gemini"), 0.75);
+        // The previous managed ACP login is separate from agy's login.
+        yield* other.createSavedSignIn(false);
+        expect(yield* read(personal)).toEqual([25]);
+        expect(yield* read(other)).toEqual([]);
+        expect((yield* other.instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+        yield* signIn(other.profileDirectory, 0.25);
+        yield* other.refresh();
+        expect(yield* read(other)).toEqual([75]);
+        expect(yield* read(personal)).toEqual([25]);
+        expect(other.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          other.profileDirectory,
+        ]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "keeps Google CLI usage and sign-in separate when instances share a custom home, while keeping default and separate-home controls",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const hostHome = yield* fs.makeTempDirectoryScoped({ prefix: "agy-host-home-" });
+        const sharedCustomHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "agy-custom-shared-",
+        });
+        const separateHomeA = yield* fs.makeTempDirectoryScoped({ prefix: "agy-custom-sep-a-" });
+        const separateHomeB = yield* fs.makeTempDirectoryScoped({ prefix: "agy-custom-sep-b-" });
+        const envFor = (homeDir: string) => [
+          { name: "HOME", value: homeDir, sensitive: false } as const,
+        ];
+        const providerInstances = {
+          antigravity: { driver: "antigravity" as const },
+          antigravity_a: {
+            driver: "antigravity" as const,
+            environment: envFor(sharedCustomHome),
+          },
+          antigravity_b: {
+            driver: "antigravity" as const,
+            environment: envFor(sharedCustomHome),
+          },
+          antigravity_sep_a: {
+            driver: "antigravity" as const,
+            environment: envFor(separateHomeA),
+          },
+          antigravity_sep_b: {
+            driver: "antigravity" as const,
+            environment: envFor(separateHomeB),
+          },
+        };
+        const existingHost = yield* ProviderHost.ProviderHost;
+        const customSettings = yield* ServerSettings.ServerSettingsService.pipe(
+          Effect.provide(ServerSettings.layerTest({ providerInstances })),
+        );
+        const customHost = ProviderHost.ProviderHost.of({
+          ...existingHost,
+          settings: {
+            ...existingHost.settings,
+            get: customSettings.getSettings,
+            withSnapshot: customSettings.withSettingsSnapshot,
+          },
+        });
+        const account = (id: string, homeDir: string) =>
+          makeHarness({ cliInstance: { id, home: homeDir } }).pipe(
+            Effect.provideService(ProviderHost.ProviderHost, customHost),
+            Effect.provideService(HostProcess.HomeDirectory, hostHome),
+          );
+        const signIn = (geminiDir: string, remaining: number) =>
+          Effect.gen(function* () {
+            const dir = path.join(geminiDir, "antigravity-cli");
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(path.join(dir, "antigravity-oauth-token"), "fixture");
+            const buckets = [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: remaining },
+            ];
+            yield* fs.writeFileString(
+              path.join(dir, "usage.json"),
+              JSON.stringify({
+                status: "SUCCESS",
+                command: { name: "usage", data: { groups: [{ buckets }] } },
+              }),
+            );
+          });
+        const read = (h: Effect.Success<ReturnType<typeof account>>) =>
+          Effect.gen(function* () {
+            yield* h.instance.snapshot.refreshUsage!;
+            return (yield* h.instance.snapshot.getSnapshot).usageLimits?.windows.map(
+              (window) => window.usedPercent,
+            );
+          });
+
+        // Two non-default instances sharing an explicit custom home != hostHome.
+        const accountA = yield* account("antigravity_a", sharedCustomHome);
+        const accountB = yield* account("antigravity_b", sharedCustomHome);
+        // A login in the shared custom home must not sign in either isolated instance.
+        yield* signIn(path.join(sharedCustomHome, ".gemini"), 0.9);
+        expect(yield* read(accountA)).toEqual([]);
+        expect(yield* read(accountB)).toEqual([]);
+        expect((yield* accountA.instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+        expect((yield* accountB.instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+
+        // Signing in A into its private CLI root leaves B signed out.
+        yield* signIn(accountA.profileDirectory, 0.75);
+        yield* accountA.refresh();
+        expect(yield* read(accountA)).toEqual([25]);
+        expect(yield* read(accountB)).toEqual([]);
+        expect((yield* accountB.instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+        expect(accountA.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          accountA.profileDirectory,
+        ]);
+
+        // Signing in B into its own private CLI root gives distinct roots and readings.
+        yield* signIn(accountB.profileDirectory, 0.25);
+        yield* accountB.refresh();
+        expect(yield* read(accountB)).toEqual([75]);
+        expect(yield* read(accountA)).toEqual([25]);
+        expect(accountB.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          accountB.profileDirectory,
+        ]);
+        expect(accountA.profileDirectory).not.toBe(accountB.profileDirectory);
+
+        // Control 1: default instance keeps its normal login on hostHome.
+        const defaultAccount = yield* account("antigravity", hostHome);
+        yield* signIn(path.join(hostHome, ".gemini"), 0.5);
+        yield* defaultAccount.refresh();
+        expect(yield* read(defaultAccount)).toEqual([50]);
+        expect(defaultAccount.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+        ]);
+
+        // Control 2: genuinely separate custom homes keep their own HOME/.gemini logins.
+        const separateA = yield* account("antigravity_sep_a", separateHomeA);
+        const separateB = yield* account("antigravity_sep_b", separateHomeB);
+        yield* signIn(path.join(separateHomeA, ".gemini"), 0.75);
+        yield* signIn(path.join(separateHomeB, ".gemini"), 0.25);
+        yield* separateA.refresh();
+        yield* separateB.refresh();
+        expect(yield* read(separateA)).toEqual([25]);
+        expect(yield* read(separateB)).toEqual([75]);
+        expect(separateA.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+        ]);
+        expect(separateB.launches.find((launch) => launch.args[0] === "acp")?.args).toEqual([
+          "acp",
+        ]);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect.skipIf(windowsHost)("loads the catalog from a saved Google sign-in at startup", () =>
     Effect.gen(function* () {
       for (const cli of [false, true]) {
@@ -549,6 +803,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           runtimePolicy: cliPolicy,
         });
         expect(h.launches.at(-1)?.args).toEqual(["acp"]);
+        expect(h.launches.at(-1)?.path).toBe(h.instancePath);
         expect(
           (yield* h.readRequests)
             .slice(requestsBefore)
@@ -894,11 +1149,14 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
 
           h.controls.selected = h.first;
           yield* resume(selected).pipe(Effect.scoped);
+          h.controls.selected = yield* h.makeExecutable("refusing", { refusesModels: true });
           const removed = yield* resume("gemini-removed").pipe(Effect.flip, Effect.scoped);
           expect(removed).toMatchObject({ cause: { _tag: "AcpModelSelectionError" } });
           const requests = (yield* h.readRequests).slice(requestCount);
           expect(requests.filter((request) => request.params?.configId === "model")).toMatchObject([
             { params: { sessionId: "saved-thread", value: selected } },
+            // Its own list may be older than the model, so agy is asked.
+            { params: { sessionId: "saved-thread", value: "gemini-removed" } },
           ]);
           expect(requests.some((request) => request.method === "session/prompt")).toBe(false);
         }),
@@ -1111,7 +1369,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             { instanceId: h.instance.instanceId, model, ...(options && { options }) },
             [refreshed],
             defaults,
-          );
+          )!;
         yield* start(pick("gemini-test-high"));
         const xhighSelection = pick("gemini-test-low", [{ id: "thought_level", value: "xhigh" }]);
         const nativeSessionId = yield* start(xhighSelection);

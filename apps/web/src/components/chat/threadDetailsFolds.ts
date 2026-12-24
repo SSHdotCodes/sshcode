@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "../../lib/storage";
+import { windowLayoutStorage } from "../../lib/storage";
 
 /** One fold per chat details section: what it keeps behind a tap. */
 export type ThreadDetailsFoldId = "automations" | "agents" | "limits" | "usage";
@@ -27,9 +27,7 @@ export const useThreadDetailsFolds = create<{
     }),
     {
       name: "t3code:thread-details-folds:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
+      storage: createJSONStorage(windowLayoutStorage),
       partialize: (state) => ({ open: state.open }) as typeof state,
     },
   ),

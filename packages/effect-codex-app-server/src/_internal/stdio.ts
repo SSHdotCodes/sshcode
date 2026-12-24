@@ -1,6 +1,8 @@
 import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
+import * as Channel from "effect/Channel";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
@@ -90,4 +92,50 @@ export const makeTerminationError = (
             diagnosis: reason,
           }),
       ),
+  });
+
+/**
+ * Runs `f` on everything the stream emits, until the stream ends or `end` completes. Work already
+ * started is finished, with one more chunk if it had arrived by then.
+ *
+ * `Stream.interruptWhen` means the same, but hands every chunk from one fiber to another. For an
+ * agent that streams its answer, that costs more than reading the line. (Also in effect-acp.)
+ */
+export const runForEachUntil = <A, E, R, E2, R2>(
+  stream: Stream.Stream<A, E, R>,
+  end: Effect.Effect<void>,
+  f: (value: A) => Effect.Effect<void, E2, R2>,
+): Effect.Effect<void, E | E2, R | R2> =>
+  Effect.suspend(() => {
+    let handling = false;
+    let ended = false;
+    let readLast = false;
+    const idle = Latch.makeUnsafe(false);
+    const read = Stream.toChannel(stream).pipe(
+      Channel.runForEachWhile((chunk) => {
+        handling = true;
+        return Effect.map(
+          chunk.length === 1 ? f(chunk[0]) : Effect.forEach(chunk, f, { discard: true }),
+          () => {
+            handling = false;
+            if (!ended) return true;
+            if (readLast) return false;
+            readLast = true;
+            idle.openUnsafe();
+            return true;
+          },
+        );
+      }),
+    );
+    const stop = Effect.gen(function* () {
+      yield* end;
+      ended = true;
+      if (!handling) return;
+      yield* idle.await;
+      // This continues inside the reader's own step. Let the reader look for that last chunk first.
+      yield* Effect.yieldNow;
+      // The last chunk ends the reader itself.
+      if (handling) return yield* Effect.never;
+    });
+    return Effect.raceFirst(read, stop);
   });

@@ -113,6 +113,18 @@ describe("forecast", () => {
     expect(poolForecast(own, friday)).toMatchObject({ kind: "lasts", windowId: "gemini-weekly" });
     const shared = windows.find((window) => window.id === "3p-weekly")!;
     expect(borrowedPoolForecast("antigravity", shared, friday)).toMatchObject({ kind: "runsOut" });
+    // A pool nobody is using has nothing to warn about.
+    const idle = pool([
+      {
+        ...google,
+        limits: {
+          ...google.limits,
+          windows: google.limits.windows.map((window) => ({ ...window, recentUsageFlat: true })),
+        },
+      },
+    ]).windows.find((window) => window.id === "3p-weekly")!;
+    expect(poolForecast([idle], friday)).toMatchObject({ kind: "steady" });
+    expect(borrowedPoolForecast("antigravity", idle, friday)).toBeNull();
     // Gemini's own limit and other providers' limits never get the shared-pool line.
     expect(borrowedPoolForecast("antigravity", own[0]!, friday)).toBeNull();
     expect(headlineWindows("claudeAgent", windows)).toHaveLength(2);
@@ -474,5 +486,50 @@ describe("bankedResetTip", () => {
     const tip = bankedResetTip({ windows: [session, weekly(5)], resetCredits: banked() }, now);
     expect(tip?.kind).toBe("notNeeded");
     expect(bankedResetMomentText(tip)).toBeNull();
+  });
+
+  it("measures average pace from restartedAt after a mid-period banked reset", () => {
+    // Week opened Fri Dec 11 11 PM, resets Fri Dec 18 11 PM.
+    // Banked reset redeemed Mon Dec 14 11 PM (4 days / 96h left).
+    const restartedAt = new Date(at(14, 23)).toISOString();
+    // 2 hours after banked reset (under 10% of the 4-day restarted span): holds back average forecast.
+    const earlyNow = at(15, 1);
+    expect(usageWindowForecast({ ...weekly(15), restartedAt }, earlyNow)).toBeNull();
+    // 12 hours after banked reset (12.5% of 4-day span), 40% already spent: runs out before Friday's reset
+    // (without restartedAt, 40% over 84h since Friday would falsely claim "lasts").
+    const laterNow = at(15, 11);
+    expect(usageWindowForecast({ ...weekly(40), restartedAt }, laterNow)).toMatchObject({
+      kind: "runsOut",
+      pace: "average",
+    });
+  });
+
+  it("handles month-end monthly resets without overflow and formats default clock in 12-hour time", () => {
+    // Resets March 31 (previous calendar month is Feb 28: 31 days long, not March 3).
+    const mar31 = Date.parse("2026-03-31T15:00:00.000Z");
+    const mar20 = Date.parse("2026-03-20T15:00:00.000Z");
+    const forecast = usageWindowForecast(
+      {
+        id: "monthly",
+        kind: "monthly",
+        label: "Monthly",
+        usedPercent: 80,
+        resetsAt: new Date(mar31).toISOString(),
+      },
+      mar20,
+    );
+    expect(forecast?.kind).toBe("runsOut");
+    const soon = usageWindowForecast(
+      {
+        id: "session",
+        kind: "session",
+        label: "Session",
+        usedPercent: 100,
+        windowDurationMins: 300,
+        resetsAt: new Date(at(13, 14)).toISOString(),
+      },
+      at(13, 10),
+    )!;
+    expect(describeLimitForecast(soon, at(13, 10)).text).toMatch(/\b(AM|PM)\b/i);
   });
 });

@@ -331,25 +331,34 @@ it.effect(
 );
 
 it.effect(
-  "foreign Origin is refused before M2 and the 21st M1 is limited independently for each peer table",
+  "foreign Origin is refused before M2 and a burst of junk M1s on loopback does not lock out the real device",
   () =>
     withCore(
       Effect.gen(function* () {
+        const enrollment = yield* Enrollment.E2eEnrollment;
         const { typedCode } = yield* startTyped;
         const key = yield* identity();
         const foreign = yield* open(typedCode, key, { origin: "https://foreign.example" }).pipe(
           Effect.flip,
         );
         expect(foreign).toMatchObject({ reason: "origin" });
-        const completed = yield* Effect.forEach(Array.from({ length: 20 }), () =>
-          open(typedCode, key),
+        // More than the old BURST (20/s) of junk M1s within the same instant on loopback.
+        yield* Effect.forEach(Array.from({ length: 50 }), () =>
+          Effect.scoped(
+            Effect.acquireRelease(
+              enrollment.begin({
+                message1: primitives.randomBytes(48),
+                peer: "loopback",
+                route: "loopback",
+              }),
+              (handshake) => Effect.sync(handshake.close),
+            ).pipe(Effect.ignore),
+          ),
         );
-        expect(completed.length).toBe(20);
-        const limited = yield* open(typedCode, key).pipe(Effect.flip);
-        expect(limited).toMatchObject({ reason: "limited" });
-        yield* open(typedCode, key, { peer: "remote" });
-        yield* TestClock.adjust("1 second");
-        yield* open(typedCode, key);
+        const real = yield* open(typedCode, key);
+        const result = yield* real.server.finish(real.message3, allowed);
+        result.noise.transport.close();
+        expect(result.status).toBe("accepted");
       }),
     ).pipe(Effect.provide(filesystem)),
 );

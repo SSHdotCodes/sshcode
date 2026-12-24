@@ -1,9 +1,13 @@
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
 import { parseModelRef } from "@t3tools/shared/modelRefs";
 export {
+  favoriteIdentity,
   favoriteModelOptions,
   favoriteToFirst,
+  pendingFavoritesAtom,
   planModelFavoriteToggle,
+  setModelFavorite,
+  withPendingFavorites,
 } from "@t3tools/client-runtime/model-favorites";
 
 /** Current-model controls lead browsing; an active search leads with its results. */

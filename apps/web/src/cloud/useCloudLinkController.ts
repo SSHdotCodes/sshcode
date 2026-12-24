@@ -164,7 +164,7 @@ export function useCloudLinkController(targetOverride?: CloudLinkTarget | null) 
     };
     const target = primaryCloudLinkState.target;
     if (!target) {
-      reportFailure(new Error("Local environment is not ready yet."));
+      reportFailure(new Error("This computer is not ready yet."));
       return false;
     }
     const environmentId = EnvironmentId.make(target.environmentId);

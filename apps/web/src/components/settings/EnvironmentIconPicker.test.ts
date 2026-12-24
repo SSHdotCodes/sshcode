@@ -21,7 +21,7 @@ describe("resolveEnvironmentIconPickerLock", () => {
         serverConfig: config(undefined),
         operateAccess: "denied",
       }),
-    ).toMatch(/too old/);
+    ).toMatch(/Update SSHCode/);
   });
 
   it("locks when the session cannot operate the environment", () => {

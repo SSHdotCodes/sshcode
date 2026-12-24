@@ -25,6 +25,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ServerConfig from "../config.ts";
@@ -84,6 +85,7 @@ const fixture = Effect.fn("fixture")(function* (
     | DeviceHost.AgentDeviceStartError,
   inspectError = false,
   installTool?: Parameters<typeof DeviceService.makeWithHosts>[3],
+  onShutdown: Effect.Effect<void> = Effect.void,
 ) {
   const settings = yield* Ref.make(DEFAULT_SERVER_SETTINGS);
   const starts: string[] = [];
@@ -189,6 +191,7 @@ const fixture = Effect.fn("fixture")(function* (
             );
           }
           if (request.url.endsWith("/shutdown")) {
+            yield* onShutdown;
             shutDown = true;
             booted = false;
             return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
@@ -371,6 +374,55 @@ describe("device setup consent", () => {
   );
 });
 
+it.effect("two chats that open the same emulator at once share one boot", () =>
+  Effect.gen(function* () {
+    const started = yield* Queue.unbounded<void>();
+    const finish = yield* Deferred.make<void>();
+    const { service, requests } = yield* fixture(
+      Queue.offer(started, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+    );
+    yield* service.configure({ enabled: true });
+    const open = (thread: string) =>
+      service
+        .open({ threadId: ThreadId.make(thread), deviceId: "Pixel_API_35", platform: "android" })
+        .pipe(Effect.forkChild);
+    const whenBooting = (thread: string) =>
+      service.subscribe.pipe(
+        Effect.flatMap((changes) =>
+          Effect.flatMap(service.state, (state) =>
+            Stream.concat(Stream.make(state), Stream.fromSubscription(changes)).pipe(
+              Stream.filter((next) =>
+                (next.bootingDevices ?? []).some((device) => device.threadId === thread),
+              ),
+              Stream.runHead,
+            ),
+          ),
+        ),
+        Effect.scoped,
+      );
+
+    const first = yield* open("first");
+    yield* Queue.take(started);
+    const second = yield* open("second");
+    yield* whenBooting("second");
+    yield* TestClock.adjust("1 second");
+    const boots = () => requests.filter((url) => url.endsWith("/boot")).length;
+    expect(boots()).toBe(1);
+    // The chat that asked first is stopped. The other one still gets its device.
+    yield* Fiber.interrupt(first);
+    expect((yield* service.state).bootingDevices).toMatchObject([{ threadId: "second" }]);
+    yield* Deferred.succeed(finish, undefined);
+
+    expect((yield* Fiber.join(second)).deviceId).toBe("emulator-5554");
+    // A list from before the boot still names the device as it was then.
+    expect((yield* Fiber.join(yield* open("third"))).deviceId).toBe("emulator-5554");
+    expect(boots()).toBe(1);
+    const state = yield* service.state;
+    expect(state.sessions.map((session) => session.threadId)).toEqual(["second", "third"]);
+    expect(state.bootingDevices).toEqual([]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("publishes boot progress and does not restore sessions after support is disabled", () =>
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>();
@@ -442,6 +494,31 @@ it.effect.each([
     expect(error.message).toContain(message);
     expect(error.message).not.toContain(diagnostic);
     expect((yield* service.state).bootingDevices).toEqual([]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("waits for an emulator that takes half a minute to stop", () =>
+  Effect.gen(function* () {
+    const { service } = yield* fixture(
+      Effect.void,
+      undefined,
+      false,
+      undefined,
+      false,
+      undefined,
+      Effect.sleep("30 seconds"),
+    );
+    yield* service.configure({ enabled: true });
+    const threadId = ThreadId.make("slow-shutdown");
+    const { deviceId } = yield* service.open({
+      threadId,
+      deviceId: "Pixel_API_35",
+      platform: "android",
+    });
+    const closing = yield* Effect.forkScoped(service.close({ threadId, deviceId, shutdown: true }));
+    yield* TestClock.adjust("30 seconds");
+    yield* Fiber.join(closing);
+    expect((yield* service.state).sessions).toEqual([]);
   }).pipe(Effect.scoped),
 );
 
@@ -890,4 +967,166 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
     Effect.scoped,
     Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), NodeServices.layer)),
   ),
+);
+
+it.effect("discovers and boots never-booted iOS simulators that expo-device-hub hides", () =>
+  Effect.gen(function* () {
+    const settings = yield* Ref.make({ ...DEFAULT_SERVER_SETTINGS, enableDeviceSupport: true });
+    const requests: string[] = [];
+    let booted = false;
+    const freshUdid = "68995BB1-9011-4D30-9059-8ABBFFC289E5";
+    const existingUdid = "E4840CAF-231B-4A97-8EAC-D62309E9EA44";
+    const watchUdid = "11111111-2222-3333-4444-555555555555";
+    const ready: DeviceHost.DeviceHostReady = {
+      nodePath: process.execPath,
+      hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
+      helpers: { serveSimAxSettings: null, serveSimCli: null },
+      run: (command, args) => {
+        if (command === "xcrun" && args[0] === "simctl") {
+          return Effect.succeed({
+            code: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              devices: {
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4": [
+                  {
+                    udid: freshUdid,
+                    name: "Fresh Cloned Simulator",
+                    state: booted ? "Booted" : "Shutdown",
+                    isAvailable: true,
+                  },
+                ],
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                  {
+                    udid: existingUdid,
+                    name: "Existing Simulator",
+                    state: "Shutdown",
+                    isAvailable: true,
+                  },
+                  {
+                    udid: "UNAVAILABLE-UDID",
+                    name: "Unavailable Simulator",
+                    state: "Shutdown",
+                    isAvailable: false,
+                  },
+                ],
+                "com.apple.CoreSimulator.SimRuntime.watchOS-13-0": [
+                  {
+                    udid: watchUdid,
+                    name: "Apple Watch",
+                    state: "Shutdown",
+                    isAvailable: true,
+                  },
+                ],
+              },
+            }),
+          });
+        }
+        return Effect.succeed({ code: 0, stdout: "", stderr: "" });
+      },
+    };
+    const host: DeviceHost.DeviceHost["Service"] = {
+      id: LOCAL_DEVICE_HOST_ID,
+      summary: Effect.succeed({
+        id: LOCAL_DEVICE_HOST_ID,
+        kind: "local",
+        label: "Local Mac",
+        platforms: [{ platform: "ios", available: true }],
+        hubInstalled: true,
+        agentDeviceInstalled: false,
+      }),
+      platformAvailability: (platform) =>
+        Effect.succeed({ platform, available: platform === "ios" }),
+      ensureReady: () => Effect.succeed(ready),
+      ensureAgentReady: () => Effect.die("Unexpected agent launch"),
+      current: Effect.succeed(ready),
+      stopAgent: Effect.void,
+      stop: Effect.void,
+    };
+    const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+      Effect.provide(NodeCrypto.layer),
+      Effect.provideService(DeviceHost.DeviceHost, host),
+      Effect.provideService(
+        ServerSettings.ServerSettingsService,
+        ServerSettings.ServerSettingsService.of({
+          modifySettings: () => Effect.die("Unexpected settings mutation"),
+          updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
+          withSettingsSnapshot: (use) => Effect.flatMap(Ref.get(settings), use),
+          start: Effect.void,
+          ready: Effect.void,
+          getSettings: Ref.get(settings),
+          getProviderPolicy: Ref.get(settings),
+          updateSettings: () => Effect.die("Unexpected settings mutation"),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.succeed(Stream.empty),
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.sync(() => {
+            requests.push(request.url);
+            if (request.url.endsWith("/api/devices/boot")) {
+              booted = true;
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({ ok: true, id: freshUdid }),
+              );
+            }
+            if (request.url.endsWith("/grid/api/start")) {
+              return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
+            }
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                simulators: [
+                  {
+                    id: existingUdid,
+                    name: "Existing Simulator",
+                    platform: "ios",
+                    version: "iOS 27.2",
+                    booted: false,
+                    physical: false,
+                  },
+                ],
+                emulators: [],
+              }),
+            );
+          }),
+        ),
+      ),
+    );
+
+    const listed = yield* service.list;
+    expect(listed.devices).toEqual([
+      {
+        hostId: LOCAL_DEVICE_HOST_ID,
+        id: existingUdid,
+        platform: "ios",
+        name: "Existing Simulator",
+        version: "iOS 27.2",
+        booted: false,
+        physical: false,
+      },
+      {
+        hostId: LOCAL_DEVICE_HOST_ID,
+        id: freshUdid,
+        platform: "ios",
+        name: "Fresh Cloned Simulator",
+        version: "iOS 27.2.iPhone19.4",
+        booted: false,
+        physical: false,
+      },
+    ]);
+
+    const session = yield* service.open({
+      threadId: ThreadId.make("thread-ios-fresh"),
+      deviceId: DeviceId.make(freshUdid),
+      platform: "ios",
+    });
+    expect(session.deviceId).toBe(freshUdid);
+    expect(requests.filter((url) => url.endsWith("/api/devices/boot"))).toHaveLength(1);
+    expect(requests.filter((url) => url.endsWith("/grid/api/start"))).toHaveLength(1);
+    expect((yield* service.state).devices.find((d) => d.id === freshUdid)?.booted).toBe(true);
+  }).pipe(Effect.scoped),
 );

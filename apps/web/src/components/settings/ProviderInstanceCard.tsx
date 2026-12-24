@@ -1064,7 +1064,7 @@ export function ProviderInstanceCard({
         tabIndex={statusDiagnostic ? 0 : undefined}
         className="shrink-0"
       >
-        {showsAccount ? "Authenticated" : summary.headline}
+        {showsAccount ? "Signed in" : summary.headline}
       </Badge>
     </ProviderStatusDiagnostic>
   );
@@ -1072,9 +1072,10 @@ export function ProviderInstanceCard({
     isAuthenticated && authEmail ? (
       <>
         <ProviderAuthEmail email={authEmail} />
-        {authLabel ? <span>· {authLabel}</span> : null}
+        {/* These wrap under a long address, so each reads as its own line without a leading dot. */}
+        {authLabel ? <span>{authLabel}</span> : null}
         {inlineStatusDetail ? (
-          <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{inlineStatusDetail}</span>
         ) : null}
       </>
     ) : inlineStatusDetail ? (
@@ -1122,7 +1123,9 @@ export function ProviderInstanceCard({
             <p
               className={cn(
                 "text-xs leading-snug",
-                versionAdvisory.emphasis === "strong" ? "text-warning" : "text-muted-foreground",
+                versionAdvisory.emphasis === "strong"
+                  ? "text-warning-foreground"
+                  : "text-muted-foreground",
               )}
             >
               {versionAdvisory.detail}
@@ -1150,7 +1153,7 @@ export function ProviderInstanceCard({
               aria-live="polite"
               className={cn(
                 "text-xs leading-snug [overflow-wrap:anywhere]",
-                updateProblem ? "text-warning" : "text-muted-foreground",
+                updateProblem ? "text-warning-foreground" : "text-muted-foreground",
               )}
             >
               {updateProgress ?? updateProblem}
@@ -1223,7 +1226,7 @@ export function ProviderInstanceCard({
               <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
               {versionAdvisoryNode}
             </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground">
               {/* The dot describes provider health, not the update in progress. */}
               {statusDotNode && !updateProgress ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
@@ -1238,7 +1241,7 @@ export function ProviderInstanceCard({
                     `Updating · ${updateProgress}`
                   ) : (
                     <>
-                      {summary.headline}
+                      {"plan" in summary ? summary.plan : summary.headline}
                       {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
                     </>
                   )}
@@ -1339,7 +1342,7 @@ export function ProviderInstanceCard({
             editorStatusNode || (urlAuthAction && onAcceptUrlAuth) ? (
               <>
                 {editorStatusNode ? (
-                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
                     {editorStatusNode}
                   </div>
                 ) : null}
@@ -1495,7 +1498,7 @@ export function ProviderInstanceCard({
         <SettingsSection variant="plain" title="Models">
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">
-              Model preferences and custom models are saved on the selected environment and shared
+              Model preferences and custom models are saved on the selected computer and shared
               across connected devices.
             </p>
             <ProviderModelsSection

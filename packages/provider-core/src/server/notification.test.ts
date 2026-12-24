@@ -4,6 +4,7 @@ import {
   NodeId,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -106,7 +107,7 @@ describe("notificationTurnItem", () => {
   const now = DateTime.makeUnsafe("2026-09-27T00:00:00.000Z");
   const threadId = ThreadId.make("thread:parent");
   const parentRunId = RunId.make("run:parent");
-  const userMessage: OrchestrationV2TurnItem = {
+  const userMessage: Extract<OrchestrationV2TurnItem, { type: "user_message" }> = {
     id: TurnItemId.make("item:delivery"),
     threadId,
     runId: RunId.make("run:delivery"),
@@ -161,6 +162,26 @@ describe("notificationTurnItem", () => {
       kind: "delegated_task",
       taskIds: [NodeId.make("a"), NodeId.make("b")],
     });
+  });
+
+  it("keeps nothing of the message it was, except the model it switched to", () => {
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "one" };
+    const modelSwitch = { from: selection, to: { ...selection, model: "two" } };
+    const plain = notificationTurnItem(userMessage, delivery(["a"]), tasks);
+    const message: typeof userMessage = {
+      ...userMessage,
+      modelSwitch,
+      context: { version: 1, records: [] },
+      senderThreadId: threadId,
+      remoteSenderThreadId: threadId,
+      senderLabel: "Other chat",
+      awaySender: { threadId, title: "Other chat" },
+      notifySenderOnCompletion: true,
+      agentWasWaiting: true,
+      steerDeliveryRunId: parentRunId,
+    };
+    const item = notificationTurnItem(message, delivery(["a"]), tasks);
+    assert.deepEqual<unknown>(item, { ...plain, modelSwitch });
   });
 
   it("opens the child thread of a single delegated task", () => {

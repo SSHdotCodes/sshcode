@@ -1,21 +1,31 @@
 import { testThreadLink } from "./McpToolAccess.testkit.ts";
 import { expect, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DeviceHostUnavailableError,
   DeviceOperationError,
   DeviceId,
+  type DeviceServiceState,
   EnvironmentId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import { McpSchema, McpServer } from "effect/ai";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import type * as DeviceHost from "../device/DeviceHost.ts";
 import * as DeviceService from "../device/DeviceService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -90,7 +100,8 @@ new DataView(png.buffer).setUint32(20, 2622);
 
 const layerDeviceServiceMock = Layer.mock(DeviceService.DeviceService)({
   state: Effect.succeed(state),
-  list: Effect.succeed(state),
+  listSoon: Effect.succeed(state),
+  listHost: () => Effect.succeed(state),
   open: (input) =>
     Effect.succeed({
       threadId: input.threadId,
@@ -234,7 +245,7 @@ it.effect.each([
 
 it.effect("rejects unavailable agent access before booting or opening a device", () => {
   const layerUnavailable = Layer.mock(DeviceService.DeviceService)({
-    list: Effect.succeed(state),
+    listHost: () => Effect.succeed(state),
     agentTarget: () =>
       Effect.fail(
         new DeviceHostUnavailableError({ hostId: "local", reason: "Agent access is disabled." }),
@@ -274,6 +285,291 @@ it.effect("rejects unavailable agent access before booting or opening a device",
     ),
   );
 });
+
+it.effect("a slow device_open says what it waits for, and the next call joins it", () =>
+  Effect.gen(function* () {
+    const installed = yield* Deferred.make<void>();
+    const booted = yield* Deferred.make<void>();
+    const calls: Array<string> = [];
+    let now: DeviceServiceState = {
+      ...state,
+      hostStatus: "installing",
+      hostStatuses: { local: { status: "installing", detail: "Installing device hub 0.10.1…" } },
+    };
+    const slowDevices = Layer.mock(DeviceService.DeviceService)({
+      state: Effect.sync(() => now),
+      listHost: () =>
+        Effect.suspend(() => {
+          calls.push("list");
+          return Deferred.await(installed).pipe(Effect.as(state));
+        }),
+      agentTarget: () => Effect.succeed(["--config", "/host.json", "--session", "s"]),
+      agentCli: Effect.succeed("/cli"),
+      open: (input) =>
+        Effect.gen(function* () {
+          calls.push("open");
+          now = { ...state, bootingDevices: [{ ...device, threadId }] };
+          yield* Deferred.await(booted);
+          now = state;
+          return {
+            threadId: input.threadId,
+            hostId: "local",
+            deviceId: input.deviceId,
+            platform: input.platform,
+            openedAt: "2026-09-08T00:00:00.000Z",
+          };
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const open = server
+        .callTool({ name: "device_open", arguments: { platform: "ios" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      const text = (result: { readonly content: ReadonlyArray<unknown> }) =>
+        (result.content[0] as { readonly text: string }).text;
+
+      const first = yield* open;
+      yield* TestClock.adjust("50 seconds");
+      expect(text(yield* Fiber.join(first))).toBe(
+        "Installing device hub 0.10.1… It goes on; call device_open again to wait for it.",
+      );
+      const second = yield* open;
+      yield* Deferred.succeed(installed, undefined);
+      yield* TestClock.adjust("50 seconds");
+      expect(text(yield* Fiber.join(second))).toBe(
+        "iPhone 17 Pro is booting. It goes on; call device_open again to wait for it.",
+      );
+      const third = yield* open;
+      yield* Deferred.succeed(booted, undefined);
+      const opened = yield* Fiber.join(third);
+      expect(opened.isError).toBe(false);
+      expect(opened.structuredContent).toMatchObject({ device: { id: "UDID-1" } });
+      expect(calls).toEqual(["list", "open"]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provide(
+        McpHttpServer.layerDeviceToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(slowDevices),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-slow-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+/** Second by second, and with a moment of real time for the hub's answer to be read. */
+const later = (seconds: number) =>
+  Effect.gen(function* () {
+    for (let second = 0; second < seconds; second++) yield* TestClock.adjust("1 second");
+    yield* TestClock.withLive(Effect.sleep("5 millis"));
+    yield* TestClock.adjust(0);
+    yield* TestClock.withLive(Effect.sleep("5 millis"));
+  });
+
+/** The real service over a hub that answers its device list as late as Apple's simulator service. */
+const busyHub = Effect.gen(function* () {
+  let listTakes: Duration.Input = 0;
+  let refuses = false;
+  let failure: string | undefined;
+  const ready = {
+    nodePath: process.execPath,
+    hub: { origin: "http://hub.test", token: Redacted.make("hub-token") },
+    agentDevice: { baseUrl: "http://agent.test", token: "test", entryPath: "/agent-device" },
+    run: () => Effect.succeed({ stdout: "", stderr: "", code: 1 }),
+    helpers: { serveSimAxSettings: null, serveSimCli: null },
+  };
+  const host: DeviceHost.DeviceHost["Service"] = {
+    id: "local",
+    summary: Effect.succeed(state.hosts[0]!),
+    platformAvailability: (platform) => Effect.succeed({ platform, available: platform === "ios" }),
+    ensureReady: () => Effect.succeed(ready),
+    ensureAgentReady: () => Effect.succeed(ready),
+    current: Effect.succeed(ready),
+    stopAgent: Effect.void,
+    stop: Effect.void,
+  };
+  const http = HttpClient.make((request) =>
+    Effect.suspend(() => {
+      const listing = request.url.endsWith("/api/devices");
+      const answer = HttpClientResponse.fromWeb(
+        request,
+        listing && refuses
+          ? new Response("down", { status: 503 })
+          : Response.json(
+              !listing
+                ? { ok: true }
+                : failure === undefined
+                  ? { simulators: [device], emulators: [] }
+                  : { simulators: [], emulators: [], errors: [{ message: failure }] },
+            ),
+      );
+      return Effect.succeed(answer).pipe(Effect.delay(listing ? listTakes : 0));
+    }),
+  );
+  const service = yield* DeviceService.makeWithHosts(new Map([["local", host]]), undefined, () =>
+    Effect.succeed("/host-config.json"),
+  ).pipe(
+    Effect.provide(NodeCrypto.layer),
+    Effect.provideService(HttpClient.HttpClient, http),
+    Effect.provide(
+      ServerSettings.layerTest({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),
+    ),
+  );
+  const layer = McpHttpServer.layerDeviceToolkit.pipe(
+    Layer.provideMerge(McpServer.McpServer.layer),
+    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provide(
+      Layer.succeed(DeviceService.DeviceService, { ...service, agentCli: Effect.succeed("/cli") }),
+    ),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-busy-" })),
+    Layer.provide(NodeServices.layer),
+  );
+  const context = yield* Layer.build(layer);
+  const call = (name: string, args: Record<string, unknown>) =>
+    McpServer.McpServer.pipe(
+      Effect.flatMap((server) => server.callTool({ name, arguments: args })),
+      Effect.provide(context),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+      Effect.provideService(McpSchema.McpServerClient, client),
+    );
+  return {
+    service,
+    /** What the agent reads `after` this long, or nothing. */
+    ask: (name: string, args: Record<string, unknown>, afterSeconds: number) =>
+      Effect.gen(function* () {
+        const fiber = yield* call(name, args).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* later(afterSeconds);
+        if (fiber.pollUnsafe() === undefined) return undefined;
+        const result = yield* Fiber.join(fiber);
+        return result.isError === true
+          ? (result.content[0] as { readonly text: string }).text
+          : (result.structuredContent as Record<string, unknown>);
+      }),
+    listTakes: (duration: Duration.Input) => void (listTakes = duration),
+    refuseLists: () => void (refuses = true),
+    failLists: (message: string) => void (failure = message),
+  };
+});
+
+it.effect("device_open waits for a busy simulator service instead of saying 'no device'", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    hub.listTakes("40 seconds");
+    // Nothing was ever listed, and the id is right.
+    expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 45)).toBe(
+      "The device is still opening. It goes on; call device_open again to wait for it.",
+    );
+    expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 44)).toMatchObject({
+      device: { id: "UDID-1" },
+    });
+    // A list that did arrive still tells a wrong id.
+    hub.listTakes(0);
+    expect(yield* hub.ask("device_open", { deviceId: "UDID-9" }, 0)).toBe(
+      "No device UDID-9 on host local. Call device_list for current ids.",
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("device_open says why the list failed, not that the device is missing", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    hub.listTakes("10 minutes");
+    expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 45)).toBe(
+      "The simulator service is busy. It goes on; call device_open again to wait for it.",
+    );
+    yield* hub.ask("device_open", { deviceId: "UDID-1" }, 44);
+    expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 10)).toBe(
+      "The simulator service is busy. Call device_open again in a minute.",
+    );
+    hub.listTakes(0);
+    hub.refuseLists();
+    expect(yield* hub.ask("device_open", { platform: "ios" }, 0)).toBe(
+      "Could not communicate with device support. Call device_open again in a minute.",
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("device_list and the Device panel keep the last known list while a new one is slow", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    hub.listTakes("40 seconds");
+    // Nothing known yet: still finding devices, not "none found".
+    expect(yield* hub.ask("device_list", {}, 20)).toMatchObject({
+      devices: [],
+      hostStatuses: {
+        local: {
+          status: "starting",
+          detail: "The simulator service is busy. List again in a moment.",
+        },
+      },
+    });
+    yield* later(25);
+    const listed = yield* hub.service.state;
+    expect(listed).toMatchObject({ hostStatus: "ready", devices: [{ id: "UDID-1" }] });
+    expect(listed.hostStatusDetail).toBeUndefined();
+
+    expect(yield* hub.ask("device_list", {}, 20)).toMatchObject({
+      devices: [{ id: "UDID-1" }],
+      hostStatuses: {
+        local: {
+          status: "ready",
+          detail: "The simulator service is busy. This list may be old. List again in a moment.",
+        },
+      },
+    });
+    expect(yield* hub.service.state).toMatchObject({
+      hostStatus: "ready",
+      hostStatusDetail: "The simulator service is busy. This list may be old.",
+      devices: [{ id: "UDID-1" }],
+    });
+    yield* later(25);
+    expect((yield* hub.service.state).hostStatusDetail).toBeUndefined();
+
+    // One that never comes leaves the old list too, and says so.
+    hub.refuseLists();
+    expect(yield* hub.ask("device_list", {}, 40)).toMatchObject({
+      devices: [{ id: "UDID-1" }],
+    });
+    yield* later(45);
+    expect(yield* hub.service.state).toMatchObject({
+      hostStatus: "ready",
+      hostStatusDetail: "Could not communicate with device support. This list may be old.",
+      devices: [{ id: "UDID-1" }],
+    });
+    // Switched off while a list is under way, it stays off.
+    hub.listTakes("40 seconds");
+    const listing = yield* hub.service.list.pipe(Effect.forkChild({ startImmediately: true }));
+    yield* hub.service.configure({ enabled: false });
+    yield* later(45);
+    yield* Fiber.join(listing);
+    expect(yield* hub.service.state).toMatchObject({ hostStatus: "disabled", hostStatuses: {} });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a list the hub could not read does not empty the one shown", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    yield* hub.ask("device_list", {}, 1);
+    hub.failLists("CoreSimulatorService connection became invalid.");
+    expect(yield* hub.ask("device_list", {}, 1)).toMatchObject({
+      devices: [{ id: "UDID-1" }],
+      hostStatuses: {
+        local: {
+          status: "ready",
+          detail: "CoreSimulatorService connection became invalid. This list may be old.",
+        },
+      },
+    });
+  }).pipe(Effect.scoped),
+);
 
 it.effect("refuses all device_* tools (including shutdown and remote hosts) for linked chats", () =>
   Effect.scoped(
@@ -335,10 +631,15 @@ it.effect("refuses all device_* tools (including shutdown and remote hosts) for 
       });
       const spyDevices = Layer.mock(DeviceService.DeviceService)({
         state: Effect.succeed(state),
-        list: Effect.sync(() => {
+        listSoon: Effect.sync(() => {
           deviceCalls.push("list");
           return state;
         }),
+        listHost: () =>
+          Effect.sync(() => {
+            deviceCalls.push("list");
+            return state;
+          }),
         open: (input) =>
           Effect.sync(() => {
             const hostId = input.hostId ?? "local";

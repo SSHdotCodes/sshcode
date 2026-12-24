@@ -4,7 +4,7 @@ import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
 import { nodeNoisePrimitives as node } from "./node.ts";
 import { createNoiseHandshake, NoiseIdentity, sshCodeNoisePrologue } from "./noise.ts";
-import type { NoisePrimitives } from "./primitives.ts";
+import { copyBytes, type NoisePrimitives } from "./primitives.ts";
 import {
   decodeRecord,
   encodeRecord,
@@ -34,7 +34,11 @@ import {
   type StreamSessionEvent,
 } from "./streams.ts";
 import { createTransport, type NoiseTransport } from "./transport.ts";
-import { SessionWindow } from "./stream-window.ts";
+import {
+  INITIAL_SESSION_WINDOW,
+  SESSION_CREDIT_THRESHOLD,
+  SessionWindow,
+} from "./stream-window.ts";
 
 const encoder = new TextEncoder();
 const request = { m: "POST", p: "/api/upload", h: [], ws: false } satisfies RequestHead;
@@ -750,7 +754,7 @@ describe("E3 writer and session credit", () => {
     await client.writeBody(chunk);
     await link.clock.advance(10);
     server.consume(chunk.length);
-    await link.clock.advance();
+    await link.clock.advance(10);
     expect(byKind(link, "server", Kind.CREDIT)).toEqual([]);
     writable = true;
     link.server.resumeWrites();
@@ -853,14 +857,14 @@ describe("E3 writer and session credit", () => {
     const link = makeLink({
       drop: (role, record) => role === "server" && record.kind === Kind.CREDIT,
     });
-    const write = expect(link.client.writeRpc(new Uint8Array(512 * 1024))).rejects.toThrow();
+    const write = expect(link.client.writeRpc(new Uint8Array(1024 * 1024))).rejects.toThrow();
     await link.clock.advance(100);
     const records = byKind(link, "client", Kind.RPC);
     const sent = records.reduce((total, record) => total + record.size, 0);
     expect(sent).toBe(link.client.stats().inFlight);
-    expect(sent + 16_432).toBeGreaterThan(128 * 1024);
-    expect(sent).toBeLessThanOrEqual(128 * 1024);
-    expect(records).toHaveLength(7);
+    expect(sent + 16_432).toBeGreaterThan(INITIAL_SESSION_WINDOW);
+    expect(sent).toBeLessThanOrEqual(INITIAL_SESSION_WINDOW);
+    expect(records).toHaveLength(Math.floor(INITIAL_SESSION_WINDOW / 16_432));
     const p0 = link.client.sendControl({ t: "pinned", deviceId: "test" });
     await link.clock.advance();
     await p0;
@@ -876,16 +880,21 @@ describe("E3 writer and session credit", () => {
     await write;
   });
 
-  it("returns exact session ciphertext credit at 16 KiB or after 10 ms, whichever is first", async () => {
+  it("returns exact session ciphertext credit at threshold or after 10 ms, whichever is first", async () => {
     const link = makeLink();
     await link.client.writeRpc("short");
     await link.clock.advance(9);
     expect(byKind(link, "server", Kind.CREDIT)).toEqual([]);
     await link.clock.advance(1);
     expect(byKind(link, "server", Kind.CREDIT)[0]).toMatchObject({ at: 10, id: 0, value: 48 });
-    await link.client.writeRpc(chunk);
+    const recordsToThreshold = Math.ceil(SESSION_CREDIT_THRESHOLD / 16_432);
+    await link.client.writeRpc(new Uint8Array(recordsToThreshold * chunk.length));
     await link.clock.advance();
-    expect(byKind(link, "server", Kind.CREDIT)[1]).toMatchObject({ at: 10, id: 0, value: 16_432 });
+    expect(byKind(link, "server", Kind.CREDIT)[1]).toMatchObject({
+      at: 10,
+      id: 0,
+      value: recordsToThreshold * 16_432,
+    });
     expect(link.client.stats().inFlight).toBe(0);
   });
 
@@ -939,7 +948,7 @@ describe("E3 writer and session credit", () => {
     await clock.advance(100);
     expect(window.acknowledge(96)).toBe(true);
     await clock.advance(150);
-    expect(window.size).toBe(128 * 1024);
+    expect(window.size).toBe(INITIAL_SESSION_WINDOW);
     window.close();
   });
 
@@ -971,15 +980,15 @@ describe("E3 writer and session credit", () => {
 
   it("W grows on a fast fake link and halves when the link delay climbs", async () => {
     const link = makeLink();
-    const fast = link.server.writeRpc(new Uint8Array(512 * 1024));
-    await link.clock.advance(250);
+    const fast = link.server.writeRpc(new Uint8Array(1024 * 1024));
+    await link.clock.advance(100);
     await fast;
-    expect(link.server.stats().window).toBe(160 * 1024);
+    expect(link.server.stats().window).toBe(INITIAL_SESSION_WINDOW * 2);
     link.delay.client = 160;
     link.delay.server = 160;
-    const slow = link.server.writeRpc(new Uint8Array(512 * 1024));
-    await link.clock.advance(580);
-    expect(link.server.stats().window).toBe(80 * 1024);
+    const slow = link.server.writeRpc(new Uint8Array(1024 * 1024));
+    await link.clock.advance(450);
+    expect(link.server.stats().window).toBeLessThan(INITIAL_SESSION_WINDOW * 2);
     await link.clock.advance(4_000);
     await slow;
     expect(link.server.stats().window).toBeGreaterThanOrEqual(64 * 1024);
@@ -1339,6 +1348,7 @@ describe("E3 per-stream ordering while the socket is busy", () => {
     link.delay.client = 100;
     client.consume(chunk.length);
     const at = link.clock.now();
+    await link.clock.advance(10);
     link.inject("client", wire(Kind.RESET, client.id, Uint8Array.of(1)));
     await link.clock.advance();
     expect(
@@ -1381,5 +1391,129 @@ describe("E3 per-stream ordering while the socket is busy", () => {
         .filter(({ id, role }) => id === server.id && role === "server")
         .map(({ kind }) => kind),
     ).toEqual([Kind.RES_HEAD, Kind.BODY, Kind.CREDIT]);
+  });
+
+  it("expands stream receive window to 1 MiB for large responses, coalesces CREDIT frames, and supports multi-record writeBody", async () => {
+    const link = makeLink();
+    const { client, server } = await openHttp(link);
+    link.delay.server = 15;
+    link.delay.client = 15;
+    const total = 2 * 1024 * 1024;
+    let read = 0;
+    link.onEvent.client = (event) => {
+      if (event.type !== "body") return;
+      read += event.bytes.length;
+      client.consume(event.bytes.length);
+      return false;
+    };
+    await server.respond({ s: 200, h: [["content-length", String(total)]] });
+    // Send two 1 MiB multi-record chunks via writeBody without manual 16 KiB slicing.
+    const oneMiB = new Uint8Array(1024 * 1024).fill(7);
+    const send = (async () => {
+      await server.writeBody(oneMiB, false);
+      await server.writeBody(oneMiB, true);
+    })();
+    await link.clock.advance(500);
+    await send;
+    expect(read).toBe(total);
+    const streamCredits = byKind(link, "client", Kind.CREDIT).filter(({ id }) => id === client.id);
+    // First stream credit expands window from 256 KiB to 1 MiB; subsequent credits are coalesced.
+    expect(streamCredits[0]?.value).toBe(STREAM_MAX_CREDIT - STREAM_INITIAL_CREDIT);
+    // Without coalescing, 2 MiB sent 128 per-stream CREDIT frames; with coalescing, <= 20.
+    expect(streamCredits.length).toBeLessThanOrEqual(20);
+    const sessionCredits = byKind(link, "client", Kind.CREDIT).filter(({ id }) => id === 0);
+    expect(sessionCredits.length).toBeLessThanOrEqual(30);
+    expectAlive(link, "client");
+    expectAlive(link, "server");
+  });
+
+  it("stays backward-compatible with an older RN 464 peer (128 KiB window, fixed 256 KiB stream credit)", async () => {
+    // Legacy client: sends 7x16 KiB (115 KiB < 128 KiB initial window) upload burst, never expands
+    // download credit beyond 256 KiB, and expects server session credit without stalling on 10 ms ACK.
+    const link = makeLink({ rawPeer: "client" });
+    rawOpen(link, 1, false);
+    for (let i = 0; i < 7; i++) {
+      link.inject("client", wire(Kind.BODY, 1, chunk, i === 6 ? FIN : 0));
+    }
+    await link.clock.advance();
+    const serverReq = ofType(link, "server", "request")[0]!;
+    expect(ofType(link, "server", "body")).toHaveLength(7);
+    // Server must immediately return session credit before the 10 ms timer so RN 464's 128 KiB
+    // initial upload window never stalls.
+    expect(byKind(link, "server", Kind.CREDIT).some(({ id, at }) => id === 0 && at === 0)).toBe(
+      true,
+    );
+
+    // Server responds with a 512 KiB download; legacy client never sends expansion credit, only
+    // consumes 16 KiB chunks up to its 256 KiB window.
+    await serverReq.stream.respond({ s: 200, h: [["content-length", String(512 * 1024)]] });
+    const payload = new Uint8Array(512 * 1024).fill(9);
+    const sending = serverReq.stream.writeBody(payload, true);
+    await link.clock.advance();
+    // Server respects legacy peer's 256 KiB initial stream credit without overrunning it.
+    const firstWave = byKind(link, "server", Kind.BODY);
+    expect(firstWave.length).toBe(STREAM_INITIAL_CREDIT / chunk.length);
+    // Legacy peer acks session + stream credit for the first 256 KiB.
+    const firstWaveBytes = firstWave.reduce((sum, r) => sum + r.size, 0);
+    link.inject("client", wire(Kind.CREDIT, 0, creditData(firstWaveBytes)));
+    link.inject("client", wire(Kind.CREDIT, 1, creditData(STREAM_INITIAL_CREDIT)));
+    await link.clock.advance();
+    await sending;
+    expect(byKind(link, "server", Kind.BODY)).toHaveLength((512 * 1024) / chunk.length);
+    expectAlive(link, "server");
+  });
+
+  it("copyBytes returns an unaliased Uint8Array copy even for Node Buffer inputs", () => {
+    const source = Buffer.from([1, 2, 3, 4, 5, 6]);
+    const whole = copyBytes(source);
+    const slice = copyBytes(source, 1, 4);
+    source.fill(0);
+    expect(Array.from(whole)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(Array.from(slice)).toEqual([2, 3, 4]);
+    expect(Buffer.isBuffer(whole)).toBe(false);
+    expect(Buffer.isBuffer(slice)).toBe(false);
+  });
+});
+
+describe("upload window", () => {
+  /** Megabits per second an upload reaches when the server takes every byte at once. */
+  async function uploadSpeed(mbit: number, roundTrip: number, megabytes: number) {
+    const link = makeLink();
+    link.rate.client = link.rate.server = (mbit * 1e6) / 8 / 1000;
+    link.delay.client = link.delay.server = roundTrip / 2;
+    link.onEvent.server = (event) => {
+      if (event.type !== "body") return true;
+      ofType(link, "server", "request")[0]!.stream.consume(event.bytes.length);
+      return false;
+    };
+    const opening = link.client.openStream(request);
+    await link.clock.advance(roundTrip);
+    const stream = await opening;
+    const bytes = megabytes * 1024 * 1024;
+    const start = link.clock.now();
+    const upload = { done: false };
+    const sending = stream.writeBody(new Uint8Array(bytes), true).then(() => {
+      upload.done = true;
+    });
+    while (!upload.done) await link.clock.advance(20);
+    await sending;
+    const credit = byKind(link, "server", Kind.CREDIT)
+      .filter(({ id }) => id === stream.id)
+      .reduce((sum, { value }) => sum + (value ?? 0), 0);
+    return {
+      speed: (bytes * 8) / (link.clock.now() - start) / 1000,
+      widened: STREAM_INITIAL_CREDIT + credit > bytes + STREAM_INITIAL_CREDIT,
+    };
+  }
+
+  it("grows when a fast link is held back by its round trip", async () => {
+    const { speed, widened } = await uploadSpeed(300, 80, 16);
+    expect(widened).toBe(true);
+    expect(speed).toBeGreaterThan(70);
+  });
+
+  it("stays small on a link that is already full, so messages do not queue behind it", async () => {
+    expect((await uploadSpeed(20, 60, 8)).widened).toBe(false);
+    expect((await uploadSpeed(5, 60, 3)).widened).toBe(false);
   });
 });

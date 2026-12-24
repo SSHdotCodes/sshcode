@@ -41,7 +41,9 @@ const claude = provider("claudeAgent", "claudeAgent", [
 ]);
 const grok = provider("grok_grok_build", "grok", [{ slug: "grok-4.7", name: "Grok 4.7" }]);
 const kimi = provider("kimi", "acp", [{ slug: "kimi-k3", name: "Kimi K3" }]);
-const workstation = provider("workstation_opencode", "opencode", [{ slug: "workstation-1", name: "Workstation 1" }]);
+const workstation = provider("workstation_opencode", "opencode", [
+  { slug: "workstation-1", name: "Workstation 1" },
+]);
 
 const settings = {
   ...DEFAULT_UNIFIED_SETTINGS,
@@ -180,6 +182,55 @@ describe("continueOnModelCandidates", () => {
       failedInstanceId: ProviderInstanceId.make("claudeAgent"),
     });
     expect(bothOut.map((candidate) => candidate.label)).toEqual(["GPT-6.1-Sol"]);
+
+    // A model whose account is already limited in usageLimits (even without recentFailure)
+    // is skipped in history and default fallbacks, while unaffected models stay offered.
+    const limitedCodex = provider(
+      "codex",
+      "codex",
+      [{ slug: "gpt-6.1-sol", name: "GPT-6.1-Sol" }],
+      {
+        usageLimits: {
+          checkedAt: "2026-11-16T12:00:00.000Z",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 97,
+              limited: true,
+              resetsAt: "2026-11-18T12:00:00.000Z",
+            },
+          ],
+        },
+      },
+    );
+    const afterSkippingLimited = continueOnModelCandidates({
+      ...input,
+      providers: [
+        limitedCodex,
+        grok,
+        plan("claudeAgent", "Claude", 100),
+        plan("claudeAgent_work", "Max-2", 100),
+      ],
+      failedInstanceId: ProviderInstanceId.make("claudeAgent"),
+      history: [
+        ...input.history,
+        {
+          createdBy: "user",
+          createdAt: now - 60_000,
+          modelSelection: { instanceId: "claudeAgent_work", model: "claude-fable-5-2" },
+        },
+        {
+          createdBy: "user",
+          createdAt: now - 60_000,
+          modelSelection: { instanceId: "claudeAgent_work", model: "claude-opus-5-5" },
+        },
+      ],
+    });
+    expect(
+      afterSkippingLimited.map((candidate) => [candidate.instanceId, candidate.model]),
+    ).toEqual([["claudeAgent_work", "claude-opus-5-5"]]);
   });
 
   it.each(["disabled", "hidden"])(

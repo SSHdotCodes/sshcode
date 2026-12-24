@@ -25,6 +25,13 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 export interface CaptureCheckpointInput {
   readonly cwd: string;
   readonly checkpointRef: CheckpointRef;
+  /** More refs for the same snapshot. They are written together with the first: all or none. */
+  readonly additionalRefs?: ReadonlyArray<CheckpointRef>;
+}
+
+export interface MissingCheckpointRefsInput {
+  readonly cwd: string;
+  readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
 }
 
 export interface RestoreCheckpointInput {
@@ -75,6 +82,11 @@ export class CheckpointStore extends Context.Service<
     readonly hasCheckpointRef: (
       input: Omit<RestoreCheckpointInput, "fallbackToHead">,
     ) => Effect.Effect<boolean, CheckpointStoreError>;
+
+    /** Which of these checkpoint refs do not exist, asked in one step. */
+    readonly missingCheckpointRefs: (
+      input: MissingCheckpointRefsInput,
+    ) => Effect.Effect<ReadonlyArray<CheckpointRef>, CheckpointStoreError>;
 
     /**
      * Restore workspace and staging state to a checkpoint.
@@ -157,6 +169,16 @@ export const make = Effect.gen(function* () {
     return yield* checkpoints.hasCheckpointRef(input);
   });
 
+  const missingCheckpointRefs: CheckpointStore["Service"]["missingCheckpointRefs"] = Effect.fn(
+    "missingCheckpointRefs",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints(
+      "CheckpointStore.missingCheckpointRefs",
+      input.cwd,
+    );
+    return yield* checkpoints.missingCheckpointRefs(input);
+  });
+
   const restoreCheckpoint: CheckpointStore["Service"]["restoreCheckpoint"] = Effect.fn(
     "restoreCheckpoint",
   )(function* (input) {
@@ -192,6 +214,7 @@ export const make = Effect.gen(function* () {
     isGitRepository,
     captureCheckpoint,
     hasCheckpointRef,
+    missingCheckpointRefs,
     restoreCheckpoint,
     diffCheckpoints,
     listAuthoredPaths,

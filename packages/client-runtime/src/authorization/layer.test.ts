@@ -316,7 +316,7 @@ describe("RemoteEnvironmentAuthorization", () => {
         expect.objectContaining({
           _tag: "ConnectionBlockedError",
           reason: "configuration",
-          detail: `Connected environment ${reassignedEnvironmentId} does not match ${ENVIRONMENT_ID}.`,
+          detail: `Connected computer ${reassignedEnvironmentId} does not match ${ENVIRONMENT_ID}.`,
         }),
       );
       expect(
@@ -757,7 +757,7 @@ describe("RemoteEnvironmentAuthorization", () => {
       expect(failure).toMatchObject({
         _tag: "ConnectionBlockedError",
         reason: "authentication",
-        detail: `The environment credential is invalid. ${DPOP_UNKNOWN_HINT}`,
+        detail: `The sign-in to this computer is no longer valid. ${DPOP_UNKNOWN_HINT}`,
         traceId: "trace-auth-invalid",
       });
     }),
@@ -1319,7 +1319,7 @@ describe("RemoteEnvironmentAuthorization", () => {
   );
 
   it.effect(
-    "skips HTTP descriptor and ticket on TLS and loopback routes when upgrade headers are supported",
+    "skips HTTP descriptor and ticket only on TLS DNS-name routes when upgrade headers are supported",
     () =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({
@@ -1339,35 +1339,23 @@ describe("RemoteEnvironmentAuthorization", () => {
           expect(tls.socketUrl).toMatch(/^wss:\/\/mac\.tailnet\.ts\.net:3773\/ws\?/);
           expect(tls.socketUrl).not.toContain("wsTicket");
           expect(tls.socketHeaders).toEqual({ authorization: "Bearer secret-bearer" });
-
-          const loopback = yield* remote.authorizeBearer({
-            expectedEnvironmentId: ENVIRONMENT_ID,
-            httpBaseUrl: "http://127.0.0.1:3773",
-            wsBaseUrl: "ws://127.0.0.1:3773",
-            bearerToken: "secret-bearer",
-            connectionMethod: "direct",
-          });
-          expect(loopback.skipDescriptor).toBe(true);
-          expect(loopback.socketUrl).toMatch(/^ws:\/\/127\.0\.0\.1:3773\/ws\?/);
-          expect(loopback.socketUrl).not.toContain("wsTicket");
-          expect(loopback.socketHeaders).toEqual({ authorization: "Bearer secret-bearer" });
         }).pipe(Effect.provide(harness.layer));
         expect(harness.fetch.calls).toEqual([]);
       }),
   );
 
   it.effect(
-    "always verifies /.well-known/t3/environment on plain non-loopback HTTP even with upgrade headers",
+    "always verifies /.well-known/t3/environment on loopback, IP-literal HTTPS, and plain HTTP even with upgrade headers",
     () =>
       Effect.gen(function* () {
+        const okDescriptor = () =>
+          Response.json({
+            ...DESCRIPTOR,
+            orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          });
         const harness = yield* makeHarness({
           upgradeHeaders: true,
-          responses: [
-            Response.json({
-              ...DESCRIPTOR,
-              orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
-            }),
-          ],
+          responses: [okDescriptor(), okDescriptor(), okDescriptor(), okDescriptor()],
         });
         yield* Effect.gen(function* () {
           const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
@@ -1380,10 +1368,42 @@ describe("RemoteEnvironmentAuthorization", () => {
           });
           expect(lan.skipDescriptor).toBeUndefined();
           expect(lan.descriptor?.environmentId).toBe(ENVIRONMENT_ID);
-          expect(lan.socketHeaders).toEqual({ authorization: "Bearer lan-secret" });
+
+          const loopback = yield* remote.authorizeBearer({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            httpBaseUrl: "http://127.0.0.1:3773",
+            wsBaseUrl: "ws://127.0.0.1:3773",
+            bearerToken: "loopback-secret",
+            connectionMethod: "direct",
+          });
+          expect(loopback.skipDescriptor).toBeUndefined();
+          expect(loopback.descriptor?.environmentId).toBe(ENVIRONMENT_ID);
+
+          const tlsIp = yield* remote.authorizeBearer({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            httpBaseUrl: "https://100.127.204.68:3774",
+            wsBaseUrl: "wss://100.127.204.68:3774",
+            bearerToken: "ip-secret",
+            connectionMethod: "direct",
+          });
+          expect(tlsIp.skipDescriptor).toBeUndefined();
+          expect(tlsIp.descriptor?.environmentId).toBe(ENVIRONMENT_ID);
+
+          const tlsLocalhost = yield* remote.authorizeBearer({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            httpBaseUrl: "https://localhost:3773",
+            wsBaseUrl: "wss://localhost:3773",
+            bearerToken: "localhost-secret",
+            connectionMethod: "direct",
+          });
+          expect(tlsLocalhost.skipDescriptor).toBeUndefined();
+          expect(tlsLocalhost.descriptor?.environmentId).toBe(ENVIRONMENT_ID);
         }).pipe(Effect.provide(harness.layer));
         expect(harness.fetch.calls.map(([input]) => String(input))).toEqual([
           "http://192.168.1.50:3773/.well-known/t3/environment",
+          "http://127.0.0.1:3773/.well-known/t3/environment",
+          "https://100.127.204.68:3774/.well-known/t3/environment",
+          "https://localhost:3773/.well-known/t3/environment",
         ]);
       }),
   );

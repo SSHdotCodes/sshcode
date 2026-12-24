@@ -23,6 +23,9 @@ export const UsageLimitsInput = Schema.Struct({
     description:
       "Only this provider instance; omit to include all instances and extra usage sources.",
   }),
+  includeDetails: Schema.optional(Schema.Boolean).annotate({
+    description: "Add check times, model ids and window lengths.",
+  }),
 });
 
 // An agent choosing a provider has no use for the day-by-day rise the Usage page prices with.
@@ -57,13 +60,15 @@ const UsageLimitPace = Schema.Struct({
   unusedExpiresAt: Schema.optional(IsoDateTime),
 });
 
+// Optional below: a chat's agent gets these only with includeDetails, or when they say something.
 const Reading = Schema.Struct({
-  checkedAt: IsoDateTime,
-  stale: Schema.Boolean,
+  checkedAt: Schema.optionalKey(IsoDateTime),
+  stale: Schema.optionalKey(Schema.Boolean),
   unavailable: ServerProviderUsageLimits.fields.unavailable,
   windows: Schema.Array(
     Schema.Struct({
       ...agentWindowFields,
+      kind: Schema.optionalKey(agentWindowFields.kind),
       runOutInMinutes: Schema.optional(Schema.Number),
     }),
   ),
@@ -86,7 +91,7 @@ export const UsageLimitsResult = Schema.Struct({
   providers: Schema.Array(
     Schema.Struct({
       providerInstanceId: ProviderInstanceId,
-      driver: ProviderDriverKind,
+      driver: Schema.optionalKey(ProviderDriverKind),
       displayName: Schema.String,
       ...Reading.fields,
       accountUnavailable: Schema.optional(
@@ -98,20 +103,22 @@ export const UsageLimitsResult = Schema.Struct({
       incident: Schema.optional(Schema.String),
     }),
   ),
+  /** Instances that report no limits and have nothing else to say. */
+  withoutLimits: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   sources: Schema.Array(
     Schema.Struct({
       sourceId: Schema.String,
       kind: UsageLimitSourceSnapshot.fields.kind,
       credits: UsageLimitSourceSnapshot.fields.credits,
       displayName: Schema.String,
-      checkedAt: IsoDateTime,
-      stale: Schema.Boolean,
+      checkedAt: Schema.optionalKey(IsoDateTime),
+      stale: Schema.optionalKey(Schema.Boolean),
       unavailable: Schema.optional(Schema.String),
       accounts: Schema.Array(
         Schema.Struct({
           accountId: Schema.String,
           driver: ProviderDriverKind,
-          displayName: Schema.String,
+          displayName: Schema.optionalKey(Schema.String),
           ...Reading.fields,
         }),
       ),
@@ -378,14 +385,18 @@ export function collectUsageLimits(
       ) {
         return [];
       }
+      const signedOut = provider.auth?.status === "unauthenticated";
+      const unavailableAccount =
+        account ?? (signedOut ? { reason: "Provider is not authenticated." } : undefined);
       const displayName = provider.displayName?.trim() || String(provider.driver);
-      const limits = provider.usageLimits
-        ? reading(provider.driver, provider.usageLimits, now)
-        : {
-            checkedAt: provider.checkedAt,
-            stale: isStale(provider.checkedAt, now),
-            windows: [],
-          };
+      const limits =
+        provider.usageLimits && !signedOut
+          ? reading(provider.driver, provider.usageLimits, now)
+          : {
+              checkedAt: provider.usageLimits?.checkedAt ?? provider.checkedAt,
+              stale: signedOut ? true : isStale(provider.checkedAt, now),
+              windows: [],
+            };
       // A run that just hit the limit is fresher than the last quota probe.
       const limitedRun = activeProviderFailure(provider, now);
       const incident = incidentNote(provider.incident);
@@ -395,8 +406,8 @@ export function collectUsageLimits(
           driver: provider.driver,
           displayName,
           ...limits,
-          ...(account
-            ? { accountUnavailable: account }
+          ...(unavailableAccount
+            ? { accountUnavailable: unavailableAccount }
             : limitedRun?.kind === "usage_limit"
               ? {
                   recentLimit: {
@@ -421,12 +432,17 @@ export function collectUsageLimits(
             checkedAt: source.checkedAt,
             stale: isStale(source.checkedAt, now),
             ...(source.error === undefined ? {} : { unavailable: source.error }),
-            accounts: source.accounts.map((account) => ({
-              accountId: account.id,
-              driver: account.driver,
-              displayName: `${source.label} / ${account.id}`,
-              ...reading(account.driver, account.usageLimits, now),
-            })),
+            accounts: source.accounts.map((account, index) => {
+              const hasEmail = account.id.includes("@");
+              const accountId = hasEmail ? `account-${index + 1}` : account.id;
+              const accountLabel = hasEmail ? `Account ${index + 1}` : account.id;
+              return {
+                accountId,
+                driver: account.driver,
+                displayName: `${source.label} / ${accountLabel}`,
+                ...reading(account.driver, account.usageLimits, now),
+              };
+            }),
           }))
         : [],
   };

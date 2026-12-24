@@ -56,6 +56,7 @@ export interface RuntimeSubagent {
   readonly role: string | null;
   readonly model: string | null;
   readonly effort: string | null;
+  readonly usageLimitPause?: OrchestrationV2Subagent["usageLimitPause"];
   readonly status: RuntimeSubagentStatus;
   readonly activationCount: number;
   readonly usage: SubagentUsage | null;
@@ -167,6 +168,7 @@ function workflowMembersToRuntime(
       // Members share the run's handles: the transcript directory is what
       // makes their conversation readable, and only the run knows it.
       ...coordinator,
+      usageLimitPause: undefined,
       id: `${coordinator.id}:agent:${agent.index}`,
       kind: "workflow_agent" as const,
       title: agent.label,
@@ -212,6 +214,7 @@ export function projectedSubagentsToRuntime(
     readonly prompt: string;
     readonly model: string | null;
     readonly status: OrchestrationV2Subagent["status"];
+    readonly usageLimitPause?: OrchestrationV2Subagent["usageLimitPause"];
     readonly progress?: string | undefined;
     readonly childThreadId?: string | null | undefined;
     readonly workflow?: OrchestrationV2SubagentWorkflow | undefined;
@@ -235,6 +238,7 @@ export function projectedSubagentsToRuntime(
       model: subagent.model,
       effort: null,
       status: subagent.status,
+      usageLimitPause: subagent.usageLimitPause,
       activationCount: 1,
       usage: workflow === undefined ? null : workflowUsage(workflow),
       progress: subagent.progress ?? null,

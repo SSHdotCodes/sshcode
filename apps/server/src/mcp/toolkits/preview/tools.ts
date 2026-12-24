@@ -217,7 +217,7 @@ const PreviewEvaluateTool = browserTool(
 const PreviewWaitForTool = readonlyBrowserTool(
   Tool.make("preview_wait_for", {
     description:
-      "Wait for preview tab conditions. Matches all supplied locator, selector, text, and URL checks on tabId or your current tab.",
+      "Wait until tabId or your current tab matches every supplied locator, selector, text and URL check.",
     parameters: PreviewAutomationWaitForInput,
     success: Schema.Struct({ ...pageUrlFields, notice: Schema.optional(Schema.String) }),
     failure: PreviewToolFailure,
@@ -227,7 +227,7 @@ const PreviewWaitForTool = readonlyBrowserTool(
 
 const PreviewRecordingStartTool = safeBrowserTool(
   Tool.make("preview_recording_start", {
-    description: "Start recording a collaborative browser tab (tabId or current tab).",
+    description: "Start recording tabId or the current tab.",
     parameters: PreviewAutomationTabTargetInput,
     success: Schema.Struct({ ...PreviewAutomationRecordingStatus.fields, ...pageUrlFields }),
     failure: PreviewToolFailure,
@@ -237,8 +237,7 @@ const PreviewRecordingStartTool = safeBrowserTool(
 
 const PreviewRecordingStopTool = safeBrowserTool(
   Tool.make("preview_recording_stop", {
-    description:
-      "Stop recording a preview tab and save it locally. Transfers the compressed recording (up to 50 MiB) and returns its path.",
+    description: "Stop recording a tab, save it locally (up to 50 MiB) and return its path.",
     parameters: PreviewAutomationTabTargetInput,
     success: Schema.Struct({ ...PreviewAutomationRecordingArtifact.fields, ...pageUrlFields }),
     failure: PreviewToolFailure,

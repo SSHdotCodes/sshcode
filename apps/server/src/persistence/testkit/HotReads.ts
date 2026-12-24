@@ -134,6 +134,41 @@ export const hotReads = {
   "dispatch.queued": projectionRead((store, { threadId }) =>
     store.getMessageDispatchProjection(threadId, { queuedStart: true, needsRunHistory: false }),
   ),
+  "dispatch.result": projectionRead((store, { threadId, runId, messageId }) =>
+    store.getMessageDispatchProjection(threadId, {
+      messageId,
+      resultDeliveryOf: runId,
+      needsRunHistory: false,
+    }),
+  ),
+  "dispatch.result-accept": projectionRead((store, { threadId, messageId }) =>
+    store.getThreadRecords(threadId, ["runs", "messages", "subagents", "nodes", "attempts"], {
+      messageDelivery: { messageId },
+    }),
+  ),
+  "dispatch.result-offers": projectionRead((store, { threadId }) =>
+    store.getThreadRecords(threadId, ["runs"], { resultDeliveryRunsOnly: true }),
+  ),
+  "dispatch.scheduled-retries": projectionRead((store, { threadId }) =>
+    store.getThreadRecords(threadId, ["runs"], { scheduledRetryRunsOnly: true }),
+  ),
+  "dispatch.stop": projectionRead((store, { threadId, runId }) =>
+    store.getThreadRecords(
+      threadId,
+      ["runs", "providerThreads", "providerTurns", "attempts", "turnItems", "subagents"],
+      {
+        turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+        turnItemStatuses: ["pending", "running", "waiting"],
+        stopWork: { runIds: [runId] },
+      },
+    ),
+  ),
+  "dispatch.delegate": projectionRead((store, { threadId, runId }) =>
+    store.getThreadRecords(threadId, ["runs", "providerThreads"], {
+      runIds: [runId],
+      providerThreadRunIds: [runId],
+    }),
+  ),
   "dispatch.pending-input": projectionRead((store, { threadId }) =>
     store.getThreadRecords(threadId, ["runtimeRequests", "nodes", "turnItems"], {
       pendingRuntimeRequestControls: true,

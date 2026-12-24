@@ -143,8 +143,10 @@ export function createUseThreadAppearance(bindings: {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     surface: "list" | "header" = "list",
+    /** The chat's own fields when it is outside the live shell, such as an archived chat. */
+    fallback?: AppearanceFields | null,
   ) {
-    const shell = bindings.useShell({ environmentId, threadId });
+    const shell = bindings.useShell({ environmentId, threadId }) ?? fallback ?? null;
     const thread = shell ?? {};
     const selected = displayPicture(thread);
     const url = bindings.usePictureUrl(

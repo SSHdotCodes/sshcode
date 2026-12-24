@@ -1,29 +1,38 @@
 import { useCallback, useRef } from "react";
+import { create } from "zustand";
 import { observeResize } from "~/lib/observeResize";
 
 /**
  * The window's own buttons (side chat, panel toggles) sit fixed at the top right, over
  * whichever chat header is there. How wide they are depends on the focused chat, so a header
- * under them reads the width from this variable instead of assuming three buttons.
+ * under them asks for the width instead of assuming three buttons.
+ *
+ * Kept out of the page's CSS variables: every element inherits one set on the root, so each
+ * new chat, which has fewer buttons, restyled the whole window.
  */
-export const WORKSPACE_CONTROLS_WIDTH = "--workspace-controls-width";
+const useWorkspaceControlsStore = create<{ readonly width: string }>()(() => ({
+  width: "5.5rem",
+}));
 
-/** Room to leave at the end of a header that sits under the window's buttons. */
-export const WORKSPACE_CONTROLS_ROOM = `calc(var(${WORKSPACE_CONTROLS_WIDTH}, 5.5rem) + 0.5rem)`;
+/** The end margin of a header that sits under the window's buttons. */
+export function useWorkspaceControlsRoom(): string {
+  return `calc(${useWorkspaceControlsStore((state) => state.width)} + 0.5rem)`;
+}
 
-/** A ref for the buttons' container: keeps the variable equal to its width. */
+/** A ref for the buttons' container: keeps the shared width equal to its own. */
 export function useWorkspaceControlsWidthRef() {
   const stop = useRef<(() => void) | null>(null);
   return useCallback((element: HTMLElement | null) => {
     stop.current?.();
     stop.current = null;
     if (!element) return;
-    const write = () =>
-      document.documentElement.style.setProperty(
-        WORKSPACE_CONTROLS_WIDTH,
-        `${Math.ceil(element.getBoundingClientRect().width)}px`,
-      );
-    write();
-    stop.current = observeResize(element, write);
+    // observeResize reports the first size too, after layout and before paint, so mounting a
+    // chat does not force a layout here.
+    stop.current = observeResize(element, () => {
+      const width = `${Math.ceil(element.getBoundingClientRect().width)}px`;
+      if (useWorkspaceControlsStore.getState().width !== width) {
+        useWorkspaceControlsStore.setState({ width });
+      }
+    });
   }, []);
 }

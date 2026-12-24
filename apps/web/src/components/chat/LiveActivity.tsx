@@ -91,7 +91,7 @@ function ActivityElapsed({ elapsedMs, visible }: { elapsedMs: StatusClock; visib
     <span
       ref={text}
       aria-hidden
-      className="min-w-0 flex-1 truncate text-muted-foreground/55 tabular-nums"
+      className="min-w-0 flex-1 truncate text-muted-foreground tabular-nums"
     />
   );
 }

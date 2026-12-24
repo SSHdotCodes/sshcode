@@ -8,7 +8,12 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
-import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
+import {
+  accountAcceptsModel,
+  afterReset,
+  usageWindowsForModel,
+} from "@t3tools/shared/accountBalance";
+import { isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 import { continueOnOtherPlan } from "@t3tools/client-runtime/plan-tip";
 import {
   CONTINUE_ON_CHOICES,
@@ -57,9 +62,12 @@ export function continueOnModelCandidates(input: {
   readonly now?: number;
 }): ContinueCandidate[] {
   const now = input.now ?? Date.now();
-  const scopedLimit = (provider: ServerProvider, model: string) =>
-    provider.recentFailure?.modelIds !== undefined &&
-    activeProviderFailure(provider, now, model) !== null;
+  const modelLimited = (provider: ServerProvider, model: string) =>
+    (provider.recentFailure?.modelIds !== undefined &&
+      activeProviderFailure(provider, now, model) !== null) ||
+    usageWindowsForModel(provider, model).some((window) =>
+      isUsageWindowLimited(afterReset(window, now)),
+    );
   const accepts = accountAcceptsModel(input.settings, input.projectId ?? null);
   const providers = input.providers.map((provider) => ({
     ...provider,
@@ -95,7 +103,7 @@ export function continueOnModelCandidates(input: {
     plan !== null &&
     failedModel !== null &&
     planEntry?.models.some((candidate) => candidate.slug === failedModel) &&
-    !scopedLimit(planEntry.snapshot, failedModel)
+    !modelLimited(planEntry.snapshot, failedModel)
       ? [
           {
             instanceId: planEntry.instanceId,
@@ -116,7 +124,7 @@ export function continueOnModelCandidates(input: {
   const used = usedModels(input.history ?? [], now).flatMap((model): ContinueCandidate[] => {
     const entry = allowed.find(({ instanceId }) => instanceId === model.instanceId)?.entry;
     const found = entry?.models.find((candidate) => candidate.slug === model.model);
-    if (entry === undefined || found === undefined || scopedLimit(entry.snapshot, found.slug))
+    if (entry === undefined || found === undefined || modelLimited(entry.snapshot, found.slug))
       return [];
     if (skipModel(entry.instanceId, found.slug)) return [];
     const options = rememberedOptionsForModel(found.capabilities?.optionDescriptors, model.options);
@@ -142,7 +150,7 @@ export function continueOnModelCandidates(input: {
       model === null ||
       !accepts(entry.snapshot, model) ||
       skipModel(entry.instanceId, model) ||
-      scopedLimit(entry.snapshot, model)
+      modelLimited(entry.snapshot, model)
     )
       return [];
     const name = entry.models.find((candidate) => candidate.slug === model)?.name;

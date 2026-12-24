@@ -9,6 +9,8 @@ export type ThreadContentPresentation =
       readonly detail: string;
     };
 
+export const CHAT_GONE = "This chat was deleted or is no longer available.";
+
 export function projectThreadContentPresentation(input: {
   readonly hasDetail: boolean;
   readonly detailError: string | null;
@@ -22,7 +24,7 @@ export function projectThreadContentPresentation(input: {
     return {
       kind: "unavailable",
       title: "Chat unavailable",
-      detail: "This chat was deleted or is no longer available.",
+      detail: CHAT_GONE,
     };
   }
   if (input.detailError !== null) {

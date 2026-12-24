@@ -96,6 +96,9 @@ describe("cooperative shell cache encoding", () => {
   // A fresh encoder per call keeps these cases cold; the cache has its own cases below.
   const encodeStoredShellSnapshot = (stored: typeof StoredOrchestrationShellSnapshot.Type) =>
     makeStoredShellSnapshotEncoder()(stored);
+  const decodeStoredShellSnapshot = Schema.decodeEffect(
+    Schema.fromJsonString(StoredOrchestrationShellSnapshot),
+  );
   const encodeOriginal = Schema.encodeEffect(
     Schema.fromJsonString(StoredOrchestrationShellSnapshot),
   );
@@ -170,9 +173,7 @@ describe("cooperative shell cache encoding", () => {
       expect(JSON.parse(encoded).snapshot.threads[0].pinnedMessages).toEqual([
         { messageId: "message-1", pinnedAt: DateTime.formatIso(NOW), preview: "The plan" },
       ]);
-      const decoded = yield* Schema.decodeEffect(
-        Schema.fromJsonString(StoredOrchestrationShellSnapshot),
-      )(encoded);
+      const decoded = yield* decodeStoredShellSnapshot(encoded);
       expect(decoded.snapshot.threads[0]?.pinnedMessages?.[0]?.pinnedAt).toEqual(NOW);
     }),
   );

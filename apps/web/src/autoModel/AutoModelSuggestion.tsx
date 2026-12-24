@@ -26,6 +26,7 @@ import {
 import { updateAutoModelDraft } from "./draftState";
 import type { ChatComposerProps } from "../components/chat/ChatComposer";
 import type { ModelEsque } from "../components/chat/providerIconUtils";
+import { useKeptViewHidden } from "../lib/keptViewHidden";
 import "./autoModel.css";
 
 const NO_HIDDEN_PROVIDERS: ReadonlySet<UsageProviderKind> = new Set();
@@ -45,6 +46,7 @@ export function AutoModelSuggestion(props: {
   busy: boolean;
   onSelect: (selection: ModelSelection) => void;
 }) {
+  const viewHidden = useKeptViewHidden();
   const [now] = useState(Date.now);
   const environments = useMemo(() => new Set([props.environmentId]), [props.environmentId]);
   const { picks, providers, table } = useModelPicks(environments, NO_HIDDEN_PROVIDERS, now);
@@ -183,7 +185,7 @@ export function AutoModelSuggestion(props: {
   if (!visible || !recommendation || !props.anchor) return null;
   return (
     <PopoverPrimitive.Root open modal={false}>
-      <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Portal hidden={viewHidden}>
         <PopoverPrimitive.Positioner
           anchor={props.anchor}
           side="top"

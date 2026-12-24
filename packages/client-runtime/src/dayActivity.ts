@@ -3,16 +3,17 @@ import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./state/mode
 const HOUR = 3_600_000;
 const HOURS = 24;
 
-type DayThread = Pick<
+/** What the day reads of a chat or subagent. */
+export type DayThread = Pick<
   EnvironmentThreadShell,
-  | "createdAt"
-  | "environmentId"
-  | "latestRun"
-  | "latestUserMessageAt"
-  | "lineage"
-  | "providerInstanceId"
-  | "runtime"
->;
+  "createdAt" | "environmentId" | "latestUserMessageAt" | "providerInstanceId" | "runtime"
+> & {
+  readonly lineage: Pick<EnvironmentThreadShell["lineage"], "relationshipToParent">;
+  readonly latestRun: Pick<
+    NonNullable<EnvironmentThreadShell["latestRun"]>,
+    "requestedAt" | "startedAt" | "completedAt"
+  > | null;
+};
 
 export interface DayActivity {
   /** How busy each of the 24 hours was, 0 (quiet) to 4, relative to the busiest. */
@@ -27,6 +28,96 @@ export interface DayActivity {
   readonly working: number;
   /** The `environment:instance` behind the most of these hours, for the card's colour. */
   readonly leadSource: string | null;
+}
+
+/** The hours each chat lit when last asked, and the clock they were read at. */
+const hoursByThread = new WeakMap<
+  DayThread,
+  { readonly now: number; readonly start: number; readonly hours: number }
+>();
+
+/**
+ * The hours a chat lights, one bit each. The day is counted again on every update of the list,
+ * which changes a few chats of thousands, so an unchanged chat keeps its hours for the minute.
+ */
+function threadHours(thread: DayThread, now: number, start: number): number {
+  const known = hoursByThread.get(thread);
+  if (known !== undefined && known.now === now && known.start === start) return known.hours;
+  const currentHour = Math.max(0, Math.min(HOURS - 1, Math.floor((now - start) / HOUR)));
+  // `now` is the minute clock, so a chat made since its last tick reads as "after now";
+  // it belongs to the current hour, not to nowhere until the next tick.
+  const hourOf = (instant: number) =>
+    instant >= start ? Math.min(currentHour, Math.floor((instant - start) / HOUR)) : null;
+  const active = threadRuntimeIsActive(thread.runtime);
+  let hours = 0;
+  const run = thread.latestRun;
+  const runStart = Date.parse(run?.startedAt ?? run?.requestedAt ?? "");
+  const runEnd = active ? now : Date.parse(run?.completedAt ?? "");
+  if (Number.isFinite(runStart)) {
+    const end = Number.isFinite(runEnd) ? runEnd : runStart;
+    const from = hourOf(Math.max(runStart, start));
+    const to = hourOf(Math.min(end, now));
+    if (from !== null && to !== null && end >= start) {
+      for (let hour = from; hour <= to; hour++) hours |= 1 << hour;
+    }
+  } else if (active) {
+    hours |= 1 << currentHour;
+  }
+  // A subagent's start and its lead's messages are the lead's doing, not a run of its own.
+  if (thread.lineage.relationshipToParent !== "subagent") {
+    for (const moment of [thread.createdAt, thread.latestUserMessageAt]) {
+      const hour = hourOf(Date.parse(moment ?? ""));
+      if (hour !== null) hours |= 1 << hour;
+    }
+  }
+  hoursByThread.set(thread, { now, start, hours });
+  return hours;
+}
+
+const sourceInstanceId = (thread: DayThread) =>
+  thread.runtime && threadRuntimeIsActive(thread.runtime)
+    ? thread.runtime.providerInstanceId
+    : thread.providerInstanceId;
+
+/** Whether two versions of a chat count the same towards the day. */
+function countsAlike(before: DayThread, after: DayThread, now: number, start: number): boolean {
+  return (
+    before === after ||
+    (before.lineage.relationshipToParent === after.lineage.relationshipToParent &&
+      threadRuntimeIsActive(before.runtime) === threadRuntimeIsActive(after.runtime) &&
+      before.environmentId === after.environmentId &&
+      sourceInstanceId(before) === sourceInstanceId(after) &&
+      threadHours(before, now, start) === threadHours(after, now, start))
+  );
+}
+
+/**
+ * `buildDayActivity` for a list that is asked about on every update. While agents work, updates
+ * replace chats without changing what they add to the day; the last answer then stands, as the
+ * same object, instead of counting every chat again.
+ */
+export function createDayActivityReader() {
+  let last:
+    | {
+        readonly threads: ReadonlyArray<DayThread>;
+        readonly now: number;
+        readonly start: number;
+        readonly activity: DayActivity;
+      }
+    | undefined;
+  return (threads: ReadonlyArray<DayThread>, now: number, start: number): DayActivity => {
+    const known = last;
+    const activity =
+      known !== undefined &&
+      known.now === now &&
+      known.start === start &&
+      known.threads.length === threads.length &&
+      threads.every((thread, index) => countsAlike(known.threads[index]!, thread, now, start))
+        ? known.activity
+        : buildDayActivity(threads, now, start);
+    last = { threads, now, start, activity };
+    return activity;
+  };
 }
 
 /**
@@ -46,43 +137,22 @@ export function buildDayActivity(
   let subagents = 0;
   let working = 0;
   const hoursBySource = new Map<string, number>();
-  // `now` is the minute clock, so a chat made since its last tick reads as "after now";
-  // it belongs to the current hour, not to nowhere until the next tick.
-  const hourOf = (instant: number) =>
-    instant >= start ? Math.min(currentHour, Math.floor((instant - start) / HOUR)) : null;
   for (const thread of threads) {
     const subagent = thread.lineage.relationshipToParent === "subagent";
     const active = threadRuntimeIsActive(thread.runtime);
-    const hours = new Set<number>();
-    const run = thread.latestRun;
-    const runStart = Date.parse(run?.startedAt ?? run?.requestedAt ?? "");
-    const runEnd = active ? now : Date.parse(run?.completedAt ?? "");
-    if (Number.isFinite(runStart)) {
-      const end = Number.isFinite(runEnd) ? runEnd : runStart;
-      const from = hourOf(Math.max(runStart, start));
-      const to = hourOf(Math.min(end, now));
-      if (from !== null && to !== null && end >= start) {
-        for (let hour = from; hour <= to; hour++) hours.add(hour);
-      }
-    } else if (active) {
-      hours.add(currentHour);
-    }
-    // A subagent's start and its lead's messages are the lead's doing, not a run of its own.
-    if (!subagent) {
-      for (const moment of [thread.createdAt, thread.latestUserMessageAt]) {
-        const hour = hourOf(Date.parse(moment ?? ""));
-        if (hour !== null) hours.add(hour);
-      }
-    }
+    const hours = threadHours(thread, now, start);
     if (active) working++;
-    if (hours.size === 0) continue;
+    if (hours === 0) continue;
     if (subagent) subagents++;
     else chats++;
-    for (const hour of hours) counts[hour] = (counts[hour] ?? 0) + 1;
-    const instanceId =
-      active && thread.runtime ? thread.runtime.providerInstanceId : thread.providerInstanceId;
-    const source = `${thread.environmentId}:${instanceId}`;
-    hoursBySource.set(source, (hoursBySource.get(source) ?? 0) + hours.size);
+    let lit = 0;
+    for (let hour = 0; hour < HOURS; hour++) {
+      if ((hours & (1 << hour)) === 0) continue;
+      lit++;
+      counts[hour] = (counts[hour] ?? 0) + 1;
+    }
+    const source = `${thread.environmentId}:${sourceInstanceId(thread)}`;
+    hoursBySource.set(source, (hoursBySource.get(source) ?? 0) + lit);
   }
   const peak = Math.max(...counts);
   let leadSource: string | null = null;

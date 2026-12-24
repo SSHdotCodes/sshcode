@@ -2,7 +2,10 @@ import {
   type AssetCreateUrlInput,
   type AssetCreateUrlResult,
   type AssetImageDimensions,
+  type AssetAccessError,
   AssetResource,
+  ASSET_URL_BATCH_MAX,
+  type EnvironmentAuthorizationError,
   EnvironmentId,
   type ProjectCloneSnapshot,
   WS_METHODS,
@@ -14,15 +17,22 @@ import {
   isProjectFaviconFallbackUrl,
 } from "@t3tools/shared/projectFavicon";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Request from "effect/Request";
+import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import type { RpcClientError } from "effect/rpc";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { request } from "../rpc/client.ts";
+import { type EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import type { ProjectFaviconCache, ProjectFaviconTarget } from "../projectFaviconCache.ts";
 import { createEnvironmentQueryAtomFamily } from "./runtime.ts";
 
@@ -143,6 +153,34 @@ export function assetUrlStateFromResult(
   };
 }
 
+class MintRequest extends Request.Class<
+  { readonly environmentId: EnvironmentId; readonly input: AssetCreateUrlInput },
+  AssetCreateUrlResult,
+  | AssetAccessError
+  | EnvironmentAuthorizationError
+  | EnvironmentRpcUnavailableError
+  | RpcClientError.RpcClientError,
+  EnvironmentSupervisor.EnvironmentSupervisor
+> {}
+
+/** Whether the server is already known to take several at once. Never waits for its config. */
+const signsBatches = Effect.fnUntraced(function* (session: RpcSession) {
+  const config = yield* Effect.forkChild(session.initialConfig, { startImmediately: true });
+  const known = config.pollUnsafe();
+  if (!known) yield* Fiber.interrupt(config);
+  return known?._tag === "Success" && known.value.assetUrlBatches === true;
+});
+
+/** Resources that need the same access. A session without it is refused for those alone. */
+const mintAccess = (resource: AssetResource) =>
+  resource._tag === "workspace-file" ||
+  resource._tag === "media-file" ||
+  resource._tag === "draft-workspace-file"
+    ? "files"
+    : resource._tag === "attachment" && resource.attachmentId.startsWith("picture~")
+      ? "pictures"
+      : "chat";
+
 export function createAssetEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
   localMediaEnvironment?: Atom.Atom<{
@@ -153,14 +191,63 @@ export function createAssetEnvironmentAtoms<R, E>(
   // Bound URL mints per environment, including the desktop's local-media fallback.
   // Session changes interrupt requests and return their permits to the waiting images.
   const mintLimits = new Map<EnvironmentId, Semaphore.Semaphore>();
-  const mint = (environmentId: EnvironmentId, input: AssetCreateUrlInput) => {
+  const limitFor = (environmentId: EnvironmentId) => {
     let limit = mintLimits.get(environmentId);
     if (limit === undefined) {
       limit = Semaphore.makeUnsafe(ASSET_URL_MAX_IN_FLIGHT);
       mintLimits.set(environmentId, limit);
     }
-    return request(WS_METHODS.assetsCreateUrl, input).pipe(limit.withPermit);
+    return limit;
   };
+  const mintOne = (environmentId: EnvironmentId, input: AssetCreateUrlInput) =>
+    request(WS_METHODS.assetsCreateUrl, input).pipe(limitFor(environmentId).withPermit);
+  // A screen of pictures mounts at once. What is asked for in the same moment goes out as one call,
+  // so the last picture does not wait for the round trips of those before it.
+  const batches = RequestResolver.makeGrouped<MintRequest, string>({
+    key: ({ request }) => `${request.environmentId}:${mintAccess(request.input.resource)}`,
+    resolver: (entries) => {
+      const { environmentId } = entries[0].request;
+      const each = Effect.forEach(
+        entries,
+        (entry) =>
+          mintOne(environmentId, entry.request.input).pipe(
+            Effect.exit,
+            Effect.map((exit) => entry.completeUnsafe(exit)),
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+      const together = request(WS_METHODS.assetsCreateUrls, {
+        resources: entries.map((entry) => entry.request.input.resource),
+      }).pipe(
+        limitFor(environmentId).withPermit,
+        Effect.map(({ answers }) =>
+          entries.forEach((entry, index) => {
+            const answer = answers[index];
+            if (answer)
+              entry.completeUnsafe(
+                answer._tag === "url" ? Exit.succeed(answer.url) : Exit.fail(answer.error),
+              );
+          }),
+        ),
+        // One refused resource refuses them all, so then each is asked for on its own.
+        Effect.catchTags({ EnvironmentAuthorizationError: () => each }),
+        Effect.catchDefect(() => each),
+      );
+      return (entries.length === 1 ? each : together).pipe(
+        Effect.provideContext(entries[0].context),
+      );
+    },
+  }).pipe(RequestResolver.batchN(ASSET_URL_BATCH_MAX));
+  const mint = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    input: AssetCreateUrlInput,
+  ) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const session = yield* SubscriptionRef.get(supervisor.session);
+    return yield* Option.isSome(session) && (yield* signsBatches(session.value))
+      ? Effect.request(new MintRequest({ environmentId, input }), batches)
+      : mintOne(environmentId, input);
+  });
   const execute = Effect.fn("assets.createUrl")(function* (input: AssetCreateUrlInput) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const result = yield* mint(supervisor.target.environmentId, input).pipe(Effect.result);

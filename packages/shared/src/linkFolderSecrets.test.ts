@@ -20,6 +20,7 @@ describe("linkPathIsSecret", () => {
     "config/PROD.ENV",
     ".envrc",
     ".envrc.private",
+    ".sshcode/userdata/sshcode-api-keys.json",
     ".t3/x",
     ".T3/userdata/statev2.sqlite",
     "custom-state/LINK-JOURNAL/demo/edit.json",

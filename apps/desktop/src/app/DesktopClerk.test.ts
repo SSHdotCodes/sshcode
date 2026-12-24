@@ -39,6 +39,7 @@ vi.mock("@clerk/electron/storage", () => ({
 }));
 
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -409,6 +410,39 @@ describe("DesktopClerk", () => {
       Effect.provideService(DesktopWebLinks.DesktopWebLinks, ignoreWebLinks),
     );
   });
+});
+
+it.effect("remembers a second start while the app is quitting instead of losing it", () => {
+  storageMock.mockReturnValue(storageAdapter);
+  createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+  const listeners = new Map<string, (...args: unknown[]) => void>();
+  const electronApp = {
+    whenReady: Effect.void,
+    on: (name: string, listener: (...args: unknown[]) => void) =>
+      Effect.sync(() => {
+        listeners.set(name, listener);
+      }),
+  } as unknown as ElectronApp.ElectronApp["Service"];
+
+  return Effect.gen(function* () {
+    const state = yield* DesktopState.DesktopState;
+    yield* (yield* DesktopClerk.DesktopClerk).configure;
+    yield* Ref.set(state.quitting, true);
+    listeners.get("second-instance")!({}, ["t3"]);
+    yield* Effect.yieldNow;
+    assert.isTrue(yield* Ref.get(state.openedWhileQuitting));
+  }).pipe(
+    Effect.provide(layerDesktopClerk()),
+    Effect.provideService(ElectronApp.ElectronApp, electronApp),
+    Effect.provideService(
+      ElectronWindow.ElectronWindow,
+      {} as ElectronWindow.ElectronWindow["Service"],
+    ),
+    Effect.provideService(DesktopWindow.DesktopWindow, ignoreDesktopWindow),
+    Effect.provide(DesktopState.layer),
+    Effect.provideService(DesktopWebLinks.DesktopWebLinks, ignoreWebLinks),
+    Effect.scoped,
+  );
 });
 
 it.effect(

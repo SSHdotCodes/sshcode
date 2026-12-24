@@ -1,4 +1,5 @@
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as AcpError from "./errors.ts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -59,11 +60,15 @@ const decodeRequestPermissionResponse = Schema.decodeEffect(
 const decodeJsonRpcRequestId = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ id: Schema.Number })),
 );
+const decodeSessionNotification = Schema.decodeUnknownEffect(AcpSchema.SessionNotification);
 const JsonRpcErrorResponse = Schema.Struct({
   jsonrpc: Schema.Literal("2.0"),
   id: Schema.Number,
   error: Schema.Struct({ code: Schema.Number, message: Schema.String }),
 });
+const decodeJsonRpcErrorResponse = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(JsonRpcErrorResponse),
+);
 const encodeUnknownJsonString = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const encoder = new TextEncoder();
 const MIB = 1024 * 1024;
@@ -526,7 +531,7 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
   it.effect("keeps invalid core notification values only in the schema cause", () =>
     Effect.gen(function* () {
       const secret = "acp-core-notification-secret-sentinel";
-      const cause = yield* Schema.decodeUnknownEffect(AcpSchema.SessionNotification)({
+      const cause = yield* decodeSessionNotification({
         sessionId: { secret },
         update: { sessionUpdate: "plan", entries: [] },
       }).pipe(Effect.flip);
@@ -995,9 +1000,7 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
         }),
       );
 
-      const response = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(JsonRpcErrorResponse),
-      )(yield* Queue.take(output));
+      const response = yield* decodeJsonRpcErrorResponse(yield* Queue.take(output));
       assert.equal(response.id, 9);
       assert.equal(response.error.code, -32603);
     }),
@@ -1640,6 +1643,58 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       );
       assert.instanceOf(error, AcpError.AcpProcessExitedError);
       assert.equal(error.code, 0);
+    }),
+  );
+
+  it.effect.each([
+    { ended: true, name: "reports the exit when a write fails because the agent ended" },
+    { ended: false, name: "reports the failed write when the agent still runs" },
+  ])("$name", ({ ended }) =>
+    Effect.gen(function* () {
+      const { stdio } = yield* makeInMemoryStdio();
+      const exit = yield* Deferred.make<AcpError.AcpError>();
+      const writeFailed = yield* Deferred.make<void>();
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio: Stdio.make({
+          args: stdio.args,
+          stdin: stdio.stdin,
+          stdout: () =>
+            Sink.forEach(() =>
+              Deferred.succeed(writeFailed, undefined).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "ChildProcess",
+                      method: "stdin",
+                      cause: new Error("write EPIPE"),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          stderr: () => Sink.drain,
+        }),
+        terminationError: Deferred.await(exit),
+        serverRequestMethods: new Set(),
+      });
+
+      const response = yield* transport
+        .request("x/test", { hello: "world" })
+        .pipe(
+          Effect.match({ onFailure: (error) => error._tag, onSuccess: () => "answered" }),
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(writeFailed);
+      if (ended) {
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(exit, new AcpError.AcpProcessExitedError({ code: 1 }));
+      }
+
+      assert.equal(
+        yield* Fiber.join(response),
+        ended ? "AcpProcessExitedError" : "AcpTransportError",
+      );
     }),
   );
 

@@ -13,6 +13,7 @@ import {
   SecretRef,
   ThreadId,
   TrimmedNonEmptyString,
+  TurnItemId,
 } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
@@ -224,6 +225,19 @@ export const ScheduledTaskWebhookEndpoint = Schema.Struct({
 });
 export type ScheduledTaskWebhookEndpoint = typeof ScheduledTaskWebhookEndpoint.Type;
 
+/** Runs in a row that find nothing new before the app asks whether to pause the schedule. */
+export const QUIET_RUNS_BEFORE_PAUSE_QUESTION = 3;
+export const SCHEDULE_PAUSE_QUESTION = `Found nothing new ${QUIET_RUNS_BEFORE_PAUSE_QUESTION} times in a row`;
+
+/** The app asked whether to pause this schedule. Nothing pauses or waits until the user answers. */
+export const SchedulePauseQuestion = Schema.Struct({
+  /** Also the id of the notice in the chat, when the schedule runs in one. */
+  id: TurnItemId,
+  /** Answered with "Keep running": it is not asked again until the schedule is edited. */
+  keepsRunning: Schema.optional(Schema.Boolean),
+});
+export type SchedulePauseQuestion = typeof SchedulePauseQuestion.Type;
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -236,6 +250,8 @@ export const ScheduledTask = Schema.Struct({
   modelSelection: ModelSelection,
   /** An account picked by name; absent or false keeps new launches balanced. */
   accountPinned: Schema.optionalKey(Schema.Boolean),
+  /** Auto picks the model when a run starts a chat; `modelSelection` is then its fallback. */
+  autoModel: Schema.optionalKey(Schema.Boolean),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: OrchestrationV2Actor,
@@ -248,6 +264,7 @@ export const ScheduledTask = Schema.Struct({
   lastRunError: Schema.NullOr(Schema.String),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
+  pauseQuestion: Schema.optional(SchedulePauseQuestion),
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
 
@@ -277,6 +294,11 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   modelSelection: ModelSelection,
   /** An account picked by name; absent or false keeps new launches balanced. */
   accountPinned: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Auto picks the model when a run starts a chat; `modelSelection` is then its fallback. Left
+   * out, a saved task stays on Auto until its model changes: older clients do not send this.
+   */
+  autoModel: Schema.optionalKey(Schema.Boolean),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   createdBy: Schema.optional(OrchestrationV2Actor),
@@ -288,6 +310,8 @@ export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 export const ScheduledTaskSetEnabledInput = Schema.Struct({
   id: ScheduledTaskId,
   enabled: Schema.Boolean,
+  /** Answers this pause question: false pauses, true keeps running. The first answer stands. */
+  pauseQuestionId: Schema.optional(TurnItemId),
 });
 export type ScheduledTaskSetEnabledInput = typeof ScheduledTaskSetEnabledInput.Type;
 

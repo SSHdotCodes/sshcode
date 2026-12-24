@@ -190,7 +190,7 @@ describe("connection doctor", () => {
     );
     expect(diagnose(relay, failure)).toMatchObject({
       reason: "unavailable",
-      detail: "Relay could not reach the environment endpoint (endpoint_request_failed).",
+      detail: "Relay could not reach the computer (endpoint_request_failed).",
       traceId: "trace-endpoint",
     });
     const http = mapManagedRelayError(

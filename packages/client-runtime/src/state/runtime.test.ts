@@ -74,6 +74,8 @@ const BLOCKED_QUERY_FAILURE = new ConnectionBlockedError({
   detail: "Access denied.",
 });
 
+const decodeDefect = Schema.decodeUnknownSync(Schema.Defect());
+
 function queryConnectionState(
   overrides: Partial<SupervisorConnectionState> = {},
 ): SupervisorConnectionState {
@@ -251,7 +253,7 @@ describe("atom command result helpers", () => {
   });
 
   it("wraps a string defect that came back over RPC so callers can show its text", () => {
-    const defect = Schema.decodeUnknownSync(Schema.Defect())(
+    const defect = decodeDefect(
       "RPC contract is registered but unavailable in the control plane: projectClone.start",
     );
     const error = squashAtomCommandFailure({ cause: Cause.die(defect) });

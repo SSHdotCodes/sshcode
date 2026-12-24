@@ -254,11 +254,21 @@ export function notificationTurnItem(
     type: _type,
     messageId: _messageId,
     inputIntent: _inputIntent,
+    steerDeliveryRunId: _steerDeliveryRunId,
+    agentWasWaiting: _agentWasWaiting,
     text: _text,
+    textOmitted: _textOmitted,
+    context: _context,
     attachments: _attachments,
     createdBy: _createdBy,
     creationSource: _creationSource,
     scheduledTaskId: _scheduledTaskId,
+    senderThreadId: _senderThreadId,
+    remoteSenderThreadId: _remoteSenderThreadId,
+    senderLabel: _senderLabel,
+    linkedPeer: _linkedPeer,
+    awaySender: _awaySender,
+    notifySenderOnCompletion: _notifySenderOnCompletion,
     ...base
   } = item;
   return { ...base, type: "notification", ...notification };

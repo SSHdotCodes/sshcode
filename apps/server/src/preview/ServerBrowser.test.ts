@@ -374,6 +374,22 @@ it.live.each([
       const started = Promise.withResolvers<void>();
       const committed = Promise.withResolvers<void>();
       const events: string[] = [];
+      if (method === "goBack") {
+        for (const cdp of contexts[0]!.sessions) {
+          const send = cdp.send.getMockImplementation()!;
+          cdp.send.mockImplementation(async (operation, input) =>
+            operation === "Page.getNavigationHistory"
+              ? {
+                  currentIndex: 1,
+                  entries: [
+                    { url: "http://localhost:5173/start" },
+                    { url: "http://localhost:5173/next" },
+                  ],
+                }
+              : send(operation, input),
+          );
+        }
+      }
       contexts[0]!.page[method].mockImplementationOnce(async () => {
         started.resolve();
         await committed.promise;
@@ -1080,6 +1096,28 @@ it.live("a popup from a person's click is shown to that person, with its opener 
   ).pipe(Effect.provide(layer)),
 );
 
+it.live("a popup that loaded before its tab listened still gets its address and title", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      yield* ServerBrowser.ServerBrowser;
+      yield* Effect.yieldNow;
+      yield* ready;
+      const events = yield* manager.subscribeEvents;
+      const popup = makeContext();
+      yield* Effect.promise(() => popup.page.goto("https://example.com/second"));
+      contexts[0]!.page.emit("popup", popup.page);
+      let event = yield* PubSub.take(events);
+      while (event.type !== "navigated") event = yield* PubSub.take(events);
+      expect(event.snapshot.navStatus).toEqual({
+        _tag: "Success",
+        url: "https://example.com/second",
+        title: "test page",
+      });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.live("closing a tab while a viewer is still opening it does not leave its page behind", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1425,6 +1463,158 @@ it.live("an agent answers the page's file picker or sets files on a file input",
       yield* upload({ paths: ["/tmp/b.csv"], locator: "input[type=file]" });
       expect(page.locator).toHaveBeenLastCalledWith("input[type=file]");
       expect(setInputFiles).toHaveBeenCalledWith(["/tmp/b.csv"], expect.anything());
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a call stuck in line fails alone, not with every other agent's call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const other = yield* broker.invoke<PreviewAutomationStatus>({
+        scope: asSession("agent-b"),
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      contexts[0]!.page.locator.mockReturnValue({
+        scrollIntoViewIfNeeded: () => new Promise(() => {}),
+      } as never);
+      contexts[1]!.page.evaluate.mockResolvedValue(false as never);
+      const click = (timeoutMs: number) =>
+        broker
+          .invoke<void>({ scope, tabId, operation: "click", input: { locator: "#go" }, timeoutMs })
+          .pipe(Effect.flip);
+      const [stuck, queued, waiting] = yield* Effect.all(
+        [
+          click(2_000),
+          click(200),
+          broker
+            .invoke<void>({
+              scope: asSession("agent-b"),
+              tabId: PreviewTabId.make(other.tabId!),
+              operation: "waitFor",
+              input: { text: "Saved", urlIncludes: "/done", timeoutMs: 2_000 },
+              timeoutMs: 2_000,
+            })
+            .pipe(Effect.flip),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(stuck._tag).toBe("PreviewAutomationTimeoutError");
+      expect(queued._tag).toBe("PreviewAutomationTimeoutError");
+      // The other agent's wait ran to its own end and says what was missing.
+      expect(waiting.message).toContain("Still text not on the page; the URL is ");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("an action that timed out in line says so and never runs afterwards", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const evaluate = (expression: string, timeoutMs: number) =>
+        broker.invoke<string>({
+          scope,
+          tabId,
+          operation: "evaluate",
+          input: { expression },
+          timeoutMs,
+        });
+      contexts[0]!.page.goto.mockImplementationOnce(() => new Promise<never>(() => {}));
+      const stuck = yield* broker
+        .invoke<void>({
+          scope,
+          tabId,
+          operation: "navigate",
+          input: { url: "https://example.com/stuck" },
+          timeoutMs: 1_200,
+        })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Effect.sleep("50 millis");
+      const queued = yield* evaluate("buy()", 100).pipe(Effect.flip);
+      expect(queued._tag).toBe("PreviewAutomationTimeoutError");
+      expect(queued.message).toContain("did not run");
+      expect((yield* Fiber.join(stuck)).message).toContain("may have run");
+      expect(yield* evaluate("next()", 2_000)).toBe("evaluated");
+      const ran = contexts[0]!.sessions.flatMap((session) =>
+        session.send.mock.calls.flatMap(([, input]) =>
+          typeof input === "object" && input !== null && "expression" in input
+            ? [input.expression]
+            : [],
+        ),
+      );
+      expect(ran).toContain("next()");
+      expect(ran).not.toContain("buy()");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("failures say what went wrong without sending the agent to check the browser", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const failure = (operation: "evaluate" | "click" | "status", input: object, tab = tabId) =>
+        broker
+          .invoke<string>({ scope, tabId: tab, operation, input, timeoutMs: 1_000 })
+          .pipe(Effect.flip);
+      for (const session of contexts[0]!.sessions)
+        session.send.mockResolvedValueOnce({
+          result: {},
+          exceptionDetails: { text: "Uncaught", exception: { description: "TypeError: x" } },
+        });
+      expect((yield* failure("evaluate", { expression: "x()" })).message).toBe(
+        "Preview automation evaluate failed: TypeError: x. Retry unchanged: no.",
+      );
+      const absent = new Error("locator.click: Timeout 1000ms exceeded.\n - waiting for locator");
+      absent.name = "TimeoutError";
+      contexts[0]!.page.locator.mockImplementationOnce(() => {
+        throw absent;
+      });
+      expect((yield* failure("click", { locator: "#none" })).message).toBe(
+        "click timed out after 1000ms. Target absent. Retry unchanged: no; inspect preview_snapshot first. The action did not run.",
+      );
+      // An unknown tab is not an unavailable browser, and asking about one keeps the current tab.
+      expect((yield* failure("status", {}, PreviewTabId.make("gone")))._tag).toBe(
+        "PreviewAutomationTabNotFoundError",
+      );
+      expect(
+        yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "status",
+          input: {},
+          timeoutMs: 1_000,
+        }),
+      ).toMatchObject({ available: true, tabId });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a wait its agent gave up on lets go of the tab", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      contexts[0]!.page.evaluate.mockResolvedValue(false as never);
+      // A message from the user or a Stop interrupts the wait.
+      const waiting = yield* broker
+        .invoke<void>({
+          scope,
+          tabId,
+          operation: "waitFor",
+          input: { text: "Saved", timeoutMs: 20_000 },
+          timeoutMs: 20_000,
+        })
+        .pipe(Effect.forkChild);
+      yield* Effect.sleep("150 millis");
+      yield* Fiber.interrupt(waiting);
+      expect(
+        yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "evaluate",
+          input: { expression: "1" },
+          timeoutMs: 1_000,
+        }),
+      ).toBe("evaluated");
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -1904,4 +2094,35 @@ it.live(
         );
       }),
     ).pipe(Effect.provide(layer)),
+);
+
+it.effect("viewer Back does not return to the tab's initial about:blank", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, tabId } = yield* ready;
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      const { page, sessions } = contexts[0]!;
+      let firstEntryUrl = "about:blank";
+      for (const cdp of sessions) {
+        const send = cdp.send.getMockImplementation()!;
+        cdp.send.mockImplementation(async (method, input) =>
+          method === "Page.getNavigationHistory"
+            ? {
+                currentIndex: 1,
+                entries: [{ url: firstEntryUrl }, { url: "http://localhost:5173/" }],
+              }
+            : send(method, input),
+        );
+      }
+
+      yield* viewer.input({ type: "history", delta: -1 });
+      expect(page.goBack).not.toHaveBeenCalled();
+
+      firstEntryUrl = "http://localhost:5173/start";
+      yield* viewer.input({ type: "history", delta: -1 });
+      expect(page.goBack).toHaveBeenCalledOnce();
+      yield* viewer.input({ type: "releaseControl" });
+    }),
+  ).pipe(Effect.provide(layer)),
 );

@@ -169,7 +169,14 @@ function makeSharedTestLayer(input: {
     Layer.provide(
       Layer.mergeAll(
         layerHandoffBriefs,
-        ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+        ContextHandoffService.layer.pipe(
+          Layer.provide(IdAllocator.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "shared-review1-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
         layerSink,
         IdAllocator.layer,
         layerStores,
@@ -294,7 +301,14 @@ function makeOrchestratorWindowLayer(input: {
         NodeServices.layer,
         CommandPolicy.layer,
         layerStores,
-        ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+        ContextHandoffService.layer.pipe(
+          Layer.provide(IdAllocator.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "shared-review1-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
         layerSink,
         IdAllocator.layer,
         layerAdapters,
@@ -1893,17 +1907,7 @@ describe("shared review-1: verification tests (Questions A–E)", () => {
         const scripted = yield* makeFlexibleAdapter({
           onStartTurn: (turn, emit) =>
             Effect.gen(function* () {
-              // Emit a run-lane update (queued in subscriber) AND a session-scoped compaction
-              // mark (persisted directly by the pump), then fail startTurn immediately.
-              yield* emit({
-                type: "provider_thread.updated",
-                driver: DRIVER,
-                providerThread: {
-                  ...turn.providerThread,
-                  status: "active",
-                  contextUsage: { usedTokens: 99_000, maxTokens: 1_000_000 },
-                },
-              });
+              // The pump stores this session-scoped compaction mark directly.
               yield* emit({
                 type: "provider_thread.updated",
                 driver: DRIVER,
@@ -1918,6 +1922,16 @@ describe("shared review-1: verification tests (Questions A–E)", () => {
                 },
               });
               if (waitCompacted) yield* waitCompacted();
+              // Still queued when startTurn fails in the same step, however fast a run reads.
+              yield* emit({
+                type: "provider_thread.updated",
+                driver: DRIVER,
+                providerThread: {
+                  ...turn.providerThread,
+                  status: "active",
+                  contextUsage: { usedTokens: 99_000, maxTokens: 1_000_000 },
+                },
+              });
               return yield* Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: DRIVER,

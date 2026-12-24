@@ -19,6 +19,7 @@ import {
   request,
   requestGuarded,
 } from "../rpc/client.ts";
+import { sendWithSocketRecovery } from "../rpc/pendingSend.ts";
 import type { EnvironmentProject } from "./models.ts";
 import {
   createAtomCommandScheduler,
@@ -213,12 +214,21 @@ export function createProjectEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           JSON.stringify([environmentId, input.cwd, input.relativePath]),
       },
-      execute: (input) =>
-        requestGuarded(WS_METHODS.projectsWriteFile, input).pipe(
+      // Writing the same contents again is harmless, so an editor's save can wait out a
+      // reconnect instead of leaving the edit unsaved.
+      execute: ({
+        resendAfterSocketLoss,
+        ...input
+      }: EnvironmentRpcInput<typeof WS_METHODS.projectsWriteFile> & {
+        readonly resendAfterSocketLoss?: boolean;
+      }) => {
+        const attempt = requestGuarded(WS_METHODS.projectsWriteFile, input);
+        return (resendAfterSocketLoss ? sendWithSocketRecovery(attempt) : attempt).pipe(
           Effect.tap((result) =>
             Effect.forEach(writtenFilePaths(input, result), fileMetadata.invalidate),
           ),
-        ),
+        );
+      },
       onSuccess: ({ environmentId, input }, registry, result) =>
         Effect.sync(() => {
           for (const path of writtenFilePaths(input, result))

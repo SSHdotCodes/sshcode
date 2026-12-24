@@ -40,6 +40,10 @@ export const GET_SYSTEM_LOCALE_CHANNEL = "desktop:get-system-locale";
 export const GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL = "desktop:get-local-environment-bootstraps";
 export const LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANGED_CHANNEL =
   "desktop:local-environment-bootstraps-changed";
+export const GET_SERVER_TROUBLE_CHANNEL = "desktop:get-server-trouble";
+export const SERVER_TROUBLE_CHANNEL = "desktop:server-trouble";
+export const TAKE_SETTINGS_REPAIRS_CHANNEL = "desktop:take-settings-repairs";
+export const RESTART_SERVER_CHANNEL = "desktop:restart-server";
 export const GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL = "desktop:get-local-environment-enabled";
 export const SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL = "desktop:set-local-environment-enabled";
 export const GET_HOST_ENVIRONMENT_ID_CHANNEL = "desktop:get-host-environment-id";
@@ -142,3 +146,14 @@ export const SET_MENU_BAR_STATUS_CHANNEL = "desktop:set-menu-bar-status";
 export const MENU_BAR_OPEN_CHAT_CHANNEL = "desktop:menu-bar-open-chat";
 export const SET_KEEP_AWAKE_CHANNEL = "desktop:set-keep-awake";
 export const CONNECTION_WAKEUP_CHANNEL = "desktop:connection-wakeup";
+
+export const OPEN_CHAT_WINDOW_CHANNEL = "desktop:open-chat-window";
+export const LIST_CHAT_WINDOWS_CHANNEL = "desktop:list-chat-windows";
+export const CHAT_WINDOWS_CHANGED_CHANNEL = "desktop:chat-windows-changed";
+export const OPEN_IN_MAIN_WINDOW_CHANNEL = "desktop:open-in-main-window";
+export const MAIN_WINDOW_OPEN_PATH_CHANNEL = "desktop:main-window-open-path";
+export const GET_CHAT_WINDOW_KEEP_ON_TOP_CHANNEL = "desktop:get-chat-window-keep-on-top";
+export const SET_CHAT_WINDOW_KEEP_ON_TOP_CHANNEL = "desktop:set-chat-window-keep-on-top";
+
+/** Tells the preload script that its window shows one chat; the main process adds it, never a page. */
+export const CHAT_WINDOW_ARGUMENT = "--t3code-chat-window";

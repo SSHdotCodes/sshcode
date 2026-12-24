@@ -52,7 +52,7 @@ describe("summarizeT3ToolCalls", () => {
       summarizeT3ToolCalls("thread-create", [
         completed({}, { threadId: "launched-thread", status: "preparing" }),
       ]).label,
-    ).toBe("Created 1 thread");
+    ).toBe("Created 1 chat");
   });
 
   it("reports review guides by outcome, and a call where none started as a failure", () => {
@@ -107,12 +107,12 @@ describe("summarizeT3ToolCalls", () => {
       { messageId: "message-2", threadId: "thread-2" },
     );
     expect(summarizeT3ToolCalls("attachment-send", [first, first, second])).toEqual({
-      label: "Sent 3 attachments to 2 threads",
+      label: "Sent 3 attachments to 2 chats",
       failedCount: 0,
     });
     expect(
       summarizeT3ToolCalls("attachment-send", [first, completed({ threadId: "thread-1" })]).label,
-    ).toBe("Sent attachments to 1 thread 2 times");
+    ).toBe("Sent attachments to 1 chat 2 times");
   });
 
   it("keeps repeated manual runs separate and describes asynchronous controls as requests", () => {
@@ -125,7 +125,7 @@ describe("summarizeT3ToolCalls", () => {
     expect(
       summarizeT3ToolCalls("thread-fork", [completed({}, { targetThreadId: "fork", sequence: 3 })])
         .label,
-    ).toBe("Requested 1 thread fork");
+    ).toBe("Requested 1 chat fork");
     expect(
       summarizeT3ToolCalls("thread-merge", [
         completed({ targetThreadId: "parent" }, { sequence: 4 }),
@@ -158,7 +158,7 @@ describe("summarizeT3ToolCalls", () => {
       ),
     );
     expect(summarizeT3ToolCalls("thread-send", [...calls, calls[0]!])).toEqual({
-      label: "Sent 5 messages to 2 threads",
+      label: "Sent 5 messages to 2 chats",
       failedCount: 0,
     });
   });
@@ -182,13 +182,13 @@ describe("summarizeT3ToolCalls", () => {
         output,
       ),
     );
-    expect(summarizeT3ToolCalls("thread-send", calls).label).toBe("Sent 1 message to 1 thread");
+    expect(summarizeT3ToolCalls("thread-send", calls).label).toBe("Sent 1 message to 1 chat");
     expect(
       summarizeT3ToolCalls("thread-send", [
         completed({ toolName: "t3_thread_send", args: { threadId: "input-thread" } }),
         completed({ threadId: "input-thread" }),
       ]).label,
-    ).toBe("Sent 2 messages to 1 thread");
+    ).toBe("Sent 2 messages to 1 chat");
   });
 
   it("falls back to message counts when a destination is missing or a result is malformed", () => {
@@ -214,12 +214,12 @@ describe("summarizeT3ToolCalls", () => {
         ),
         completed({}, { threadId: "thread-0", status: "running" }),
       ]).label,
-    ).toBe("Created 4 threads");
+    ).toBe("Created 4 chats");
     expect(
       summarizeT3ToolCalls("thread-create", [
         completed({ threads: [{ title: "Requested, not confirmed" }] }),
       ]).label,
-    ).toBe("Requested thread creation 1 time");
+    ).toBe("Asked for new chats 1 time");
   });
 
   it("excludes failed and unfinished sends even if the provider reports completed", () => {
@@ -235,11 +235,11 @@ describe("summarizeT3ToolCalls", () => {
       { input: { threadId: "cancelled" }, output: undefined, outcome: "unfinished" },
     ];
     expect(summarizeT3ToolCalls("thread-send", calls)).toEqual({
-      label: "Sent 1 message to 1 thread",
+      label: "Sent 1 message to 1 chat",
       failedCount: 2,
     });
     expect(summarizeT3ToolCalls("thread-send", [calls[1]!])).toEqual({
-      label: "Tried to send 1 message to 1 thread",
+      label: "Tried to send 1 message to 1 chat",
       failedCount: 1,
     });
   });
@@ -249,7 +249,7 @@ describe("summarizeT3ToolCalls", () => {
     expect(
       summarizeT3ToolCalls("delegate", [completed({}, failedChild), completed({}, failedChild)]),
     ).toEqual({
-      label: "Delegated 1 task",
+      label: "Started 1 subagent",
       failedCount: 0,
     });
     expect(
@@ -257,13 +257,13 @@ describe("summarizeT3ToolCalls", () => {
         "task-status",
         Array.from({ length: 4 }, () => completed({ taskId: "task-1" }, failedChild)),
       ).label,
-    ).toBe("Checked task status 4 times");
+    ).toBe("Checked on subagents 4 times");
     expect(
       summarizeT3ToolCalls("thread-wait", [
         completed({ threadId: "thread-1" }, { threadId: "thread-1", timedOut: true }),
       ]),
     ).toEqual({
-      label: "Waited on 1 thread",
+      label: "Waited on 1 chat",
       failedCount: 0,
     });
   });
@@ -276,12 +276,12 @@ describe("summarizeT3ToolCalls", () => {
           { threadId: "thread-1", status: "interrupt_requested" },
         ),
       ]).label,
-    ).toBe("Requested interrupts for 1 thread");
+    ).toBe("Requested interrupts for 1 chat");
     expect(
       summarizeT3ToolCalls("task-cancel", [
         completed({ taskId: "task-1" }, { taskId: "task-1", status: "cancel_requested" }),
       ]).label,
-    ).toBe("Requested cancellation of 1 task");
+    ).toBe("Asked to stop 1 subagent");
     expect(
       summarizeT3ToolCalls("schedule-delete", [
         completed(

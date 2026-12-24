@@ -65,7 +65,7 @@ describe("usageProgress", () => {
     const waiting = [environment("a", { isPending: true }), environment("b", { isPending: true })];
     expect(usageProgress(waiting, options)).toEqual({
       dimmed: true,
-      label: "Updating 2 environments…",
+      label: "Updating 2 computers…",
     });
     expect(
       usageProgress([environment("a"), ...waiting.slice(1), environment("c")], options),
@@ -131,7 +131,7 @@ describe("usageProgress", () => {
     // Pricing refreshes first, so neither query is pending yet.
     expect(
       usageProgress([environment("a"), environment("b")], { ...options, refreshing: true }),
-    ).toEqual({ dimmed: true, label: "Updating 2 environments…" });
+    ).toEqual({ dimmed: true, label: "Updating 2 computers…" });
   });
 });
 

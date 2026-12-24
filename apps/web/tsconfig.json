@@ -33,6 +33,8 @@
     "test",
     "scripts/warm-dep-cache.ts",
     "../../scripts/lib/public-config.ts",
-    "../../scripts/lib/third-party-licenses.ts"
+    "../../scripts/lib/third-party-licenses.ts",
+    "../../scripts/lib/vitest-max-workers.ts",
+    "../../scripts/lib/vitest-module-cache.ts"
   ]
 }

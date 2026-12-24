@@ -22,11 +22,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import { announceBoxChange } from "./boxNamerCache.ts";
+import { saveOnChange } from "./saveOnChange.ts";
 
 const CONTROLS_FILE = "chat-controls.json";
 /** An unanswered ask counts as "Fine" after this long, so it never lingers on a card. */
@@ -438,7 +438,7 @@ export function make(
       if (!sameView(previous, viewOf(threads.get(threadId)))) announceIds.push(threadId);
     }
     hydrated = true;
-    const save = Effect.gen(function* () {
+    const encode = Effect.suspend(() => {
       const encodedThreads: Record<string, typeof ThreadFile.Type> = {};
       for (const [threadId, record] of threads) {
         if (!isStored(record)) continue;
@@ -452,34 +452,15 @@ export function make(
           ...(record.answered ? { answered: true } : {}),
         };
       }
-      const encoded = yield* encodeControls({
+      return encodeControls({
         version: 1,
         ...(activityIndexed ? { activityIndexed: true } : {}),
         threads: encodedThreads,
       });
-      yield* fs.writeFileString(`${file}.tmp`, encoded, { mode: 0o600 });
-      yield* fs.rename(`${file}.tmp`, file);
-    }).pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Could not save chat controls.", { cause })),
-    );
-    const saves = yield* Queue.sliding<void>(1);
-    // Saves coalesce; `dirty` lets shutdown write the last change instead of dropping it.
-    let dirty = false;
-    const flush = Effect.suspend(() => {
-      if (!dirty) return Effect.void;
-      dirty = false;
-      return save;
-    }).pipe(Effect.uninterruptible);
-    onChange = () => {
-      dirty = true;
-      Queue.offerUnsafe(saves, undefined);
-    };
+    });
+    onChange = yield* saveOnChange({ file, what: "chat controls", encode });
     if (announceIds.length > 0 || before.size > 0) touch();
     announce(announceIds);
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => (onChange = null)).pipe(Effect.andThen(flush)),
-    );
-    yield* Queue.take(saves).pipe(Effect.andThen(flush), Effect.forever, Effect.forkScoped);
     // hydrated is read by tests that race the file; the flag is the barrier.
     void hydrated;
   });

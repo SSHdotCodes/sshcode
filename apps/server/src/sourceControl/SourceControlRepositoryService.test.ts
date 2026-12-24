@@ -2,13 +2,16 @@ import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
 import { GitCommandError, SourceControlProviderError } from "@t3tools/contracts";
 
@@ -414,6 +417,52 @@ it.effect("reports clone progress from git's stderr and keeps its error text on 
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("says that a clone ran out of time instead of only that it failed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-clone-slow-" });
+    const started = yield* Deferred.make<void>();
+    const cloning = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* Effect.flip(
+        service.cloneRepository({
+          remoteUrl: CLONE_URLS.sshUrl,
+          destinationPath: path.join(parent, "t3code"),
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        layer({
+          git: {
+            execute: (input) =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Effect.never),
+                // As the real one does when it is given a deadline.
+                Effect.timeoutOption(input.timeoutMs ?? "1 hour"),
+                Effect.andThen(
+                  new GitCommandError({
+                    operation: input.operation,
+                    command: "git",
+                    cwd: input.cwd,
+                    detail: "Git command timed out.",
+                  }),
+                ),
+              ),
+          },
+        }),
+      ),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("2 minutes");
+    assert.strictEqual(
+      (yield* Fiber.join(cloning)).detail,
+      "The clone took longer than 2 minutes and was stopped. Clone a large repository with git in a terminal.",
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("strips embedded credentials from the remote URL it reports", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -498,6 +547,40 @@ it.effect("redacts query tokens and userinfo containing '@' from reported URLs",
       });
       assert.equal(nested.remoteUrl, "https://github.com/octocat/t3code.git");
     }).pipe(Effect.provide(layer({})));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["pa#ss", "pa?ss", "pa/ss", "/tok", "8080/tok"])(
+  "strips a password git cannot parse, %s, from the reported URL",
+  (password) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact3-" });
+      const prepared = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.prepareClone({
+          remoteUrl: `https://user:${password}@github.com/octocat/t3code.git?access_token=s3cret`,
+          destinationPath: path.join(parent, "t3code"),
+        });
+      }).pipe(Effect.provide(layer({})));
+      assert.equal(prepared.remoteUrl, "https://github.com/octocat/t3code.git");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps an @ in a plain clone URL's path", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact4-" });
+    const prepared = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* service.prepareClone({
+        remoteUrl: "https://github.com/octocat/t3code@v1.git",
+        destinationPath: path.join(parent, "t3code"),
+      });
+    }).pipe(Effect.provide(layer({})));
+    assert.equal(prepared.remoteUrl, "https://github.com/octocat/t3code@v1.git");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -758,4 +841,39 @@ it.effect.each([
       "fatal: unable to access 'https://github.com/octocat/t3code.git': Could not resolve host: github.com",
     );
   }),
+);
+
+it.effect.each(["pa/ss", "pa ss"])(
+  "keeps a password with %s out of the error text when git echoes it",
+  (password) =>
+    Effect.gen(function* () {
+      const remoteUrl = `https://user:${password}@github.com/octocat/t3code.git`;
+      const error = yield* Effect.flip(
+        cloneInTemporaryDirectory(
+          {
+            execute: (input) =>
+              Effect.gen(function* () {
+                // Git prints the URL as given when it cannot find the userinfo.
+                yield* (
+                  input.progress?.onStderrLine?.(
+                    `fatal: unable to access '${remoteUrl}/': URL rejected: Port number was not a decimal number`,
+                  ) ?? Effect.void
+                );
+                return yield* new GitCommandError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd: input.cwd,
+                  detail: "Git command exited with a non-zero status.",
+                  exitCode: 128,
+                });
+              }),
+          },
+          { remoteUrl },
+        ),
+      );
+      assert.strictEqual(
+        error.detail,
+        "fatal: unable to access 'https://github.com/octocat/t3code.git/': URL rejected: Port number was not a decimal number",
+      );
+    }),
 );

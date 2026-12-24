@@ -27,11 +27,12 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
+import { deleteEvents } from "./EventLogDelete.ts";
 import * as EventLogRetention from "./EventLogRetention.ts";
+import { shortenNodePayloads, STORES_SHORT_NODES } from "./nodePayload.ts";
 import * as TurnItemAging from "./TurnItemAging.ts";
 
 const COMPACTION_INTERVAL = Duration.minutes(10);
-const DELETE_BATCH_SIZE = 500;
 /** History left from before a start is read in small slices, after startup settles. */
 const BACKLOG_DELAY = Duration.minutes(2);
 const BACKLOG_PAUSE = Duration.seconds(5);
@@ -54,6 +55,8 @@ export interface EventLogCursorState {
   readonly retainedFrom: number;
   /** Turn item rows up to this rowid had their tool outputs aged (TurnItemAging). */
   readonly agedThrough: number;
+  /** Node rows up to this rowid are stored in the short form (nodePayload). */
+  readonly shortenedThrough: number;
 }
 
 const encodeCursor = Schema.encodeSync(
@@ -62,6 +65,7 @@ const encodeCursor = Schema.encodeSync(
       through: Schema.Number,
       retainedFrom: Schema.Number,
       agedThrough: Schema.Number,
+      shortenedThrough: Schema.Number,
     }),
   ),
 );
@@ -78,8 +82,9 @@ export const parseCursor = (text: string): EventLogCursorState => {
         through: sequenceField(parsed.through),
         retainedFrom: sequenceField(parsed.retainedFrom),
         agedThrough: sequenceField(parsed.agedThrough),
+        shortenedThrough: sequenceField(parsed.shortenedThrough),
       }
-    : { through: 0, retainedFrom: 0, agedThrough: 0 };
+    : { through: 0, retainedFrom: 0, agedThrough: 0, shortenedThrough: 0 };
 };
 
 /** The cursor file, read once at startup and kept in memory. */
@@ -114,13 +119,14 @@ const latestEventSequence = Effect.gen(function* () {
   return rows[0]?.sequence ?? 0;
 });
 
-const latestTurnItemRowId = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ readonly row_id: number | null }>`
-    SELECT MAX(rowid) AS row_id FROM orchestration_v2_projection_turn_items
-  `;
-  return rows[0]?.row_id ?? 0;
-});
+const latestRowId = (table: "turn_items" | "nodes") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly row_id: number | null }>`
+      SELECT MAX(rowid) AS row_id FROM ${sql(`orchestration_v2_projection_${table}`)}
+    `;
+    return rows[0]?.row_id ?? 0;
+  });
 
 export const layerCursor = Layer.effect(
   EventLogCursor,
@@ -134,12 +140,14 @@ export const layerCursor = Layer.effect(
       Effect.orElseSucceed(() => parseCursor("")),
     );
     const latest = yield* latestEventSequence.pipe(Effect.orDie);
-    const latestTurnItem = yield* latestTurnItemRowId.pipe(Effect.orDie);
+    const latestTurnItem = yield* latestRowId("turn_items").pipe(Effect.orDie);
+    const latestNode = yield* latestRowId("nodes").pipe(Effect.orDie);
     // A cursor past the end belongs to another (restored or replaced) database.
     let state: EventLogCursorState = {
       through: saved.through > latest ? 0 : saved.through,
       retainedFrom: saved.retainedFrom > latest + 1 ? 0 : saved.retainedFrom,
       agedThrough: saved.agedThrough > latestTurnItem ? 0 : saved.agedThrough,
+      shortenedThrough: saved.shortenedThrough > latestNode ? 0 : saved.shortenedThrough,
     };
     const writes = yield* Semaphore.make(1);
     const save = (patch: Partial<EventLogCursorState>) =>
@@ -149,6 +157,7 @@ export const layerCursor = Layer.effect(
             through: patch.through ?? state.through,
             retainedFrom: Math.max(state.retainedFrom, patch.retainedFrom ?? 0),
             agedThrough: patch.agedThrough ?? state.agedThrough,
+            shortenedThrough: patch.shortenedThrough ?? state.shortenedThrough,
           };
           yield* fs.writeFileString(`${cursorPath}.tmp`, encodeCursor(state));
           yield* fs.rename(`${cursorPath}.tmp`, cursorPath);
@@ -161,7 +170,7 @@ export const layerCursor = Layer.effect(
 /** A cursor that lives only in memory, for tests that resume replays. */
 export const layerCursorMemory = (initial?: Partial<EventLogCursorState>) =>
   Layer.sync(EventLogCursor, () => {
-    let state: EventLogCursorState = { through: 0, retainedFrom: 0, agedThrough: 0, ...initial };
+    let state: EventLogCursorState = { ...parseCursor(""), ...initial };
     return EventLogCursor.of({
       get: Effect.sync(() => state),
       save: (patch) =>
@@ -170,6 +179,7 @@ export const layerCursorMemory = (initial?: Partial<EventLogCursorState>) =>
             through: patch.through ?? state.through,
             retainedFrom: Math.max(state.retainedFrom, patch.retainedFrom ?? 0),
             agedThrough: patch.agedThrough ?? state.agedThrough,
+            shortenedThrough: patch.shortenedThrough ?? state.shortenedThrough,
           };
         }),
     });
@@ -208,8 +218,10 @@ export const compactTurnItemWindow = (input: {
           readonly sequence: number;
           readonly item_id: string | null;
           readonly prompt_anchor: number | null;
+          readonly bytes: number;
         }>`
           SELECT sequence, json_extract(payload_json, '$.id') AS item_id,
+            octet_length(payload_json) AS bytes,
             json_extract(payload_json, '$.type') = 'subagent'
               AND json_type(payload_json, '$.promptSequence') IS NULL AS prompt_anchor
           FROM orchestration_events
@@ -219,22 +231,16 @@ export const compactTurnItemWindow = (input: {
             AND event_type = 'turn-item.updated'
         `,
       )
-      .pipe(NodeSqliteClient.readOnly);
+      .pipe(NodeSqliteClient.backgroundRead);
     // Keep every full prompt: references can live outside this window, and the
     // event store's cached prompt hint can reuse an anchor on a future append.
     const promptAnchors = new Set(
       rows.filter((row) => row.prompt_anchor === 1).map((row) => row.sequence),
     );
-    const superseded = supersededTurnItemSequences(rows).filter(
-      (sequence) => !promptAnchors.has(sequence),
+    const superseded = new Set(supersededTurnItemSequences(rows));
+    return yield* deleteEvents(
+      rows.filter(({ sequence }) => superseded.has(sequence) && !promptAnchors.has(sequence)),
     );
-    for (let start = 0; start < superseded.length; start += DELETE_BATCH_SIZE) {
-      const batch = superseded.slice(start, start + DELETE_BATCH_SIZE);
-      yield* sql`DELETE FROM orchestration_events WHERE sequence IN ${sql.in(batch)}`;
-      // Deletes run on the event loop's connection; let requests through between batches.
-      yield* Effect.yieldNow;
-    }
-    return superseded.length;
   });
 
 /**
@@ -345,7 +351,27 @@ const layerAging = Layer.effectDiscard(
   }),
 );
 
-/** Background compaction, retention and aging, plus the cursor replay paths read the floor from. */
-export const layer = Layer.mergeAll(layerCompaction, layerRetention, layerAging).pipe(
-  Layer.provideMerge(layerCursor),
+const SHORTENING_DELAY = Duration.minutes(10);
+
+/** Once after a start, turns the node rows an older build wrote short (see nodePayload). */
+const layerShortening = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const cursor = yield* EventLogCursor;
+    const pass = Effect.gen(function* () {
+      const rewritten = yield* shortenNodePayloads({
+        afterRowId: (yield* cursor.get).shortenedThrough,
+        saveShortenedThrough: (shortenedThrough) => cursor.save({ shortenedThrough }),
+      });
+      if (rewritten > 0) yield* Effect.logInfo("Shortened stored steps", { rewritten });
+    }).pipe(Effect.catchCause((cause) => Effect.logWarning("Shortening steps stopped", { cause })));
+    yield* forkParked(Effect.sleep(SHORTENING_DELAY).pipe(Effect.andThen(pass)));
+  }),
 );
+
+/** The background work on stored history, plus the cursor replay paths read the floor from. */
+export const layer = Layer.mergeAll(
+  layerCompaction,
+  layerRetention,
+  layerAging,
+  STORES_SHORT_NODES ? layerShortening : Layer.empty,
+).pipe(Layer.provideMerge(layerCursor));

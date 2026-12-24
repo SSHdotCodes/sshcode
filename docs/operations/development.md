@@ -27,8 +27,8 @@ Add `--browser` to open a browser automatically.
 ### State and ports
 
 Linked worktrees default to their own `.t3/userdata`, even when `T3CODE_HOME` is set.
-The main checkout defaults to `~/.t3/dev/userdata`. An explicit `--home-dir` wins in both cases.
-Never run a development server against the live `~/.t3/userdata`.
+The main checkout defaults to `~/.sshcode/dev`. An explicit `--home-dir` wins in both cases.
+Never run a development server against the live `~/.sshcode/userdata`.
 See [test data](../../AGENTS.md#test-data) for copying a consistent database snapshot.
 
 Read ports from the `[dev-runner]` output. Worktrees derive stable preferences from their paths,
@@ -98,7 +98,7 @@ for the security model.
 
 ## Checks
 
-Run checks for the files and packages you changed:
+Run checks for the files and packages you changed, tests from the package's folder:
 
 ```sh
 vp test run <files>

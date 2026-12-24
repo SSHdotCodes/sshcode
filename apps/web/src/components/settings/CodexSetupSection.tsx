@@ -388,7 +388,7 @@ function ManagedCodexSetup({
       setError(
         handoffQuery.data?.phase === "auth"
           ? (handoffQuery.data.state.message ?? "ChatGPT sign-in could not finish. Try again.")
-          : "ChatGPT sign-in on the primary environment was interrupted. Try again.",
+          : "ChatGPT sign-in on the main computer was interrupted. Try again.",
       );
       setHandoff(null);
     }
@@ -591,7 +591,7 @@ function ManagedCodexSetup({
     auth?.phase === "waiting" && requestedAccountEmail ? (
       `Continue as ${requestedAccountEmail} on OpenAI.`
     ) : (
-      (auth?.message ?? "Finish signing in in your browser.")
+      (auth?.message ?? "Finish signing in with your browser.")
     )
   ) : authenticated ? (
     provider?.auth.email?.trim() ? (

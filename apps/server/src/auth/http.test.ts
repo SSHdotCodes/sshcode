@@ -634,6 +634,7 @@ it.effect(
       let linkPeerAdminToken = "";
       let guestToken = "";
       let mcpToken = "";
+      let relayPhoneToken = "";
       let startupAdminToken = "";
       let desktopOwnerToken = "";
       let pairedOwnerToken = "";
@@ -662,6 +663,10 @@ it.effect(
             label: "Synthetic MCP",
             access: "full-access",
             client: { deviceType: "bot" },
+          })).token;
+          relayPhoneToken = (yield* auth.issueSession({
+            subject: "cloud-connect",
+            scopes: AuthOwnerConnectScopes,
           })).token;
           const startup = yield* auth.createPairingLink({
             subject: EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
@@ -817,6 +822,8 @@ it.effect(
             for (const badRoute of [
               { remoteAddress: "127.0.0.1", host: "tunnel.t3.invalid" },
               { remoteAddress: "127.0.0.2", host: "tunnel.t3.invalid" },
+              // T3 Connect steering a tunnel to this computer's own forward to another one.
+              { remoteAddress: "127.0.0.1", host: "sshcode-tower.localhost:3774" },
               { remoteAddress: "::ffff:7f00:1", host: "tunnel.t3.invalid" },
               { remoteAddress: "203.0.113.1", host: "localhost" },
               { remoteAddress: undefined, host: "127.0.0.1" },
@@ -827,6 +834,24 @@ it.effect(
                 requiredScope: "access:write",
                 requiredPermission: expect.stringContaining("t3 pair"),
               });
+            }
+
+            // A login T3 Connect mints can neither make itself an owner login nor sign anyone out.
+            for (const host of ["sshcode-tower.localhost:3774", "127.0.0.1"]) {
+              expect((await requestAdminLink(relayPhoneToken, { host })).status).toBe(403);
+              for (const path of ["/api/auth/clients/revoke", "/api/auth/clients/revoke-others"])
+                expect(
+                  (
+                    await handler(
+                      postJson(
+                        path,
+                        { sessionId: "any" },
+                        { authorization: `Bearer ${relayPhoneToken}`, host },
+                      ),
+                      requestContext,
+                    )
+                  ).status,
+                ).toBe(403);
             }
 
             // E2E transport denies both desktopBootstrap and owner-paired sessions cleanly.

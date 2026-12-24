@@ -1,12 +1,37 @@
-import type {
-  OrchestrationMessageContext,
-  ScopedThreadRef,
+import {
+  type EnvironmentId,
+  type OrchestrationMessageContext,
+  type ScopedThreadRef,
   ThreadContextRecord,
 } from "@t3tools/contracts";
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import * as Schema from "effect/Schema";
 import { replaceTextRange, type ComposerTrigger } from "../composer-logic";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { keptTextTarget } from "../hooks/useKeptText";
 import { inlineContextReferenceReplacement } from "./composerContextReferences";
 import { threadContextRecord, threadContextReference } from "./composerContextRecords";
+
+const isThreadContextRecord = Schema.is(ThreadContextRecord);
+
+/** Where a computer's Overview keeps the question being written. */
+export const overviewDraftTarget = (environmentId: EnvironmentId) =>
+  keptTextTarget(`overview:${environmentId}`);
+
+/** Puts a question that could not be sent back in its box, unless a new one is started there. */
+export function returnOverviewQuestion(
+  environmentId: EnvironmentId,
+  text: string,
+  context: OrchestrationMessageContext | undefined,
+): void {
+  const store = useComposerDraftStore.getState();
+  const target = overviewDraftTarget(environmentId);
+  if (store.getComposerDraft(target)?.prompt) return;
+  store.setPrompt(target, text);
+  store.addThreadContexts(target, context?.records.filter(isThreadContextRecord) ?? [], {
+    appendReference: false,
+  });
+}
 
 export function insertOverviewChatMention(
   text: string,

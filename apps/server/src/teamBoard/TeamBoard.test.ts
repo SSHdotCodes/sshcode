@@ -375,15 +375,18 @@ it.effect("accepts ten realistic repo paths in one claim and bounds oversized li
     expect(jsonBytes(claimed)).toBeLessThanOrEqual(RECEIPT_BYTES);
     expect(board.claimsFor(leadId).map(({ file }) => file)).toEqual(realistic);
 
-    // An oversized list (>800 JSON bytes) still explains its normalized byte count and limit.
+    // An oversized list (>800 JSON bytes) claims what fits and says what it kept.
     const oversized = Array.from(
       { length: 10 },
       (_, i) =>
         `apps/mobile/src/features/threads/very-long-module-directory-name/Component${i}.test.tsx`,
     );
-    const error = yield* claim(board, neon, ...oversized).pipe(Effect.flip);
-    expect(error.message).toContain(`${jsonBytes(oversized)} bytes`);
-    expect(error.message).toContain("800");
+    const kept = yield* claim(board, neon, ...oversized);
+    const held = board.claimsFor(leadId).filter(({ memberId }) => memberId === neon.taskId);
+    expect(held.length).toBeLessThan(10);
+    expect(held.map(({ file }) => file)).toEqual(oversized.slice(0, held.length));
+    expect(jsonBytes(oversized.slice(0, held.length + 1))).toBeGreaterThan(800);
+    expect(kept.notice).toContain(`Kept first ${held.length} of 10 files.`);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -543,21 +546,37 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
-it.effect("names the subagent's claims and tells it how to claim a decision path", () =>
+it.effect("reads an absolute path in any teammate's checkout as the repository's own", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    const nested = { ...neon, cwd: `${sol.cwd}/nested` };
+    yield* board.updateTeam({ ...team, members: [sol, nested] });
+    yield* claim(board, sol, `${sol.cwd}/src/a.ts`, `${nested.cwd}/src/b.ts#thing`);
+    expect(board.claimsFor(leadId).map(({ file }) => file)).toEqual(["src/a.ts", "src/b.ts#thing"]);
+    const outside = yield* claim(board, sol, "/etc/passwd").pipe(Effect.flip);
+    expect(outside.message).toContain("repository-relative path");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("posts a decision about unclaimed files without a pin and names the claims", () =>
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;
     yield* board.updateTeam(team);
     const decision = {
       post: { kind: "decision" as const, text: "Use a shared error", files: ["new.ts"] },
     };
-    const noClaims = yield* board.access(sol.threadId, decision).pipe(Effect.flip);
-    expect(noClaims.message).toContain("Your claims: none.");
+    const noClaims = yield* board.access(sol.threadId, decision);
+    expect(noClaims.notice).toContain("Posted without a pin");
+    expect(noClaims.notice).toContain("Your claims: none.");
     yield* claim(board, sol, "rules.ts#tags", "limits.ts");
     yield* claim(board, neon, "other.ts");
-    const forbidden = yield* board.access(sol.threadId, decision).pipe(Effect.flip);
-    expect(forbidden.message).toContain("Your claims: rules.ts#tags, limits.ts.");
-    expect(forbidden.message).not.toContain("other.ts");
-    expect(forbidden.message).toContain('post.kind="claim" with the desired post.files');
+    const unclaimed = yield* board.access(sol.threadId, decision);
+    expect(unclaimed.notice).toContain("Your claims: rules.ts#tags, limits.ts.");
+    expect(unclaimed.notice).not.toContain("other.ts");
+    const seen = yield* board.access(neon.threadId, {});
+    const decisions = seen.posts.filter((post) => post.kind === "decision");
+    expect(decisions.length).toBeGreaterThan(0);
+    expect(decisions.some((post) => post.pinned)).toBe(false);
     yield* claim(board, sol, "new.ts");
     const result = yield* board.access(sol.threadId, decision);
     expect(result.posts.some((post) => post.pinned && post.files?.includes("new.ts"))).toBe(true);
@@ -572,12 +591,10 @@ it.effect(
       yield* board.updateTeam(team);
       yield* claim(board, sol, "rules.ts#tags");
       yield* claim(board, neon, "rules.ts#ranges");
-      const forbidden = yield* Effect.result(
-        board.access(sol.threadId, {
-          post: { kind: "decision", text: "Use a shared error", files: ["rules.ts"] },
-        }),
-      );
-      expect(forbidden._tag).toBe("Failure");
+      const unpinned = yield* board.access(sol.threadId, {
+        post: { kind: "decision", text: "Use a shared error", files: ["rules.ts"] },
+      });
+      expect(unpinned.posts.some((post) => post.pinned)).toBe(false);
       const first = yield* board.access(sol.threadId, {
         post: { kind: "decision", text: "Use lowercase tags", files: ["rules.ts#tags"] },
       });

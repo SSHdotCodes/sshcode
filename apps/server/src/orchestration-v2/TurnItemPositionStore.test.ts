@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Counts the statements that reach SQLite.
+import * as NodeSqlite from "node:sqlite";
+
 import { assert, it } from "@effect/vitest";
 import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -78,6 +81,95 @@ it.effect("moves a queued item into its projected run's position range", () =>
     assert.equal(
       yield* positions.allocate({ ...runningItem, threadId: ThreadId.make("thread:other") }),
       1,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("follows a run that gets another place after its item was read", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const positions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const threadId = ThreadId.make("thread:run-moves");
+    const runId = RunId.make("run:moves");
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs (
+        run_id, thread_id, ordinal, provider, status, requested_at, payload_json
+      ) VALUES (${runId}, ${threadId}, 5, 'codex', 'queued', '2026-01-01T00:00:00.000Z', '{}')
+    `;
+    const item = { threadId, turnItemId: TurnItemId.make("item:one"), runId };
+    const other = { threadId, turnItemId: TurnItemId.make("item:two"), runId };
+    assert.equal(yield* positions.allocate(item), 5_000_001);
+    assert.equal(yield* positions.allocate(item), 5_000_001);
+    assert.equal(yield* positions.allocate(other), 5_000_002);
+    assert.equal(yield* positions.allocate(other), 5_000_002);
+
+    // The run starts after a newer one, with this item in the same write.
+    yield* sql`UPDATE orchestration_v2_projection_runs SET ordinal = 7 WHERE run_id = ${runId}`;
+    positions.noteRun?.(runId, 7);
+    assert.equal(yield* positions.allocate({ ...item, runOrdinal: 7 }), 7_000_001);
+    assert.equal(yield* positions.allocate(item), 7_000_001);
+    assert.equal(yield* positions.allocate(other), 7_000_002);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("gives a new item its position in one statement", () =>
+  Effect.gen(function* () {
+    const positions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const item = {
+      threadId: ThreadId.make("thread:one-statement"),
+      turnItemId: TurnItemId.make("item:new"),
+      runId: RunId.make("run:not-projected"),
+    };
+    let statements = 0;
+    const probe = new NodeSqlite.DatabaseSync(":memory:");
+    const prototype = Object.getPrototypeOf(probe.prepare("SELECT 1"));
+    probe.close();
+    for (const method of ["run", "get", "all"] as const) {
+      const original = prototype[method];
+      prototype[method] = function counting(this: unknown, ...params: ReadonlyArray<unknown>) {
+        statements += 1;
+        return original.apply(this, params);
+      };
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          prototype[method] = original;
+        }),
+      );
+    }
+    const counted = positions.allocate(item);
+    assert.equal(yield* counted, 1);
+    assert.equal(statements, 1);
+    // Read once after it was given out, then remembered.
+    assert.equal(yield* counted, 1);
+    assert.equal(statements, 2);
+    assert.equal(yield* counted, 1);
+    assert.equal(statements, 2);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("does not trust a position its caller rolled back", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const positions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const threadId = ThreadId.make("thread:rolled-back");
+    const lost = { threadId, turnItemId: TurnItemId.make("item:lost"), runId: null };
+    const kept = { threadId, turnItemId: TurnItemId.make("item:kept"), runId: null };
+    yield* sql
+      .withTransaction(Effect.andThen(positions.allocate(lost), Effect.fail("undo")))
+      .pipe(Effect.flip);
+
+    // The next item takes the place the rolled-back one had, so that one must get another.
+    assert.equal(yield* positions.allocate(kept), 1);
+    assert.equal(yield* positions.allocate(lost), 2);
+    assert.deepEqual(
+      yield* sql`
+        SELECT turn_item_id, ordinal FROM orchestration_v2_turn_item_positions
+        WHERE thread_id = ${threadId} ORDER BY ordinal
+      `,
+      [
+        { turn_item_id: "item:kept", ordinal: 1 },
+        { turn_item_id: "item:lost", ordinal: 2 },
+      ],
     );
   }).pipe(Effect.provide(layerTest)),
 );

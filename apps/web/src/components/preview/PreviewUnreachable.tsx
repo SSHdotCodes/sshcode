@@ -84,16 +84,14 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
               <li>Checking your connection</li>
               <li>Confirming the dev server is running</li>
               {move ? (
-                <li>Opening it in the environment&rsquo;s browser, which reaches its network</li>
+                <li>Opening it in the computer&rsquo;s browser, which reaches its network</li>
               ) : null}
               <li>Checking the proxy and the firewall</li>
             </ul>
           </div>
         ) : null}
 
-        <div className="mt-8 text-xs uppercase tracking-wide text-muted-foreground/70">
-          {errorLabel}
-        </div>
+        <div className="mt-8 text-xs text-muted-foreground">{errorLabel}</div>
 
         <div className="mt-auto flex items-center gap-2 pt-8">
           <Button

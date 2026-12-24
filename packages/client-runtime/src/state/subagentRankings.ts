@@ -4,8 +4,10 @@ import {
   type ModelRankingEntry,
   type NodeId,
   type OrchestrationV2Subagent,
+  type ServerProvider,
   type SubagentRankingsSnapshot,
 } from "@t3tools/contracts";
+import { pickerNameFromId } from "@t3tools/shared/modelPickerRelease";
 import { modelRankingLineFamily } from "@t3tools/shared/modelRankings";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -40,15 +42,33 @@ export function modelRankingUsedFamilies(
   return new Set((models ?? []).map((model) => modelRankingLineFamily(model.family, model.model)));
 }
 
-export function modelRankingRunDetails(models: SubagentRankingsSnapshot["models"]) {
+/** "Claude Fable 5.2 · Account 2": names as the picker shows them, for models since removed too. */
+export function modelRankingRunName(
+  run: Pick<SubagentRankingsSnapshot["models"][number], "instanceId" | "model">,
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "displayName" | "models">>,
+) {
+  const provider = providers.find((candidate) => candidate.instanceId === run.instanceId);
+  return {
+    model:
+      provider?.models.find((model) => model.slug === run.model)?.name ??
+      pickerNameFromId(run.model.split("/").at(-1)!),
+    account: provider?.displayName ?? String(run.instanceId),
+  };
+}
+
+export function modelRankingRunDetails(
+  models: SubagentRankingsSnapshot["models"],
+  providers: Parameters<typeof modelRankingRunName>[1],
+) {
   if (models.length === 0) return "";
   const details = models
-    .map((model) =>
-      [
-        `${model.model} · ${model.instanceId}: ${model.yourRuns}`,
+    .map((model) => {
+      const name = modelRankingRunName(model, providers);
+      return [
+        `${name.model} · ${name.account}: ${model.yourRuns}`,
         ...model.byKind.map((item) => `  ${item.kind}: ${item.yourRuns}`),
-      ].join("\n"),
-    )
+      ].join("\n");
+    })
     .join("\n\n");
   return `${details}\n\nLast 60 days. Your thumbs weigh more than parent grades.`;
 }

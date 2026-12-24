@@ -148,6 +148,7 @@ const layerTest = Layer.mergeAll(
 
 const decodeCreateUrlInput = Schema.decodeEffect(AssetCreateUrlInput);
 const decodeCreateUrlResult = Schema.decodeEffect(AssetCreateUrlResult);
+const encodeAssetAccessError = Schema.encodeEffect(Schema.fromJsonString(AssetAccessError));
 
 describe("AssetAccess", () => {
   describe("readMcpAppHtml", () => {
@@ -2182,9 +2183,64 @@ describe("AssetAccess", () => {
       ]) {
         const error = yield* issue(url).pipe(Effect.flip);
         expect(error._tag).toBe("AssetGitHubMediaUrlValidationError");
-        const encoded = yield* Schema.encodeEffect(Schema.fromJsonString(AssetAccessError))(error);
+        const encoded = yield* encodeAssetAccessError(error);
         expect(encoded).not.toContain(url);
       }
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "reuses cached attachment and favicon metadata past the racy-clean window and invalidates on edits or removal",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        // 1. Attachment: warm call returns exact dimensions and invalidates when removed.
+        const attachmentId = "thread-cache-00000000-0000-4000-8000-000000000099";
+        const attachmentPath = path.join(config.attachmentsDir, `${attachmentId}.png`);
+        yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true });
+        yield* fileSystem.writeFile(attachmentPath, screenshotPng);
+        const oldInstant = DateTime.toDate(DateTime.subtract(yield* DateTime.now, { seconds: 10 }));
+        yield* fileSystem.utimes(attachmentPath, oldInstant, oldInstant);
+
+        const firstAttachment = yield* issueAssetUrl({
+          resource: { _tag: "attachment", attachmentId, mimeType: "image/png" },
+        });
+        const secondAttachment = yield* issueAssetUrl({
+          resource: { _tag: "attachment", attachmentId, mimeType: "image/png" },
+        });
+        expect(firstAttachment.imageDimensions).toEqual({ width: 390, height: 844 });
+        expect(secondAttachment.imageDimensions).toEqual({ width: 390, height: 844 });
+
+        yield* fileSystem.remove(attachmentPath);
+        const missingAttachment = yield* issueAssetUrl({
+          resource: { _tag: "attachment", attachmentId, mimeType: "image/png" },
+        }).pipe(Effect.flip);
+        expect(missingAttachment._tag).toBe("AssetAttachmentNotFoundError");
+
+        // 2. Favicon: past racy-clean window, repeat call skips re-reading; edit invalidates.
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-asset-favicon-cache-",
+        });
+        const faviconPath = path.join(root, "favicon.svg");
+        yield* fileSystem.writeFileString(faviconPath, "<svg>old</svg>");
+        yield* fileSystem.utimes(faviconPath, oldInstant, oldInstant);
+
+        const firstFavicon = yield* issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: root },
+        });
+        const secondFavicon = yield* issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: root },
+        });
+        expect(secondFavicon.relativeUrl).toBe(firstFavicon.relativeUrl);
+
+        yield* fileSystem.writeFileString(faviconPath, "<svg>new-updated</svg>");
+        const editedFavicon = yield* issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: root },
+        });
+        expect(editedFavicon.relativeUrl).not.toBe(firstFavicon.relativeUrl);
+      }).pipe(Effect.provide(layerTest)),
   );
 });

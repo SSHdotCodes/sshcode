@@ -141,7 +141,7 @@ export class SideChatError extends Schema.TaggedError<SideChatError>()("SideChat
       case "unsupported-provider":
         return "This agent has no side chat.";
       case "no-provider-session":
-        return "Send a message in this thread first, then open a side chat.";
+        return "Send a message in this chat first, then open a side chat.";
       case "not-found":
         return "This side chat has closed.";
       case "busy":

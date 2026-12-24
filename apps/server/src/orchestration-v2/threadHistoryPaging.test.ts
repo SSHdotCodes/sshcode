@@ -949,6 +949,30 @@ describe("threadHistoryPaging", () => {
     expect(bounded.hasMoreHistory).toBe(false);
   });
 
+  it("keeps the conversation when the newest turn changed very many files", () => {
+    const rows = Array.from({ length: 4 }, (_, index) => makeRow(index));
+    const last = makeRow(4);
+    const files = Array.from({ length: 20_000 }, (_, index) => ({
+      path: `data/part-${index % 40}/${index.toString(16).padStart(40, "0")}`,
+      kind: "added",
+      additions: 1,
+      deletions: 0,
+    }));
+    const checkpoint = {
+      ...last,
+      item: { ...last.item, type: "checkpoint", checkpointId: "checkpoint-1", scopeId: "s", files },
+    } as unknown as OrchestrationV2ProjectedTurnItem;
+    const projection = {
+      ...makeProjection([...rows, checkpoint]),
+      checkpoints: [{ id: "checkpoint-1", files }],
+    } as unknown as ReturnType<typeof makeProjection>;
+
+    const bounded = buildBoundedThreadProjection({ projection, snapshotSequence: 1 });
+
+    expect(bounded.projection.visibleTurnItems).toHaveLength(5);
+    expect(bounded.hasMoreHistory).toBe(false);
+  });
+
   it("keeps paged historical plan detail in the turn item and only status in its artifact", () => {
     const detail = "Implement the historical plan exactly.\n".repeat(1_000);
     const item = {

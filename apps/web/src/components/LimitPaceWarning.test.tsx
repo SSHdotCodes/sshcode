@@ -174,3 +174,23 @@ it("says the reset is worth using at the run-out even after the pace warning was
     description: "It is used up until it resets. Use your banked reset now to keep work running.",
   });
 });
+
+it("keeps an open warning when the provider reports limited: true below the warning threshold", async () => {
+  await show([weekly(95, now + 3 * HOUR)]);
+  state.close.mockClear();
+  await show([{ ...weekly(80, now + 3 * HOUR, 0), limited: true }]);
+  expect(state.close).not.toHaveBeenCalled();
+  expect(state.update).toHaveBeenLastCalledWith("toast-1", {
+    title: "Claude · Weekly: 100% used",
+    description: "It is used up until it resets.",
+    actionProps: undefined,
+  });
+});
+
+it("closes an open warning once the window's reset time has passed", async () => {
+  await show([weekly(95, now + HOUR)]);
+  state.close.mockClear();
+  vi.setSystemTime(now + HOUR + 60_000);
+  await show([weekly(95, now + HOUR)]);
+  expect(state.close).toHaveBeenCalledWith("toast-1");
+});

@@ -9,6 +9,7 @@ import { useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useThreadShell } from "../../state/entities";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp } from "../../timestampFormat";
@@ -148,7 +149,9 @@ function PinnedMessagesPopover({
                         void unpin({
                           environmentId,
                           input: { threadId, messageId: pin.messageId, pinned: false },
-                        })
+                        }).then((result) =>
+                          toastCommandFailure(result, "Could not unpin the message"),
+                        )
                       }
                     >
                       <XIcon />

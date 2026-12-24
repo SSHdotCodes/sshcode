@@ -28,6 +28,7 @@ import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
@@ -179,6 +180,99 @@ describe("acpRegistrySnapshotReadiness", () => {
         [],
       ).auth.status,
     ).toBe("unknown");
+  });
+
+  it("keeps the agent's own default model while a session runs on another one", () => {
+    const models = ["own", "chosen"].map((id) => ({ id, name: id, description: null }));
+    const provider = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: decodeSettings({ agentId: "test-agent" }),
+      checkedAt: "2026-08-13T10:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "test-agent",
+        version: "1.0.0",
+        distribution: "npx",
+      },
+      probe: {
+        probe: {
+          instanceId: identity.instanceId,
+          ready: true,
+          icon: null,
+          authMethods: [],
+          models,
+          currentModelId: "own",
+          configOptions: [],
+          sessionManagement: noSessionManagement,
+        },
+        slashCommands: [],
+        skills: [],
+      },
+    });
+    const defaultAfter = (sessionModels: typeof models) =>
+      applyAcpRegistryLiveConfiguration(
+        provider,
+        { models: sessionModels, currentModelId: "chosen", configOptions: [] },
+        [],
+      )
+        .models.filter((model) => model.isDefault)
+        .map((model) => model.slug);
+
+    expect(defaultAfter(models)).toEqual(["own"]);
+    // A default the agent no longer offers gives way to the model in use.
+    expect(defaultAfter(models.slice(1))).toEqual(["chosen"]);
+  });
+
+  it("keeps the agent's own effort and mode while a session runs on other ones", () => {
+    const options = (effort: string, mode: string, efforts = ["medium", "max"]) => [
+      {
+        id: "effort",
+        label: "Effort",
+        type: "select" as const,
+        role: "reasoning" as const,
+        options: efforts.map((id) => ({ id, label: id })),
+        currentValue: effort,
+      },
+      {
+        id: "mode",
+        label: "Mode",
+        type: "select" as const,
+        options: ["ask", "auto"].map((id) => ({ id, label: id })),
+        currentValue: mode,
+      },
+    ];
+    const models = [{ id: "own", name: "own", description: null }];
+    const provider = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: decodeSettings({ agentId: "test-agent" }),
+      checkedAt: "2026-08-13T10:00:00.000Z",
+      inspection: { status: "ready", agentId: "test-agent", version: "1.0.0", distribution: "npx" },
+      probe: {
+        probe: {
+          instanceId: identity.instanceId,
+          ready: true,
+          icon: null,
+          authMethods: [],
+          models,
+          currentModelId: "own",
+          configOptions: options("medium", "ask"),
+          sessionManagement: noSessionManagement,
+        },
+        slashCommands: [],
+        skills: [],
+      },
+    });
+    const valuesAfter = (configOptions: ReturnType<typeof options>) =>
+      applyAcpRegistryLiveConfiguration(
+        provider,
+        { models, currentModelId: "own", configOptions, modelOptionIds: ["effort"] },
+        [],
+      ).models[0]?.capabilities?.optionDescriptors?.map((option) => option.currentValue);
+
+    // A subagent that runs on "max" must not make "max" the effort of the next new chat.
+    expect(valuesAfter(options("max", "auto"))).toEqual(["medium", "ask"]);
+    // A level the agent no longer offers gives way to the one in use.
+    expect(valuesAfter(options("max", "ask", ["max"]))).toEqual(["max", "ask"]);
   });
 
   it("overlays live configuration without dropping probe-owned session capabilities", () => {
@@ -1169,6 +1263,103 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
     }),
   );
 
+  it.effect(
+    "asks Devin for a model's options once until its version, list or sign-in changes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const agent = `${directory}/probe.mjs`;
+        const models = `${directory}/models.json`;
+        const switches = `${directory}/switches.log`;
+        const credentials = `${directory}/data/devin/credentials.toml`;
+        yield* fs.writeFileString(agent, fakeAgentSource);
+        yield* fs.makeDirectory(`${directory}/data/devin`, { recursive: true });
+        yield* fs.writeFileString(credentials, "key = 1");
+        const catalog = ["adaptive", "effort-a", "effort-b"];
+        /** The options asked for by the first check after a restart, and what it published. */
+        const check = (input: { readonly version: string | null; readonly catalog: string[] }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* fs.writeFileString(models, JSON.stringify(input.catalog));
+              yield* fs.writeFileString(switches, "");
+              const instance = yield* AcpRegistryDriver.create({
+                instanceId: ProviderInstanceId.make("acpRegistry_devin_saved_reads_test"),
+                displayName: "Devin",
+                enabled: true,
+                environment: [
+                  { name: "XDG_DATA_HOME", value: `${directory}/data`, sensitive: false },
+                  { name: "XDG_CACHE_HOME", value: `${directory}/cache`, sensitive: false },
+                ],
+                config: decodeSettings({ agentId: "devin" }),
+              }).pipe(
+                Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+                  ...catalogWithInspection(
+                    input.version === null
+                      ? { status: "ready", agentId: "devin", version: null, distribution: "local" }
+                      : {
+                          status: "ready",
+                          agentId: "devin",
+                          version: input.version,
+                          distribution: "npx",
+                        },
+                  ),
+                  resolve: () =>
+                    Effect.succeed({
+                      distribution: "local" as const,
+                      spawn: { command: process.execPath, args: [agent, models, switches] },
+                    }),
+                  maintenance: () =>
+                    Effect.succeed({
+                      provider: ProviderDriverKind.make("acpRegistry"),
+                      packageName: null,
+                      update: null,
+                      latestVersion: null,
+                    }),
+                }),
+              );
+              const checked = yield* instance.snapshot.streamChanges.pipe(
+                Stream.filter(
+                  (snapshot) =>
+                    snapshot.refreshing !== true &&
+                    input.catalog.every((id) => snapshot.models.some((model) => model.slug === id)),
+                ),
+                Stream.runHead,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* instance.snapshot.refresh;
+              const snapshot = Option.getOrThrow(yield* Fiber.join(checked));
+              const asked = (yield* fs.readFileString(switches)).trim();
+              return {
+                asked: asked === "" ? [] : asked.split("\n"),
+                withEffort: snapshot.models
+                  .filter((model) =>
+                    model.capabilities?.optionDescriptors?.some((option) => option.id === "effort"),
+                  )
+                  .map((model) => model.slug),
+              };
+            }),
+          );
+        const everything = {
+          asked: ["effort-a", "effort-b", "adaptive"],
+          withEffort: ["effort-a", "effort-b"],
+        };
+        expect(yield* check({ version: "1", catalog })).toEqual(everything);
+        expect(yield* check({ version: "1", catalog })).toEqual({ ...everything, asked: [] });
+        expect(yield* check({ version: "2", catalog })).toEqual(everything);
+        expect(yield* check({ version: "2", catalog })).toEqual({ ...everything, asked: [] });
+        const longer = yield* check({ version: "2", catalog: [...catalog, "effort-c"] });
+        expect(longer.asked[0]).toBe("effort-c");
+        expect(longer.withEffort).toEqual(["effort-a", "effort-b", "effort-c"]);
+        yield* check({ version: "2", catalog });
+        yield* fs.writeFileString(credentials, "key = 2");
+        expect(yield* check({ version: "2", catalog })).toEqual(everything);
+        // A program that names no version anywhere could have been updated unnoticed.
+        yield* check({ version: null, catalog });
+        expect(yield* check({ version: null, catalog })).toEqual(everything);
+      }),
+  );
+
   it.effect("keeps options learned for each model across a refresh", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1270,9 +1461,10 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
             Stream.filter((snapshot) =>
               snapshot.models.some(
                 (model) =>
-                  model.isDefault &&
                   model.slug === currentModelId &&
-                  model.capabilities?.optionDescriptors?.some((option) => option.id === "mode"),
+                  model.capabilities?.optionDescriptors?.some(
+                    (option) => option.id === "mode" && option.label === `Mode ${currentModelId}`,
+                  ),
               ),
             ),
             Stream.runHead,
@@ -1282,7 +1474,8 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
             ...config,
             currentModelId,
             models: [...config.models, { id: "model-c", name: "model-c", description: null }],
-            configOptions: [{ id: "mode", label: "Mode", type: "boolean" }],
+            // The label tells this update apart from the one before it.
+            configOptions: [{ id: "mode", label: `Mode ${currentModelId}`, type: "boolean" }],
             modelOptionIds: [],
           });
           return Option.getOrThrow(yield* Fiber.join(changed));
@@ -2311,8 +2504,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
             Effect.forkScoped({ startImmediately: true }),
           );
           yield* instance.snapshot.refreshBackground!;
-          yield* Fiber.join(backedOffPublished);
+          const oneFailure = Option.getOrThrow(yield* Fiber.join(backedOffPublished));
           expect(yield* countSpawns).toBe(1);
+          // One failure may be a busy computer: the check still counts as under way.
+          expect(oneFailure.refreshing).toBe(true);
+
+          // It failed again when asked: the person sees why, and not "refreshing" for good.
+          const failedAgain = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.status === "warning" && !snapshot.refreshing),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* instance.snapshot.refresh;
+          expect(Option.getOrThrow(yield* Fiber.join(failedAgain)).message).toBeTruthy();
+          expect(yield* countSpawns).toBe(2);
 
           // Once the agent recovers, an explicit manual refresh clears backoff and retries immediately.
           yield* fileSystem.writeFileString(modePath, "ok");
@@ -2327,9 +2532,250 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           );
           yield* instance.snapshot.refresh;
           expect(Option.isSome(yield* Fiber.join(recovered))).toBe(true);
-          // Exactly 2 spawns total: initial failed probe + explicit recovery probe (0 duplicate auth spawns).
-          expect(yield* countSpawns).toBe(2);
+          // One spawn for each check that was due or asked for (0 duplicate auth spawns).
+          expect(yield* countSpawns).toBe(3);
         }),
       ),
   );
 });
+
+it.effect(
+  "re-probes Devin models automatically when its plan or sign-in changes without extra polling when unchanged",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "acp-devin-plan-refresh-",
+        });
+        const cliCacheDir = path.join(directory, "cache", "devin", "cli");
+        const dataDir = path.join(directory, "data", "devin");
+        yield* fileSystem.makeDirectory(cliCacheDir, { recursive: true });
+        yield* fileSystem.makeDirectory(dataDir, { recursive: true });
+
+        const credentialsPath = path.join(dataDir, "credentials.toml");
+        yield* fileSystem.writeFileString(credentialsPath, "initial-login");
+
+        const agentPath = path.join(directory, "devin-agent.mjs");
+        const modelsPath = path.join(directory, "models.json");
+        const spawnsPath = path.join(directory, "spawns.log");
+        yield* fileSystem.writeFileString(modelsPath, JSON.stringify(["swe-2-flash-medium"]));
+        yield* fileSystem.writeFileString(spawnsPath, "");
+        yield* fileSystem.writeFileString(
+          agentPath,
+          `
+import { appendFileSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (method === "session/new") {
+    appendFileSync(process.argv[3], "discover\\n");
+    const models = JSON.parse(readFileSync(process.argv[2], "utf8"));
+    send({
+      id,
+      result: {
+        sessionId: "devin-probe",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: models[0],
+            options: models.map((value) => ({ value, name: value })),
+          },
+        ],
+      },
+    });
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "devin-probe",
+        update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+      },
+    });
+  } else {
+    send({ id, result: {} });
+  }
+});
+`,
+        );
+
+        const encodeVarint = (value: bigint) => {
+          const bytes: number[] = [];
+          let remaining = value < 0n ? BigInt.asUintN(64, value) : value;
+          while (remaining >= 0x80n) {
+            bytes.push(Number((remaining & 0x7fn) | 0x80n));
+            remaining >>= 7n;
+          }
+          bytes.push(Number(remaining));
+          return bytes;
+        };
+        const varintField = (num: number, value: bigint | number) => [
+          ...encodeVarint(BigInt(num << 3)),
+          ...encodeVarint(BigInt(value)),
+        ];
+        const bytesField = (num: number, bytes: ReadonlyArray<number> | Uint8Array) => [
+          ...encodeVarint(BigInt((num << 3) | 2)),
+          ...encodeVarint(BigInt(bytes.length)),
+          ...bytes,
+        ];
+        const writeUserStatus = (input: {
+          readonly filename: string;
+          readonly fetchedAtSecs: number;
+          readonly planName: string;
+          readonly dailyRemaining: number;
+          readonly weeklyRemaining: number;
+        }) => {
+          const planInfo = bytesField(2, Buffer.from(input.planName, "utf8"));
+          const planStatus = [
+            ...bytesField(1, planInfo),
+            ...varintField(14, input.dailyRemaining),
+            ...varintField(15, input.weeklyRemaining),
+            ...varintField(17, 1795248000),
+            ...varintField(18, 1795334400),
+          ];
+          const payload = Uint8Array.from([...varintField(1, 1), ...bytesField(13, planStatus)]);
+          return fileSystem.writeFileString(
+            path.join(cliCacheDir, input.filename),
+            JSON.stringify({
+              version: 1,
+              fetched_at_secs: input.fetchedAtSecs,
+              payload: Buffer.from(payload).toString("base64"),
+            }),
+          );
+        };
+
+        const baseSecs = 1795232000;
+        yield* TestClock.setTime(baseSecs * 1000);
+        yield* writeUserStatus({
+          filename: "user_status.planA.bin",
+          fetchedAtSecs: baseSecs - 5,
+          planName: "Free",
+          dailyRemaining: 100,
+          weeklyRemaining: 100,
+        });
+
+        const instance = yield* AcpRegistryDriver.create({
+          instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+          displayName: "Devin",
+          enabled: true,
+          environment: [
+            { name: "XDG_CACHE_HOME", value: path.join(directory, "cache"), sensitive: false },
+            { name: "XDG_DATA_HOME", value: path.join(directory, "data"), sensitive: false },
+          ],
+          config: decodeSettings({ source: "local", commandPath: "devin", agentId: "devin" }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({
+              status: "ready",
+              agentId: "devin",
+              version: null,
+              distribution: "local",
+            }),
+            resolve: () =>
+              Effect.succeed({
+                distribution: "local" as const,
+                spawn: { command: process.execPath, args: [agentPath, modelsPath, spawnsPath] },
+              }),
+            maintenance: () =>
+              Effect.succeed({
+                provider: ProviderDriverKind.make("acpRegistry"),
+                packageName: null,
+                update: null,
+                latestVersion: null,
+              }),
+          }),
+        );
+
+        const countDiscoveries = fileSystem
+          .readFileString(spawnsPath)
+          .pipe(Effect.map((content) => content.trim().split("\n").filter(Boolean).length));
+
+        const initialReady = yield* instance.snapshot.streamChanges.pipe(
+          Stream.filter(
+            (snapshot) =>
+              snapshot.status === "ready" &&
+              snapshot.models.some((model) => model.slug === "swe-2-flash-medium"),
+          ),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const current = yield* instance.snapshot.getSnapshot;
+        if (!current.models.some((model) => model.slug === "swe-2-flash-medium")) {
+          yield* Fiber.join(initialReady);
+        }
+        expect(yield* countDiscoveries).toBe(1);
+
+        // Routine usage change on the same plan: no extra discovery probe.
+        yield* TestClock.adjust("2 minutes");
+        const afterUsageSecs = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        yield* writeUserStatus({
+          filename: "user_status.planA2.bin",
+          fetchedAtSecs: afterUsageSecs - 2,
+          planName: "Free",
+          dailyRemaining: 80,
+          weeklyRemaining: 90,
+        });
+        yield* instance.snapshot.refreshUsageLimits!;
+        yield* instance.snapshot.refreshBackground!;
+        expect(yield* countDiscoveries).toBe(1);
+
+        // Plan renewal updates user_status with a new plan: refreshUsageLimits triggers one re-probe.
+        yield* fileSystem.writeFileString(
+          modelsPath,
+          JSON.stringify(["swe-2-1-medium", "swe-2-high", "swe-2-flash-medium"]),
+        );
+        const renewed = yield* instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) =>
+            snapshot.models.some((model) => model.slug === "swe-2-1-medium"),
+          ),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("2 minutes");
+        const renewedSecs = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        yield* writeUserStatus({
+          filename: "user_status.planB.bin",
+          fetchedAtSecs: renewedSecs - 2,
+          planName: "Max",
+          dailyRemaining: 100,
+          weeklyRemaining: 100,
+        });
+        yield* instance.snapshot.refreshUsageLimits!;
+        const renewedSnapshot = Option.getOrThrow(yield* Fiber.join(renewed));
+        expect(renewedSnapshot.models.map((model) => model.slug)).toEqual([
+          "swe-2-1-medium",
+          "swe-2-high",
+          "swe-2-flash-medium",
+        ]);
+        expect(yield* countDiscoveries).toBe(2);
+
+        // Sign-in change (credentials.toml modified) triggers a fresh discovery probe within 30s.
+        yield* fileSystem.writeFileString(
+          modelsPath,
+          JSON.stringify(["swe-2-1-medium", "claude-opus-5-6-medium"]),
+        );
+        const signedIn = yield* instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) =>
+            snapshot.models.some((model) => model.slug === "claude-opus-5-6-medium"),
+          ),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* fileSystem.writeFileString(credentialsPath, "switched-account-login");
+        yield* TestClock.adjust("30 seconds");
+        const signedInSnapshot = Option.getOrThrow(yield* Fiber.join(signedIn));
+        expect(signedInSnapshot.models.map((model) => model.slug)).toEqual([
+          "swe-2-1-medium",
+          "claude-opus-5-6-medium",
+        ]);
+        expect(yield* countDiscoveries).toBe(3);
+      }),
+    ).pipe(Effect.provide(driverLayer)),
+);

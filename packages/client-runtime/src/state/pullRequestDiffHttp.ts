@@ -28,7 +28,7 @@ export class PullRequestDiffCredentialRejectedError extends Schema.TaggedError<P
   },
 ) {
   override get message(): string {
-    return "This environment session is no longer valid (invalid_credential). Refresh the page or quit and reopen SSHCode.";
+    return "The sign-in to this computer is no longer valid. Refresh the page or quit and reopen SSHCode.";
   }
 }
 

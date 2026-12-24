@@ -23,6 +23,8 @@ import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { useComposerDraftStore } from "../composerDraftStore";
+import { overviewDraftTarget, returnOverviewQuestion } from "../lib/overviewComposer";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { useThreadProjection } from "../state/entities";
 import { threadEnvironment } from "../state/threads";
@@ -112,6 +114,11 @@ export function useOverview(
         attachments: [],
         ...(context ? { context } : {}),
       };
+      // The failed first try put its words back in the box; this try sends them after all.
+      const drafts = useComposerDraftStore.getState();
+      const target = overviewDraftTarget(environmentId);
+      if (retry && drafts.getComposerDraft(target)?.prompt === trimmed)
+        drafts.clearComposerContent(target);
       setError(null);
       setPending({
         id: messageId,
@@ -131,11 +138,13 @@ export function useOverview(
             runtimeMode: "full-access",
             interactionMode: "default",
             createdAt,
+            resendAfterSocketLoss: true,
           },
         });
       } else {
         const project = await openScratchProject(environmentId, "Could not start Overview");
         if (project === null) {
+          returnOverviewQuestion(environmentId, trimmed, context);
           setError("Could not start Overview.");
           return;
         }
@@ -160,10 +169,12 @@ export function useOverview(
               },
             },
             createdAt,
+            resendAfterSocketLoss: true,
           },
         });
       }
       if (result._tag === "Failure") {
+        returnOverviewQuestion(environmentId, trimmed, context);
         const cause = squashAtomCommandFailure(result);
         setError(cause instanceof Error ? cause.message : "Overview couldn't send that.");
       }

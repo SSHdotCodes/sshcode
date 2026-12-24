@@ -5,6 +5,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { resolveNewChatModelSelection } from "@t3tools/shared/projectSettings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -13,6 +14,7 @@ import {
   accountResetLabel,
   accountRoomLabel,
   accountRouteStep,
+  balancedStickyModelRerouter,
   foldProviderPlanRoutes,
   pickProviderPlanRoute,
   providerPlanGroupKey,
@@ -218,11 +220,31 @@ describe("accountStandings", () => {
     expect(accountRoomLabel(standings.byInstance.get("opencode"))).toBeNull();
   });
 
-  it("names the account a draft keeps on a near-tie, matching its This chat row", () => {
-    const even = [
-      account("claudeAgent", "Max 1", 40),
-      account("claudeAgent_work", "Max 2", 41),
+  it("says when the other account is passed over for the agents running on it", () => {
+    const load = (running: number, percentPerHour: number) => ({
+      accountLoad: {
+        running,
+        windows: [{ id: "seven_day", percentPerHour, sessionPercentPerHour: 0.5 }],
+      },
+    });
+    const busy = [
+      { ...account("claudeAgent", "Max 1", 30), ...load(14, 7) },
+      { ...account("claudeAgent_work", "Max 2", 32), ...load(0, 0) },
     ];
+    const standings = accountStandings(
+      busy,
+      { instanceId: "claudeAgent", model },
+      NOW,
+      (instanceId) => busy.find((provider) => provider.instanceId === instanceId)!.displayName!,
+    );
+    expect(standings.pickedInstanceId).toBe("claudeAgent_work");
+    expect(standings.newChatNote).toBe(
+      "New chats start on Max 2: Max 1 already has 14 agents running.",
+    );
+  });
+
+  it("names the account a draft keeps on a near-tie, matching its This chat row", () => {
+    const even = [account("claudeAgent", "Max 1", 40), account("claudeAgent_work", "Max 2", 41)];
     const nameOf = (instanceId: string) =>
       even.find((provider) => provider.instanceId === instanceId)!.displayName!;
     for (const instanceId of ["claudeAgent", "claudeAgent_work"]) {
@@ -612,6 +634,31 @@ describe("foldProviderPlanRoutes and order-independent plan picking", () => {
       })?.source.instanceId,
     ).toBe("antigravity_pro");
 
+    // With more room left, a backup still waits for the account it backs up.
+    const emptier = {
+      ...googlePro,
+      usageLimits: { ...ultraOut.usageLimits!, windows: [] },
+      backupFor: googleUltra.instanceId,
+    };
+    const busier: ServerProvider = {
+      ...ultraOut,
+      usageLimits: {
+        ...ultraOut.usageLimits!,
+        windows: ultraOut.usageLimits!.windows.map(({ limited: _, ...window }) => ({
+          ...window,
+          usedPercent: 85,
+        })),
+      },
+    };
+    const pickNew = (accounts: ReadonlyArray<ServerProvider>) =>
+      pickProviderPlanRoute(neonModel.routes, accounts, {
+        now: snapNow,
+        instanceId: null,
+        balance: true,
+      })?.source.instanceId;
+    expect(pickNew([emptier, busier])).toBe("antigravity");
+    expect(pickNew([emptier, ultraOut])).toBe("antigravity_pro");
+
     // A running chat or hand-picked pin on Google Pro stays on Google Pro.
     expect(
       pickProviderPlanRoute(neonModel.routes, pair, {
@@ -870,5 +917,326 @@ describe("foldProviderPlanRoutes and order-independent plan picking", () => {
       starred: starred.map((option) => option.selection.instanceId),
       removed: patches.get(id)?.setModelFavorites?.map((favorite) => favorite.provider),
     }).toEqual({ starred: [instances[0]], removed: [instances[0]] });
+  });
+});
+
+describe("native harness first with nearly-out fallback", () => {
+  const sonnet = "claude-sonnet-5-5";
+  const gpt = "gpt-6.2-sol";
+
+  const makeClaude = (
+    instanceId: string,
+    displayName: string,
+    usageLimits: ServerProvider["usageLimits"],
+  ): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(instanceId),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName,
+    continuation: { groupKey: "claude:home:/synthetic/.claude" },
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", label: "Claude Ultra Subscription" },
+    checkedAt: "2026-11-17T08:00:00.000Z",
+    models: [{ slug: sonnet, name: "Claude Sonnet 5.5", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    ...(usageLimits ? { usageLimits } : {}),
+  });
+
+  const makeGoogle = (
+    instanceId: string,
+    displayName: string,
+    usedPercent: number,
+    options?: {
+      readonly limited?: boolean;
+      readonly modelSlugs?: ReadonlyArray<readonly [string, string]>;
+    },
+  ): ServerProvider => {
+    const models = options?.modelSlugs ?? [[sonnet, "Claude Sonnet 5.5"]];
+    return {
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName,
+      continuation: { groupKey: `antigravity:instance:${instanceId}` },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Ultra" },
+      checkedAt: "2026-11-17T08:00:00.000Z",
+      models: models.map(([slug, name]) => ({ slug, name, isCustom: false, capabilities: null })),
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-11-17T08:00:00.000Z",
+        windows: [
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            modelIds: models.map(([slug]) => slug),
+            usedPercent,
+            ...(options?.limited ? { limited: true } : {}),
+            resetsAt: "2026-11-22T08:00:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+  };
+
+  const weekly = (usedPercent: number, limited = false): ServerProvider["usageLimits"] => ({
+    checkedAt: "2026-11-17T08:00:00.000Z",
+    windows: [
+      {
+        id: "seven_day",
+        kind: "weekly",
+        label: "Weekly",
+        usedPercent,
+        ...(limited ? { limited: true } : {}),
+        resetsAt: "2026-11-19T08:00:00.000Z",
+        windowDurationMins: 10_080,
+      },
+    ],
+  });
+
+  const makeModel = (list: ReadonlyArray<ServerProvider>) =>
+    groupModelsByMaker(
+      list.flatMap((provider): ModelRouteSource[] =>
+        provider.models.map((entry) => ({
+          instanceId: provider.instanceId,
+          driver: provider.driver,
+          instanceName: provider.displayName ?? provider.instanceId,
+          slug: entry.slug,
+          name: entry.name,
+          isLegacy: false,
+        })),
+      ),
+    )[0]!.models[0]!;
+
+  it("picks Claude Code over a remembered Google Ultra route when Max 1 is open and Max 2 is unknown", () => {
+    const max1 = makeClaude("claudeAgent", "Max 1", weekly(76)); // 24% left (open)
+    const max2 = makeClaude("claudeAgent_work", "Max 2", undefined); // no reading (unknown)
+    const googleUltra = makeGoogle("antigravity", "Google Ultra", 10); // 90% left (open)
+    const all = [max1, max2, googleUltra];
+    const sonnetModel = makeModel(all);
+
+    const rememberedWithOver = {
+      instanceId: "antigravity",
+      slug: sonnet,
+      over: { instanceId: "claudeAgent", slug: sonnet },
+    };
+    const rememberedPlain = { instanceId: "antigravity", slug: sonnet };
+
+    for (const lastUsed of [rememberedWithOver, rememberedPlain]) {
+      const route = defaultModelRoute(sonnetModel, {
+        lastUsed,
+        account: accountRouteStep(all, { now: NOW, instanceId: null, balance: true }),
+      });
+      expect(["claudeAgent", "claudeAgent_work"]).toContain(route?.source.instanceId);
+      // Max 1 is open (24% left), Max 2 is unknown -> balancer picks open Max 1.
+      expect(route?.source.instanceId).toBe("claudeAgent");
+    }
+
+    // Even when Max 1 is out and Max 2 is unknown, unknown counts as available -> Claude Code (Max 2).
+    const max1Out = makeClaude("claudeAgent", "Max 1", weekly(100, true));
+    const allOneUnknown = [max1Out, max2, googleUltra];
+    const routeUnknown = defaultModelRoute(makeModel(allOneUnknown), {
+      lastUsed: rememberedWithOver,
+      account: accountRouteStep(allOneUnknown, { now: NOW, instanceId: null, balance: true }),
+    });
+    expect(routeUnknown?.source.instanceId).toBe("claudeAgent_work");
+  });
+
+  it("stays on Claude Code while both accounts are only busy, not nearly out", () => {
+    const busy = ["claudeAgent", "claudeAgent_work"].map((id, index) => ({
+      ...makeClaude(id, `Ultra ${index + 1}`, weekly(60)),
+      accountLoad: {
+        running: 60,
+        windows: [{ id: "seven_day", percentPerHour: 40, sessionPercentPerHour: 0.5 }],
+      },
+    }));
+    const all = [...busy, makeGoogle("antigravity", "Google Ultra", 20)];
+    const route = defaultModelRoute(makeModel(all), {
+      account: accountRouteStep(all, { now: NOW, instanceId: null, balance: true }),
+    });
+    expect(["claudeAgent", "claudeAgent_work"]).toContain(route?.source.instanceId);
+  });
+
+  it("falls back to Google Ultra when both Claude accounts are tight or out and Google Ultra is open", () => {
+    const max1Tight = makeClaude("claudeAgent", "Max 1", weekly(97)); // 3% left (tight)
+    const max2Out = makeClaude("claudeAgent_work", "Max 2", weekly(100, true)); // out
+    const max2Tight = makeClaude("claudeAgent_work", "Max 2", weekly(96)); // 4% left (tight)
+    const max1Out = makeClaude("claudeAgent", "Max 1", weekly(100, true)); // out
+    const googleUltra = makeGoogle("antigravity", "Google Ultra", 20); // 80% left (open)
+
+    for (const claudePair of [
+      [max1Tight, max2Out],
+      [max1Tight, max2Tight],
+      [max1Out, max2Out],
+    ]) {
+      const all = [...claudePair, googleUltra];
+      const route = defaultModelRoute(makeModel(all), {
+        account: accountRouteStep(all, { now: NOW, instanceId: null, balance: true }),
+      });
+      expect(route?.source.instanceId).toBe("antigravity");
+    }
+
+    // Never moves a running chat or pinned account away from Claude Code even when both are tight/out.
+    const pinnedRoute = defaultModelRoute(makeModel([max1Tight, max2Out, googleUltra]), {
+      account: accountRouteStep([max1Tight, max2Out, googleUltra], {
+        now: NOW,
+        instanceId: "claudeAgent",
+        balance: true,
+      }),
+    });
+    expect(pinnedRoute?.source.instanceId).toBe("claudeAgent");
+
+    // Never falls back to Devin over Claude Code (Devin's never-default rule).
+    const devin: ServerProvider = {
+      ...makeGoogle("acpRegistry_devin", "Devin", 0),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      continuation: { groupKey: "acpRegistry:instance:acpRegistry_devin" },
+      usageLimits: undefined,
+    };
+    const onlyDevin = [max1Out, max2Out, devin];
+    expect(
+      defaultModelRoute(makeModel(onlyDevin), {
+        account: accountRouteStep(onlyDevin, { now: NOW, instanceId: null, balance: true }),
+      })?.source.instanceId,
+    ).toBe("claudeAgent");
+
+    // Stays on Claude Code if Google Ultra is also out.
+    const googleOut = makeGoogle("antigravity", "Google Ultra", 100, { limited: true });
+    const allOut = [max1Out, max2Out, googleOut];
+    expect(
+      defaultModelRoute(makeModel(allOut), {
+        account: accountRouteStep(allOut, { now: NOW, instanceId: null, balance: true }),
+      })?.source.instanceId,
+    ).toBe("claudeAgent");
+  });
+
+  it("stays on Claude Code on the open account when one Claude account is out and the other is open", () => {
+    const max1Out = makeClaude("claudeAgent", "Max 1", weekly(100, true));
+    const max2Open = makeClaude("claudeAgent_work", "Max 2", weekly(30));
+    const googleUltra = makeGoogle("antigravity", "Google Ultra", 5);
+    const all = [max1Out, max2Open, googleUltra];
+
+    const route = defaultModelRoute(makeModel(all), {
+      lastUsed: {
+        instanceId: "antigravity",
+        slug: sonnet,
+        over: { instanceId: "claudeAgent", slug: sonnet },
+      },
+      account: accountRouteStep(all, { now: NOW, instanceId: null, balance: true }),
+    });
+    expect(route?.source.instanceId).toBe("claudeAgent_work");
+  });
+
+  it("applies the same native-first and nearly-out fallback generically to Codex", () => {
+    const codexOpen: ServerProvider = {
+      ...makeClaude("codex", "Home", weekly(20)),
+      driver: ProviderDriverKind.make("codex"),
+      continuation: { groupKey: "codex:home:/synthetic/.codex" },
+      models: [{ slug: gpt, name: "GPT-6.2 Sol", isCustom: false, capabilities: null }],
+    };
+    const codexTight: ServerProvider = { ...codexOpen, usageLimits: weekly(97) };
+    const googleUltra = makeGoogle("antigravity", "Google Ultra", 15, {
+      modelSlugs: [[gpt, "GPT-6.2 Sol"]],
+    });
+
+    // Remembered Google Ultra does not override open Codex.
+    const openAll = [codexOpen, googleUltra];
+    expect(
+      defaultModelRoute(makeModel(openAll), {
+        lastUsed: {
+          instanceId: "antigravity",
+          slug: gpt,
+          over: { instanceId: "codex", slug: gpt },
+        },
+        account: accountRouteStep(openAll, { now: NOW, instanceId: null, balance: true }),
+      })?.source.instanceId,
+    ).toBe("codex");
+
+    // When Codex is tight, falls back to open Google Ultra.
+    const tightAll = [codexTight, googleUltra];
+    expect(
+      defaultModelRoute(makeModel(tightAll), {
+        account: accountRouteStep(tightAll, { now: NOW, instanceId: null, balance: true }),
+      })?.source.instanceId,
+    ).toBe("antigravity");
+  });
+
+  it("keeps composer new-chat defaults in agreement via balancedStickyModelRerouter and resolveNewChatModelSelection", () => {
+    const max1Open = makeClaude("claudeAgent", "Max 1", weekly(76));
+    const max2Unknown = makeClaude("claudeAgent_work", "Max 2", undefined);
+    const max1Tight = makeClaude("claudeAgent", "Max 1", weekly(97));
+    const max2Out = makeClaude("claudeAgent_work", "Max 2", weekly(100, true));
+    const max1Out = makeClaude("claudeAgent", "Max 1", weekly(100, true));
+    const max2Open = makeClaude("claudeAgent_work", "Max 2", weekly(20));
+    const googleUltra = makeGoogle("antigravity", "Google Ultra", 15);
+    const sonnetModel = makeModel([max1Open, max2Unknown, googleUltra]);
+    const memory = {
+      [sonnetModel.key]: {
+        instanceId: "antigravity",
+        slug: sonnet,
+        over: { instanceId: "claudeAgent", slug: sonnet },
+      },
+    };
+    const rerouteSticky = balancedStickyModelRerouter({ memory: () => memory });
+
+    // Sticky on Google Ultra, Max 1 open & Max 2 unknown -> new chat starts in Claude Code.
+    expect(
+      resolveNewChatModelSelection({
+        providers: [max1Open, max2Unknown, googleUltra],
+        stickyActiveProvider: googleUltra.instanceId,
+        stickyModelSelectionByProvider: {
+          [googleUltra.instanceId]: { instanceId: googleUltra.instanceId, model: sonnet },
+        },
+        rerouteSticky,
+        balanceAccounts: { now: NOW },
+      })?.instanceId,
+    ).toBe("claudeAgent");
+
+    // Sticky on Claude Code, both Claude accounts tight/out & Google Ultra open -> starts in Google Ultra.
+    expect(
+      resolveNewChatModelSelection({
+        providers: [max1Tight, max2Out, googleUltra],
+        stickyActiveProvider: max1Tight.instanceId,
+        stickyModelSelectionByProvider: {
+          [max1Tight.instanceId]: { instanceId: max1Tight.instanceId, model: sonnet },
+        },
+        rerouteSticky,
+        balanceAccounts: { now: NOW },
+      })?.instanceId,
+    ).toBe("antigravity");
+
+    // Sticky on Google Ultra, both Claude accounts tight/out & Google Ultra open -> stays in Google Ultra.
+    expect(
+      resolveNewChatModelSelection({
+        providers: [max1Tight, max2Out, googleUltra],
+        stickyActiveProvider: googleUltra.instanceId,
+        stickyModelSelectionByProvider: {
+          [googleUltra.instanceId]: { instanceId: googleUltra.instanceId, model: sonnet },
+        },
+        rerouteSticky,
+        balanceAccounts: { now: NOW },
+      })?.instanceId,
+    ).toBe("antigravity");
+
+    // Sticky on Google Ultra, Max 1 out & Max 2 open -> starts on open Max 2.
+    expect(
+      resolveNewChatModelSelection({
+        providers: [max1Out, max2Open, googleUltra],
+        stickyActiveProvider: googleUltra.instanceId,
+        stickyModelSelectionByProvider: {
+          [googleUltra.instanceId]: { instanceId: googleUltra.instanceId, model: sonnet },
+        },
+        rerouteSticky,
+        balanceAccounts: { now: NOW },
+      })?.instanceId,
+    ).toBe("claudeAgent_work");
   });
 });

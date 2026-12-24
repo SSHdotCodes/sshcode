@@ -303,7 +303,7 @@ function AgentFields({
             ) : null}
           </div>
         ) : (
-          <p className="text-xs text-muted-foreground">No models available on this environment.</p>
+          <p className="text-xs text-muted-foreground">No models available on this computer.</p>
         )}
       </Field>
       <Field label="Label">

@@ -257,7 +257,7 @@ describe("model picker empty states", () => {
       title: "No matching models",
       description: "Try a shorter name or another provider.",
     });
-    expect(modelPickerEmptyState(false, false).description).toContain("Settings → Providers");
+    expect(modelPickerEmptyState(false, false).description).toContain("Settings › Providers");
   });
 
   it("explains how to add favorites and treats a search miss separately", () => {
@@ -822,5 +822,154 @@ describe("foldPickerPlanRef", () => {
     const route = qwen?.models[0]?.routes[0];
     expect(route?.label).toBe("Local · Qwen Code");
     expect(route?.source.entry.acpRegistryIconUrl).toBe(qwenIcon);
+  });
+
+  it("prefers Claude Code over remembered Google Ultra, falls back when all Claude accounts are tight/out, and keeps explicit Google Ultra pins", () => {
+    const sonnet = "claude-sonnet-5-5";
+    const claudeUsage = (usedPercent: number, limited = false): ServerProvider["usageLimits"] => ({
+      checkedAt: "2026-12-03T22:40:34.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          ...(limited ? { limited: true } : {}),
+          resetsAt: "2026-12-09T12:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    });
+    const sonnetMax1 = makeProvider(
+      "claudeAgent",
+      "claudeAgent",
+      "Max 1",
+      "claude:home:/synthetic/.claude",
+      [{ slug: sonnet, name: "Claude Sonnet 5.5" }],
+      claudeUsage(76), // 24% left (open)
+    );
+    const sonnetMax2Unknown = makeProvider(
+      "claudeAgent_work",
+      "claudeAgent",
+      "Max 2",
+      "claude:home:/synthetic/.claude",
+      [{ slug: sonnet, name: "Claude Sonnet 5.5" }],
+    );
+    const sonnetGoogleUltra = makeProvider(
+      "antigravity",
+      "antigravity",
+      "Google Ultra",
+      "antigravity:instance:antigravity",
+      [{ slug: sonnet, name: "Claude Sonnet 5.5" }],
+      {
+        checkedAt: "2026-12-03T22:29:10.000Z",
+        windows: [
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            modelIds: [sonnet],
+            usedPercent: 15,
+            resetsAt: "2026-12-08T06:10:11.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    );
+    const buildModel = (list: ReadonlyArray<ServerProvider>) =>
+      groupModelsByMaker(
+        list.flatMap((provider) =>
+          provider.models.map((model) => ({
+            instanceId: provider.instanceId,
+            driver: provider.driver,
+            instanceName: provider.displayName ?? provider.instanceId,
+            slug: model.slug,
+            name: model.name,
+            isLegacy: false,
+          })),
+        ),
+      )[0]!.models[0]!;
+
+    const rememberedGoogle = {
+      instanceId: "antigravity",
+      slug: sonnet,
+      over: { instanceId: "claudeAgent", slug: sonnet },
+    };
+
+    // 1. Remembered Google Ultra, Max 1 open (24%), Max 2 unknown -> Claude Code wins.
+    const normalProviders = [sonnetMax1, sonnetMax2Unknown, sonnetGoogleUltra];
+    const normalModel = buildModel(normalProviders);
+    expect(
+      resolvePickerBrowsingRoute({
+        model: normalModel,
+        activeMakerModel: null,
+        activeRef: { instanceId: "codex", slug: "gpt-6.2-sol" },
+        lastUsed: rememberedGoogle,
+        isAvailable: () => true,
+        accountStep: accountRouteStep(normalProviders, {
+          now: snapNow,
+          instanceId: null,
+          balance: true,
+        }),
+      })?.source.instanceId,
+    ).toBe("claudeAgent");
+
+    // 2. Both Claude accounts tight/out, Google Ultra open -> Google Ultra wins.
+    const exhaustedProviders = [
+      { ...sonnetMax1, usageLimits: claudeUsage(97) },
+      { ...sonnetMax2Unknown, usageLimits: claudeUsage(100, true) },
+      sonnetGoogleUltra,
+    ];
+    const exhaustedModel = buildModel(exhaustedProviders);
+    expect(
+      resolvePickerBrowsingRoute({
+        model: exhaustedModel,
+        activeMakerModel: null,
+        activeRef: { instanceId: "codex", slug: "gpt-6.2-sol" },
+        isAvailable: () => true,
+        accountStep: accountRouteStep(exhaustedProviders, {
+          now: snapNow,
+          instanceId: null,
+          balance: true,
+        }),
+      })?.source.instanceId,
+    ).toBe("antigravity");
+
+    // 3. One Claude account out, the other open -> Claude Code on the open one.
+    const oneOpenProviders = [
+      { ...sonnetMax1, usageLimits: claudeUsage(100, true) },
+      { ...sonnetMax2Unknown, usageLimits: claudeUsage(25) },
+      sonnetGoogleUltra,
+    ];
+    expect(
+      resolvePickerBrowsingRoute({
+        model: buildModel(oneOpenProviders),
+        activeMakerModel: null,
+        activeRef: { instanceId: "codex", slug: "gpt-6.2-sol" },
+        lastUsed: rememberedGoogle,
+        isAvailable: () => true,
+        accountStep: accountRouteStep(oneOpenProviders, {
+          now: snapNow,
+          instanceId: null,
+          balance: true,
+        }),
+      })?.source.instanceId,
+    ).toBe("claudeAgent_work");
+
+    // 4. Explicit pin on Google Ultra stays.
+    expect(
+      resolvePickerBrowsingRoute({
+        model: normalModel,
+        activeMakerModel: normalModel,
+        activeRef: { instanceId: "antigravity", slug: sonnet },
+        lastUsed: rememberedGoogle,
+        isAvailable: () => true,
+        accountStep: accountRouteStep(normalProviders, {
+          now: snapNow,
+          instanceId: "antigravity",
+          balance: true,
+        }),
+      })?.source.instanceId,
+    ).toBe("antigravity");
   });
 });

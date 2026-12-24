@@ -1,9 +1,11 @@
+import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
 import {
   resolveSubagentMetadata,
   SUBAGENT_SPEED_LABELS,
   type SubagentSpeed,
   subagentSeenLine,
   subagentSpeed,
+  subagentStatusLabel,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { modelIconSource, type ModelIconSource } from "@t3tools/client-runtime/model-makers";
 import type {
@@ -21,7 +23,8 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { cn } from "../../lib/cn";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useEnvironmentServerConfig, useThreadShell } from "../../state/entities";
-import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { useShownConnectionPhase } from "../../state/presentation";
+import { MOBILE_SUBAGENT_CARD_MENU } from "../settings/agents/extensions";
 import { subagentCardDetail } from "./subagent-card-presentation";
 import { LiveProgressCompact } from "./LiveProgress";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
@@ -42,6 +45,7 @@ type SubagentRowSubagent = Pick<
   | "title"
   | "prompt"
   | "status"
+  | "usageLimitPause"
   | "progress"
   | "result"
   | "seen"
@@ -81,6 +85,22 @@ function SubagentAvatar(props: {
   );
 }
 
+/** Touch-and-hold actions an installed extension adds to a subagent the app started. */
+export function SubagentCardMenu(props: {
+  readonly environmentId: EnvironmentId;
+  readonly taskId: string;
+  readonly origin: OrchestrationV2Subagent["origin"];
+  readonly children: ReactNode;
+}) {
+  const Menu = MOBILE_SUBAGENT_CARD_MENU;
+  if (Menu === null || props.origin !== "app_owned") return props.children;
+  return (
+    <Menu environmentId={props.environmentId} taskId={props.taskId}>
+      {props.children}
+    </Menu>
+  );
+}
+
 /** Same frame for live, completed, and created-chat rows in the transcript. */
 export const SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME =
   "min-h-[44px] rounded-xl border-continuous border border-border-subtle bg-card px-2.5 py-1.5 active:bg-subtle";
@@ -96,12 +116,12 @@ export function SubagentRow(props: {
   readonly inlineExpanded?: boolean | undefined;
 }) {
   const childEnvironmentId = props.subagent.remote?.environmentId ?? props.environmentId;
-  const connection = useRemoteEnvironmentRuntime(childEnvironmentId);
+  const connectionPhase = useShownConnectionPhase(childEnvironmentId);
   const provider = useSubagentProvider(props.environmentId, props.subagent);
   const original = resolveSubagentRowPresentation(props.subagent);
   const presentation = resolveSubagentRowPresentation(
     props.subagent,
-    connection?.connectionState,
+    connectionPhase,
     props.needsYou,
   );
   const paused = original.live && !presentation.live;
@@ -119,7 +139,9 @@ export function SubagentRow(props: {
   return (
     <SubagentCardRow
       presentation={
-        props.statusLabel ? { ...presentation, statusLabel: props.statusLabel } : presentation
+        props.statusLabel && !presentation.usageLimitPaused
+          ? { ...presentation, statusLabel: props.statusLabel }
+          : presentation
       }
       model={modelIconSource(
         props.subagent.model ?? props.subagent.modelSelection?.model,
@@ -128,13 +150,15 @@ export function SubagentRow(props: {
       driver={provider?.driver ?? props.subagent.driver}
       iconUrl={provider?.iconUrl}
       speed={subagentSpeed(props.subagent.modelSelection)}
-      elapsed={paused ? null : props.elapsed}
+      elapsed={paused || presentation.usageLimitPaused ? null : props.elapsed}
       metadata={
-        <SubagentMetadata
-          environmentId={props.environmentId}
-          subagent={props.subagent}
-          nestedRunning={nestedRunning}
-        />
+        presentation.usageLimitPaused ? null : (
+          <SubagentMetadata
+            environmentId={props.environmentId}
+            subagent={props.subagent}
+            nestedRunning={nestedRunning}
+          />
+        )
       }
       grade={props.grade}
       progress={liveProgress ? <LiveProgressCompact progress={liveProgress} /> : null}
@@ -189,9 +213,15 @@ export function SubagentCardRow(props: {
         </View>
         <View className="min-w-0 flex-row items-center gap-1">
           <Text
-            numberOfLines={1}
+            numberOfLines={presentation.usageLimitPaused ? 2 : 1}
             className={cn(
-              "max-w-[55%] shrink text-xs text-foreground-muted",
+              presentation.usageLimitPaused
+                ? "min-w-0 shrink text-xs text-foreground-muted"
+                : presentation.live &&
+                    presentation.detail === null &&
+                    presentation.statusLabel.includes("·")
+                  ? "max-w-[80%] shrink text-xs text-foreground-muted"
+                  : "max-w-[55%] shrink text-xs text-foreground-muted",
               presentation.tone === "working" && SUBAGENT_TONE_TEXT_CLASS.working,
               presentation.tone === "needs-you" && SUBAGENT_TONE_TEXT_CLASS["needs-you"],
               presentation.tone === "failed" && SUBAGENT_TONE_TEXT_CLASS.failed,
@@ -290,25 +320,33 @@ export function ImageGenerationRow(props: {
   readonly canOpenThread: boolean;
 }) {
   const { subagent } = props;
+  const childEnvironmentId = subagent.remote?.environmentId ?? props.environmentId;
+  const connectionPhase = useShownConnectionPhase(childEnvironmentId);
   const provider = useSubagentProvider(props.environmentId, subagent);
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
-  const tone = working
-    ? "working"
-    : props.status === "failed"
-      ? "failed"
-      : props.imageCount > 0
-        ? "completed"
-        : "stopped";
-  const statusLabel = working
-    ? "Generating image…"
-    : props.status === "failed"
-      ? "Failed"
-      : props.imageCount > 0
-        ? "Image ready"
-        : props.status === "cancelled" || props.status === "interrupted"
-          ? "Stopped"
-          : "No image";
+  const disconnected = working ? connectionWorkStatus(connectionPhase) : null;
+  const paused = disconnected !== null;
+  const tone = paused
+    ? "stopped"
+    : working
+      ? "working"
+      : props.status === "failed"
+        ? "failed"
+        : props.imageCount > 0
+          ? "completed"
+          : "stopped";
+  const statusLabel = paused
+    ? connectionWorkLabel(disconnected)
+    : working
+      ? "Generating image…"
+      : props.status === "failed"
+        ? "Failed"
+        : props.imageCount > 0
+          ? "Image ready"
+          : props.status === "cancelled" || props.status === "interrupted"
+            ? "Stopped"
+            : "No image";
   return (
     <View className="min-h-[44px] flex-row items-center gap-[10px]">
       <SubagentAvatar
@@ -322,7 +360,7 @@ export function ImageGenerationRow(props: {
           <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
             {props.title}
           </Text>
-          {props.elapsed}
+          {paused ? null : props.elapsed}
         </View>
         <Text numberOfLines={1} className="text-xs text-foreground-muted">
           <Text className={SUBAGENT_TONE_TEXT_CLASS[tone]}>{statusLabel}</Text>
@@ -373,6 +411,8 @@ export function ResearchRow(props: {
   readonly canOpenThread: boolean;
 }) {
   const { subagent } = props;
+  const childEnvironmentId = subagent.remote?.environmentId ?? props.environmentId;
+  const connectionPhase = useShownConnectionPhase(childEnvironmentId);
   const provider = useSubagentProvider(props.environmentId, subagent);
   const { modelLabel } = resolveSubagentMetadata({
     model: subagent.model,
@@ -382,22 +422,20 @@ export function ResearchRow(props: {
   const speed = subagentSpeed(subagent.modelSelection);
   const working =
     props.status === "pending" || props.status === "running" || props.status === "waiting";
-  const tone = working
-    ? "working"
-    : props.status === "failed"
-      ? "failed"
-      : props.status === "completed"
-        ? "completed"
-        : "stopped";
-  const statusLabel = working
-    ? "Researching…"
-    : props.status === "failed"
-      ? "Failed"
-      : props.status === "completed"
-        ? "Research done"
-        : props.status === "idle"
-          ? "Idle · resumable"
-          : "Stopped";
+  const disconnected = working ? connectionWorkStatus(connectionPhase) : null;
+  const paused = disconnected !== null;
+  const tone = paused
+    ? "stopped"
+    : working
+      ? "working"
+      : props.status === "failed"
+        ? "failed"
+        : props.status === "completed"
+          ? "completed"
+          : "stopped";
+  const statusLabel = paused
+    ? connectionWorkLabel(disconnected)
+    : subagentStatusLabel(props.status, true);
   const detail = [
     subagent.model?.trim() ? modelLabel : null,
     speed ? SUBAGENT_SPEED_LABELS[speed] : null,
@@ -418,7 +456,7 @@ export function ResearchRow(props: {
           <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
             {props.title}
           </Text>
-          {props.elapsed}
+          {paused ? null : props.elapsed}
         </View>
         <Text numberOfLines={1} className="text-xs text-foreground-muted">
           <Text className={SUBAGENT_TONE_TEXT_CLASS[tone]}>{statusLabel}</Text>

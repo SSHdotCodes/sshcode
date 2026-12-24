@@ -444,6 +444,8 @@ export class GitVcsDriver extends Context.Service<
 >()("t3/vcs/GitVcsDriver") {}
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** Lists a restore protects files by: one cut short would lose some of them, so it fails instead. */
+const RESTORE_LIST_OUTPUT = { maxOutputBytes: 64 * 1024 * 1024, outputMode: "error" } as const;
 const CHECKPOINT_RECOVERY_MAX_CANDIDATES = 64;
 const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
@@ -1147,17 +1149,46 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           });
         }
 
-        yield* execute({
-          operation,
-          cwd: input.cwd,
-          args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
-        });
+        const additionalRefs = input.additionalRefs ?? [];
+        yield* execute(
+          additionalRefs.length === 0
+            ? {
+                operation,
+                cwd: input.cwd,
+                args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
+              }
+            : {
+                operation,
+                cwd: input.cwd,
+                // One transaction: Git locks every ref before it changes the first.
+                args: [...durableWrite, "update-ref", "--stdin"],
+                stdin: [input.checkpointRef, ...additionalRefs]
+                  .map((checkpointRef) => `update ${checkpointRef} ${commitOid}\n`)
+                  .join(""),
+              },
+        );
       }).pipe(Effect.ensuring(cleanupTempIndex));
     }),
 
     hasCheckpointRef: (input) =>
       resolveCheckpointCommit(input.cwd, input.checkpointRef).pipe(
         Effect.map((commit) => commit !== null),
+      ),
+
+    missingCheckpointRefs: (input) =>
+      execute({
+        operation: "GitVcsDriver.checkpoints.missingCheckpointRefs",
+        cwd: input.cwd,
+        args: ["cat-file", "--batch-check"],
+        stdin: input.checkpointRefs.map((checkpointRef) => `${checkpointRef}^{commit}\n`).join(""),
+      }).pipe(
+        Effect.map(({ stdout }) => {
+          // One line per ref, in order: "<oid> commit <size>", or "<ref> missing".
+          const answers = stdout.split("\n");
+          return input.checkpointRefs.filter(
+            (_, index) => !/^[0-9a-f]+ commit /.test(answers[index] ?? ""),
+          );
+        }),
       ),
 
     restoreCheckpoint: Effect.fn("GitVcsDriver.checkpoints.restoreCheckpoint")(function* (input) {
@@ -1177,13 +1208,62 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         operation,
         cwd: input.cwd,
         args: ["ls-files", "--cached", `--with-tree=${commitOid}`, "-z", "--", "."],
+        ...RESTORE_LIST_OUTPUT,
       });
+      const trackedPaths = tracked.stdout.split("\0").filter(Boolean);
+
+      // No checkpoint holds an ignored file, so a restore neither overwrites nor deletes one. The
+      // checkpoint's own rules may not ignore it: a turn can have added it to .gitignore since.
+      const ignored = yield* execute({
+        operation,
+        cwd: input.cwd,
+        args: [
+          "ls-files",
+          "--others",
+          "--ignored",
+          "--exclude-standard",
+          "--directory",
+          "-z",
+          "--",
+          ".",
+        ],
+        ...RESTORE_LIST_OUTPUT,
+      });
+      // A folder ignored as a whole is listed as "folder/".
+      const ignoredPaths = ignored.stdout.split("\0").filter(Boolean);
+      const ignoredFiles = new Set(ignoredPaths.filter((entry) => !entry.endsWith("/")));
+      const ignoredFolders = new Set(ignoredPaths.filter((entry) => entry.endsWith("/")));
+      const keptPaths: Array<string> = [];
+      if (ignoredPaths.length > 0) {
+        for (const file of trackedPaths) {
+          let slash = ignoredFolders.size === 0 ? -1 : file.indexOf("/");
+          while (slash !== -1 && !ignoredFolders.has(file.slice(0, slash + 1)))
+            slash = file.indexOf("/", slash + 1);
+          if (
+            ignoredFiles.has(file) ||
+            (slash !== -1 &&
+              (yield* fileSystem
+                .exists(path.join(input.cwd, file))
+                .pipe(Effect.orElseSucceed(() => true))))
+          )
+            keptPaths.push(file);
+        }
+      }
       // An empty index and checkpoint have nothing for git restore's pathspec to match.
-      if (tracked.stdout.length > 0) {
+      if (trackedPaths.length > keptPaths.length) {
         yield* execute({
           operation,
           cwd: input.cwd,
-          args: ["restore", "--source", commitOid, "--worktree", "--staged", "--", "."],
+          args: [
+            "restore",
+            "--source",
+            commitOid,
+            "--worktree",
+            "--staged",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+          ],
+          stdin: [".", ...keptPaths.map((file) => `:(exclude,literal)${file}`)].join("\0"),
         });
       }
       // Restoring away the last tracked file can remove a nested workspace directory.
@@ -1200,10 +1280,52 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         ),
       );
       yield* recreateWorkspace;
+      let unprotected: ReadonlyArray<string> = [];
+      let prefix = "";
+      if (ignoredPaths.length > 0) {
+        const stillIgnored = yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: ["check-ignore", "--no-index", "-z", "--stdin"],
+          stdin: `${ignoredPaths.join("\0")}\0`,
+          allowNonZeroExit: true,
+          ...RESTORE_LIST_OUTPUT,
+        });
+        // 1 says that none of them is ignored any more.
+        if (stillIgnored.exitCode !== 0 && stillIgnored.exitCode !== 1) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git check-ignore",
+            cwd: input.cwd,
+            exitCode: stillIgnored.exitCode,
+            detail: stillIgnored.stderr.trim() || "Could not check the ignored files.",
+          });
+        }
+        const still = new Set(stillIgnored.stdout.split("\0"));
+        unprotected = ignoredPaths.filter((entry) => !still.has(entry));
+        if (unprotected.length > 0) {
+          const shown = yield* execute({
+            operation,
+            cwd: input.cwd,
+            args: ["rev-parse", "--show-prefix"],
+          });
+          prefix = shown.stdout.replace(/\n$/, "");
+        }
+      }
       const cleaned = yield* execute({
         operation,
         cwd: input.cwd,
-        args: ["clean", "-fd", "--", "."],
+        args: [
+          "clean",
+          "-fd",
+          // Ignore patterns, read from the top of the repository.
+          ...unprotected.flatMap((entry) => [
+            "-e",
+            `/${prefix}${entry}`.replace(/[\\*?[\]]| (?=\/?$)/g, "\\$&"),
+          ]),
+          "--",
+          ".",
+        ],
         allowNonZeroExit: true,
       });
       if (cleaned.exitCode !== 0) {

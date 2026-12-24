@@ -3,9 +3,10 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { it, expect } from "vite-plus/test";
+import { it, expect, vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import {
+  HarnessUpdateDeferredError,
   installRelease,
   undoUpdate,
   lastUpdate,
@@ -68,6 +69,24 @@ async function installed(
     await NodeFSP.rm(dir, { recursive: true, force: true });
   }
 }
+it.runIf(NodePath.sep === "/")("clears homes an earlier startup check left behind", async () => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "leftover-"));
+  const [old, fresh, other] = ["sshcode-handshake-old", "sshcode-handshake-new", "other"].map(
+    (name) => NodePath.join(root, name),
+  ) as [string, string, string];
+  vi.stubEnv("TMPDIR", root);
+  try {
+    for (const dir of [old, fresh, other]) await NodeFSP.mkdir(dir);
+    await NodeFSP.writeFile(NodePath.join(old, "file"), "x");
+    const hourAgo = DateTime.toEpochMillis(DateTime.nowUnsafe()) / 1000 - 3600;
+    for (const dir of [old, other]) await NodeFSP.utimes(dir, hourAgo, hourAgo);
+    await verifyStartup("devin", "/usr/bin/false", new AbortController().signal).catch(() => {});
+    expect((await NodeFSP.readdir(root)).toSorted()).toEqual(["other", "sshcode-handshake-new"]);
+  } finally {
+    vi.unstubAllEnvs();
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+});
 const unexpected = async () => {
   throw new Error("cannot use in-place updater");
 };
@@ -254,6 +273,29 @@ it.runIf(NodePath.sep === "/")(
       expect((await lastUpdate(guarded))?.sourceChecks).toEqual(["provenance", "team"]);
       await undoUpdate(guarded, ok.id);
       expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "defers a busy stage without writing a failure record or blocking the next retry",
+  async () => {
+    await installed(async (inst) => {
+      const busy: ProviderInstallation = {
+        ...inst,
+        sourceChecks: () => [],
+        stage: async () => {
+          throw new HarnessUpdateDeferredError("Another update is running on Tower.");
+        },
+      };
+      const old = await NodeFSP.readlink(inst.entry);
+      await expect(
+        installRelease(busy, versionOne, versionTwo, unexpected, signal()),
+      ).rejects.toBeInstanceOf(HarnessUpdateDeferredError);
+      expect(await lastUpdate(busy)).toBeUndefined();
+      expect(await NodeFSP.readlink(inst.entry)).toBe(old);
+      // Staging slot was cleaned up.
+      expect(await NodeFSP.readdir(inst.root)).toEqual([]);
     });
   },
 );

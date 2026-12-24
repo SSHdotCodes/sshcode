@@ -96,6 +96,17 @@ if(process.argv[2]==="install"){
   fs.writeFileSync("node_modules/"+n+"/"+file,"#!/usr/bin/env node\\nprocess.stdout.write(JSON.stringify([\\""+label+"\\",...process.argv.slice(2)]))\\n",{mode:0o755});
   fs.symlinkSync("../"+n+"/"+file,"node_modules/.bin/"+bin);
  }
+ // The runtime's database part, without the compiled file its install script would fetch.
+ if(!process.argv.includes("--omit=optional")){
+  const put=(f,text)=>{fs.mkdirSync(require("node:path").dirname("node_modules/"+f),{recursive:true});fs.writeFileSync("node_modules/"+f,text);};
+  const trusted=fs.existsSync(process.env.HOME+"/addon-untrusted")?"another":"ready-made";
+  put("${runtimeName}/package.json",JSON.stringify({name:"${runtimeName}",version:pinned["${runtimeName}"],optionalDependencies:{"better-sqlite3":"1.0.0"}}));
+  put("${runtimeName}/verify-native-install.mjs","export const TRUSTED_BETTER_SQLITE3_PREBUILD_SHA256={'1.0.0':['"+crypto.createHash("sha256").update(trusted).digest("hex")+"']};");
+  put("better-sqlite3/package.json",JSON.stringify({name:"better-sqlite3",version:"1.0.0",main:"index.js"}));
+  put("better-sqlite3/index.js","require('node:fs').readFileSync(__dirname+'/build/Release/better_sqlite3.node');module.exports=class{prepare(){return{get:()=>({value:1})}}close(){}};");
+  put("prebuild-install/package.json",JSON.stringify({name:"prebuild-install",version:"1.0.0"}));
+  put("prebuild-install/bin.js","const fs=require('node:fs');fs.mkdirSync('build/Release',{recursive:true});fs.writeFileSync('build/Release/better_sqlite3.node','ready-made');");
+ }
 } else process.exit(4);
 `;
 const priorProof = {
@@ -113,6 +124,7 @@ function stage(
     paths: { readonly root: string; readonly dest: string; readonly calls: string[] },
   ) => void,
   plantedRuntimeVersion?: string,
+  untrustedAddon = false,
 ) {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "qa-minimax-stage-"));
   try {
@@ -126,6 +138,7 @@ function stage(
     NodeFS.writeFileSync(NodePath.join(previous, "verified-npm.json"), JSON.stringify(priorProof));
     if (plantedRuntimeVersion)
       NodeFS.writeFileSync(NodePath.join(work, "runtime-version"), plantedRuntimeVersion);
+    if (untrustedAddon) NodeFS.writeFileSync(NodePath.join(work, "addon-untrusted"), "");
     const result = NodeChildProcess.spawnSync(
       process.execPath,
       [
@@ -162,10 +175,10 @@ function stage(
 }
 
 it.runIf(NodePath.sep === "/").each([
-  ["like public 0.8.9: no repository or homepage", {}],
-  ["only a homepage", { homepage: "https://github.com/MiniMax-AI/minimax-code" }],
   ["another repository", { repository: "git+https://github.com/someone/minimax-code.git" }],
+  ["non-GitHub repository", { repository: "https://example.test/minimax-code.git" }],
   ["another publisher", { repository, _npmUser: { name: "someone" } }],
+  ["another publisher with omitted repository", { _npmUser: { name: "someone" } }],
 ] as const)(
   "refuses a MiniMax update before any download when its runtime is unverified: %s",
   (_, runtime) =>
@@ -190,9 +203,27 @@ it.runIf(NodePath.sep === "/")("refuses a runtime the lock pins at another versi
 );
 
 it.runIf(NodePath.sep === "/")(
-  "runs a verified runtime directly with the ACP arguments, never the bootstrap",
+  "refuses a compiled database part the verified release does not list",
   () =>
-    stage({ repository }, (result, { dest, calls }) => {
+    stage(
+      { repository },
+      (result, { dest }) => {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("Unverified SQLite addon");
+        expect(NodeFS.existsSync(dest)).toBe(false);
+      },
+      undefined,
+      true,
+    ),
+);
+
+it.runIf(NodePath.sep === "/").each([
+  ["omitted repository (like public 0.9.1) paired with verified code-acp", {}],
+  ["matching repository", { repository }],
+] as const)(
+  "runs a verified runtime directly with the ACP arguments, never the bootstrap: %s",
+  (_, runtime) =>
+    stage(runtime, (result, { dest, calls }) => {
       expect(result.stderr).toBe("");
       expect(result.status).toBe(0);
       expect(result.stdout).toBe("npm");
@@ -206,6 +237,13 @@ it.runIf(NodePath.sep === "/")(
           ),
         ),
       ).toEqual({ name: launcherName, version: "0.8.10" });
+      // Without its compiled database part every chat fails with "Internal error".
+      expect(
+        NodeFS.readFileSync(
+          NodePath.join(dest, "lib/node_modules/better-sqlite3/build/Release/better_sqlite3.node"),
+          "utf8",
+        ),
+      ).toBe("ready-made");
       const command = NodePath.join(dest, "bin/code-acp");
       expect(NodeFS.realpathSync(command)).toBe(
         NodePath.join(NodeFS.realpathSync(dest), "lib/node_modules", runtimeName, "cli.js"),

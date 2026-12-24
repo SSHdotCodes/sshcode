@@ -16,6 +16,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "vite-plus/test";
@@ -465,6 +466,8 @@ it("taskStatus returns task.providerInstanceId rather than the driver kind", asy
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getOwnSubagentIds: () =>
+            Effect.succeed([{ id: taskId, childThreadId, runId: activeRunId }]),
           getTimelinePage: () => Effect.succeed({ items: [], totalItems: 0, hasMore: false }),
           getThreadRecords: (threadId) => {
             if (threadId === parentThreadId) return Effect.succeed(parentProjection);
@@ -564,6 +567,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) => {
             if (threadId === parentThreadId) return Effect.succeed(parentProjection);
             if (threadId === foreignThreadId) return Effect.succeed(foreignProjection(threadId));
@@ -688,6 +692,46 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       .pipe(Effect.flip);
     expect(staleDelete.code).toBe("parent_not_active");
   }).pipe(Effect.provide(layer), Effect.runPromise);
+});
+
+it("a chat list for an unknown project says so instead of looking empty", async () => {
+  const known = ProjectId.make("project:empty");
+  const dependencies = Layer.mergeAll(
+    NodeCrypto.layer,
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: () => Effect.succeed(liveThreadShell(parentThreadId)),
+      getThreadRecords: () =>
+        Effect.succeed(
+          idleThreadProjection(
+            liveThreadShell(parentThreadId),
+          ) as unknown as OrchestrationV2ThreadProjection,
+        ),
+      mayHaveThreadLink: () => Effect.succeed(false),
+      listProjectThreads: () => Effect.succeed([]),
+    }),
+    ServerSettings.layerTest(),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+      list: () => Effect.succeed([]),
+    }),
+    Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeed(id === known ? Option.some({ id } as never) : Option.none()),
+    }),
+    Layer.mock(SecretRequests.SecretRequests)({}),
+    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+  );
+  await Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const unknown = yield* service
+      .listThreads(makeScope(), { projectId: ProjectId.make("sshcode") })
+      .pipe(Effect.flip);
+    expect(unknown.message).toContain("Unknown project");
+    expect((yield* service.listThreads(makeScope(), { projectId: known })).threads).toEqual([]);
+  }).pipe(
+    Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
+    Effect.scoped,
+    Effect.runPromise,
+  );
 });
 
 it("read and list expose pending work, omit empty state, and keep provider metadata private", async () => {

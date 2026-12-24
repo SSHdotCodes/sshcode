@@ -32,6 +32,29 @@ export interface ConnectionTimingsShape {
   readonly retryMaxDelayMs: number;
   /** Try a second route after this much receive silence while establishing. */
   readonly routeFallbackDelayMs?: number;
+  /**
+   * A connection younger than this answered on today's network moments ago: a return to the app or
+   * a network change still probes it, but starts no spare beside it. For a phone app, whose start
+   * reports its first "active" and network path right as the connection opens.
+   */
+  readonly freshConnectionMs?: number;
+  /**
+   * After this much receive silence on a live socket, check it with a spare connection beside it. A
+   * socket can die without a word, such as when the computer changes address, and `pingTimeout` has
+   * to be long enough for a link that only stalls. Must exceed the 5 seconds between heartbeats.
+   */
+  readonly silenceCheckMs?: number;
+  /**
+   * After this much receive silence while connecting, dial every address again beside the pending
+   * try. A request sent while the computer was away can hang long after it is back. Also lets the
+   * waits between failed tries follow the outage from the first one, like after a lost session.
+   */
+  readonly redialAfterMs?: number;
+  /**
+   * While waiting to retry, ask every direct address this often, without credentials, whether the
+   * computer is back, and retry as soon as one says so. T3 Connect keeps to the retry waits.
+   */
+  readonly lookAgainAfterMs?: number;
   /** Optional acknowledgment deadline for replayable sends; other RPCs are unchanged. */
   readonly commandAckTimeout?: Duration.Input;
 }
@@ -57,7 +80,7 @@ export const MOBILE_CONNECTION_TIMINGS: ConnectionTimingsShape = {
   quickProbeTimeout: "8 seconds",
   connectRequestTimeoutMs: 20_000,
   retryMaxDelayMs: 30_000,
-  routeFallbackDelayMs: 1_200,
+  routeFallbackDelayMs: 500,
   commandAckTimeout: "30 seconds",
 };
 

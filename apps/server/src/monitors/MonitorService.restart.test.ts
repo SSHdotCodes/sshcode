@@ -17,8 +17,10 @@ import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexA
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
@@ -93,6 +95,67 @@ const start = (
   });
 
 describe("monitors across a server restart", () => {
+  it.live("ends the watchers a killed server left before it starts them again", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-monitor-killed-" });
+      const pids = (name: string) =>
+        fs.readFileString(`${baseDir}/${name}`).pipe(
+          Effect.map((text) => text.split("\n").filter(Boolean).map(Number)),
+          Effect.orElseSucceed((): Array<number> => []),
+        );
+      const started = (name: string, count: number) =>
+        pids(name).pipe(
+          Effect.repeat({
+            until: (found) => found.length === count,
+            schedule: Schedule.spaced("20 millis"),
+          }),
+        );
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const watch = (name: string) =>
+        `trap "" TERM; echo $$ >> ${baseDir}/${name}; while :; do sleep 0.05; done`;
+      // A killed server closes nothing: its watchers go on, without anybody who reads them.
+      const killed = yield* serverRun(baseDir)((service) =>
+        Effect.all([
+          start(service, { command: watch("plain") }),
+          start(service, { command: watch("again"), restartable: true }),
+        ]).pipe(Effect.andThen(Effect.never)),
+      ).pipe(Effect.forkScoped);
+      const [plain] = yield* started("plain", 1);
+      const [again] = yield* started("again", 1);
+      // A watcher can print before its server has saved it, and the next server only knows saved ones.
+      yield* readJournal(baseDir).pipe(
+        Effect.orElseSucceed(() => []),
+        Effect.repeat({
+          until: (saved) => saved.length === 2,
+          schedule: Schedule.spaced("20 millis"),
+        }),
+      );
+
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [, relaunched] = yield* started("again", 2);
+          expect({ plain: alive(plain!), again: alive(again!) }).toEqual({
+            plain: false,
+            again: false,
+          });
+          expect(alive(relaunched!)).toBe(true);
+          expect(yield* pids("plain")).toEqual([plain]);
+        }),
+      );
+      yield* Fiber.interrupt(killed);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("restores a restartable watcher after its working directory comes back", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;

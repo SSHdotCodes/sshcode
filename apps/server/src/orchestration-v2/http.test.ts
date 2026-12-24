@@ -265,6 +265,46 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
       }
     }
 
+    // A chat that moved here: what its wake told the agent is not in the transcript.
+    const movedThread = { ...thread, id: ThreadId.make("moved-thread") };
+    const {
+      input: _input,
+      output: _output,
+      ...noticeBase
+    } = items[1]! as Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
+    const notice: OrchestrationV2TurnItem = {
+      ...noticeBase,
+      id: TurnItemId.make("notice"),
+      threadId: movedThread.id,
+      type: "notification",
+      source: { kind: "monitor" },
+      outcome: "updated",
+      summary: "Build: output",
+      promptText: "PRIVATE_PROMPT",
+    };
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("create-moved"),
+          type: "thread.created",
+          threadId: movedThread.id,
+          occurredAt: now,
+          payload: movedThread,
+        },
+        {
+          id: EventId.make("create-notice"),
+          type: "turn-item.updated",
+          threadId: movedThread.id,
+          occurredAt: now,
+          payload: notice,
+        },
+      ],
+    });
+    const movedResponse = yield* read(movedThread.id);
+    const movedTranscript = yield* Effect.promise(() => movedResponse.text());
+    expect(movedTranscript).toContain("Build: output");
+    expect(movedTranscript).not.toContain("PRIVATE_PROMPT");
+
     // Separate thread with 12 complete user turns, including folded tool rows.
     const pagedThread = { ...thread, id: ThreadId.make("paged-thread") };
     const pagedItems = Array.from(

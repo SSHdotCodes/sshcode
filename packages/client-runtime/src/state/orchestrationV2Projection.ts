@@ -53,20 +53,60 @@ function isRequestItem(item: OrchestrationV2TurnItem | undefined) {
   return item?.type === "user_input_request" || item?.type === "approval_request";
 }
 
+type EntityIndexNode =
+  | { readonly kind: "map"; readonly map: ReadonlyMap<unknown, number> }
+  | {
+      readonly kind: "append";
+      readonly id: unknown;
+      readonly index: number;
+      readonly prev: EntityIndexNode;
+      readonly depth: number;
+    };
+
+const MAX_INDEX_OVERLAY_DEPTH = 24;
+
+interface VisibleTurnItemsMeta {
+  readonly sequentiallyNumbered: boolean;
+  readonly maxLocalOrdinal: number;
+}
+
 const visibleTurnItemsRevisions = new WeakMap<VisibleTurnItems, VisibleTurnItemsRevision>();
-const visibleTurnItemIndices = new WeakMap<VisibleTurnItems, ReadonlyMap<unknown, number>>();
-const entityIndices = new WeakMap<object, ReadonlyMap<unknown, number>>();
+const visibleTurnItemIndices = new WeakMap<VisibleTurnItems, EntityIndexNode>();
+const visibleTurnItemsMeta = new WeakMap<VisibleTurnItems, VisibleTurnItemsMeta>();
+const entityIndices = new WeakMap<object, EntityIndexNode>();
+
+function lookupIndexNode(node: EntityIndexNode, id: unknown): number {
+  let current: EntityIndexNode = node;
+  while (current.kind === "append") {
+    if (current.id === id) return current.index;
+    current = current.prev;
+  }
+  return current.map.get(id) ?? -1;
+}
+
+function appendIndexNode(
+  previous: EntityIndexNode | undefined,
+  id: unknown,
+  index: number,
+): EntityIndexNode | undefined {
+  if (previous === undefined) return undefined;
+  const depth = previous.kind === "append" ? previous.depth + 1 : 1;
+  if (depth > MAX_INDEX_OVERLAY_DEPTH) return undefined;
+  return { kind: "append", id, index, prev: previous, depth };
+}
 
 function entityIndex<T extends { readonly id: unknown }>(items: ReadonlyArray<T>, id: unknown) {
-  let indices = entityIndices.get(items);
-  if (!indices) {
+  let node = entityIndices.get(items);
+  if (!node) {
     const next = new Map<unknown, number>();
-    items.forEach((item, index) => {
-      if (!next.has(item.id)) next.set(item.id, index);
-    });
-    entityIndices.set(items, (indices = next));
+    for (let index = 0; index < items.length; index++) {
+      const itemId = items[index]!.id;
+      if (!next.has(itemId)) next.set(itemId, index);
+    }
+    node = { kind: "map", map: next };
+    entityIndices.set(items, node);
   }
-  return indices.get(id) ?? -1;
+  return lookupIndexNode(node, id);
 }
 
 /** The same roster index serves stream updates and cards reading the live subagent. */
@@ -85,16 +125,42 @@ export function findProjectedMessage(
   return messages[entityIndex(messages, id)];
 }
 
-function visibleTurnItemIndex(rows: VisibleTurnItems, id: unknown) {
-  let indices = visibleTurnItemIndices.get(rows);
-  if (!indices) {
-    const next = new Map<unknown, number>();
-    rows.forEach((row, index) => {
-      if (!next.has(row.sourceItemId)) next.set(row.sourceItemId, index);
-    });
-    visibleTurnItemIndices.set(rows, (indices = next));
+function initVisibleTurnItemCaches(rows: VisibleTurnItems): {
+  readonly node: EntityIndexNode;
+  readonly meta: VisibleTurnItemsMeta;
+} {
+  const next = new Map<unknown, number>();
+  let sequentiallyNumbered = true;
+  let maxLocalOrdinal = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]!;
+    if (!next.has(row.sourceItemId)) next.set(row.sourceItemId, index);
+    if (row.position !== index) sequentiallyNumbered = false;
+    if (row.visibility === "local" && row.item.ordinal > maxLocalOrdinal) {
+      maxLocalOrdinal = row.item.ordinal;
+    }
   }
-  return indices.get(id) ?? -1;
+  const node: EntityIndexNode = { kind: "map", map: next };
+  const meta: VisibleTurnItemsMeta = { sequentiallyNumbered, maxLocalOrdinal };
+  visibleTurnItemIndices.set(rows, node);
+  visibleTurnItemsMeta.set(rows, meta);
+  return { node, meta };
+}
+
+function visibleTurnItemIndex(rows: VisibleTurnItems, id: unknown) {
+  let node = visibleTurnItemIndices.get(rows);
+  if (!node) {
+    node = initVisibleTurnItemCaches(rows).node;
+  }
+  return lookupIndexNode(node, id);
+}
+
+function getVisibleTurnItemsMeta(rows: VisibleTurnItems): VisibleTurnItemsMeta {
+  let meta = visibleTurnItemsMeta.get(rows);
+  if (!meta) {
+    meta = initVisibleTurnItemCaches(rows).meta;
+  }
+  return meta;
 }
 
 /** Local change metadata, without retaining previous snapshots or changing the wire shape. */
@@ -137,8 +203,18 @@ export function replaceVisibleTurnItem(
     index,
   });
   const indices = visibleTurnItemIndices.get(rows);
-  if (indices && rows[index]?.sourceItemId === row.sourceItemId)
+  if (indices && rows[index]?.sourceItemId === row.sourceItemId) {
     visibleTurnItemIndices.set(updated, indices);
+  }
+  const meta = visibleTurnItemsMeta.get(rows);
+  if (
+    meta !== undefined &&
+    rows[index]?.position === row.position &&
+    rows[index]?.visibility === row.visibility &&
+    rows[index]?.item.ordinal === row.item.ordinal
+  ) {
+    visibleTurnItemsMeta.set(updated, meta);
+  }
   return updated;
 }
 
@@ -147,20 +223,25 @@ function upsertEntity<T extends { readonly id: unknown }>(
   item: T,
 ): ReadonlyArray<T> {
   const index = entityIndex(items, item.id);
-  if (index === -1) return [...items, item];
-  const next = [...items];
+  const previousNode = entityIndices.get(items);
+  if (index === -1) {
+    const next = [...items, item];
+    const appended = appendIndexNode(previousNode, item.id, items.length);
+    if (appended !== undefined) entityIndices.set(next, appended);
+    return next;
+  }
+  const next = items.slice();
   next[index] = item;
-  entityIndices.set(next, entityIndices.get(items)!);
+  if (previousNode !== undefined) entityIndices.set(next, previousNode);
   return next;
 }
 
-// A deduped item repeats a record the stream just sent, so search newest first.
+// A deduped item repeats a record the stream already sent; resolve via entity index in O(1).
 function latestBodies(projection: OrchestrationV2ThreadProjection): DedupedBodySource {
   return {
-    messageText: (id) => projection.messages.findLast((message) => message.id === id)?.text,
-    checkpointFiles: (id) =>
-      projection.checkpoints.findLast((checkpoint) => checkpoint.id === id)?.files,
-    subagent: (id) => projection.subagents.findLast((subagent) => subagent.id === id),
+    messageText: (id) => findProjectedMessage(projection.messages, id)?.text,
+    checkpointFiles: (id) => projection.checkpoints[entityIndex(projection.checkpoints, id)]?.files,
+    subagent: (id) => findProjectedSubagent(projection.subagents, id),
   };
 }
 
@@ -325,16 +406,19 @@ function upsertVisibleTurnItem(
     return rows;
   }
   // The common replay append needs no splice or renumbering. Partial history can
-  // contain gaps and queued rows, so the last ordinal alone is not sufficient.
-  if (
-    index === -1 &&
-    rows.every(
-      (row, position) =>
-        row.position === position &&
-        (row.visibility !== "local" || row.item.ordinal < item.ordinal),
-    )
-  ) {
-    return [...rows, { ...next, position: rows.length }];
+  // contain gaps and queued rows, so check cached sequential numbering & max ordinal.
+  if (index === -1) {
+    const meta = getVisibleTurnItemsMeta(rows);
+    if (meta.sequentiallyNumbered && item.ordinal > meta.maxLocalOrdinal) {
+      const updated = [...rows, { ...next, position: rows.length }];
+      const appended = appendIndexNode(visibleTurnItemIndices.get(rows), item.id, rows.length);
+      if (appended !== undefined) visibleTurnItemIndices.set(updated, appended);
+      visibleTurnItemsMeta.set(updated, {
+        sequentiallyNumbered: true,
+        maxLocalOrdinal: item.ordinal,
+      });
+      return updated;
+    }
   }
   const updated = index === -1 ? [...rows] : [...rows.slice(0, index), ...rows.slice(index + 1)];
   const insertionIndex = updated.findIndex(
@@ -413,7 +497,14 @@ export function applyOrchestrationV2ProjectionEvent(
     case "run.created":
     case "run.updated": {
       const next = { ...base, runs: upsertEntity(base.runs, event.payload) };
-      return { ...next, visibleTurnItems: activeVisibleTurnItems(next) };
+      // Only rolled_back and unretained cancelled runs can hide already-visible rows.
+      if (
+        event.payload.status === "rolled_back" ||
+        (event.payload.status === "cancelled" && !event.payload.retainQueuedMessage)
+      ) {
+        return { ...next, visibleTurnItems: activeVisibleTurnItems(next) };
+      }
+      return next;
     }
     case "run.background-work-cancelled":
       return {
@@ -430,7 +521,11 @@ export function applyOrchestrationV2ProjectionEvent(
     case "run-attempt.created":
     case "run-attempt.updated": {
       const next = { ...base, attempts: upsertEntity(base.attempts, event.payload) };
-      return { ...next, visibleTurnItems: activeVisibleTurnItems(next) };
+      // Only superseded attempts can hide already-visible interrupt result rows.
+      if (event.payload.status === "superseded") {
+        return { ...next, visibleTurnItems: activeVisibleTurnItems(next) };
+      }
+      return next;
     }
     case "node.updated":
       return { ...base, nodes: upsertEntity(base.nodes, event.payload) };
@@ -470,7 +565,8 @@ export function applyOrchestrationV2ProjectionEvent(
       };
     case "provider-turn.updated": {
       // Updates that omit live usage or the generation rate keep the last ones reported.
-      const current = base.providerTurns.find((turn) => turn.id === event.payload.id);
+      const currentIndex = entityIndex(base.providerTurns, event.payload.id);
+      const current = currentIndex === -1 ? undefined : base.providerTurns[currentIndex];
       if (
         current !== undefined &&
         event.payload.status === "running" &&

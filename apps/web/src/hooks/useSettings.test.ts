@@ -15,6 +15,7 @@ vi.mock("~/localApi", () => ({
   ensureLocalApi: () => ({ persistence: persistenceMocks }),
 }));
 
+import { connectWindows, receiveWindowMessage } from "~/chatWindow/windowMessages";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
@@ -36,6 +37,44 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("the app's other windows", () => {
+  it("get each change at once and save nothing themselves", async () => {
+    await ensureClientSettingsHydrated();
+    receiveWindowMessage({ type: "settings", patch: { fontSizeInterface: 18 } });
+    await vi.waitFor(() => expect(getClientSettings().fontSizeInterface).toBe(18));
+    expect(persistenceMocks.setClientSettings).not.toHaveBeenCalled();
+
+    // A later change here keeps the other window's, instead of saving over it.
+    persistClientSettingsPatch({ wordWrap: false });
+    await vi.waitFor(() => expect(persistenceMocks.setClientSettings).toHaveBeenCalledOnce());
+    expect(persistenceMocks.setClientSettings.mock.calls[0]![0]).toMatchObject({
+      fontSizeInterface: 18,
+      wordWrap: false,
+    });
+  });
+
+  it("are told what changed, not everything this window has", async () => {
+    const posted: Array<unknown> = [];
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class extends EventTarget {
+        postMessage(message: unknown) {
+          posted.push(message);
+        }
+      },
+    );
+    connectWindows();
+    vi.unstubAllGlobals();
+    await ensureClientSettingsHydrated();
+    persistClientSettingsPatch({ wordWrap: false });
+    await persistClientSettingsUpdate((current) => ({ ...current, fontSizeCode: 15 }));
+    expect(posted).toEqual([
+      { type: "settings", patch: { wordWrap: false } },
+      { type: "settings", patch: { fontSizeCode: 15 } },
+    ]);
+  });
 });
 
 describe("client settings hydration", () => {

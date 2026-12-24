@@ -25,6 +25,7 @@ import { historyResponseItems, renderHistory } from "@t3tools/provider-core/serv
 import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
 import { buildPrContentPrompt } from "@t3tools/provider-core/server/textGenerationPrompts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ServerConfig from "../config.ts";
 import * as Handoffs from "../orchestration-v2/ContextHandoffService.ts";
 
 const original = "The result is probably not safe. Hope this helps.";
@@ -90,6 +91,7 @@ async function populateDisplayStore() {
 }
 const layer = Handoffs.layer.pipe(
   Layer.provide(IdAllocator.layer),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-casual-voice-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 it.layer(layer)("display-only context isolation", (it) => {

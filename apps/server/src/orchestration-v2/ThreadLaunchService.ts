@@ -51,17 +51,19 @@ import {
 } from "@t3tools/shared/git";
 
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import type { NewChatPick } from "../modelRouting/AutoModel.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as AccountLoadService from "../provider/AccountLoadService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
 import { isUsageLimitReadingStale } from "../provider/usageLimitFreshness.ts";
-import { preferSiblingAccount } from "../provider/siblingAccount.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { isInsideRealRoot, resolveDeepestRealPath } from "../workspace/WorkspaceScope.ts";
+import * as JoinNext from "./joinNext.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -112,6 +114,12 @@ export interface ThreadLaunchInput {
    * same provider has room, start there. A chat the user starts keeps the account they picked.
    */
   readonly preferAccountWithRoom?: boolean;
+  /**
+   * The person chose Auto: picks what the new chat starts on, and `modelSelection` is only the
+   * fallback. Runs once, before the chat (or the first message of an empty one) exists; a retried
+   * launch keeps what the first recorded.
+   */
+  readonly pickModel?: Effect.Effect<NewChatPick>;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly toolOverrides?: ThreadToolOverrides;
@@ -287,6 +295,7 @@ const make = Effect.gen(function* () {
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const warmWorktrees = yield* WarmWorktreePool.WarmWorktreePool;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const accountLoad = yield* Effect.serviceOption(AccountLoadService.AccountLoadService);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
@@ -297,6 +306,12 @@ const make = Effect.gen(function* () {
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const preparationScope = yield* Scope.make("sequential");
   const scheduledLaunches = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
+  // `refs/heads/<name> <repository>`: a ref name holds no space. Subagents started in one step
+  // all ask about the same branch prefix, so they share one look.
+  const hasBranch = yield* JoinNext.makeRead((key) => {
+    const separator = key.indexOf(" ");
+    return git.hasCommit({ cwd: key.slice(separator + 1), refName: key.slice(0, separator) });
+  });
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
   const subagentSetupGates = new Map<string, Semaphore.Semaphore>();
   const subagentSetupGate = (repository: string) => {
@@ -402,7 +417,7 @@ const make = Effect.gen(function* () {
         )
           candidates.push(candidate);
       }
-      const moved = preferSiblingAccount({
+      const moved = yield* AccountLoadService.pickAccount(accountLoad, {
         current,
         candidates,
         model: input.modelSelection.model,
@@ -678,12 +693,9 @@ const make = Effect.gen(function* () {
           // A ref at any prefix blocks creation of the nested branch.
           const parts = branch.split("/");
           for (let depth = 1; depth < parts.length; depth++) {
-            const blocked = yield* git
-              .hasCommit({
-                cwd: sourceCwd,
-                refName: `refs/heads/${parts.slice(0, depth).join("/")}`,
-              })
-              .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+            const blocked = yield* hasBranch(
+              `refs/heads/${parts.slice(0, depth).join("/")} ${sourceCwd}`,
+            ).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
             if (blocked) {
               branch = generatedTemporaryBranch
                 ? branch.replaceAll("/", "-")
@@ -1236,8 +1248,23 @@ const make = Effect.gen(function* () {
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (requested) {
       const requestedAtMs = yield* Clock.currentTimeMillis;
-      const input = yield* withAccountWithRoom(requested);
-      const launchReceipt = yield* readReceipt(input, input.commandId);
+      const asked = yield* withAccountWithRoom(requested);
+      const launchReceipt = yield* readReceipt(asked, asked.commandId);
+      const answer =
+        asked.pickModel !== undefined && Option.isNone(launchReceipt)
+          ? yield* asked.pickModel
+          : undefined;
+      // Without a pick the chat starts as asked, on the account with room that was found above.
+      const { modelSelection: asAsked } = asked;
+      const autoPick =
+        answer?.autoModel.picked === false
+          ? {
+              ...answer,
+              modelSelection: asAsked,
+              autoModel: { ...answer.autoModel, modelSelection: asAsked },
+            }
+          : answer;
+      const input = { ...asked, ...autoPick };
       const claim = Option.getOrUndefined(launchReceipt);
       const claimType = input.reuseExistingThread ? "thread.metadata.update" : "thread.create";
       if (
@@ -1370,6 +1397,7 @@ const make = Effect.gen(function* () {
                 threadId: candidateThreadId,
                 expectedEmpty: true,
                 ...(needsCheckout || choseRoot ? { worktreePending: needsCheckout } : {}),
+                ...(autoPick === undefined ? {} : { autoStart: autoPick }),
               })
             : threads.dispatch({
                 type: "thread.create",
@@ -1378,6 +1406,7 @@ const make = Effect.gen(function* () {
                 projectId: input.projectId,
                 title: input.title,
                 modelSelection: input.modelSelection,
+                ...(autoPick === undefined ? {} : { autoModel: autoPick.autoModel }),
                 runtimeMode: input.runtimeMode,
                 interactionMode: input.interactionMode,
                 branch: initialBranch,
@@ -1411,6 +1440,16 @@ const make = Effect.gen(function* () {
           claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
             .threadId ?? candidateThreadId;
 
+        // A retry, or a second copy of the launch that raced this one, did not make the pick the
+        // chat was created with: its first message still runs on that model.
+        const modelSelection =
+          asked.pickModel === undefined
+            ? input.modelSelection
+            : ((yield* threads
+                .getThreadShell(threadId)
+                .pipe(Effect.mapError(mapError(input, "create-thread", threadId))))
+                ?.modelSelection ?? input.modelSelection);
+
         let runId: RunId | null = null;
         let messageWasAlreadyAccepted = false;
         if (input.initialMessage !== undefined) {
@@ -1440,7 +1479,7 @@ const make = Effect.gen(function* () {
               attachments: input.initialMessage.attachments,
               ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
               ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
-              modelSelection: input.modelSelection,
+              modelSelection,
               ...(input.initialMessage.deliveryIntent === undefined
                 ? {}
                 : { deliveryIntent: input.initialMessage.deliveryIntent }),

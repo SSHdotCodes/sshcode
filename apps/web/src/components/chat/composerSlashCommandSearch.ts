@@ -44,7 +44,7 @@ export function slashCommandItemsForPromptPosition(
   return items.filter(
     (item) =>
       item.type !== "provider-slash-command" &&
-      !(item.type === "slash-command" && item.command === "debug"),
+      !(item.type === "slash-command" && (item.command === "debug" || item.command === "fork")),
   );
 }
 

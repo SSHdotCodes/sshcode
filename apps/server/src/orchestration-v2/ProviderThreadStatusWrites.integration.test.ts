@@ -239,7 +239,14 @@ function makeOrchestratorAndTurnStartLayer(input: {
     Layer.provide(
       Layer.mergeAll(
         layerHandoffBriefs,
-        ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+        ContextHandoffService.layer.pipe(
+          Layer.provide(IdAllocator.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "status-writes-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
         layerSink,
         IdAllocator.layer,
         layerStores,
@@ -271,7 +278,14 @@ function makeOrchestratorAndTurnStartLayer(input: {
         NodeServices.layer,
         CommandPolicy.layer,
         layerStores,
-        ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+        ContextHandoffService.layer.pipe(
+          Layer.provide(IdAllocator.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "status-writes-handoff-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
         layerSink,
         IdAllocator.layer,
         layerAdapters,

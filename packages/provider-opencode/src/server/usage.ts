@@ -15,6 +15,7 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -90,6 +91,7 @@ export interface OpenCodeUsageReadResult {
   readonly files: readonly { readonly path: string; readonly records: readonly UsageRecord[] }[];
   readonly missing: boolean;
   readonly error: boolean;
+  readonly needsRefresh?: boolean;
 }
 
 const isNotFound = (cause: PlatformError.PlatformError) => cause.reason._tag === "NotFound";
@@ -104,7 +106,7 @@ interface DatabaseSnapshot {
   readonly rows: ReadonlyArray<{ readonly created: number; readonly record: UsageRecord }>;
 }
 const snapshots = new Map<string, DatabaseSnapshot>();
-const MAX_SNAPSHOT_ROWS = 50_000;
+const MAX_SNAPSHOT_ROWS = 250_000;
 
 function rememberSnapshot(file: string, snapshot: DatabaseSnapshot) {
   snapshots.delete(file);
@@ -166,6 +168,7 @@ const LEGACY_STAT_BATCH = 256;
 export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
   root: string,
   sinceMs: number,
+  options?: { readonly preferCached?: boolean },
 ): Effect.fn.Return<OpenCodeUsageReadResult, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -173,6 +176,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
   const seen = new Set<string>();
   let found = false;
   let error = false;
+  let needsRefresh = false;
   const append = (records: UsageRecord[], record: UsageRecord | null) => {
     if (record === null || record.timestampMs < sinceMs) return;
     if (record.dedupeKey !== null) {
@@ -216,6 +220,13 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
     const stamp = yield* Effect.promise(() => databaseStamp(file.path));
     const cached = snapshots.get(file.path);
     if (cached && cached.stamp === stamp && cached.sinceMs <= sinceMs) {
+      for (const row of cached.rows) {
+        if (row.created >= sinceMs) append(file.records, row.record);
+      }
+      continue;
+    }
+    if (options?.preferCached === true && cached !== undefined) {
+      needsRefresh = true;
       for (const row of cached.rows) {
         if (row.created >= sinceMs) append(file.records, row.record);
       }
@@ -411,7 +422,12 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       }),
     );
   }
-  return { files, missing: !found && !error, error };
+  return {
+    files,
+    missing: !found && !error,
+    error,
+    ...(needsRefresh ? { needsRefresh: true } : {}),
+  };
 });
 
 /**
@@ -446,10 +462,44 @@ const resolveOpenCodeDataDirs = Effect.fn("resolveOpenCodeDataDirs")(function* (
 
 export type OpenCodeUsageReaderEnv = FileSystem.FileSystem | Path.Path;
 
+const inFlightOpenCodeRefreshes = new Map<
+  string,
+  Deferred.Deferred<OpenCodeUsageReadResult>
+>();
+
+const runSingleFlightOpenCodeRead = (dir: string, sinceMs: number) =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const key = `${dir}\0${sinceMs}`;
+      const existing = inFlightOpenCodeRefreshes.get(key);
+      if (existing !== undefined) return yield* restore(Deferred.await(existing));
+      const deferred = Deferred.makeUnsafe<OpenCodeUsageReadResult>();
+      inFlightOpenCodeRefreshes.set(key, deferred);
+      yield* readOpenCodeUsage(dir, sinceMs).pipe(
+        Effect.onExit((exit) =>
+          Effect.suspend(() => {
+            inFlightOpenCodeRefreshes.delete(key);
+            return Deferred.done(deferred, exit);
+          }),
+        ),
+        Effect.forkDetach,
+      );
+      return yield* restore(Deferred.await(deferred));
+    }),
+  );
+
 export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCodeUsageReaderEnv> = {
   kind: "scan",
   provider: "opencode",
-  scan: Effect.fn("openCodeUsageReader.scan")(function* ({ instances, windowStartMs }) {
+  scan: Effect.fn("openCodeUsageReader.scan")(function* ({
+    instances,
+    windowStartMs,
+    retentionCutoffMs,
+    awaitRefresh,
+  }) {
+    // Reading back to the retention cutoff lets narrower/wider dashboard windows
+    // reuse one cached database snapshot via lstat alone.
+    const readSinceMs = Math.min(retentionCutoffMs, windowStartMs);
     const sources = [];
     const seen = new Set<string>();
     for (const instance of instances) {
@@ -465,16 +515,36 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
         ...(yield* Effect.forEach(
           unique,
           (dir) =>
-            readOpenCodeUsage(dir, windowStartMs).pipe(
-              Effect.map((result) => ({
+            Effect.gen(function* () {
+              const result = awaitRefresh
+                ? yield* runSingleFlightOpenCodeRead(dir, readSinceMs)
+                : yield* readOpenCodeUsage(dir, readSinceMs, { preferCached: true });
+              if (!awaitRefresh && result.needsRefresh) {
+                yield* runSingleFlightOpenCodeRead(dir, readSinceMs).pipe(
+                  Effect.asVoid,
+                  Effect.forkDetach,
+                );
+              }
+              const files =
+                result.missing && !result.error
+                  ? null
+                  : result.files.map((file) => ({
+                      path: file.path,
+                      records:
+                        readSinceMs === windowStartMs
+                          ? file.records
+                          : file.records.filter((record) => record.timestampMs >= windowStartMs),
+                    }));
+              return {
                 dir,
                 instanceId: instance.instanceId,
                 ...(instance.displayName ? { displayName: instance.displayName } : {}),
-                files: result.missing && !result.error ? null : result.files,
+                files,
                 status: result.error ? ("partial" as const) : ("ok" as const),
+                ...(result.needsRefresh ? { refreshing: true as const } : {}),
                 ...(result.error ? { message: "Some OpenCode history could not be read." } : {}),
-              })),
-            ),
+              };
+            }),
           { concurrency: "unbounded" },
         )),
       );

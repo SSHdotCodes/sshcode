@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 // specific backup may use the owner's direct Google AI Studio route.
 export const AUTO_MODEL_DECISION_URL = "https://openrouter.ai/api/alpha/decisions";
 export const GEMINI_DECISION_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-export const GEMINI_DECISION_KEY = "GEMINI_API_KEY_ULTRA";
+export const GEMINI_DECISION_KEY = "GEMINI_API_KEY_AUTO";
 export const AUTO_MODEL_DECISION_MODELS = [
   "perplexity/pplx-decider-v1.3:free",
   "gemini-decision-2",

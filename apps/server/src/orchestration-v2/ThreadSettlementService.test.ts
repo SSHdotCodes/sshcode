@@ -1,14 +1,18 @@
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import {
   DEFAULT_SERVER_SETTINGS,
+  GitCommandError,
   RunId,
   ProjectId,
   EventId,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
+  TurnItemId,
   type OrchestrationProjectShell,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -967,6 +971,48 @@ describe("ThreadSettlementServiceV2 worker", () => {
     ),
   );
 
+  it.effect("asks a folder without a repository once per sweep, not once per branch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: 100 }, (_, index) =>
+              makeThread(`no-repository-${index}`, {
+                branch: `feature-${index}`,
+                latestUserMessageAt: DateTime.makeUnsafe("2026-08-27T00:00:00.000Z"),
+              }),
+            ),
+          ),
+          branchPullRequest: ({ cwd }) =>
+            Effect.yieldNow.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new GitCommandError({
+                    operation: "GitManager.branchPullRequest.remotes",
+                    command: "git remote",
+                    cwd,
+                    reason: "not_a_repository",
+                    detail: "Git command exited with a non-zero status.",
+                  }),
+                ),
+              ),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          yield* reactor.drain;
+          const calls = (yield* Ref.get(fixture.branchCalls)).length;
+          assert.isAtLeast(calls, 1);
+          // The first eight look at the same time.
+          assert.isAtMost(calls, 8);
+          assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
   it.effect(
     "settles branch threads on a pull request merge without waiting for the next sweep",
     () =>
@@ -1385,6 +1431,113 @@ describe("ThreadSettlementServiceV2 single-thread sweeps", () => {
           yield* Queue.take(fixture.snapshotReads);
           yield* service.drain;
           assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), [finished.id]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("a background command finishing restores one-minute settlement sweeps", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const base = makeThread("old", { status: "completed", latestRunId: RunId.make("r") });
+        const item = {
+          type: "command_execution" as const,
+          id: TurnItemId.make("cmd"),
+          threadId: base.id,
+          status: "running" as const,
+          wakesAgent: true as const,
+          title: "Inspect",
+          input: "echo ok",
+          runId: base.latestRunId,
+          startedAt: base.updatedAt,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          updatedAt: base.updatedAt,
+          completedAt: null,
+        };
+        const ended = { ...item, status: "completed" as const, completedAt: base.updatedAt };
+        const snapshot = (turnItem: typeof item | typeof ended) =>
+          makeSnapshot([
+            {
+              ...base,
+              pendingBackgroundTasks: derivePendingBackgroundWork({
+                latestRun: { id: RunId.make("r"), ordinal: 1, status: "completed" },
+                providerThreads: [],
+                turnItems: [turnItem],
+                hasActiveRun: false,
+              }),
+            },
+          ]);
+        const fixture = yield* makeHarness({
+          snapshot: snapshot(item),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* TestClock.adjust("2 minutes");
+          yield* service.drain;
+          assert.lengthOf(yield* Ref.get(fixture.commands), 0);
+          yield* Ref.set(fixture.snapshots, snapshot(ended));
+          yield* fixture.publishEvent({
+            id: EventId.make("ended"),
+            type: "turn-item.updated",
+            threadId: base.id,
+            occurredAt: DateTime.makeUnsafe(NOW),
+            payload: ended,
+          });
+          yield* TestClock.adjust("1 minute");
+          yield* service.drain;
+          const afterOne = (yield* Ref.get(fixture.commands)).length;
+          if (afterOne === 0) yield* TestClock.adjust("4 minutes");
+          yield* service.drain;
+          assert.deepEqual([afterOne, (yield* Ref.get(fixture.commands)).length], [1, 1]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("disabling auto-resume restores one-minute settlement sweeps", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const runId = RunId.make("limited");
+        const old = makeThread("limited", {
+          status: "failed",
+          latestRunId: runId,
+          limitRecovery: { runId, autoResume: true, resetAt: "2026-08-30T00:00:00.000Z" },
+        });
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([old]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* TestClock.adjust("2 minutes");
+          yield* service.drain;
+          const off = { ...old, limitRecovery: null };
+          yield* Ref.set(fixture.snapshots, makeSnapshot([off]));
+          yield* fixture.publishEvent({
+            type: "thread.metadata-updated",
+            id: EventId.make("off"),
+            threadId: old.id,
+            occurredAt: DateTime.makeUnsafe(NOW),
+            payload: {
+              ...v2Projection.thread,
+              id: off.id,
+              projectId: off.projectId,
+              limitRecovery: null,
+            },
+          });
+          yield* TestClock.adjust("1 minute");
+          yield* service.drain;
+          assert.lengthOf(yield* Ref.get(fixture.commands), 1);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

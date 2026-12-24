@@ -8,13 +8,16 @@ export interface StreamClock {
 }
 
 const MIN_WINDOW = 64 * 1024;
-const INITIAL_WINDOW = 128 * 1024;
+export const INITIAL_SESSION_WINDOW = 512 * 1024;
 export const MAX_SESSION_WINDOW = 4 * 1024 * 1024;
 const MAX_SESSION_CREDIT = 2 ** 24;
-const CREDIT_THRESHOLD = 16 * 1024;
+/** Threshold for immediate session CREDIT return; strictly below RN 464's 7-record 128 KiB initial burst. */
+export const SESSION_CREDIT_THRESHOLD = 96 * 1024;
+/** Cumulative credit from a peer that resets the 30 s stall deadline (matches older 16 KiB peers). */
+const STALL_CREDIT_THRESHOLD = 16 * 1024;
 const ACK_WAIT = 10;
 const STALL_WAIT = 30_000;
-const CONTROL_INTERVAL = 250;
+const CONTROL_INTERVAL = 100;
 const BASE_AGE = 30_000;
 // A partial acknowledgement can leave one outstanding record with fewer than 48 bytes.
 const MAX_FLIGHTS = Math.floor(MAX_SESSION_WINDOW / MIN_RECORD_BYTES) + 1;
@@ -35,7 +38,7 @@ export class SessionWindow {
   readonly #wake: () => void;
   readonly #stall: () => void;
   #lastNow: number;
-  #size = INITIAL_WINDOW;
+  #size = INITIAL_SESSION_WINDOW;
   #inFlight = 0;
   #unacked = 0;
   #ackDue = false;
@@ -97,7 +100,7 @@ export class SessionWindow {
     this.#inFlight -= increment;
     this.#stallCredited += increment;
     // Require 16 KiB of cumulative credit, or all outstanding bytes if fewer.
-    if (this.#inFlight === 0 || this.#stallCredited >= CREDIT_THRESHOLD) {
+    if (this.#inFlight === 0 || this.#stallCredited >= STALL_CREDIT_THRESHOLD) {
       this.#cancelStall?.();
       this.#cancelStall = undefined;
       this.#stallCredited = 0;
@@ -123,7 +126,7 @@ export class SessionWindow {
 
   received(length: number): void {
     this.#unacked += length;
-    if (this.#unacked >= CREDIT_THRESHOLD) this.#makeAckDue();
+    if (this.#unacked >= SESSION_CREDIT_THRESHOLD) this.#makeAckDue();
     else if (!this.#cancelAck && !this.#ackDue) {
       this.#cancelAck = this.#clock.schedule(ACK_WAIT, () => this.#makeAckDue());
     }
@@ -213,7 +216,7 @@ export class SessionWindow {
       if (base === undefined) return;
       const before = this.#size;
       if (!saturated && full && samples.every((delay) => delay <= base + 100)) {
-        this.#size = Math.min(MAX_SESSION_WINDOW, Math.floor(this.#size * 1.25));
+        this.#size = Math.min(MAX_SESSION_WINDOW, this.#size * 2);
       } else if (samples.some((delay) => delay > base + 250)) {
         samples.sort((left, right) => left - right);
         const median =

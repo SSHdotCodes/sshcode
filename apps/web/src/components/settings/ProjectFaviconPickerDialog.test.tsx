@@ -33,7 +33,7 @@ vi.mock("~/hooks/usePrivacyMode", () => ({
   usePrivacyLabel: () => (_kind: unknown, _identity: string, label: string) => label,
 }));
 vi.mock("~/hooks/useTheme", () => ({
-  useTheme: () => ({ resolvedTheme: "dark" }),
+  useResolvedTheme: () => "dark",
 }));
 
 vi.mock("../files/projectFilesQueryState", () => ({

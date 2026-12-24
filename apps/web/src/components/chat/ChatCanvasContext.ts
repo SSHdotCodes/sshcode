@@ -10,7 +10,8 @@ export const ChatCanvasContext = createContext<{
   reportPreview: (preview: ChatCanvasPreview) => void;
   clearPreview: (key: string) => void;
   registerTimeline: (element: HTMLElement | null) => void;
-  reportDetailsCard: (card: PreviewMiniPlayerObstacles["detailsCard"]) => void;
+  /** "measuring" keeps the room the last chat's card took until this one knows its height. */
+  reportDetailsCard: (card: PreviewMiniPlayerObstacles["detailsCard"] | "measuring") => void;
   /** Height reserved above the details card, such as the open find bar. */
   detailsCardTopInset: number;
 } | null>(null);

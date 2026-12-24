@@ -287,6 +287,47 @@ it.effect("leaves Git alone for a checkout that is no longer on disk", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("asks Git once a minute, however many ask, whether a plain folder is a repository", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "team-board-plain-" });
+    let calls = 0;
+    let exitCode = 128;
+    const board = yield* Layer.build(
+      TeamBoardGit.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            execute: () => {
+              calls += 1;
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(exitCode),
+                stdout: exitCode === 0 ? `${cwd}/.git\n` : "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            },
+          }),
+        ),
+      ),
+    );
+    const { repository } = yield* TeamBoardGit.TeamBoardGit.pipe(Effect.provide(board));
+    const asks = Effect.forEach(Array.from({ length: 60 }), () => repository(cwd), {
+      concurrency: "unbounded",
+    });
+    expect(new Set(yield* asks)).toEqual(new Set([undefined]));
+    yield* asks;
+    expect(calls).toBe(1);
+    // A failure that says nothing about the folder is not remembered.
+    yield* TestClock.adjust("1 minute");
+    exitCode = 1;
+    expect(yield* repository(cwd)).toBeUndefined();
+    exitCode = 0;
+    expect(yield* repository(cwd)).toBeDefined();
+    expect(calls).toBe(3);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it("skips completed read, search and MCP tools but refreshes on completed writes", () => {
   for (const toolName of [
     "Read",

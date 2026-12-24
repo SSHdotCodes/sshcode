@@ -74,12 +74,16 @@ function renderWithRegistry(registry: AtomRegistry.AtomRegistry, element: React.
   );
 }
 
-function Probe(props: { readonly threadId: ThreadId }) {
-  useThreadServerBrowserTabs({
+function Probe(props: {
+  readonly threadId: ThreadId;
+  readonly onResult?: (result: ReturnType<typeof useThreadServerBrowserTabs>) => void;
+}) {
+  const result = useThreadServerBrowserTabs({
     environmentId: EnvironmentId.make("env-1"),
     threadId: props.threadId,
     enabled: true,
   });
+  props.onResult?.(result);
   return null;
 }
 
@@ -141,6 +145,47 @@ describe("useThreadServerBrowserTabs", () => {
     });
     expect(harness.listReads).toBe(1);
     expect(harness.listRefreshes).toBe(0);
+    registry.dispose();
+  });
+
+  it("keeps loaded false for a stale cached empty list until the live refresh resolves", async () => {
+    harness.cachedListResult = AsyncResult.success({
+      serverEpoch: "epoch-1",
+      revision: 1,
+      sessions: [],
+    });
+    const registry = AtomRegistry.make();
+    const cachedListAtom = previewEnvironment.list({
+      environmentId: EnvironmentId.make("env-1"),
+      input: { threadId: ThreadId.make("thread-stale-empty") },
+    });
+    const unmountCached = registry.mount(cachedListAtom);
+    let latest: ReturnType<typeof useThreadServerBrowserTabs> | null = null;
+    renderWithRegistry(
+      registry,
+      <Probe
+        threadId={ThreadId.make("thread-stale-empty")}
+        onResult={(result) => {
+          latest = result;
+        }}
+      />,
+    );
+    expect(latest).toEqual({ tabs: [], loaded: false });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(harness.listRefreshes).toBe(1);
+    expect(latest).toEqual({ tabs: [], loaded: false });
+    act(() => {
+      harness.cachedListResult = AsyncResult.success({
+        serverEpoch: "epoch-1",
+        revision: 1,
+        sessions: [],
+      });
+      registry.set(harness.listAtom!, undefined);
+    });
+    expect(latest).toEqual({ tabs: [], loaded: true });
+    unmountCached();
     registry.dispose();
   });
 });

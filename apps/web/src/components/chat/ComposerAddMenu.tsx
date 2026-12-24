@@ -4,6 +4,7 @@ import {
   HistoryIcon,
   ListTodoIcon,
   Columns2Icon,
+  KeyRoundIcon,
   PaperclipIcon,
   PlusIcon,
   UsersIcon,
@@ -35,6 +36,8 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: {
   comparisonEnabled: boolean;
   comparisonDisabled: boolean;
   onAttachFiles: () => void;
+  /** Opens the dialog to save an API key and insert its {{NAME}} placeholder. */
+  onAddSecret?: () => void;
   /** Opens the list of prompts already sent in this chat. Absent while there are none. */
   onShowEarlierPrompts?: () => void;
   onComparisonChange: (enabled: boolean) => void;
@@ -90,6 +93,17 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: {
           <MenuItem onClick={props.onAttachFiles}>
             <PaperclipIcon />
             Attach files
+          </MenuItem>
+        ) : null}
+        {props.onAddSecret ? (
+          <MenuItem
+            onClick={() => {
+              openingModelPicker.current = true;
+              props.onAddSecret?.();
+            }}
+          >
+            <KeyRoundIcon />
+            Secret…
           </MenuItem>
         ) : null}
         {props.onShowEarlierPrompts ? (

@@ -125,5 +125,5 @@ export function useWorkflowCommands(environmentId: EnvironmentId | null) {
 }
 
 function offline(): WorkflowResult<never> {
-  return { ok: false, message: "Connect to an environment first.", issues: [], interrupted: false };
+  return { ok: false, message: "Connect to a computer first.", issues: [], interrupted: false };
 }

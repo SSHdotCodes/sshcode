@@ -1,4 +1,10 @@
 import { noWorktreeRefusalMessage } from "../mcp/delegateTaskDetails.ts";
+import { linkedSenderLabel } from "@t3tools/provider-core/server/linkedPeerText";
+import {
+  ATTACHED_CHAT_CLOSED,
+  LINKED_SEND_DENIED,
+  PEER_WROTE_SINCE_ATTACHED,
+} from "../mcp/threadAccess.ts";
 import {
   REMOTE_LINK_APPROVED_NOTICE,
   REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
@@ -6,6 +12,7 @@ import {
 } from "../orchestration-v2/RemoteLinks.ts";
 import {
   linkedPeerPrompt,
+  LINK_ATTACHED_SEND_NOTICE,
   LINK_PEER_REPLY_NOTICE,
   LINK_PEER_RESTART_DENIED,
   LINK_PEER_TEXT_ONLY,
@@ -109,6 +116,7 @@ import {
   type ToolsCatalogTransform,
   withGeminiSafeEnums,
   withTeamBoardHandOffs,
+  withAutoTarget,
   withTeamBoardToolMeta,
 } from "../mcp/AgentToolCatalog.ts";
 import {
@@ -189,6 +197,9 @@ const toolHandlerServices = Layer.mergeAll(
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
+/** The sizes are those of an app without a router, as published. */
+const withoutRouter = withAutoTarget(false);
+
 const claudeSystemAppend = () => {
   const { systemPrompt } = makeClaudeQueryOptions({
     modelSelection: {
@@ -236,7 +247,7 @@ const listedBytes = (withBots: boolean) =>
       tools
         .filter((tool) => names(String(tool.name)))
         .map((tool) => {
-          const advertised = transform ? transform({ ...tool }) : tool;
+          const advertised = withoutRouter(transform ? transform({ ...tool }) : tool);
           return {
             name: advertised.name,
             description: advertised.description,
@@ -366,8 +377,10 @@ const toolListBytes = (
           .filter(({ tool }) => includeTool(tool.name))
           .map(({ tool }) => {
             if (part === "output") return tool.outputSchema ?? null;
-            const advertised = withTeamBoardHandOffs(boardHandOffs)(
-              transform ? transform({ ...tool }) : { ...tool },
+            const advertised = withoutRouter(
+              withTeamBoardHandOffs(boardHandOffs)(
+                transform ? transform({ ...tool }) : { ...tool },
+              ),
             );
             return {
               name: advertised.name,
@@ -733,7 +746,9 @@ it.effect("agent context matches the committed budget", () =>
           JSON.stringify(
             transform(
               visible.map(({ tool }) =>
-                withTeamBoardHandOffs(boardHandOffs)(withCompactAgentCatalog({ ...tool })),
+                withoutRouter(
+                  withTeamBoardHandOffs(boardHandOffs)(withCompactAgentCatalog({ ...tool })),
+                ),
               ),
             ),
           ),
@@ -814,6 +829,13 @@ it.effect("agent context matches the committed budget", () =>
       linkedPeerRestartRefusalBytes: utf8Bytes(LINK_PEER_RESTART_DENIED),
       linkedPeerWriteRefusalBytes: utf8Bytes(LINK_PEER_WRITE_DENIED),
       linkedSubagentRefusalBytes: utf8Bytes(LINK_SUBAGENT_DENIED),
+      linkedSendRefusalBytes: utf8Bytes(LINKED_SEND_DENIED),
+      linkedAttachedChatClosedBytes: utf8Bytes(ATTACHED_CHAT_CLOSED),
+      linkedPeerWroteSinceAttachedBytes: utf8Bytes(PEER_WROTE_SINCE_ATTACHED),
+      linkedAttachedSendNoticeBytes: utf8Bytes(LINK_ATTACHED_SEND_NOTICE),
+      linkedAttachedSendHeaderBytes: utf8Bytes(
+        linkedPeerPrompt(undefined, "", undefined, linkedSenderLabel("“Chat”", true)),
+      ),
       remoteLinkPendingApprovalRefusalBytes: utf8Bytes(REMOTE_LINK_PENDING_APPROVAL_MESSAGE),
       remoteLinkPendingNoticeBytes: utf8Bytes(REMOTE_LINK_PENDING_NOTICE),
       remoteLinkApprovedNoticeBytes: utf8Bytes(REMOTE_LINK_APPROVED_NOTICE),
@@ -1307,7 +1329,7 @@ it.effect(
                 if (useCompact) next = withCompactAgentCatalog(next);
                 if (stripOutput) next = withoutOutputSchema(next);
                 if (useGemini) next = withGeminiSafeEnums(next);
-                return next;
+                return withoutRouter(next);
               });
               if (lowTokens || listInfo.deferred !== undefined) {
                 advertised = deferMcpCatalogFor({

@@ -54,7 +54,7 @@ export class PendingAnswerConflict extends Error {
  * instead of showing the raw error with a Try again that cannot work.
  */
 export function isClosedRuntimeRequestMessage(message: string): boolean {
-  return /Runtime request \S+ (?:is (?!pending\b)[a-z_-]+|was not found|no longer exists on thread \S+)\.$/u.test(
+  return /(?:Runtime request \S+ (?:is (?!pending\b)[a-z_-]+|was not found|no longer exists on thread \S+)|This was already answered|This no longer needs an answer)\.$/u.test(
     message.trim(),
   );
 }

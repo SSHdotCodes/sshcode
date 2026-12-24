@@ -234,6 +234,20 @@ it("offers the built-in debug workflow only at the start of a message", () => {
   ).toEqual([item]);
 });
 
+it("offers /fork only at the start of a message", () => {
+  const item = {
+    id: "slash:fork",
+    type: "slash-command",
+    command: "fork",
+    label: "/fork",
+    description: "Fork from the last reply",
+  } as const;
+  expect(slashCommandItemsForPromptPosition([item], false)).toEqual([]);
+  expect(searchSlashCommandItems(slashCommandItemsForPromptPosition([item], true), "fork")).toEqual(
+    [item],
+  );
+});
+
 describe("searchSlashCommandItems recent use", () => {
   const claudeDriver = ProviderDriverKind.make("claudeAgent");
   const items = [

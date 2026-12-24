@@ -86,7 +86,7 @@ vi.mock("./settingsLayout", () => ({
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
-import { StorageSettingsPanel } from "./StorageSettings";
+import { StorageSettingsPanel, worktreesLocationDescription } from "./StorageSettings";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -317,4 +317,15 @@ it("shows an orphan's full path and size while keeping thread row titles unchang
   );
   expect(container.textContent).toContain("6.29 MB");
   expect(container.textContent).toContain("0 B recovered.");
+});
+
+it("gives a worktree location example for the server's own OS", () => {
+  expect(worktreesLocationDescription(["darwin", "linux"])).toContain("such as ~/worktrees.");
+  expect(worktreesLocationDescription(["darwin"])).not.toContain("D:");
+  expect(worktreesLocationDescription(["windows"])).toContain(
+    "on any drive, such as D:\\worktrees.",
+  );
+  expect(worktreesLocationDescription(["darwin", "windows"])).toContain(
+    "such as ~/worktrees, or D:\\worktrees on Windows.",
+  );
 });

@@ -140,6 +140,51 @@ it.skipIf(!canClone)("keeps simultaneous clones from the same source independent
   expect(NodeFS.readFileSync(NodePath.join(other, dependency), "utf8")).toBe("source");
 });
 
+it.skipIf(!canClone)("clones past ignored packages that no install reads", () => {
+  const setup = fixture();
+  setup.write(setup.source, "output/tools/device-hub/package.json", '{"name":"device-hub"}');
+  expect(cloneWorktreeDeps(setup.source, setup.worktree)).toBeTypeOf("function");
+  expect(
+    NodeFS.existsSync(NodePath.join(setup.worktree, "node_modules/.pnpm/dependency.txt")),
+  ).toBe(true);
+  expect(NodeFS.existsSync(NodePath.join(setup.worktree, "output"))).toBe(false);
+});
+
+it.skipIf(!canClone)("leaves the install cold for an ignored package of the workspace", () => {
+  const setup = fixture();
+  setup.write(setup.source, "output/package.json", '{"name":"generated"}');
+  setup.write(
+    setup.source,
+    "node_modules/.pnpm-workspace-state-v1.json",
+    JSON.stringify({
+      filteredInstall: false,
+      projects: {
+        [setup.source]: { name: "fixture" },
+        [NodePath.join(setup.source, "output")]: { name: "generated" },
+      },
+    }),
+  );
+  // Present in both, so only the check for ignored packages can refuse it.
+  setup.write(setup.worktree, "output/log.txt", "generated");
+  expect(cloneWorktreeDeps(setup.source, setup.worktree)).toBeUndefined();
+  expect(NodeFS.existsSync(NodePath.join(setup.worktree, "node_modules"))).toBe(false);
+});
+
+it.skipIf(!canClone)("leaves the install cold for an ignored folder the lockfile installs", () => {
+  const setup = fixture();
+  const lock = "lockfileVersion: '9.0'\npackages:\n  local@file:output/local: {}\n";
+  setup.write(setup.source, "pnpm-lock.yaml", lock);
+  setup.git("-c", "user.name=F", "-c", "user.email=f@example.test", "commit", "-qam", "local");
+  const destination = NodePath.join(setup.root, "local");
+  setup.git("worktree", "add", "--quiet", "--detach", destination);
+  setup.write(setup.source, "node_modules/.pnpm/lock.yaml", lock);
+  expect(cloneWorktreeDeps(setup.source, destination)).toBeTypeOf("function");
+  const other = NodePath.join(setup.root, "other");
+  setup.git("worktree", "add", "--quiet", "--detach", other);
+  setup.write(setup.source, "output/local/package.json", '{"name":"local"}');
+  expect(cloneWorktreeDeps(setup.source, other)).toBeUndefined();
+});
+
 it.skipIf(!canClone)("leaves the install cold for a local package-manager override", () => {
   const setup = fixture();
   setup.write(setup.source, ".npmrc", "node-linker=hoisted");

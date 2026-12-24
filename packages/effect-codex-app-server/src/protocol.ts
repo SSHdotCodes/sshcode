@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as CodexRpc from "./_generated/meta.gen.ts";
 import * as CodexError from "./errors.ts";
 import { JsonRpcId, JsonRpcResponseEnvelope } from "./_internal/shared.ts";
+import { runForEachUntil } from "./_internal/stdio.ts";
 const isJsonRpcId = Schema.is(JsonRpcId);
 const isJsonRpcResponseEnvelope = Schema.is(JsonRpcResponseEnvelope);
 const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
@@ -45,6 +46,8 @@ export interface CodexAppServerPatchedProtocolOptions {
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
+  /** False when nothing reads `incomingNotifications`, so none are held for it. */
+  readonly bufferNotifications?: boolean;
   // Test override; production uses MAX_INCOMING_MESSAGE_BYTES.
   readonly maxIncomingMessageBytes?: number;
   readonly logger?: (event: CodexAppServerProtocolLogEvent) => Effect.Effect<void, never>;
@@ -399,18 +402,20 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
 
     // Codex settles requests itself when their turn ends; a handler still waiting would hold its slot.
     const releaseResolvedRequest = (notification: CodexAppServerIncomingNotification) =>
-      notification.method === "serverRequest/resolved" &&
-      isObject(notification.params) &&
-      isJsonRpcId(notification.params.requestId)
+      isObject(notification.params) && isJsonRpcId(notification.params.requestId)
         ? FiberMap.remove(requestHandlers, notification.params.requestId)
         : Effect.void;
 
-    const handleNotification = (notification: CodexAppServerIncomingNotification) =>
-      releaseResolvedRequest(notification).pipe(
-        Effect.andThen(Queue.offer(incomingNotifications, notification)),
-        Effect.andThen(options.onNotification ? options.onNotification(notification) : Effect.void),
-        Effect.asVoid,
-      );
+    const handleNotification = (notification: CodexAppServerIncomingNotification) => {
+      const deliver = Effect.suspend(() => {
+        if (options.bufferNotifications !== false)
+          Queue.offerUnsafe(incomingNotifications, notification);
+        return options.onNotification ? options.onNotification(notification) : Effect.void;
+      });
+      return notification.method === "serverRequest/resolved"
+        ? Effect.andThen(releaseResolvedRequest(notification), deliver)
+        : deliver;
+    };
 
     // A wrapper may write warnings to the shared stream. A broken RPC frame must still
     // fail its pending requests instead of leaving a caller waiting for a lost reply.
@@ -418,42 +423,37 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     const skipStrayLine = (error: CodexError.CodexAppServerProtocolParseError) =>
       ++strayLines > MAX_CONSECUTIVE_STRAY_LINES ? Effect.fail(error) : Effect.void;
 
-    const routeMessage = Effect.fnUntraced(function* (message: unknown) {
-      if (Option.isSome(yield* Ref.get(terminationFailure))) return;
-      if (isIncomingRequest(message)) {
-        strayLines = 0;
-        return yield* handleRequest(message);
-      }
+    const routeMessage = (
+      message: unknown,
+    ): Effect.Effect<void, CodexError.CodexAppServerError> => {
+      if (Option.isSome(Ref.getUnsafe(terminationFailure))) return Effect.void;
       if (isIncomingNotification(message)) {
         strayLines = 0;
-        return yield* handleNotification(message);
+        return handleNotification(message);
+      }
+      if (isIncomingRequest(message)) {
+        strayLines = 0;
+        return handleRequest(message);
       }
       if (isIncomingResponse(message)) {
         strayLines = 0;
-        return yield* handleResponse(message);
+        return handleResponse(message);
       }
       const error = CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
-      if (error.presentFields?.length) return yield* error;
-      return yield* skipStrayLine(error);
-    });
+      return error.presentFields?.length ? Effect.fail(error) : skipStrayLine(error);
+    };
 
-    const handleLine = (line: string): Effect.Effect<void, CodexError.CodexAppServerError> => {
-      if (line.trim().length === 0) {
-        return Effect.void;
-      }
-      return logProtocol({
-        direction: "incoming",
-        stage: "raw",
-        payload: line,
-      }).pipe(
-        Effect.flatMap(() => decodeWireMessage(line)),
-        Effect.tap((decoded) =>
-          logProtocol({
-            direction: "incoming",
-            stage: "decoded",
-            payload: decoded,
-          }),
-        ),
+    /** Runs the log write first, if the logger wants this frame. It skips every streamed word. */
+    const afterLogging = <E>(
+      event: CodexAppServerProtocolLogEvent,
+      next: () => Effect.Effect<void, E>,
+    ): Effect.Effect<void, E> => {
+      const logged = logProtocol(event);
+      return Exit.isExit(logged) ? next() : Effect.andThen(logged, Effect.suspend(next));
+    };
+
+    const receiveBrokenLine = (line: string) =>
+      decodeWireMessage(line).pipe(
         Effect.tapErrorTag("CodexAppServerProtocolParseError", (error) =>
           logProtocol({
             direction: "incoming",
@@ -476,36 +476,52 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           onSuccess: routeMessage,
         }),
       );
+
+    const handleLine = (line: string): Effect.Effect<void, CodexError.CodexAppServerError> => {
+      if (line.trim().length === 0) {
+        return Effect.void;
+      }
+      return afterLogging({ direction: "incoming", stage: "raw", payload: line }, () => {
+        let message: unknown;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          // The schema decoder words the error.
+          return receiveBrokenLine(line);
+        }
+        return afterLogging({ direction: "incoming", stage: "decoded", payload: message }, () =>
+          routeMessage(message),
+        );
+      });
     };
 
-    yield* options.stdio.stdin.pipe(
-      Stream.interruptWhen(Deferred.await(terminationSignal)),
-      Stream.decodeText(),
-      Stream.runForEach(
-        Effect.fnUntraced(function* (chunk) {
-          let start = 0;
-          while (start < chunk.length) {
-            const newline = chunk.indexOf("\n", start);
-            const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
-            // decodeText holds back split UTF-8 sequences, so fragment byte sums are exact.
-            remainderBytes += Buffer.byteLength(fragment, "utf8");
-            if (remainderBytes > maxIncomingMessageBytes) {
-              remainder.length = 0;
-              return yield* new CodexError.CodexAppServerTransportError({
-                operation: "read-input-stream",
-                cause: new Error(`Incoming message exceeded ${maxIncomingMessageBytes} bytes.`),
-              });
-            }
-            remainder.push(fragment);
-            if (newline === -1) break;
-            const line = remainder.join("").replace(/\r$/, "");
+    yield* runForEachUntil(
+      Stream.decodeText(options.stdio.stdin),
+      Deferred.await(terminationSignal),
+      Effect.fnUntraced(function* (chunk) {
+        let start = 0;
+        while (start < chunk.length) {
+          const newline = chunk.indexOf("\n", start);
+          const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
+          // decodeText holds back split UTF-8 sequences, so fragment byte sums are exact.
+          remainderBytes += Buffer.byteLength(fragment, "utf8");
+          if (remainderBytes > maxIncomingMessageBytes) {
             remainder.length = 0;
-            remainderBytes = 0;
-            yield* handleLine(line);
-            start = newline + 1;
+            return yield* new CodexError.CodexAppServerTransportError({
+              operation: "read-input-stream",
+              cause: new Error(`Incoming message exceeded ${maxIncomingMessageBytes} bytes.`),
+            });
           }
-        }),
-      ),
+          remainder.push(fragment);
+          if (newline === -1) break;
+          const line = remainder.join("").replace(/\r$/, "");
+          remainder.length = 0;
+          remainderBytes = 0;
+          yield* handleLine(line);
+          start = newline + 1;
+        }
+      }),
+    ).pipe(
       Effect.matchEffect({
         onFailure: (error) =>
           handleTermination(() =>

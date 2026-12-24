@@ -37,11 +37,14 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityCliUsageEnvironment,
   buildAntigravityAcpSpawnInput,
   buildAntigravityCliLoginCommand,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
+  resolveAntigravityPeerHomes,
+  withAntigravityBrowserShim,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import {
@@ -152,9 +155,16 @@ export const AntigravityDriver: ProviderDriver<
         processEnvironment,
         yield* HostProcess.HomeDirectory,
       );
+      const configuredInstances = yield* host.settings.get.pipe(
+        Effect.map((current) => current.providerInstances),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const peerHomes = yield* resolveAntigravityPeerHomes(instanceId, configuredInstances);
       const directories = yield* resolveAntigravityInstanceDirectories(
         host.paths.stateDir,
         instanceId,
+        userHome,
+        { peerHomes },
       ).pipe(
         Effect.provideService(Crypto.Crypto, crypto),
         Effect.provideService(Path.Path, path),
@@ -168,7 +178,8 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
-      const profileDirectory = directories.profile;
+      const { profile: profileDirectory, cliDataDirectory, privateCli } = directories;
+      const cliSignIn = path.join(cliDataDirectory, "antigravity-oauth-token");
       // No process of this instance exists yet, so every runtime temp
       // directory it owns is an orphan from a killed server. Older builds
       // unpacked inside the profile.
@@ -313,6 +324,7 @@ export const AntigravityDriver: ProviderDriver<
         );
         const spawn = buildAntigravityAcpSpawnInput({
           installation: executable,
+          privateCli,
           profile,
           cwd: input.cwd,
           baseEnv: withAgentDeviceEnvironment(
@@ -347,19 +359,27 @@ export const AntigravityDriver: ProviderDriver<
                 Effect.map(antigravityGlobalMcpServers),
                 Effect.orElseSucceed(() => []),
               );
+        const isCliSignIn =
+          disposable && input.onAuthorizationUrl !== undefined && executable.harnessPath === null;
         const startRuntime = makeAntigravityAcpRuntime({
           globalMcpServers,
           runtimeVersion: executable.version,
           ...input,
           authMethod: auth.authMethod,
           childProcessSpawner: spawner,
-          spawn: configuredSpawn,
+          spawn: isCliSignIn
+            ? yield* withAntigravityBrowserShim(
+                configuredSpawn,
+                profile,
+                runtimeTempDirectory,
+              ).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+              )
+            : configuredSpawn,
         }).pipe(Effect.provideService(Crypto.Crypto, crypto));
         // Terminal login reuses the workspace and launch environment after ACP stops.
-        const processScope =
-          disposable && input.onAuthorizationUrl !== undefined && executable.harnessPath === null
-            ? yield* Scope.fork(yield* Scope.Scope)
-            : undefined;
+        const processScope = isCliSignIn ? yield* Scope.fork(yield* Scope.Scope) : undefined;
         const runtime = yield* processScope
           ? startRuntime.pipe(Effect.provideService(Scope.Scope, processScope))
           : startRuntime;
@@ -389,7 +409,6 @@ export const AntigravityDriver: ProviderDriver<
         };
       });
 
-      const cliDataDirectory = path.join(userHome, ".gemini", "antigravity-cli");
       const makeDisposableRuntime = Effect.fn("AntigravityDriver.makeDisposableRuntime")(function* (
         input: Pick<AntigravityAcpRuntimeInput, "onAuthorizationUrl">,
       ) {
@@ -544,13 +563,15 @@ export const AntigravityDriver: ProviderDriver<
         };
       });
 
-      // Google limits come only from the agy CLI's own `/usage`. The bundled runtime is an
-      // ACP server without it, and a launch unpacks about 1 GB, so it is never run for this.
+      // Only agy supports /usage. The original ACP server unpacks about 1 GB per
+      // launch and has no usage command, so never run it for limits.
       const readCliUsage: Effect.Effect<AgyUsageRead> = Effect.gen(function* () {
         if (authConfigIssue !== null) return { _tag: "Failed" } as const;
-        // The CLI is not a managed release, so it needs no lease.
         const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
         if (executable.harnessPath !== null) return { _tag: "Unsupported" } as const;
+        if (privateCli && !(yield* fileSystem.exists(cliSignIn))) {
+          return { _tag: "SignInRequired" } as const;
+        }
         const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-usage-" });
         const profile = yield* prepareAntigravityProfile({
           profileDirectory,
@@ -563,6 +584,7 @@ export const AntigravityDriver: ProviderDriver<
         });
         const spawn = buildAntigravityAcpSpawnInput({
           installation: executable,
+          privateCli,
           profile,
           cwd,
           baseEnv: processEnvironment,
@@ -571,7 +593,7 @@ export const AntigravityDriver: ProviderDriver<
         return yield* runAgyUsageCommand({
           executablePath: spawn.command,
           cwd,
-          env: spawn.env ?? {},
+          env: privateCli ? yield* antigravityCliUsageEnvironment(profile, spawn.env) : spawn.env,
         });
       }).pipe(
         Effect.scoped,
@@ -588,6 +610,14 @@ export const AntigravityDriver: ProviderDriver<
         ]).pipe(Effect.map(([generic, instance]) => generic || instance)),
       });
 
+      // The managed release can be either the original ACP server or agy.
+      // Resolve it before publishing status so an old login cannot restore shared limits.
+      const googleRuntime =
+        enabled && antigravityAuthUsesBrowser(auth.authMethod)
+          ? yield* installation
+              .resolve(settings.binaryPath, processEnvironment)
+              .pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
       let confirmSavedSignIn = Effect.void;
       const provider = yield* makeAntigravityProvider(settings, {
         stampIdentity: classifyModels,
@@ -595,16 +625,7 @@ export const AntigravityDriver: ProviderDriver<
         probe,
         auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
         onUncheckedGoogleSignIn: Effect.suspend(() => confirmSavedSignIn),
-        // The bundled runtime keeps its notice from the first snapshot, so a restart never
-        // restores windows to it. Resolving on disk launches nothing.
-        ...(enabled &&
-        antigravityAuthUsesBrowser(auth.authMethod) &&
-        (yield* installation.resolve(settings.binaryPath, processEnvironment).pipe(
-          Effect.map((executable) => executable.harnessPath !== null),
-          Effect.orElseSucceed(() => false),
-        ))
-          ? {}
-          : { usageLimits: usageProbe }),
+        ...(googleRuntime?.harnessPath ? {} : { usageLimits: usageProbe }),
         supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -622,6 +643,13 @@ export const AntigravityDriver: ProviderDriver<
         ),
       );
       if (enabled && antigravityAuthUsesBrowser(auth.authMethod)) {
+        if (
+          privateCli &&
+          googleRuntime?.harnessPath === null &&
+          !(yield* fileSystem.exists(cliSignIn).pipe(Effect.orElseSucceed(() => false)))
+        ) {
+          yield* provider.onAuthRequired;
+        }
         const attemptedVersions = new Map<string, number>();
         confirmSavedSignIn = authFlow.confirmSavedSignIn(
           Effect.gen(function* () {
@@ -629,7 +657,7 @@ export const AntigravityDriver: ProviderDriver<
             const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
             const savedFile =
               executable.harnessPath === null
-                ? path.join(cliDataDirectory, "antigravity-oauth-token")
+                ? cliSignIn
                 : path.join(profileDirectory, "antigravity-acp", "acp_token.json");
             const info = yield* fileSystem.stat(savedFile).pipe(Effect.option);
             if (

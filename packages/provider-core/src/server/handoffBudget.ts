@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-import { linkedPeerPrompt, requoteLinkedPeerPrompt } from "./linkedPeerText.ts";
+import { fromLinkedChat, linkedPeerPrompt, requoteLinkedPeerPrompt } from "./linkedPeerText.ts";
+import { singleToolOutput } from "./toolOutput.ts";
 import type {
   ChatAttachment,
   ModelSelection,
@@ -19,6 +20,8 @@ import * as Option from "effect/Option";
 // ceiling, about 48K tokens, is what a long chat can use of a million-token window.
 export const DEFAULT_HANDOFF_TOKEN_CAP = 32_000;
 export const MAX_HANDOFF_TOKEN_CAP = 192_000;
+/** What a model that never reported its window is taken to hold. */
+export const UNKNOWN_CONTEXT_WINDOW = 128_000;
 const HANDOFF_BYTE_CAP = MAX_HANDOFF_TOKEN_CAP;
 /** A fixed size from the environment, in place of the one scaled to the target model. */
 export const handoffTokenCapConfig = Config.option(
@@ -151,7 +154,7 @@ export function handoffBudget(input: {
 }): number {
   const usage = input.providerThread.contextUsage;
   const window = Math.min(
-    input.modelContextWindow ?? usage?.maxTokens ?? 128_000,
+    input.modelContextWindow ?? usage?.maxTokens ?? UNKNOWN_CONTEXT_WINDOW,
     usage?.maxTokens ?? Infinity,
     usage?.compactsAutomatically === false ? Infinity : (usage?.autoCompactThreshold ?? Infinity),
   );
@@ -186,10 +189,21 @@ export function historicalMessage(
         text: item.text,
         records: item.context?.records ?? [],
       });
-      if (item.linkedPeer !== undefined) {
-        text = linkedPeerPrompt(item.linkedPeer, text, item.senderThreadId);
+      text = linkedPeerPrompt(
+        item.linkedPeer,
+        text,
+        item.senderThreadId ?? item.awaySender?.threadId,
+        item.senderLabel,
+      );
+      if (fromLinkedChat(item)) {
         kind = LINKED_CHAT_MESSAGE_KIND;
       }
+      break;
+    case "notification":
+      // Only a moved chat's notice carries its prompt: no native session of its own has it.
+      if (item.promptText === undefined) return null;
+      text = item.promptText;
+      kind = "user_message";
       break;
     case "assistant_message":
       text = item.text;
@@ -218,7 +232,7 @@ export function historicalMessage(
       return null;
   }
   return {
-    role: item.type === "user_message" ? "user" : "assistant",
+    role: item.type === "user_message" || item.type === "notification" ? "user" : "assistant",
     text,
     threadId: item.threadId,
     runId: item.runId,
@@ -266,7 +280,9 @@ export function handoffMessage(
       text = [
         `Tool: ${item.toolName ?? "unknown"}`,
         `Input: ${compactJson(item.input)}`,
-        ...(item.output === undefined ? [] : [`Output: ${compactJson(item.output)}`]),
+        ...(item.output === undefined
+          ? []
+          : [`Output: ${compactJson(singleToolOutput(item.output))}`]),
       ].join("\n");
       break;
     default:

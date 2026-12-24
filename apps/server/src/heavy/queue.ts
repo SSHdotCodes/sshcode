@@ -98,7 +98,7 @@ export interface HeavySettings {
 }
 
 export function readHeavySettings(baseDir?: string): HeavySettings {
-  const root = baseDir ?? process.env.T3CODE_HOME ?? NodePath.join(NodeOS.homedir(), ".t3");
+  const root = baseDir ?? process.env.T3CODE_HOME ?? NodePath.join(NodeOS.homedir(), ".sshcode");
   for (const stateSubdirectory of ["userdata", "dev"]) {
     try {
       const parsed = JSON.parse(

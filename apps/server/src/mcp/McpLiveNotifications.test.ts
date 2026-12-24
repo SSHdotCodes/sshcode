@@ -1134,7 +1134,7 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
           Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, publishing.service)),
           Layer.provide(
             Layer.mock(DeviceService.DeviceService)({
-              list: Deferred.succeed(entered, undefined).pipe(
+              listSoon: Deferred.succeed(entered, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
                 Effect.as({
                   onboardingCompleted: true,

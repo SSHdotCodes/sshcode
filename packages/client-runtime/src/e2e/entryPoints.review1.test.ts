@@ -512,6 +512,13 @@ function makePipelineLayer(options: {
         RelayDiscovery.RelayEnvironmentDiscovery.of({
           state: discoveryState,
           refresh: Effect.die("unexpected refresh"),
+          address: (environmentId) =>
+            SubscriptionRef.get(discoveryState).pipe(
+              Effect.map(
+                ({ environments }) =>
+                  environments.get(environmentId)?.environment.endpoint.httpBaseUrl,
+              ),
+            ),
         }),
       ),
     );
@@ -718,6 +725,13 @@ describe("connection pipeline review 1", () => {
             RelayDiscovery.RelayEnvironmentDiscovery.of({
               state: discoveryState,
               refresh: Effect.void,
+              address: (environmentId) =>
+                SubscriptionRef.get(discoveryState).pipe(
+                  Effect.map(
+                    ({ environments }) =>
+                      environments.get(environmentId)?.environment.endpoint.httpBaseUrl,
+                  ),
+                ),
             }),
           ),
           E2eClient.layer(

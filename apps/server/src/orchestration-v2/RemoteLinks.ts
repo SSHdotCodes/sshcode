@@ -149,11 +149,11 @@ export function remoteRefusalNotice(peerName: string, reason: string) {
   const peer = `“${linkPeerTitle(peerName)}”`;
   switch (reason) {
     case "rate":
-      return `${peer} refused a message: too many messages`;
+      return `${peer} takes only so many messages at a time. The rest go out by themselves.`;
     case "size":
       return `${peer} refused a message: too long`;
     case "busy":
-      return `${peer} refused a message: too many waiting for review`;
+      return `${peer} has too many messages waiting for review. Yours go out once there is room.`;
     case "version":
       return "The other SSHCode is too old for linking.";
     default:

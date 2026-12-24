@@ -1,6 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
-import * as NodeChildProcess from "node:child_process";
-
 import {
   type ClaudeSettings,
   type ModelCapabilities,
@@ -48,13 +45,14 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import * as SpawnLauncher from "../process/SpawnLauncher.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./Drivers/ClaudeHome.ts";
 import {
   CLAUDE_TOKEN_ENV,
   type ClaudePlanUsage,
+  hasExternalClaudeAuth,
   hasFreshClaudePlanUsage,
-  usesClaudeLogin,
 } from "./Drivers/ClaudeLogin.ts";
 import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
@@ -227,10 +225,12 @@ function claudeAuthStatus(
 }
 
 /**
- * The CLI also sets rate_limits_available to false while it lacks the
- * login's profile scope. Unless we know the launch bypasses that login,
- * "unsupported" would discard both the last reading and the next live
- * rate_limit_event, even when initialization omitted the account entirely.
+ * The CLI sets rate_limits_available to false whenever its credential lacks
+ * the profile scope for `get_usage` — both during a regular login hiccup and
+ * on a long-lived setup token (`CLAUDE_CODE_OAUTH_TOKEN`). Both still belong
+ * to a Claude subscription that streams live `rate_limit_event` readings, so
+ * only genuinely external/API-key/third-party auth should map to "unsupported"
+ * and discard the last reading and future live events.
  */
 function missingClaudePlanUsage(account: ClaudeCapabilitiesProbe): boolean {
   return (
@@ -238,9 +238,16 @@ function missingClaudePlanUsage(account: ClaudeCapabilitiesProbe): boolean {
     !account.externalAuth &&
     (account.apiProvider === undefined || account.apiProvider === "firstParty") &&
     (!account.apiKeySource || account.apiKeySource === "none") &&
-    account.tokenSource !== CLAUDE_TOKEN_ENV &&
     normalizeClaudeAuthMethod(account.tokenSource) !== "apiKey"
   );
+}
+
+/**
+ * A setup token never acquires `get_usage` scope across retries, so it should
+ * still use the normal cache TTL and skip startup confirmation probes.
+ */
+function usesClaudeSetupToken(account: ClaudeCapabilitiesProbe): boolean {
+  return Boolean(account.setupToken) || account.tokenSource === CLAUDE_TOKEN_ENV;
 }
 
 export const makeClaudeCapabilitiesCache = <R>(
@@ -261,7 +268,7 @@ export const makeClaudeCapabilitiesCache = <R>(
           Exit.isSuccess(exit) &&
           exit.value &&
           claudeAuthStatus(exit.value) === "authenticated" &&
-          !missingClaudePlanUsage(exit.value)
+          (!missingClaudePlanUsage(exit.value) || usesClaudeSetupToken(exit.value))
             ? Duration.minutes(5)
             : Duration.zero,
       },
@@ -302,7 +309,7 @@ export function spawnClaudeProbeThroughEnv({
   signal,
 }: ClaudeSpawnOptions) {
   const launch = envTrampoline(command, args, cwd) ?? { command, args, cwd };
-  return NodeChildProcess.spawn(launch.command, launch.args, {
+  return SpawnLauncher.spawn(launch.command, launch.args, {
     ...("cwd" in launch ? { cwd: launch.cwd } : {}),
     env,
     signal,
@@ -377,8 +384,10 @@ type ClaudeCapabilitiesProbe = {
    * the subscription/token fields are absent and auth is external AWS creds.
    */
   readonly apiProvider: string | undefined;
-  /** A token-only or external launch may still report the stored profile. */
+  /** An API key, external auth token, cloud backend or custom endpoint in env. */
   readonly externalAuth?: true;
+  /** Launched with `CLAUDE_CODE_OAUTH_TOKEN`: a subscription token without `get_usage` scope. */
+  readonly setupToken?: true;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   /** The models this CLI offers; the manifest may not list the newest yet. */
   readonly reportedModels?: ReadonlyArray<ClaudeReportedModel>;
@@ -624,9 +633,8 @@ const readClaudeProbe = (
           tokenSource: account?.tokenSource,
           apiKeySource: account?.apiKeySource,
           apiProvider: account?.apiProvider,
-          ...(!usesClaudeLogin(environment) || environment.ANTHROPIC_BASE_URL
-            ? { externalAuth: true as const }
-            : {}),
+          ...(hasExternalClaudeAuth(environment) ? { externalAuth: true as const } : {}),
+          ...(environment[CLAUDE_TOKEN_ENV]?.trim() ? { setupToken: true as const } : {}),
           slashCommands: parseClaudeInitializationCommands(init.commands),
           reportedModels: parseClaudeReportedModels(init.models),
           ...(usage ? { usage, usageCheckedAt } : {}),
@@ -1156,8 +1164,9 @@ export const makePendingClaudeProvider = (
 /**
  * The status check runs on the regular login, the credential new processes
  * prefer (ClaudeLogin.ts). Without a working regular login, a saved fallback
- * token still counts as signed in. Such a token cannot read usage, so the
- * limits stay hidden until the login works again.
+ * token still counts as signed in. Such a token cannot call `get_usage`, so
+ * limits rely on the last reading and live `rate_limit_event`s until the login
+ * works again.
  */
 const probeClaudeCapabilitiesWithFallbackToken = (
   claudeSettings: ClaudeSettings,
@@ -1172,7 +1181,7 @@ const probeClaudeCapabilitiesWithFallbackToken = (
     // Confirm a missing login or profile scope once, before switching the
     // status check to a token that can never report the subscription's limits.
     // The folder lock lets the first process finish any renewal before this one.
-    if (startup && account && !account.externalAuth) {
+    if (startup && account && !account.externalAuth && !usesClaudeSetupToken(account)) {
       if (claudeAuthStatus(account) === "unauthenticated") {
         // A timeout on confirmation leaves the login unknown.
         account = yield* read;

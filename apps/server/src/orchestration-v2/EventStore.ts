@@ -6,6 +6,7 @@ import {
   OrchestrationV2StoredEvent,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -47,11 +48,21 @@ export const EventStoreV2Error = Schema.Union([
 ]);
 export type EventStoreV2Error = typeof EventStoreV2Error.Type;
 
+interface AppendInput {
+  readonly commandId?: CommandId;
+  readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+}
+
 export interface EventStoreV2Shape {
-  readonly append: (input: {
-    readonly commandId?: CommandId;
-    readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
-  }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventStoreV2Error>;
+  readonly append: NodeSqliteClient.WithDirect<
+    (
+      input: AppendInput,
+    ) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventStoreV2Error>,
+    (
+      db: NodeSqliteClient.DirectSql,
+      input: AppendInput,
+    ) => ReadonlyArray<OrchestrationV2StoredEvent>
+  >;
   readonly appendProjectEvent: (
     event: OrchestrationEventStore.UnsequencedProjectEvent,
   ) => Effect.Effect<ApplicationProjectEvent, EventStoreV2Error>;
@@ -107,17 +118,22 @@ const layerBase: Layer.Layer<EventStoreV2, never, OrchestrationEventStore.Orches
             ),
           );
 
-      return EventStoreV2.of({
-        append: (input) =>
-          applicationEvents.appendAgentEvents(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new EventStoreAppendEventsError({
-                  eventCount: input.events.length,
-                  cause,
-                }),
-            ),
+      const append = (input: AppendInput) =>
+        applicationEvents.appendAgentEvents(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new EventStoreAppendEventsError({
+                eventCount: input.events.length,
+                cause,
+              }),
           ),
+        );
+
+      return EventStoreV2.of({
+        append:
+          applicationEvents.appendAgentEvents.now === undefined
+            ? append
+            : NodeSqliteClient.withDirect(append, applicationEvents.appendAgentEvents.now),
         appendProjectEvent: (event) =>
           applicationEvents
             .appendProjectEvent(event)

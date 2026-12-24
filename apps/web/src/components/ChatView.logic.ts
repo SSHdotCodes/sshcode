@@ -1,6 +1,8 @@
 import { environmentFetch } from "../lib/environmentFetch";
 import * as Option from "effect/Option";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+import { createKeeper } from "../lib/keepValue";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AssetCreateUrlInput,
@@ -582,6 +584,11 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
   nextEntries: T;
   rememberedForActive?: T | null;
   lastReady?: HeldThreadTimeline<T> | null;
+  /**
+   * The view mounted for this chat, so it has no other chat's rows on screen to keep.
+   * Mounting them first would only delay the chat's own rows.
+   */
+  mountedForActive?: boolean;
 }): { entries: T; displayThreadKey: string | null } {
   if (input.nextEntries.length > 0) {
     return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
@@ -596,6 +603,7 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
   const lastReady = input.lastReady ?? peekHeldThreadTimeline<T>();
   if (
     input.loading &&
+    input.mountedForActive !== true &&
     lastReady !== null &&
     lastReady.threadKey !== null &&
     lastReady.threadKey !== input.activeThreadKey &&
@@ -934,7 +942,7 @@ export async function resolveFileAttachmentUrl(input: {
   });
   if (result._tag === "Failure") throw squashAtomCommandFailure(result);
   const url = resolveAssetUrl(input.httpBaseUrl, result.value.relativeUrl);
-  if (url === null) throw new Error("The environment returned an invalid attachment URL.");
+  if (url === null) throw new Error("The computer returned an invalid attachment URL.");
   return url;
 }
 
@@ -962,7 +970,7 @@ export async function prepareRevertedMessageAttachments(input: {
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       const url = resolveAssetUrl(input.httpBaseUrl, result.value.relativeUrl);
-      if (url === null) throw new Error("The environment returned an invalid attachment URL.");
+      if (url === null) throw new Error("The computer returned an invalid attachment URL.");
       const response = await environmentFetch(url, { signal: AbortSignal.timeout(30_000) });
       if (!response.ok) throw new Error(`Could not restore attachment: ${attachment.name}`);
       return new File([await response.blob()], attachment.name, { type: attachment.mimeType });
@@ -1511,6 +1519,18 @@ export interface BackgroundWorkBannerStopItem {
 }
 
 /**
+ * Some agents keep their turn open while they only wait for their own commands or subagents.
+ * The chat then reads "Waiting", so the composer offers Send, and Stop moves to the
+ * background-work line, as in a chat whose turn has ended.
+ */
+export function backgroundLineStopsTurn(input: {
+  readonly waitingOnBackgroundWork: boolean;
+  readonly tasks: ReadonlyArray<{ readonly taskId: string; readonly held?: unknown }>;
+}): boolean {
+  return input.waitingOnBackgroundWork && input.tasks.some((task) => task.held === undefined);
+}
+
+/**
  * Stop controls on the background-work line. The banner Stop stays hidden
  * during a turn so it cannot interrupt the agent. A lone app monitor keeps
  * its square on the title row instead, because a single named item omits
@@ -1776,4 +1796,12 @@ export function completeQueuedEditSave(input: {
   input.resetCursor();
   input.clearEditing();
   input.focusComposer();
+}
+
+/** Keepers for the open chat's runs, worked out again with every piece of streamed text. */
+export function createChatRunKeepers() {
+  return {
+    latestRun: createKeeper<ThreadRunSummary | null>(),
+    activityRun: createKeeper<ThreadRunSummary | null>(),
+  };
 }

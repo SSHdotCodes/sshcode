@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import {
   NodeId,
   type OrchestrationV2ProviderFailureClass,
@@ -375,6 +375,22 @@ it("names a plain error by its wrapper's tag and reads string causes", () => {
   );
 });
 
+it("says why an ACP agent refused to start instead of its bare title", () => {
+  const error = {
+    code: -32603,
+    message: "Internal error",
+    data: { details: "Cannot find package 'better-sqlite3'" },
+  };
+  assert.deepEqual(
+    providerFailureRootCause({
+      _tag: "ProviderAdapterEnsureThreadError",
+      message: "Failed to ensure a thread",
+      cause: { _tag: "AcpRequestError", ...error, errorMessage: error.message, cause: error },
+    }),
+    { kind: "AcpRequestError", message: "Cannot find package 'better-sqlite3'" },
+  );
+});
+
 it.each([
   [{ diagnosis: "out_of_memory" }, "Codex stopped unexpectedly (out of memory)."],
   [{ diagnosis: "sign_in_expired" }, "Codex stopped unexpectedly (sign-in expired)."],
@@ -396,6 +412,48 @@ it.each([
   };
   assert.equal(makeProviderFailure({ cause }).message, expected);
   assert.equal(knownProviderFailureMessage(cause), expected);
+});
+
+it.each([
+  ["Claude Code process terminated by signal SIGKILL", "Claude was killed by signal SIGKILL."],
+  [
+    "Claude Code process exited with code 1\nstderr: /private/path secret",
+    "Claude exited unexpectedly with code 1.",
+  ],
+  ["Something else in /private/path", "Provider turn failed."],
+])("says how Claude's process ended, without its error output: %s", (message, expected) => {
+  const cause = { _tag: "ClaudeAgentSdkQueryRunnerError", cause: new Error(message) };
+  assert.equal(makeProviderFailure({ cause, class: "transport_error" }).message, expected);
+});
+
+it.each([
+  ["AuthenticationError", "unauthenticated", "Invalid API key", "authentication_error", false],
+  ["RateLimitError", "PRO_USER_USAGE_LIMIT", "Upgrade to keep going.", "usage_limit", false],
+  ["ConfigurationError", "BAD_MODEL_NAME", "Model not found: gpt-9", "provider_error", null],
+  ["NetworkError", "unavailable", "Please try again.", "provider_error", true],
+])("says why Cursor's SDK failed: %s", (name, code, message, expectedClass, retryable) => {
+  const thrown = Object.assign(new Error(message), { name, code });
+  expect(
+    makeProviderFailure({
+      cause: { _tag: "CursorAgentSdkRunnerError", method: "run.wait", cause: thrown },
+      class: "provider_error",
+    }),
+  ).toMatchObject({ class: expectedClass, message, retryable });
+});
+
+it("keeps what else went wrong inside Cursor's SDK private", () => {
+  const cause = { _tag: "CursorAgentSdkRunnerError", cause: new Error("ENOENT /private/path") };
+  assert.equal(makeProviderFailure({ cause }).message, "Provider turn failed.");
+});
+
+it("knows a request that never got out as a lost connection", () => {
+  expect(
+    makeProviderFailure({
+      message:
+        "transport error: error sending request for url (http://127.0.0.1:1/v1/responses) (after 4 provider attempts)",
+      class: "provider_error",
+    }),
+  ).toMatchObject({ class: "transport_error", retryable: true });
 });
 
 it("does not expose defect text nested inside a known error category", () => {
@@ -558,6 +616,89 @@ it("names the ACP process exit and failure stage without exposing its output", (
   );
 });
 
+describe("a program too old for the way it is started", () => {
+  const inOpening = (cause: object, driver = "acpRegistry") => ({
+    _tag: "ProviderAdapterOpenSessionError",
+    driver,
+    cause,
+  });
+  const acp = (stderr: string, code = 2) => ({ _tag: "AcpProcessExitedError", code, stderr });
+
+  // What the programs themselves print.
+  it.each([
+    ["claude, kimi", "error: unknown option '--acp'"],
+    ["codex, grok, devin", "error: unexpected argument '--acp' found\n\nUsage: grok [OPTIONS]"],
+    ["kimi", "unknown command 'acp'. See 'kimi --help'."],
+    ["qwen", "Unknown arguments: nope-opt, nopeOpt\nUsage: qwen [options] [command]"],
+    ["agy", 'Error: unexpected argument "acp".'],
+    ["vibe", "usage: entrypoint.py [-h]\nentrypoint.py: error: unrecognized arguments: --acp"],
+    ["hermes", "hermes: 'acp' is not a `hermes` command."],
+    ["pi, step", "Error: Unknown option: --mode"],
+    ["muse", "muse serve: unexpected argument '--contributor-mode' found"],
+    ["opencode", "ERROR\n  Unrecognized flag: --nope in command opencode serve"],
+  ])("recognizes %s", (_program, stderr) => {
+    const message = makeProviderFailure({
+      cause: inOpening(acp(`token=stderr-secret\n${stderr}`)),
+    }).message;
+    assert.equal(
+      message,
+      "This version of the provider’s program is too old, so update it in Settings › Providers.",
+    );
+  });
+
+  it("names the program where its driver has just one", () => {
+    const stderr = "error: unexpected argument 'agent' found";
+    for (const [cause, name] of [
+      [inOpening(acp(stderr), "grok"), "Grok"],
+      [inOpening({ _tag: "PiRpcError", rejectedLaunch: true }, "pi"), "Pi"],
+      [
+        { _tag: "CodexAppServerProcessExitedError", diagnosis: "rejected_launch", code: 2 },
+        "Codex",
+      ],
+      [
+        {
+          _tag: "OpenCodeRuntimeError",
+          operation: "startOpenCodeServerProcess",
+          cause: { exitCode: 1, stdout: "", stderr: "Unrecognized flag: --port" },
+        },
+        "OpenCode",
+      ],
+    ] as const)
+      assert.equal(
+        knownProviderFailureMessage(cause),
+        `This version of ${name} is too old, so update it in Settings › Providers.`,
+      );
+  });
+
+  it("does not blame the version for a crash, or for what a command said later", () => {
+    for (const cause of [
+      inOpening(acp("error: unknown option '--x'", 134)),
+      inOpening(acp("Error: Cannot find module 'left-pad'", 1)),
+      { _tag: "ProviderAdapterEventStreamError", cause: acp("git: unknown option --x", 1) },
+      { _tag: "CodexAppServerProcessExitedError", diagnosis: "rejected_launch", code: 101 },
+    ])
+      assert.notInclude(makeProviderFailure({ cause }).message, "too old");
+  });
+});
+
+it("says an ACP agent did not answer instead of naming the protocol call", () => {
+  const timeout = {
+    _tag: "AcpTransportError",
+    operation: "call-rpc",
+    method: "initialize",
+    detail: "initialize timed out waiting for RPC response",
+    message: "ACP transport operation call-rpc failed for method initialize.",
+  };
+  assert.equal(
+    makeProviderFailure({ cause: { _tag: "ProviderAdapterOpenSessionError", cause: timeout } })
+      .message,
+    "The provider session could not be opened: the provider did not answer in time. Check the server logs for the provider's output, then retry the turn.",
+  );
+  assert.isUndefined(
+    knownProviderFailureMessage({ ...timeout, detail: "Failed to write an outgoing ACP message" }),
+  );
+});
+
 it("preserves an unsupported compaction explanation through turn-start wrappers", () => {
   const cause = new ProviderAdapter.ProviderCompactionUnsupportedError({
     driver: ProviderDriverKind.make("acp-test"),
@@ -601,6 +742,65 @@ it("reads a provider saying the model itself is gone, and nothing else, as a gon
     assert.isFalse(gone(message), message);
   assert.isFalse(gone("Model gemini-3.1-pro has been deprecated.", "usage_limit"));
   assert.isFalse(gone("Unknown model: glm-4.5", "authentication_error"));
+});
+
+it.each([
+  ["The model `gpt-9` does not exist or you do not have access to it.", "model_not_found"],
+  ['404: {"message":"The model `gpt-9` does not exist or you do not have access to it."}', null],
+  [
+    "There's an issue with the selected model (claude-x). It may not exist or you may not have access to it. Choose another model.",
+    "api_error_404",
+  ],
+])("a model the account cannot use blames the model, not the account: %s", (message, code) => {
+  const failure = makeProviderFailure({ class: "provider_error", message, code });
+  assert.equal(failure.class, "provider_error");
+  assert.equal(
+    failure.summary,
+    "This model does not exist or your account cannot use it, so choose another model and retry.",
+  );
+  assert.isFalse(failure.retryable);
+  assert.isFalse(isModelGoneFailure(failure));
+});
+
+it("reads Gemini's answer for a retired model as a gone model", () => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    code: "NOT_FOUND",
+    message: "models/gemini-3.8-flash is not found for API version v1beta.",
+  });
+  assert.isTrue(isModelGoneFailure(failure));
+  assert.include(failure.summary ?? "", "choose another model");
+});
+
+it("says that a program could not be started when it is missing", () => {
+  const check = "Check that it is installed and that its path in the provider settings is right.";
+  assert.equal(
+    providerFailureRootCause({
+      _tag: "PlatformError",
+      message: "NotFound: ChildProcess.spawn",
+      cause: new Error("spawn /opt/codex ENOENT"),
+    }).message,
+    `Could not start /opt/codex. ${check}`,
+  );
+  assert.equal(
+    makeProviderFailure({
+      cause: {
+        _tag: "ClaudeAgentSdkQueryRunnerError",
+        cause: new Error("Claude Code process exited with code 127"),
+      },
+    }).message,
+    `Could not start Claude. ${check}`,
+  );
+  assert.equal(
+    makeProviderFailure({
+      cause: {
+        _tag: "AcpProcessExitedError",
+        code: 125,
+        stderr: "t3-acp: /opt/grok: not an executable file\n",
+      },
+    }).message,
+    `Could not start the provider’s program. ${check}`,
+  );
 });
 
 it("recognizes a rejected model ID inside an ACP error without retrying or blaming the account", () => {
@@ -656,6 +856,8 @@ it.each([
   "ECONNREFUSED",
   "ETIMEDOUT",
   "Connection failed",
+  "Connection error.",
+  "All connection attempts failed",
   "Can't reach the API",
   "Unable to connect to API",
   "fetch failed",
@@ -681,4 +883,43 @@ it.each([
     message: reason + ": fetch failed",
   });
   assert.isFalse(failure.retryable);
+});
+
+it.each([
+  // Codex 0.180 passes an API's error body on as the message.
+  ['{"error":{"message":"Image too large.","type":"invalid_request_error"}}', "Image too large."],
+  [
+    '{\n  "type": "error",\n  "error": {\n    "message": "Image too large."\n  },\n  "status": 400\n}',
+    "Image too large.",
+  ],
+  [
+    'unexpected status 500 Internal Server Error: {"error":{"message":"The tool list is empty."}}, url: http://127.0.0.1/v1/responses',
+    "The tool list is empty.",
+  ],
+  [
+    '{"detail":"This feature needs a verified phone number."}',
+    "This feature needs a verified phone number.",
+  ],
+  ['{"error":"Region not served yet."}', "Region not served yet."],
+  // A gateway wrapping another provider's body.
+  [
+    '{"error":{"message":"{\\"error\\":{\\"message\\":\\"Audio is not supported here.\\"}}"}}',
+    "Audio is not supported here.",
+  ],
+])("shows the provider's own sentence from a JSON error body", (message, summary) => {
+  const failure = makeProviderFailure({ message, class: "provider_error" });
+  assert.equal(failure.summary, summary);
+  // The details keep the untouched text.
+  assert.equal(failure.message, message);
+});
+
+it("keeps the plain fallback when a JSON error body says nothing readable", () => {
+  for (const message of ['{"error":{"code":17}}', '{"error":{"message":"HTTP 500"}}']) {
+    assert.equal(
+      makeProviderFailure({ message, class: "provider_error", code: "other" }).summary?.startsWith(
+        "The provider ",
+      ),
+      true,
+    );
+  }
 });

@@ -8,12 +8,32 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as NodeFSP from "node:fs/promises";
+import type * as NodeFSP from "node:fs/promises";
 import { databaseStoragePreview, reclaimDatabaseSpace } from "./storageDatabase.ts";
+
+const disk = vi.hoisted(() => {
+  const ample = { bsize: 4096, bavail: 2 ** 21 };
+  return { preview: vi.fn(async () => ample), worker: vi.fn(() => ample) };
+});
 
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof NodeFSP>();
-  return { ...fs, statfs: vi.fn(fs.statfs) };
+  return { ...fs, statfs: disk.preview };
+});
+
+// Vitest's fs mock cannot reach the VACUUM worker. Install its independent disk
+// reading in the worker itself, leaving SQLite and both capacity checks intact.
+vi.mock("node:worker_threads", async (original) => {
+  const threads = await original<typeof import("node:worker_threads")>();
+  class Worker extends threads.Worker {
+    constructor(...[source, options]: ConstructorParameters<typeof threads.Worker>) {
+      if (options?.eval && typeof source === "string") {
+        source = `require("node:fs").statfsSync = () => (${JSON.stringify(disk.worker())});\n${source}`;
+      }
+      super(source, options);
+    }
+  }
+  return { ...threads, Worker };
 });
 
 it.live.each([false, true])(
@@ -54,15 +74,29 @@ it.live("refuses VACUUM with insufficient disk space before changing the databas
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE history (body TEXT)`;
       yield* sql`INSERT INTO history VALUES ('preserved')`;
-      vi.mocked(NodeFSP.statfs).mockResolvedValueOnce({
-        bavail: 0,
-        bsize: 4096,
-      } as unknown as Awaited<ReturnType<typeof NodeFSP.statfs>>);
+      disk.preview.mockResolvedValueOnce({ bavail: 0, bsize: 4096 });
       const result = yield* reclaimDatabaseSpace.pipe(Effect.result);
       expect(result._tag).toBe("Failure");
       if (result._tag === "Failure")
         expect(result.failure.message).toContain("Not enough free disk space");
       expect(yield* sql`SELECT * FROM history`).toEqual([{ body: "preserved" }]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: `${directory}/test.sqlite` })));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("refuses VACUUM if space runs out after the preview", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "storage-db-worker-full-" });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE history (id INTEGER)`;
+      yield* sql`INSERT INTO history VALUES (1)`;
+      expect((yield* databaseStoragePreview).report.canReclaim).toBe(true);
+      disk.worker.mockReturnValueOnce({ bavail: 0, bsize: 4096 });
+      const failure = yield* reclaimDatabaseSpace.pipe(Effect.flip);
+      expect(failure.message).toContain("Not enough free disk space to reclaim safely");
+      expect(yield* sql`SELECT * FROM history`).toEqual([{ id: 1 }]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: `${directory}/test.sqlite` })));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

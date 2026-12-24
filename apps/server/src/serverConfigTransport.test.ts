@@ -26,6 +26,10 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { syncedChatListTabsEnabled } from "../../../packages/client-runtime/src/state/chatTabs.ts";
 import {
+  autoModelSwitchSeedPatch,
+  resolveAutoModelEnabled,
+} from "../../../packages/client-runtime/src/state/sharedSettings.ts";
+import {
   agentBehaviorPatch,
   agentBehaviorSyncPatch,
   syncedAgentBehavior,
@@ -229,6 +233,88 @@ it.effect(
           Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
           Layer.provideMerge(
             ServerConfigService.layerTest(process.cwd(), { prefix: "chat-list-tabs-sync-" }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "syncs the owner's Auto switch between a Mac and a phone, seeded by the first device's own choice",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsService.ServerSettingsService;
+      const switchConfig = {
+        ...config,
+        environment: {
+          ...config.environment,
+          capabilities: { ...config.environment.capabilities, autoModelSwitch: true },
+        },
+      };
+      // `saved` is the device's own switch from before the server held one.
+      const connect = (saved: boolean | undefined) =>
+        Effect.gen(function* () {
+          const changes = serverSettingsConfigUpdates(yield* service.subscribeChanges);
+          const initial = { ...switchConfig, settings: yield* service.getSettings };
+          let state = applyServerConfigProjection(
+            Option.none(),
+            decodeWire(encodeWire({ version: 1, type: "snapshot", config: initial })),
+          );
+          const current = () => Option.getOrThrow(state).config;
+          return {
+            enabled: () => resolveAutoModelEnabled(current().settings, saved),
+            seedPatch: () => autoModelSwitchSeedPatch(current(), saved),
+            send: (patch: unknown) => service.updateSettings(decodeSettingsPatch(patch)),
+            receive: changes.pipe(
+              Stream.runHead,
+              Effect.map((update) => {
+                state = applyServerConfigProjection(
+                  state,
+                  decodeWire(encodeWire(Option.getOrThrow(update))),
+                );
+              }),
+            ),
+          };
+        });
+      // The Mac switched Auto off on its own; the phone has its own explicit choice too.
+      const mac = yield* connect(false);
+      const phone = yield* connect(true);
+      expect([mac.enabled(), phone.enabled()]).toEqual([false, true]);
+      const lateSeed = phone.seedPatch();
+      expect(lateSeed).toEqual({ migrateModelPreferences: { autoModelEnabled: true } });
+      yield* mac.send(mac.seedPatch());
+      yield* phone.receive;
+      yield* mac.receive;
+      expect([mac.enabled(), phone.enabled()]).toEqual([false, false]);
+      expect([mac.seedPatch(), phone.seedPatch()]).toEqual([null, null]);
+      // Each write reaches both devices before the next one.
+      const write = (from: typeof mac, patch: unknown) =>
+        from.send(patch).pipe(Effect.andThen(mac.receive), Effect.andThen(phone.receive));
+      // A seed sent from a stale view loses: the first device's choice stays.
+      yield* write(phone, lateSeed);
+      expect([mac.enabled(), phone.enabled()]).toEqual([false, false]);
+
+      // The phone turns Auto on; the open Mac follows even though its own copy says off.
+      yield* write(phone, { autoModelEnabled: true });
+      expect(mac.enabled()).toBe(true);
+      // An old client knows only its own switch: its settings writes leave the owner's alone.
+      yield* write(mac, { autoModelDecision: false });
+      expect(phone.enabled()).toBe(true);
+      expect((yield* connect(false)).enabled()).toBe(true);
+      const fs = yield* FileSystem.FileSystem;
+      const server = yield* ServerConfigService.ServerConfig;
+      expect(JSON.parse(yield* fs.readFileString(server.settingsPath))).toMatchObject({
+        autoModelEnabled: true,
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerSettingsService.layer.pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provideMerge(
+            ServerConfigService.layerTest(process.cwd(), { prefix: "auto-switch-sync-" }),
           ),
           Layer.provideMerge(NodeServices.layer),
         ),

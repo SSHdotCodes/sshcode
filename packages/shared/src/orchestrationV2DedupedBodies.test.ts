@@ -17,6 +17,7 @@ import {
 } from "./orchestrationV2BoundedSnapshot.ts";
 import {
   dedupeSnapshotBodies,
+  makeDedupedBodyMemo,
   restoreSnapshotBodies,
   restoreSubagentBodies,
 } from "./orchestrationV2DedupedBodies.ts";
@@ -176,6 +177,23 @@ describe("deduped snapshot bodies", () => {
     expect(
       boundedSnapshotProjection({ projection: compact!, turnItemsOmitLocalVisible: true }),
     ).toEqual(projection);
+  });
+
+  it("returns the same objects for what did not change since the last save", () => {
+    const memo = makeDedupedBodyMemo();
+    const first = dedupeSnapshotBodies(projection, memo);
+    expect(first).toEqual(dedupeSnapshotBodies(projection));
+    const again = dedupeSnapshotBodies({ ...projection }, memo);
+    again.visibleTurnItems.forEach((row, index) => expect(row).toBe(first.visibleTurnItems[index]));
+    again.turnItems.forEach((value, index) => expect(value).toBe(first.turnItems[index]));
+
+    // The record's text moved on, so the same item keeps its own text now.
+    const messages = projection.messages.map((value) =>
+      value.id === "m-assistant" ? { ...value, text: "edited" } : value,
+    );
+    const edited = dedupeSnapshotBodies({ ...projection, messages }, memo);
+    expect(edited).toEqual(dedupeSnapshotBodies({ ...projection, messages }));
+    expect(markers(edited)).not.toHaveProperty("assistant");
   });
 
   it("does not restore a field from a subagent record whose field is itself still marked", () => {

@@ -1,4 +1,5 @@
 import { type TimestampFormat } from "@t3tools/contracts/settings";
+import { calendarDaysUntil, formatDayTime } from "@t3tools/shared/dayTime";
 
 function getTimestampFormatOptions(
   timestampFormat: TimestampFormat,
@@ -185,19 +186,17 @@ export function formatDayAwareTimestamp(
 ): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  const time = getTimestampFormatter(timestampFormat, false).format(date);
+  return calendarDaysUntil(date, new Date(nowMs)) > 0
+    ? getTimestampFormatter(timestampFormat, false).format(date)
+    : formatDayTimestamp(date, timestampFormat, nowMs);
+}
 
-  const now = new Date(nowMs);
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfMessageDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  // Round so DST-shifted 23/25 hour days still count as whole days.
-  const dayDiff = Math.round((startOfToday - startOfMessageDay) / 86_400_000);
-
-  if (dayDiff <= 0) return time;
-  if (dayDiff === 1) return `yesterday at ${time}`;
-  const dateFormatter =
-    date.getFullYear() === now.getFullYear() ? numericDateFormatter : numericDateWithYearFormatter;
-  return `${dateFormatter.format(date)} ${time}`;
+function formatDayTimestamp(date: Date, timestampFormat: TimestampFormat, nowMs: number): string {
+  return formatDayTime(date, new Date(nowMs), {
+    time: (at) => getTimestampFormatter(timestampFormat, false).format(at),
+    date: (at) => numericDateFormatter.format(at),
+    dateWithYear: (at) => numericDateWithYearFormatter.format(at),
+  });
 }
 
 /**
@@ -211,20 +210,47 @@ export function formatUpcomingTimestamp(
   nowMs: number = Date.now(),
 ): string {
   const date = parseTimestampDate(isoDate);
-  if (!date) return "";
-  const time = getTimestampFormatter(timestampFormat, false).format(date);
+  return date ? formatDayTimestamp(date, timestampFormat, nowMs) : "";
+}
 
-  const now = new Date(nowMs);
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfTargetDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const dayDiff = Math.round((startOfTargetDay - startOfToday) / 86_400_000);
+const resetTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 
-  if (dayDiff < 0) return formatDayAwareTimestamp(isoDate, timestampFormat, nowMs);
-  if (dayDiff === 0) return time;
-  if (dayDiff === 1) return `tomorrow at ${time}`;
-  const dateFormatter =
-    date.getFullYear() === now.getFullYear() ? numericDateFormatter : numericDateWithYearFormatter;
-  return `${dateFormatter.format(date)} ${time}`;
+function resetTimeFormatter(
+  timestampFormat: TimestampFormat,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const key = `${timestampFormat}:${JSON.stringify(options)}`;
+  const cached = resetTimeFormatters.get(key);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat(timestampLocale, options);
+  resetTimeFormatters.set(key, formatter);
+  return formatter;
+}
+
+/**
+ * When a limit resets, for a narrow row: today `6:07 PM`, within the week `Fri 9 AM`, later
+ * `Jan 7`. A 12-hour clock leaves out `:00`.
+ */
+export function formatResetMoment(
+  at: number,
+  timestampFormat: TimestampFormat,
+  nowMs: number,
+): string {
+  // Providers report a reset a second or so off its minute, which would read 8:59 for 9:00.
+  const date = new Date(Math.round(at / 60_000) * 60_000);
+  const days = calendarDaysUntil(date, new Date(nowMs));
+  if (days > 6) {
+    return resetTimeFormatter(timestampFormat, { month: "short", day: "numeric" }).format(date);
+  }
+  const { minute, ...hour } = getTimestampFormatOptions(timestampFormat, false);
+  const onTheHour =
+    date.getMinutes() === 0 &&
+    getTimestampFormatter(timestampFormat, false).resolvedOptions().hour12 === true;
+  return resetTimeFormatter(timestampFormat, {
+    ...(days > 0 ? { weekday: "short" } : {}),
+    ...hour,
+    ...(onTheHour ? {} : { minute }),
+  }).format(date);
 }
 
 /**

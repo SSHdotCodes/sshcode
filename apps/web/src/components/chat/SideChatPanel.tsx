@@ -13,6 +13,7 @@ import {
 import { CircleCheckIcon, CircleXIcon, MessagesSquareIcon, QuoteIcon, XIcon } from "lucide-react";
 import {
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
@@ -20,6 +21,7 @@ import {
   type Ref,
 } from "react";
 
+import { useKeptText } from "~/hooks/useKeptText";
 import { randomUUID } from "~/lib/utils";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
@@ -171,6 +173,7 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
 
   const busy = session !== null && session.error === null && sideChatIsBusy(session.opened);
   return {
+    threadKey,
     session,
     busy,
     isOpen: openThread === threadKey,
@@ -245,6 +248,7 @@ export function SideChatControl(props: {
       >
         <SideChatPanel
           key={sideChat.session?.key ?? "new"}
+          threadKey={sideChat.threadKey}
           inputRef={inputRef}
           session={sideChat.session}
           kind={shownKind}
@@ -263,6 +267,8 @@ export function SideChatControl(props: {
  * side chat yet, or once it has closed, the input starts a new one.
  */
 export function SideChatPanel(props: {
+  /** The chat it is about, which keeps a question that is still being written. */
+  readonly threadKey: string;
   readonly session: SideChatSession | null;
   readonly inputRef?: Ref<HTMLInputElement>;
   readonly kind: SideChatKind;
@@ -288,7 +294,7 @@ export function SideChatPanel(props: {
         }),
   );
   const sendSideChat = useAtomCommand(serverEnvironment.sendSideChat, COMMAND_OPTIONS);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKeptText(`side-chat:${props.threadKey}`);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const retryRef = useRef<{
@@ -336,6 +342,15 @@ export function SideChatPanel(props: {
           : null);
   const canFollowUp = sideChatId !== null && state?.status === "idle" && !sending;
   const canSend = starts ? props.onStart !== null : canFollowUp;
+  // The box is off while an answer runs, which drops the keyboard. Take it back for the
+  // next question, unless the person has moved on to something else.
+  const inputRef = useRef<HTMLInputElement>(null);
+  useImperativeHandle(props.inputRef, () => inputRef.current!);
+  useEffect(() => {
+    const input = inputRef.current;
+    // Dropped focus sits on the page or the popover, both around the box.
+    if (canSend && document.activeElement?.contains(input)) input?.focus({ preventScroll: true });
+  }, [canSend]);
   const title = sideChatTitle(props.kind);
 
   // Like the Claude app, a new question is followed only until it reaches the top,
@@ -509,7 +524,7 @@ export function SideChatPanel(props: {
           </div>
         ) : null}
         <Input
-          ref={props.inputRef}
+          ref={inputRef}
           size="compact"
           value={draft}
           disabled={!canSend}

@@ -12,6 +12,8 @@ import {
   resolveThreadSearchActivityAt,
   threadSearchContextTerms,
   threadSearchMatchKey,
+  placeLiveChatsFirst,
+  type EnvironmentThreadSearchMatch,
 } from "@t3tools/client-runtime/state/thread-search";
 import {
   compareThreadSearchOrder,
@@ -145,6 +147,7 @@ export interface CommandPaletteThreadContentMatch {
   readonly matchedModel?: string;
   readonly matchedHarness?: string;
   readonly titleCorrection?: string;
+  readonly movedTo?: EnvironmentThreadSearchMatch["movedTo"];
 }
 
 export interface CommandPaletteItem {
@@ -162,6 +165,9 @@ export interface CommandPaletteItem {
   readonly searchRecency?: number;
   readonly searchAboutTerms?: ReadonlyArray<string>;
   readonly threadSearchKey?: string;
+  /** `threadSearchKey` of the chat this one was before it moved, or became when it did. */
+  readonly movedFromKey?: string;
+  readonly movedToKey?: string;
   readonly icon: ReactNode;
   readonly disabled?: boolean;
   /** Optional content rendered inline before the title text. */
@@ -323,6 +329,33 @@ export function buildProjectActionItems(input: {
   }));
 }
 
+/**
+ * The chats offered for a second pane: the most recently used first, and subagents' chats
+ * (usually most of them) after the person's own.
+ */
+export function threadsForSecondPane<
+  TThread extends Pick<
+    SidebarThreadSummary,
+    "archivedAt" | "createdAt" | "deletedAt" | "id" | "lineage"
+  > & {
+    updatedAt: string;
+    latestUserMessageAt?: string | null;
+    source: Pick<SidebarThreadSummary["source"], "comparison">;
+  },
+>(threads: ReadonlyArray<TThread>): TThread[] {
+  const isSubagent = (thread: TThread) => thread.lineage.relationshipToParent === "subagent";
+  const newestFirst = sortThreads(
+    threads.filter(
+      (thread) => !thread.archivedAt && !thread.deletedAt && !thread.source.comparison,
+    ),
+    "updated_at",
+  );
+  return [
+    ...newestFirst.filter((thread) => !isSubagent(thread)),
+    ...newestFirst.filter(isSubagent),
+  ];
+}
+
 export type BuildThreadActionItemsThread = Pick<
   SidebarThreadSummary,
   | "archivedAt"
@@ -341,6 +374,7 @@ export type BuildThreadActionItemsThread = Pick<
   latestUserMessageAt?: string | null;
   latestRun?: SidebarThreadSummary["latestRun"];
   unsettledAt?: string | null;
+  source?: Pick<SidebarThreadSummary["source"], "movedFrom" | "movedTo">;
 };
 
 export function buildThreadActionItems<TThread extends BuildThreadActionItemsThread>(input: {
@@ -422,6 +456,12 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
           environmentId: thread.environmentId,
           threadId: thread.id,
         }),
+        ...(thread.source?.movedFrom
+          ? { movedFromKey: threadSearchMatchKey(thread.source.movedFrom) }
+          : {}),
+        ...(thread.source?.movedTo
+          ? { movedToKey: threadSearchMatchKey(thread.source.movedTo) }
+          : {}),
         icon: input.icon,
       },
       input.deferPresentation ? { presentation } : presentation(),
@@ -672,6 +712,18 @@ export function filterCommandPaletteGroups(input: {
             left.index - right.index,
         )
         .map((entry) => entry.item);
+      if (isThreadGroup) {
+        items = [
+          ...placeLiveChatsFirst(items, (item) => ({
+            key: item.threadSearchKey ?? item.value,
+            movedFrom: item.movedFromKey,
+            movedTo:
+              item.movedToKey ??
+              (item.threadContentMatch?.movedTo &&
+                threadSearchMatchKey(item.threadContentMatch.movedTo)),
+          })),
+        ];
+      }
 
       groupSearchCache.set(group.items, { query: normalizedQuery, items });
     }

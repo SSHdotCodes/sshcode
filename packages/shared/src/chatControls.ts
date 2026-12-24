@@ -22,13 +22,27 @@ export type LongRunningOverride = "include" | "exclude";
 // Made on first use, so days follow this machine's time zone at that moment.
 let localDayFormat: Intl.DateTimeFormat | undefined;
 
+// Every current time zone changes day on a UTC quarter hour, so one answer per quarter hour
+// matches the formatter while skipping Intl formatting on shell reads.
+const QUARTER_HOUR_MS = 15 * 60_000;
+const LOCAL_DAY_BY_QUARTER_HOUR = new Map<number, string>();
+const LOCAL_DAY_CACHE_MAX = 4_096;
+
 /** Calendar day in this machine's local time zone, `YYYY-MM-DD`. */
 export function localCalendarDay(instantMs: number): string {
-  return (localDayFormat ??= new Intl.DateTimeFormat("en-CA", {
+  localDayFormat ??= new Intl.DateTimeFormat("en-CA", {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  })).format(instantMs);
+  });
+  if (!Number.isFinite(instantMs)) return localDayFormat.format(instantMs);
+  const quarterHour = Math.floor(instantMs / QUARTER_HOUR_MS);
+  const cached = LOCAL_DAY_BY_QUARTER_HOUR.get(quarterHour);
+  if (cached !== undefined) return cached;
+  const day = localDayFormat.format(instantMs);
+  if (LOCAL_DAY_BY_QUARTER_HOUR.size >= LOCAL_DAY_CACHE_MAX) LOCAL_DAY_BY_QUARTER_HOUR.clear();
+  LOCAL_DAY_BY_QUARTER_HOUR.set(quarterHour, day);
+  return day;
 }
 
 export function isSubagentOrchestrationTool(name: string): boolean {

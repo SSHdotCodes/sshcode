@@ -1,4 +1,4 @@
-import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
+import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
 import { botActivityLabel, isShowCardTool } from "@t3tools/client-runtime/state/bots";
 import type {
   ThreadPendingApproval,
@@ -36,6 +36,7 @@ import {
   teamBoardNoteAsNotification,
   type TeamBoardNote,
 } from "@t3tools/client-runtime/work-log/team-board-note";
+import { senderLabelField } from "@t3tools/client-runtime/user-message";
 import { secretAnswerNoticeIds } from "@t3tools/client-runtime/secret-request";
 import {
   contextCompactionLabel,
@@ -82,6 +83,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   AGENT_MODEL_NOTICE_PREFIX,
+  SCHEDULE_PAUSE_NOTICE_PREFIX,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   RunId,
   ThreadId,
@@ -182,6 +184,7 @@ export interface ThreadFeedMessage {
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
+  readonly senderLabel?: string;
   /** The linked chat whose agent sent this message, as it was at the send. */
   readonly linkedPeer?: ThreadLinkPeer;
   /** Set on the message that answers an `ask_user` card, which shows as a folded answer row. */
@@ -576,6 +579,8 @@ function itemIsProminent(item: OrchestrationV2TurnItem): boolean {
     item.type === "fork" ||
     item.type === "thread_created" ||
     item.type === "system_notice" ||
+    // Where the run stopped, as on the Mac: never one more call in a folded group of tools.
+    item.type === "run_interrupt_result" ||
     (item.type === "file_change" && item.linkedEdit !== undefined) ||
     item.type === "todo_list" ||
     // An answerable card: it must stand alone and never fold away with the run.
@@ -683,6 +688,7 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
       return "hammer";
     case "system_notice":
       if (item.id.startsWith(AGENT_MODEL_NOTICE_PREFIX)) return "agent";
+      if (item.id.startsWith(SCHEDULE_PAUSE_NOTICE_PREFIX)) return "message";
       // Link notices ("Linked with “…”", "Unlinked from “…”") carry `link:` ids.
       if (item.id.startsWith("link:"))
         return item.message.startsWith("Unlinked") ? "unlink" : "link";
@@ -725,10 +731,7 @@ function itemSummary(
   toolPresentation: T3McpToolPresentation | null = null,
 ): string {
   if (item.type === "notification") return monitorNotificationLabel(item);
-  if (item.type === "error") {
-    const automatic = automaticProviderRetryPresentation(item);
-    if (automatic !== null) return automatic.label;
-  }
+  if (item.type === "error") return providerErrorPresentation(item).label;
   if (item.type === "system_notice") return item.message;
   if (item.type === "compaction") return contextCompactionLabel(item);
   const title =
@@ -760,8 +763,6 @@ function itemSummary(
       return "Interrupt requested";
     case "run_interrupt_result":
       return "Run interrupted";
-    case "error":
-      return item.failure.class === "usage_limit" ? "Usage limit reached" : "Provider error";
     case "handoff":
       return "Context handed off";
     case "fork":
@@ -820,7 +821,7 @@ function itemPreview(item: OrchestrationV2TurnItem): string | null {
     case "system_notice":
       return item.message || null;
     case "error":
-      return automaticProviderRetryPresentation(item)?.detail ?? item.failure.message;
+      return providerErrorPresentation(item).detail;
     case "compaction":
     case "handoff":
       return item.summary ?? null;
@@ -2134,6 +2135,9 @@ function appendToolGroupRows(
 }
 
 function liveToolActivitySummary(activity: ThreadFeedActivity, presentTense: boolean): string {
+  const { item } = activity.projectedItem;
+  // Its detail is the error the turn has already got past.
+  if (item.type === "error" && item.status === "completed") return activity.summary;
   return (
     liveToolActivityLabel(activity.workEntry, presentTense) ?? activity.detail ?? activity.summary
   );
@@ -2482,6 +2486,7 @@ export function buildThreadFeed(
                 creationSource: item.creationSource,
                 ...(item.scheduledTaskId ? { scheduledTaskId: item.scheduledTaskId } : {}),
                 ...(item.senderThreadId ? { senderThreadId: item.senderThreadId } : {}),
+                ...senderLabelField(item),
                 ...(item.linkedPeer === undefined ? {} : { linkedPeer: item.linkedPeer }),
                 ...(answerByMessageId.has(item.messageId)
                   ? { questionAnswer: answerByMessageId.get(item.messageId) }

@@ -237,7 +237,7 @@ describe("resolveBranchTriggerLabel", () => {
         resolvedActiveBranchIsRemote: null,
         startFromOrigin: true,
       }),
-    ).toBe("Select ref");
+    ).toBe("Select branch");
   });
 
   it("does not fabricate an origin ref while branch metadata is loading", () => {
@@ -635,6 +635,26 @@ describe("resolveBranchSelectionTarget", () => {
       checkoutCwd: "/repo",
       nextWorktreePath: null,
       reuseExistingWorktree: true,
+    });
+  });
+
+  it.each([
+    { activeWorktreePath: null, listed: "/repo" },
+    {
+      activeWorktreePath: "/repo/.t3/worktrees/feature-a",
+      listed: "/repo/.t3/worktrees/feature-a",
+    },
+  ])("checks out a ref an outdated list still places in this chat's checkout", (chat) => {
+    expect(
+      resolveBranchSelectionTarget({
+        activeProjectCwd: "/repo",
+        activeWorktreePath: chat.activeWorktreePath,
+        refName: { isDefault: false, worktreePath: chat.listed },
+      }),
+    ).toEqual({
+      checkoutCwd: chat.listed,
+      nextWorktreePath: chat.activeWorktreePath,
+      reuseExistingWorktree: false,
     });
   });
 

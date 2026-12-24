@@ -8,8 +8,11 @@ import {
   type MonitorStartInput,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -62,6 +65,7 @@ const withToolkit = <A, E, R>(
       caller?: McpInvocationContext.McpInvocationScope,
     ) => Effect.Effect<McpSchema.CallToolResult, McpSchema.InternalError | McpSchema.InvalidParams>;
     readonly caller: Ref.Ref<OrchestrationV2ThreadShell>;
+    readonly threadLock: KeyedLock.KeyedLock<ThreadId>;
     readonly roster: Ref.Ref<ReadonlyArray<MonitorInfo>>;
     readonly starts: Ref.Ref<
       ReadonlyArray<
@@ -73,8 +77,10 @@ const withToolkit = <A, E, R>(
       >
     >;
   }) => Effect.Effect<A, E, R>,
+  stopping: Effect.Effect<void> = Effect.void,
 ) =>
   Effect.gen(function* () {
+    const threadLock = yield* KeyedLock.make<ThreadId>();
     const caller = yield* Ref.make<OrchestrationV2ThreadShell>({
       ...liveThreadShell(threadId),
       worktreePath: "/scratch/projectless-chat",
@@ -100,6 +106,7 @@ const withToolkit = <A, E, R>(
               Effect.provideService(McpSchema.McpServerClient, client),
             ),
         caller,
+        threadLock,
         roster,
         starts,
       });
@@ -108,7 +115,7 @@ const withToolkit = <A, E, R>(
         McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
           Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
           Layer.provide(MonitorMcpService.layer),
-          Layer.provide(ThreadCommandExecutor.layer),
+          Layer.provide(Layer.succeed(ThreadCommandExecutor.ThreadCommandExecutor, threadLock)),
           Layer.provide(Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({})),
           Layer.provide(Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({})),
           Layer.provide(
@@ -147,7 +154,7 @@ const withToolkit = <A, E, R>(
               stop: (_threadId, monitorId) =>
                 monitorId === "monitor:foreign"
                   ? Effect.fail(new MonitorError({ reason: "not-found" }))
-                  : Ref.set(roster, []).pipe(Effect.as(true)),
+                  : stopping.pipe(Effect.andThen(Ref.set(roster, [])), Effect.as(true)),
             }),
           ),
           Layer.provideMerge(McpServer.McpServer.layer),
@@ -157,6 +164,36 @@ const withToolkit = <A, E, R>(
   }).pipe(Effect.scoped);
 
 describe("monitor MCP tools", () => {
+  it.effect(
+    "reads an ignore-case prefix, drops options durable covers, and explains a bad regex",
+    () =>
+      withToolkit(({ invoke, starts }) =>
+        Effect.gen(function* () {
+          const base = { command: "make", description: "build" };
+          const started = yield* invoke("monitor_start", {
+            ...base,
+            durable: "true",
+            restartable: true,
+            silenceMs: 600_000,
+            wakeOn: "(?i)error|failed",
+          });
+          expect(started.isError).toBe(false);
+          expect(started.structuredContent).toMatchObject({
+            wakePolicy: "Matches + exit",
+            warning: "Durable monitors ignore restartable and silenceMs.",
+          });
+          const [input] = yield* Ref.get(starts);
+          expect(input).toMatchObject({ durable: true, wakeOn: "(?i:error|failed)" });
+          expect(input).not.toHaveProperty("restartable");
+          expect(input).not.toHaveProperty("silenceMs");
+          const refused = yield* invoke("monitor_start", { ...base, wakeOn: "done (" });
+          expect(refused.isError).toBe(true);
+          expect(JSON.stringify(refused.content)).toContain("not a valid JavaScript regex");
+          expect(yield* Ref.get(starts)).toHaveLength(1);
+        }),
+      ),
+  );
+
   it.effect("starts in the calling thread's scratch/worktree directory, lists and stops", () =>
     withToolkit(({ invoke, starts }) =>
       Effect.gen(function* () {
@@ -199,6 +236,30 @@ describe("monitor MCP tools", () => {
         );
       }),
     ),
+  );
+
+  it.effect("keeps the chat usable while a monitor takes its time to stop", () =>
+    Effect.gen(function* () {
+      const stopStarted = yield* Deferred.make<void>();
+      const processExited = yield* Deferred.make<void>();
+      yield* withToolkit(
+        ({ invoke, threadLock }) =>
+          Effect.gen(function* () {
+            const stop = yield* invoke("monitor_stop", { monitorId: "monitor:test" }).pipe(
+              Effect.forkChild,
+            );
+            yield* Deferred.await(stopStarted);
+            // Every message, steer and Stop of this chat runs under its command lock.
+            expect(yield* threadLock.activeKeys).toEqual([]);
+            expect((yield* invoke("monitor_list", {})).isError).toBe(false);
+            yield* Deferred.succeed(processExited, undefined);
+            expect((yield* Fiber.join(stop)).structuredContent).toEqual({ stopped: true });
+          }),
+        Deferred.succeed(stopStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(processExited)),
+        ),
+      );
+    }),
   );
 
   it.effect("returns fresh output without an unchanged notice when the monitor stays running", () =>

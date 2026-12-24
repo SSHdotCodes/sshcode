@@ -205,6 +205,10 @@ describe("Overview work", () => {
     expect(job.latest).toEqual({ text: "Epoch 12 saved", at: now - minute });
     expect(job.current).toBe("Watching Workstation");
     expect(job.source).toBe("Workstation · New update 1m ago");
+    expect(job).toMatchObject({ note: job.source, isNew: false });
+    const finished = overviewJob(row, false, now, row.at - 1, false, "Workstation", history);
+    expect(finished).toMatchObject({ source: "Workstation · New", note: "Workstation", isNew: true });
+    expect(overviewJob(row, false, now, row.at, false, null, history).isNew).toBe(false);
     expect(job.earlier[0]?.text).toContain("167 of 171 passed.");
     expect(overviewReportAt(row, history)).toBe(now - minute);
     expect(overviewJob(row, true, now, 0, true, "Workstation", history).latest).toBeNull();
@@ -267,7 +271,7 @@ describe("Overview work", () => {
     };
     const result = overviewWork(group, true, now, { ...history, updates: [{ at: iso(1), text }] });
     expect(result.latest).toEqual({ text: "Validation started.", at: now - minute });
-    expect(result.current).toBe("3/5 agents finished");
+    expect(result.current).toBe("3/5 subagents finished");
     expect(result.earlier).toEqual([]);
     expect(
       overviewWork({ ...shell, replyPreview: "The importer returned: 300 rows." }, true, now).latest
@@ -291,7 +295,7 @@ describe("Overview work", () => {
       true,
       now,
     );
-    expect(work.current).toBe("1 agent working · 2 done · 1 failed · 1 stopped");
+    expect(work.current).toBe("1 subagent running · 2 done · 1 failed · 1 stopped");
   });
   it("ticks relative to a job and its latest report instead of the wall clock", () => {
     const start = now - 11_000;

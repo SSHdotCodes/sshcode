@@ -632,19 +632,14 @@ it.effect("shell failure lookups stay on the thread's own turn items", () =>
     const itemLookups = plan.filter((row) => row.detail.startsWith("SEARCH item "));
     assert.lengthOf(itemLookups, 2);
     assert.isTrue(itemLookups.every((row) => row.detail.includes("turn_items_failed_error_idx")));
-    // Pending secret cards are found once by their id prefix on the primary key, never by
-    // reading a chat's history: no index holds a turn item's type.
-    const secretRanges = plan.filter((row) =>
-      row.detail.includes("turn_item_id>? AND turn_item_id<?"),
-    );
-    assert.lengthOf(secretRanges, 1);
-    assert.include(
-      secretRanges[0]!.detail,
-      "sqlite_autoindex_orchestration_v2_projection_turn_items_1",
+    // Pending secret cards are read from the trigger-maintained lookup table, never by
+    // scanning historical secret cards or chat history.
+    const secretLookups = plan.filter((row) => row.detail.startsWith("SEARCH secret "));
+    assert.isTrue(
+      plan.some((row) => row.detail.includes("orchestration_v2_pending_secret_requests")),
     );
     assert.isTrue(plan.some((row) => row.detail === "MATERIALIZE pending_secret"));
     // The winning card's payload is then one primary-key lookup per chat that has one.
-    const secretLookups = plan.filter((row) => row.detail.startsWith("SEARCH secret "));
     assert.lengthOf(secretLookups, 1);
     assert.include(
       secretLookups[0]!.detail,

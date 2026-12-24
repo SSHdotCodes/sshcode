@@ -18,7 +18,7 @@ import { useCallback, useMemo } from "react";
 
 import { useCustomThemes } from "../../hooks/useCustomThemes";
 import { useEnvironmentThemeDefinitions } from "../../hooks/useEnvironmentTheme";
-import { useHarnessThemeSettings, useTheme } from "../../hooks/useTheme";
+import { useHarnessThemeSettings, useResolvedTheme } from "../../hooks/useTheme";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
   getThemeColorsForMode,
@@ -90,12 +90,12 @@ function HarnessThemeOptionLabel({
 }
 
 /**
- * Settings → Appearance → Harness themes: which look each harness's chats
+ * Settings › Appearance › Harness themes: which look each harness's chats
  * wear. Client-local, beside the theme it overrides (see useTheme).
  */
 export function HarnessThemeSettings() {
   const { settings, updateSettings } = useHarnessThemeSettings();
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const { connectedEnvironments } = useSettingsScope();
   const environmentThemes = useEnvironmentThemeDefinitions();
   const customThemes = useCustomThemes();

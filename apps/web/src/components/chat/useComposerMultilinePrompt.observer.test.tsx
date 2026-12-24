@@ -45,7 +45,9 @@ it("coalesces prompt mutations and resize observations into one layout read per 
   body.append(editor);
   Object.defineProperty(body, "clientWidth", { value: 200 });
   Object.defineProperty(editor, "clientWidth", { value: 200 });
+  let renders = 0;
   function Probe() {
+    renders += 1;
     return <output>{String(useComposerMultilinePrompt(body))}</output>;
   }
   let view: ReactTestRenderer;
@@ -64,6 +66,22 @@ it("coalesces prompt mutations and resize observations into one layout read per 
       callbacks.forEach((callback) => callback(0));
     });
     expect(bounds).toHaveBeenCalledTimes(1);
+    // A second line turns it on once; keys after that measure again but redraw nothing.
+    const runFrame = () =>
+      act(() => {
+        const callbacks = [...frames.values()];
+        frames.clear();
+        callbacks.forEach((callback) => callback(0));
+      });
+    bounds.mockReturnValue(new DOMRect(0, 0, 100, 40));
+    observers.mutate();
+    await runFrame();
+    expect(view!.toJSON()).toMatchObject({ children: ["true"] });
+    const shown = renders;
+    observers.mutate();
+    await runFrame();
+    expect(bounds).toHaveBeenCalledTimes(3);
+    expect(renders).toBe(shown);
     observers.mutate();
     expect(frames.size).toBe(1);
   } finally {

@@ -1,6 +1,6 @@
 # Live efficiency sample
 
-`readLiveReport(options?: LiveReportOptions): LiveReport` is synchronous. `renderLiveMarkdown(report): string` emits aggregates only. Run `node scripts/agent-quality/live.ts [--db PATH] [--days 1..31] [--json]`. The default database is `~/.t3/userdata/statev2.sqlite`, with a seven-day half-open window ending now. The API also accepts `now: Date` and the budgets below.
+`readLiveReport(options?: LiveReportOptions): LiveReport` is synchronous. `renderLiveMarkdown(report): string` emits aggregates only. Run `node scripts/agent-quality/live.ts [--db PATH] [--days 1..31] [--json]`. The default database is `~/.sshcode/userdata/statev2.sqlite`, with a seven-day half-open window ending now. The API also accepts `now: Date` and the budgets below.
 
 The connection uses `mode=ro&immutable=1`, `readOnly: true`, extensions disabled, and connection-local `query_only`. It does not write the database, WAL, or SHM. **This reads the checkpointed main file, ignoring WAL.** It can lag live activity. Immutable readers assume the main file stays stable; a concurrent checkpoint may invalidate a run. Retry later if SQLite fails. This is deliberately a bounded observational sample, not a complete or transactionally consistent live census.
 

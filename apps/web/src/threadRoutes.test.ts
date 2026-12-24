@@ -14,6 +14,23 @@ import {
 } from "./threadRoutes";
 
 describe("threadRoutes", () => {
+  it("gives one object per chat, so reading the route again redraws nothing", () => {
+    const params = { environmentId: "mac", threadId: "a" };
+    const target = resolveThreadRouteTarget(params);
+    expect(target).toEqual({ kind: "server", threadRef: params });
+    expect(resolveThreadRouteTarget({ ...params })).toBe(target);
+    expect(resolveThreadRouteRef({ ...params })).toBe(
+      target?.kind === "server" ? target.threadRef : null,
+    );
+    expect(resolveThreadRouteRef({ ...params, environmentId: "studio" })).toEqual({
+      ...params,
+      environmentId: "studio",
+    });
+    const draft = resolveThreadRouteTarget({ draftId: "draft" });
+    expect(draft).toEqual({ kind: "draft", draftId: "draft" });
+    expect(resolveThreadRouteTarget({ draftId: "draft" })).toBe(draft);
+  });
+
   it("does not treat cached thread lists as authoritative for deep links", () => {
     expect(isThreadRouteSnapshotAuthoritative("empty")).toBe(false);
     expect(isThreadRouteSnapshotAuthoritative("cached")).toBe(false);

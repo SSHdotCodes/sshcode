@@ -1,10 +1,12 @@
 import { assert, it } from "@effect/vitest";
+import { Session } from "@opencode/schema/session";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -114,6 +116,87 @@ it.effect("closes an event subscription that recovery has not started reading", 
     assert.isTrue(signals[0]!.aborted);
   }).pipe(Effect.scoped),
 );
+
+// Recorded from OpenCode 2.6.7. Servers before 2.1 also sent `recent`.
+describe("OpenCode2Client compactions without `recent`", () => {
+  const sessionID = Session.ID.make("ses_d58738affffe8IQ4YWN0r48puY");
+  const connect = (answer: () => Response) =>
+    OpenCode2Client.make.pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, answer()))),
+      ),
+      Effect.flatMap((opencode) =>
+        opencode.connect({ baseUrl: "http://127.0.0.1:4096", password: "test" }),
+      ),
+    );
+
+  it.effect("reads the events", () =>
+    Effect.gen(function* () {
+      const base = { created: 1798107331344, location: { directory: "/work" } };
+      const durable = { aggregateID: sessionID, version: 1 };
+      const frames = [
+        {
+          ...base,
+          id: "evt_2a78c7b1000252I5vkDmEaH5HU",
+          type: "session.compaction.started",
+          data: { sessionID, reason: "manual", inputID: "msg_t3_turn_1" },
+          durable: { ...durable, seq: 15 },
+        },
+        {
+          ...base,
+          id: "evt_2a78c7b29002aVw7NCSPqXpJPd",
+          type: "session.compaction.ended",
+          data: {
+            sessionID,
+            reason: "manual",
+            model: { id: "fake-model", providerID: "fake", variant: "default" },
+            text: "## Objective",
+          },
+          durable: { ...durable, seq: 16 },
+        },
+      ];
+      const { events } = yield* connect(
+        () =>
+          new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+            headers: { "content-type": "text/event-stream" },
+          }),
+      );
+      const read = yield* events.pipe(Effect.flatMap(Stream.runCollect));
+      assert.deepStrictEqual(
+        read.map((event) => event.type),
+        ["session.compaction.started", "session.compaction.ended"],
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reads the history around them", () =>
+    Effect.gen(function* () {
+      const time = { created: 1798107379629 };
+      const { client } = yield* connect(() =>
+        Response.json({
+          data: [
+            { type: "user", id: "msg_1", time, text: "after" },
+            {
+              type: "compaction",
+              id: "msg_2",
+              time,
+              status: "completed",
+              reason: "manual",
+              summary: "## Objective",
+            },
+          ],
+          cursor: {},
+        }),
+      );
+      const { data } = yield* client.message.list({ sessionID });
+      assert.deepStrictEqual(
+        data.map((message) => message.type),
+        ["user", "compaction"],
+      );
+    }),
+  );
+});
 
 describe("OpenCode2Client usage limits", () => {
   it.effect("reads the connected workspace and maps Go and Console budgets", () =>

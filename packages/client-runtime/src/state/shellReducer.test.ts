@@ -8,6 +8,10 @@ import {
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
+  shellThreadsDelta,
+  threadArrayIndexMap,
+  threadArrayToken,
+  withFamilyThreads,
 } from "./shellReducer.ts";
 
 const repositoryIdentity = {
@@ -730,4 +734,137 @@ it("takes live progress from a metadata refresh, and clears it when the refresh 
     { resolvedRepositoryIdentityRoots: [] },
   );
   expect(cleared.threads[0]?.liveProgress).toBeUndefined();
+});
+
+it("matches sequential replay on pure in-place active thread batches", () => {
+  const threads = Array.from({ length: 25 }, (_, index) => ({
+    ...v2ThreadShell,
+    id: ThreadId.make(`chat-${index}`),
+    title: `Chat ${index}`,
+  }));
+  const initial = { ...v2ShellSnapshot, threads, snapshotSequence: 10 };
+  const events: ShellStreamEvent[] = [
+    {
+      kind: "thread.updated",
+      sequence: 11,
+      location: "active",
+      thread: { ...threads[3]!, title: "Updated 3" },
+    },
+    // No-op update with same fields
+    {
+      kind: "thread.updated",
+      sequence: 12,
+      location: "active",
+      thread: { ...threads[7]! },
+    },
+    // Second update to the same thread in the same batch
+    {
+      kind: "thread.updated",
+      sequence: 13,
+      location: "active",
+      thread: { ...threads[3]!, title: "Updated 3 again", itemCount: 5 },
+    },
+    // Stale sequence ignored
+    {
+      kind: "thread.updated",
+      sequence: 12,
+      location: "active",
+      thread: { ...threads[1]!, title: "Stale" },
+    },
+    {
+      kind: "thread.updated",
+      sequence: 14,
+      location: "active",
+      thread: { ...threads[20]!, title: "Updated 20" },
+    },
+  ];
+  const sequential = events.reduce(applyShellStreamEvent, initial);
+  const batched = applyShellStreamEvents(initial, events);
+  expect(batched).toEqual(sequential);
+  expect(batched.threads[7]).toBe(threads[7]);
+  expect(batched.threads[1]).toBe(threads[1]);
+  expect(batched.threads[3]?.title).toBe("Updated 3 again");
+  expect(batched.threads[20]?.title).toBe("Updated 20");
+});
+
+it("keeps every part of a changed row that did not change itself", () => {
+  const chat = (id: string, itemCount: number) => ({
+    ...v2ThreadShell,
+    id: ThreadId.make(id),
+    itemCount,
+    lineage: { ...v2ThreadShell.lineage },
+    modelSelection: { ...v2ThreadShell.modelSelection },
+  });
+  const initial = {
+    ...v2ShellSnapshot,
+    threads: [chat("a", 1), chat("b", 1)],
+    snapshotSequence: 1,
+  };
+  const update = (sequence: number, thread: typeof v2ThreadShell): ShellStreamEvent => ({
+    kind: "thread.updated",
+    sequence,
+    location: "active",
+    thread,
+  });
+  const renamedModel = { ...v2ThreadShell.modelSelection, model: "another-model" };
+  const events = [
+    update(2, chat("a", 2)),
+    update(3, { ...chat("b", 2), modelSelection: renamedModel }),
+  ];
+  for (const next of [
+    events.reduce(applyShellStreamEvent, initial),
+    applyShellStreamEvents(initial, events),
+  ]) {
+    expect(next.threads).toEqual([chat("a", 2), { ...chat("b", 2), modelSelection: renamedModel }]);
+    expect(next.threads[0]?.lineage).toBe(initial.threads[0]?.lineage);
+    expect(next.threads[0]?.modelSelection).toBe(initial.threads[0]?.modelSelection);
+    expect(next.threads[1]?.lineage).toBe(initial.threads[1]?.lineage);
+  }
+});
+
+describe("withFamilyThreads", () => {
+  const chat = (id: string) => ({ ...v2ThreadShell, id: ThreadId.make(id), title: id });
+  const first = { ...v2ShellSnapshot, threads: [chat("a"), chat("b")], snapshotSequence: 10 };
+  const extras = [chat("idle")];
+  const start = {
+    threads: first.threads,
+    extras,
+    merged: withFamilyThreads(first.threads, extras, null),
+  };
+  const update = (snapshot: typeof v2ShellSnapshot, thread: typeof v2ThreadShell) =>
+    applyShellStreamEvent(snapshot, {
+      kind: "thread.updated",
+      sequence: snapshot.snapshotSequence + 1,
+      location: "active",
+      thread,
+    });
+
+  it("names the changed rows, so lists made from it need not start over", () => {
+    threadArrayIndexMap(start.merged);
+    const next = update(first, { ...chat("b"), title: "b, renamed" });
+    const merged = withFamilyThreads(next.threads, extras, start);
+    expect(merged).toEqual([...next.threads, ...extras]);
+    const delta = shellThreadsDelta(merged);
+    expect(delta?.previousToken).toBe(threadArrayToken(start.merged));
+    expect(delta?.replacements.map(({ index, next }) => [index, next.title])).toEqual([
+      [1, "b, renamed"],
+    ]);
+    expect(threadArrayIndexMap(merged)).toBe(threadArrayIndexMap(start.merged));
+  });
+
+  it("names nothing after a change it cannot follow", () => {
+    const once = update(first, { ...chat("a"), title: "a, renamed" });
+    const skipped = update(once, { ...chat("b"), title: "b, renamed" });
+    const added = update(first, chat("c"));
+    for (const [threads, family] of [
+      [skipped.threads, extras],
+      [added.threads, extras],
+      [once.threads, [chat("other")]],
+    ] as const) {
+      const merged = withFamilyThreads(threads, family, start);
+      expect(merged).toEqual([...threads, ...family]);
+      expect(shellThreadsDelta(merged)).toBeUndefined();
+      expect([...threadArrayIndexMap(merged).keys()]).toEqual(merged.map(({ id }) => id));
+    }
+  });
 });

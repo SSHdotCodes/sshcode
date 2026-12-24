@@ -7,6 +7,7 @@ import { MarkdownFindContext, useFindRevealRef } from "./chat/markdownFindContex
 import {
   buildFileLinkParentSuffixByPath,
   fileLinkLabel,
+  storedAttachmentName,
   resolvePathLinkTarget,
 } from "@t3tools/shared/fileLinks";
 import {
@@ -80,7 +81,11 @@ import {
 } from "@t3tools/client-runtime/markdown-images";
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import { MISSING_FILE_ACCESS_MESSAGE } from "@t3tools/client-runtime/state/assets";
-import { mediaKindFromPath, mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import {
+  isAuthoredAudio,
+  mediaKindFromPath,
+  mediaMimeTypeFromExtension,
+} from "@t3tools/shared/filePreview";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import React, {
@@ -133,6 +138,7 @@ import {
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { markdownImageGallery, markdownImageItems } from "./chat/markdownImageGallery";
 import { cancelDetachedImage } from "./media/cancelDetachedImage";
+import { MediaAudioPlayer } from "./media/MediaAudioPlayer";
 import { MediaVideoPlayer } from "./media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "./media/MediaActions";
 import { resolveProtocolRelativeMediaUrl } from "./media/mediaContent";
@@ -174,7 +180,7 @@ import {
 import { HighlightedCodeLines } from "./chat/HighlightedCodeLines";
 import { RenderErrorBoundary } from "./RenderErrorBoundary";
 import { MermaidDiagram } from "./chat/MermaidDiagram";
-import { useTheme } from "../hooks/useTheme";
+import { useResolvedTheme } from "../hooks/useTheme";
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   chatMarkdownClipboardPayload,
@@ -1735,7 +1741,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
         | "tool-output-image";
     }
   >;
-  readonly kind?: "image" | "video";
+  readonly kind?: "image" | "video" | "audio";
   readonly alt: string;
   readonly copyMarkdown?: string;
   readonly srcFragment?: string;
@@ -1814,6 +1820,19 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : {}),
   };
 
+  if (props.kind === "audio") {
+    return (
+      <MediaAudioPlayer
+        key={JSON.stringify([props.environmentId, props.resource])}
+        src={src}
+        sourceFailed={assetUrl._tag === "Failure" && fallbackSrc === undefined}
+        label={props.alt}
+        copyMarkdown={props.copyMarkdown}
+        onRetry={refreshAssetUrl}
+        actionsSource={actionsSource}
+      />
+    );
+  }
   if (props.kind === "video") {
     return (
       <ChatMarkdownVideo
@@ -2031,15 +2050,47 @@ export function rehypeHeadingIds() {
   };
 }
 
+type InlineHastNode = HeadingHastNode & { value?: string };
+
+/**
+ * Keeps the comma or full stop after a link or inline code on its line. File links render as
+ * chips, and a browser may break a line between a chip and the punctuation that follows it.
+ */
+export function rehypeKeepTrailingPunctuation() {
+  const visit = (node: InlineHastNode) => {
+    const children = node.children as InlineHastNode[] | undefined;
+    if (!children || node.tagName === "pre") return;
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index]!;
+      visit(child);
+      if (child.tagName !== "a" && child.tagName !== "code") continue;
+      const next = children[index + 1];
+      const punctuation =
+        next?.type === "text" ? /^[.,;:!?)\]]+/.exec(next.value ?? "")?.[0] : undefined;
+      if (!next || !punctuation) continue;
+      children[index] = {
+        type: "element",
+        tagName: "span",
+        properties: { className: ["chat-markdown-tail"] },
+        children: [child, { type: "text", value: punctuation } as InlineHastNode],
+      };
+      next.value = next.value!.slice(punctuation.length);
+    }
+  };
+  return (tree: HeadingHastNode) => visit(tree);
+}
+
 // Heading ids are added after sanitizing, which would prefix them a second time.
 const CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS = [
   ...CHAT_MARKDOWN_REHYPE_PLUGINS,
   rehypeHeadingIds,
+  rehypeKeepTrailingPunctuation,
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
-const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [rehypeHeadingIds] satisfies NonNullable<
-  ReactMarkdownOptions["rehypePlugins"]
->;
+const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
+  rehypeHeadingIds,
+  rehypeKeepTrailingPunctuation,
+] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
 function MarkdownExternalLinkContent({
   host,
@@ -2453,7 +2504,7 @@ function useChatMarkdownState({
   headingLevelOffset = 0,
   githubMedia = false,
 }: ChatMarkdownProps) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const [localMediaPreview, setLocalMediaPreview] = useState<ExpandedImagePreview | null>(null);
   const markdownRef = useRef<HTMLDivElement>(null);
   const expandMedia = onImageExpand ?? setLocalMediaPreview;
@@ -2554,7 +2605,7 @@ function useChatMarkdownState({
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
         return Promise.resolve(
           AsyncResult.failure<void, Error>(
-            Cause.fail(new Error("This connection cannot reveal files on this environment.")),
+            Cause.fail(new Error("This connection cannot reveal files on this computer.")),
           ),
         );
       }
@@ -2670,7 +2721,7 @@ function useChatMarkdownState({
           AsyncResult.failure<void, BrowserPreviewUnavailableError>(
             Cause.fail(
               new BrowserPreviewUnavailableError({
-                message: "Environment is not connected.",
+                message: "Computer is not connected.",
               }),
             ),
           ),
@@ -2746,7 +2797,12 @@ function useChatMarkdownState({
     [cwd, findWorkspaceBasenameMatch, revealFileInFileManager],
   );
   const fileLinkChip = useCallback(
-    (fileLinkMeta: MarkdownFileLinkMeta, copyMarkdown: string, mediaSource?: string) => {
+    (
+      fileLinkMeta: MarkdownFileLinkMeta,
+      copyMarkdown: string,
+      mediaSource?: string,
+      calledBy?: string,
+    ) => {
       const mediaPath = mediaSource ?? fileLinkMeta.filePath;
       const canPreviewMedia =
         mediaMimeTypeFromExtension(
@@ -2774,6 +2830,7 @@ function useChatMarkdownState({
               ...(fileLinkMeta.column !== undefined ? { column: fileLinkMeta.column } : {}),
             },
             fileLinkParentSuffixByPath,
+            calledBy,
           )}
           copyMarkdown={copyMarkdown}
           theme={resolvedTheme}
@@ -2965,6 +3022,12 @@ const ChatMarkdownTextContext = React.createContext("");
 const ChatMarkdownRendererContext = React.createContext<
   ReturnType<typeof useChatMarkdownState>["componentState"]
 >(null!);
+
+// Native word selection stops at spaces, dots and hyphens, so a double-click takes the whole snippet.
+function selectInlineCode(event: ReactMouseEvent<HTMLElement>) {
+  const code = (event.target as Element).closest("code[data-inline-code]");
+  if (code) event.currentTarget.ownerDocument.getSelection()?.selectAllChildren(code);
+}
 
 // Screen readers take a heading's level from its tag, which would let a `#` in a
 // message outrank the heading placed above it. Override only the exposed level:
@@ -3350,8 +3413,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
       source.startsWith("[") && source.includes("](")
         ? source
         : `[${(label || fileLinkMeta.basename).replace(/[\\[\]]/g, "\\$&")}](${normalizedHref})`;
-    const chip = fileLinkChip(fileLinkMeta, copyMarkdown, normalizedHref);
-    return isMarkdownFileLinkLabel(label, normalizedHref) ? (
+    const chip = fileLinkChip(fileLinkMeta, copyMarkdown, normalizedHref, label);
+    return isMarkdownFileLinkLabel(label, normalizedHref) ||
+      storedAttachmentName(fileLinkMeta.filePath) !== undefined ? (
       chip
     ) : (
       <span data-markdown-copy={copyMarkdown}>
@@ -3451,7 +3515,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const { className, style: _style, width, height, ...imageProps } = props;
     const authoredSizeStyle = authoredImageSizeStyle(width, height);
     const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
-    const kind = mediaKindFromPath(classifiedSrc) ?? "image";
+    const kind = isAuthoredAudio(classifiedSrc)
+      ? "audio"
+      : (mediaKindFromPath(classifiedSrc) ?? "image");
     const directUri = imageSource._tag === "Direct" ? imageSource.uri : null;
     const githubMediaUrl =
       directUri === null ? null : githubMediaFetchUrl(resolveProtocolRelativeMediaUrl(directUri));
@@ -3496,6 +3562,17 @@ const CHAT_MARKDOWN_COMPONENTS = {
         src: mediaSrc,
         ...(reference ? { reference } : {}),
       };
+      if (kind === "audio") {
+        return (
+          <MediaAudioPlayer
+            key={mediaSrc}
+            src={mediaSrc}
+            label={altText}
+            copyMarkdown={copyMarkdown}
+            actionsSource={actionsSource}
+          />
+        );
+      }
       if (kind === "video") {
         return (
           <ChatMarkdownVideo
@@ -3592,11 +3669,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
         resetKeys={[codeBlock.code, language, diffThemeName, isStreaming]}
         fallback={<pre {...props}>{children}</pre>}
       >
-        {/* Reserve the block's height but stay hidden until Shiki has colored
-           it, so plain text never flashes before the highlighted version. */}
+        {/* Reserve the block's height but stay hidden for a moment, so plain text
+           doesn't flash before the coloured version. When the colours are slow
+           (first use, a remote computer) the plain text shows until they come. */}
         <Suspense
           fallback={
-            <pre {...props} className="invisible" aria-hidden>
+            <pre {...props} className="chat-markdown-code-pending">
               {children}
             </pre>
           }
@@ -3938,6 +4016,7 @@ function ChatMarkdown({
       // Gates the fade-in for blocks that arrive while the response streams.
       data-streaming={componentState.isStreaming ? "" : undefined}
       onCopy={handleCopy}
+      onDoubleClick={selectInlineCode}
     >
       <ChatMarkdownRendererContext value={componentState}>
         {blocks.map((source, index) => (

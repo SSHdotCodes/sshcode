@@ -176,6 +176,13 @@ it.effect(
       // range must not defect recovery or the poll.
       const hugeInterval = '{"type":"interval","everyMs":9000000000000000}';
       for (const row of [
+        // Hours past its time of day: this one waits for its next day.
+        {
+          id: "stuck-late",
+          next: "2026-09-09T06:00:00.000Z",
+          status: "running",
+          scheduleJson: '{"type":"fixed_time","timeOfDay":"06:00"}',
+        },
         { id: "stuck-valid", next: now, status: "running" },
         { id: "stuck-corrupt", next: now, status: "running", scheduleJson: "broken" },
         { id: "stuck-huge", next: now, status: "running", scheduleJson: hugeInterval },
@@ -228,7 +235,7 @@ it.effect(
           // clock must advance once to trigger it.
           yield* TestClock.adjust("6 seconds");
           yield* Deferred.await(lastDispatched);
-          for (let n = 0; n < 3; n++) yield* Fiber.await(yield* Queue.take(finishing));
+          for (let n = 0; n < 5; n++) yield* Fiber.await(yield* Queue.take(finishing));
           const inflight = yield* sql<{
             last_run_status: string;
           }>`SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'due-third'`;
@@ -246,31 +253,31 @@ it.effect(
       }>`SELECT task_id, last_run_status, last_run_error, next_run_at, run_count
        FROM scheduled_tasks ORDER BY task_id`;
       const byId = new Map(rows.map((row) => [row.task_id, row]));
-      assert.equal(rows.length, 9);
-      // The decodable stuck run is rescheduled for its next occurrence; the
-      // undecodable and unrepresentable rows are released without a next run.
+      assert.equal(rows.length, 10);
+      // A decodable stuck run whose time has long passed is rescheduled for its
+      // next occurrence; the undecodable row is released without running.
       // A NULL id must still match its own row — `= NULL` never does.
-      assert.equal(byId.get("stuck-valid")?.last_run_status, "failed");
-      assert.isNotNull(byId.get("stuck-valid")?.next_run_at);
+      assert.equal(byId.get("stuck-late")?.last_run_status, "failed");
+      assert.isAbove(Date.parse(byId.get("stuck-late")?.next_run_at ?? ""), Date.parse(now));
       assert.equal(byId.get("stuck-corrupt")?.last_run_status, "failed");
       assert.equal(byId.get(null)?.last_run_status, "failed");
-      const stuckHuge = byId.get("stuck-huge");
-      assert.equal(stuckHuge?.last_run_status, "failed");
-      assert.isNull(stuckHuge?.next_run_at);
-      for (const id of ["stuck-valid", "stuck-corrupt", "stuck-huge", null]) {
+      for (const id of ["stuck-late", "stuck-corrupt", null]) {
         const row = byId.get(id);
         assert.equal(row?.last_run_error, "Run was interrupted by a server restart.");
         assert.equal(row?.run_count, 1);
       }
-      // The healthy due tasks were dispatched and recorded failed runs; the
-      // corrupt due row was skipped without running.
-      for (const id of ["due-healthy", "due-huge", "due-second"]) {
+      // The healthy due tasks and the stuck runs that are still due were
+      // dispatched and recorded failed runs; the corrupt due row was skipped
+      // without running.
+      for (const id of ["due-healthy", "due-huge", "due-second", "stuck-valid", "stuck-huge"]) {
         const row = byId.get(id);
         assert.equal(row?.last_run_status, "failed");
         assert.equal(row?.last_run_error, "The message failed to dispatch.");
         assert.equal(row?.run_count, 1);
       }
+      assert.isAbove(Date.parse(byId.get("stuck-valid")?.next_run_at ?? ""), Date.parse(now));
       assert.isNull(byId.get("due-huge")?.next_run_at);
+      assert.isNull(byId.get("stuck-huge")?.next_run_at);
       assert.equal(byId.get("due-bad-date")?.last_run_status, "never");
       assert.equal(byId.get("due-bad-date")?.run_count, 0);
     }).pipe(

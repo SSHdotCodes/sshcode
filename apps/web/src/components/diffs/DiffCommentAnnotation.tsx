@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
+import { requestConfirmDialog } from "../../confirmDialog";
 
 import { isCommentSubmitShortcut } from "./commentSubmitShortcut";
 
@@ -56,6 +57,19 @@ export function DiffCommentAnnotation({
     return () => window.cancelAnimationFrame(frame);
   }, [focusOnMount, kind]);
 
+  // Escape is easy to hit, and a typed comment cannot be brought back. Cancel is a choice.
+  const cancelByKey = (event: { stopPropagation: () => void }) => {
+    const answer = trimmedText
+      ? requestConfirmDialog("Discard your comment?", { variant: "destructive" })
+      : undefined;
+    if (!answer) return onCancel();
+    // The question listens higher up; this same press must not answer it.
+    event.stopPropagation();
+    void answer.then((discard) => {
+      if (discard) onCancel();
+    });
+  };
+
   if (kind === "comment") {
     return (
       <div
@@ -108,7 +122,7 @@ export function DiffCommentAnnotation({
           }
           if (event.key === "Escape") {
             event.preventDefault();
-            onCancel();
+            cancelByKey(event);
           }
           if (isCommentSubmitShortcut(event, trimmedText, pending)) {
             event.preventDefault();
@@ -117,7 +131,9 @@ export function DiffCommentAnnotation({
         }}
       />
       <div className="mt-1.5 flex items-center gap-1">
-        <span className="mr-auto text-3xs text-muted-foreground/70">⌘/Ctrl Enter to send</span>
+        <span className="mr-auto text-3xs text-muted-foreground">
+          ⌘/Ctrl Enter to {submitLabel.toLowerCase()}
+        </span>
         <Button variant="ghost-muted" size="xs" onClick={onCancel}>
           Cancel
         </Button>

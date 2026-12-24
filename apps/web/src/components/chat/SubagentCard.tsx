@@ -2,6 +2,7 @@ import { useState, type MouseEvent, type ReactNode } from "react";
 import type {
   OrchestrationV2LiveProgress,
   OrchestrationV2TurnItem,
+  OrchestrationV2UsageLimitPause,
   ProviderDriverKind,
   ServerProvider,
   ThreadId,
@@ -15,11 +16,18 @@ import {
   ImageIcon,
   ZapIcon,
 } from "lucide-react";
-import { TEAM_RING_MAX, teamRingSlots } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  TEAM_RING_MAX,
+  teamRingSlots,
+  subagentUsageLimitStatusLine,
+  subagentStatusLabel,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { UltrafastIcon } from "../Icons";
 import { cn } from "~/lib/utils";
 import { modelIconSource } from "@t3tools/client-runtime/model-makers";
+import { AUTO_MODEL_LABEL } from "@t3tools/client-runtime/auto-model";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { QuietTag } from "./QuietTag";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
@@ -29,41 +37,36 @@ import { LiveProgressCompact } from "./LiveProgress";
 
 const STATUS_VISUALS: Record<
   OrchestrationV2TurnItem["status"],
-  { dotClass: string; textClass: string; label: string; pulse?: boolean }
+  { dotClass: string; textClass: string; pulse?: boolean }
 > = {
-  pending: { dotClass: "bg-info", textClass: "text-info-foreground", label: "Queued", pulse: true },
+  pending: { dotClass: "bg-info", textClass: "text-info-foreground", pulse: true },
   running: {
     dotClass: "bg-info",
     textClass: "text-info-foreground",
-    label: "Running",
     pulse: true,
   },
-  waiting: { dotClass: "bg-info", textClass: "text-info-foreground", label: "Waiting" },
+  waiting: { dotClass: "bg-info", textClass: "text-info-foreground" },
   idle: {
     dotClass: "bg-muted-foreground/50",
     textClass: "text-muted-foreground",
-    label: "Idle · resumable",
   },
   completed: {
     dotClass: "bg-success",
     textClass: "text-success-foreground",
-    label: "Finished",
   },
-  failed: { dotClass: "bg-destructive", textClass: "text-destructive", label: "Failed" },
+  failed: { dotClass: "bg-destructive", textClass: "text-destructive" },
   cancelled: {
     dotClass: "bg-muted-foreground/60",
     textClass: "text-muted-foreground",
-    label: "Stopped",
   },
   interrupted: {
     dotClass: "bg-muted-foreground/60",
     textClass: "text-muted-foreground",
-    label: "Stopped",
   },
 };
 
 export function subagentStatusVisual(status: OrchestrationV2TurnItem["status"]) {
-  return STATUS_VISUALS[status];
+  return { ...STATUS_VISUALS[status], label: subagentStatusLabel(status) };
 }
 
 /** One line of a markdown result: drop list bullets, code ticks, and link targets. */
@@ -101,6 +104,13 @@ function SubagentIcon({
     <BotIcon className={cn(className, "text-muted-foreground")} />
   );
 }
+
+/** Centred, not on the text's baseline, so a card with it is as tall as one without. */
+const AutoTag = () => (
+  <span className="flex shrink-0 self-center">
+    <QuietTag>{AUTO_MODEL_LABEL}</QuietTag>
+  </span>
+);
 
 export interface TeamRingMember extends SubagentIdentity {
   readonly key: string;
@@ -179,12 +189,15 @@ export function SubagentAvatar({
   provider,
   status,
   speed,
+  needsYou = false,
   className,
 }: SubagentIdentity & {
   /** Omitted inside an overlapped stack, where a covered dot would only add noise. */
   status?: OrchestrationV2TurnItem["status"] | undefined;
   /** Started at Fast or Ultrafast: the composer's own speed mark sits on the corner. */
   speed?: SubagentSpeed | null | undefined;
+  /** Waits on the owner: outranks what it is doing. */
+  needsYou?: boolean | undefined;
   className?: string;
 }) {
   return (
@@ -200,8 +213,8 @@ export function SubagentAvatar({
         <span
           className={cn(
             "absolute -right-px -bottom-px size-2 rounded-full ring-2 ring-background transition-colors duration-160 ease-motion motion-reduce:transition-none",
-            subagentStatusVisual(status).dotClass,
-            subagentStatusVisual(status).pulse && "motion-safe:animate-status-pulse",
+            needsYou ? "bg-warning" : subagentStatusVisual(status).dotClass,
+            !needsYou && subagentStatusVisual(status).pulse && "motion-safe:animate-status-pulse",
           )}
         />
       ) : null}
@@ -226,8 +239,14 @@ export interface SubagentInlineDetails {
   readonly output: string | null;
 }
 
+/** Whether a subagent without a chat has anything to open in place. */
+export const hasSubagentInlineDetails = (
+  details: SubagentInlineDetails | undefined,
+): details is SubagentInlineDetails =>
+  details !== undefined && (details.prompt !== null || details.output !== null);
+
 /** What a harness's own subagent was asked and has said, under its card. Text stays selectable. */
-function SubagentInlinePanel(props: {
+export function SubagentInlinePanel(props: {
   readonly details: SubagentInlineDetails;
   readonly status: OrchestrationV2TurnItem["status"] | null;
 }) {
@@ -251,7 +270,7 @@ function SubagentInlinePanel(props: {
             {props.details.output}
           </p>
         ) : (
-          <p className="mt-0.5 text-xs text-muted-foreground/80">
+          <p className="mt-0.5 text-xs text-muted-foreground">
             {settled ? "It left no output." : "Nothing yet."}
           </p>
         )}
@@ -266,9 +285,14 @@ export function SubagentCard(
     readonly title: string;
     readonly status: OrchestrationV2TurnItem["status"] | null;
     readonly statusLabel: string;
+    readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
+    /** The status label says what it needs from the owner. */
+    readonly needsYou?: boolean | undefined;
     readonly detail: string | null;
     readonly preview?: string | null;
     readonly modelLabel: string;
+    /** Auto picked the model it runs on; the hover card says why. */
+    readonly autoPicked?: boolean | undefined;
     readonly speed?: SubagentSpeed | null | undefined;
     readonly elapsed: ReactNode;
     readonly threadId: ThreadId | null;
@@ -285,19 +309,27 @@ export function SubagentCard(
   },
 ) {
   const [open, setOpen] = useState(false);
-  const failed = props.status === "failed";
-  const statusTextClass = props.status
-    ? subagentStatusVisual(props.status).textClass
-    : "text-muted-foreground";
-  const inlineShown =
-    props.inline !== undefined && (props.inline.prompt !== null || props.inline.output !== null);
+  const paused = props.usageLimitPause !== undefined;
+  const status = paused ? null : props.status;
+  const statusLabel =
+    props.usageLimitPause === undefined
+      ? props.statusLabel
+      : subagentUsageLimitStatusLine(props.usageLimitPause);
+  const failed = status === "failed";
+  const statusTextClass = props.needsYou
+    ? "text-warning-foreground"
+    : status
+      ? subagentStatusVisual(status).textClass
+      : "text-muted-foreground";
+  const inlineShown = hasSubagentInlineDetails(props.inline);
   const content = (
     <>
       <SubagentAvatar
         model={props.model}
         driver={props.driver}
         provider={props.provider}
-        status={props.status ?? undefined}
+        status={status ?? undefined}
+        needsYou={props.needsYou}
         speed={props.speed}
         className="size-7"
       />
@@ -308,36 +340,39 @@ export function SubagentCard(
           <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
             {props.title}
           </span>
-          <span className="shrink-0 text-2xs text-muted-foreground/85 tabular-nums">
-            {props.elapsed}
+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+            {paused ? null : props.elapsed}
           </span>
         </span>
         <span className="flex items-baseline gap-1 text-xs text-muted-foreground">
           <StatusCrossfade
             scopeKey={props.threadId ?? props.title}
-            statusKey={`${props.status ?? "none"}:${props.statusLabel}`}
+            statusKey={`${status ?? "none"}:${statusLabel}`}
             snapshot={
-              <span className={cn("shrink-0 font-medium", statusTextClass)}>
-                {props.statusLabel}
-              </span>
+              <span className={cn("shrink-0 font-medium", statusTextClass)}>{statusLabel}</span>
             }
             className="shrink-0"
           >
-            <span className={cn("shrink-0 font-medium", statusTextClass)}>{props.statusLabel}</span>
+            <span className={cn("shrink-0 font-medium", statusTextClass)}>{statusLabel}</span>
           </StatusCrossfade>
-          <span aria-hidden className="shrink-0 text-muted-foreground/60">
-            ·
-          </span>
-          <span className="min-w-0 truncate">
-            {props.itemType === "thread_created" ? "Chat · " : ""}
-            {props.modelLabel}
-          </span>
+          {paused ? null : (
+            <>
+              <span aria-hidden className="shrink-0 text-muted-foreground/60">
+                ·
+              </span>
+              <span className="min-w-0 truncate">
+                {props.itemType === "thread_created" ? "Chat · " : ""}
+                {props.modelLabel}
+              </span>
+              {props.autoPicked ? <AutoTag /> : null}
+            </>
+          )}
         </span>
-        {props.detail ? (
+        {!paused && props.detail ? (
           <span
             className={cn(
               "block truncate text-xs leading-snug transition-colors duration-160 ease-motion motion-reduce:transition-none",
-              failed ? "text-destructive" : "text-muted-foreground/90",
+              failed ? "text-destructive" : "text-muted-foreground",
             )}
           >
             {props.detail.includes("/") && !props.detail.includes(" ") ? (
@@ -348,11 +383,13 @@ export function SubagentCard(
           </span>
         ) : null}
         {props.preview ? (
-          <span className="block truncate text-xs leading-snug text-muted-foreground/85">
+          <span className="block truncate text-xs leading-snug text-muted-foreground">
             {plainDetail(props.preview)}
           </span>
         ) : null}
-        {props.liveProgress ? <LiveProgressCompact progress={props.liveProgress} /> : null}
+        {!paused && props.liveProgress ? (
+          <LiveProgressCompact progress={props.liveProgress} />
+        ) : null}
       </span>
       {props.threadId !== null ? (
         <ChevronRightIcon
@@ -379,7 +416,7 @@ export function SubagentCard(
         data-v2-item-type={props.itemType}
         aria-expanded={open}
         aria-label={`${open ? "Hide" : "Show"} ${props.title}'s task and output`}
-        aria-description={props.statusLabel}
+        aria-description={statusLabel}
         onClick={() => setOpen(!open)}
         className="group/subagent flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
@@ -406,11 +443,7 @@ export function SubagentCard(
   }
   const target =
     props.threadId === null ? (
-      <div
-        data-v2-item-type={props.itemType}
-        aria-description={props.statusLabel}
-        className={className}
-      >
+      <div data-v2-item-type={props.itemType} aria-description={statusLabel} className={className}>
         {content}
       </div>
     ) : (
@@ -418,7 +451,7 @@ export function SubagentCard(
         type="button"
         data-v2-item-type={props.itemType}
         aria-label={`Open ${props.title}`}
-        aria-description={props.statusLabel}
+        aria-description={statusLabel}
         onClick={() => props.onOpenThread(props.threadId!)}
         className={cn(
           className,
@@ -491,7 +524,7 @@ export function ImageGenerationCard(
           <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
             {props.title}
           </span>
-          <span className="shrink-0 text-2xs text-muted-foreground/85 tabular-nums">
+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
             {props.elapsed}
           </span>
         </span>
@@ -578,6 +611,8 @@ export function ResearchCard(
     /** "Researching…", a wait label, or the settled status. */
     readonly statusLabel: string;
     readonly modelLabel: string;
+    /** Auto picked the model it runs on. */
+    readonly autoPicked?: boolean | undefined;
     readonly elapsed: ReactNode;
     readonly threadId: ThreadId | null;
     readonly onOpenThread: (threadId: ThreadId) => void;
@@ -613,7 +648,7 @@ export function ResearchCard(
           <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
             {props.title}
           </span>
-          <span className="shrink-0 text-2xs text-muted-foreground/85 tabular-nums">
+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
             {props.elapsed}
           </span>
         </span>
@@ -640,6 +675,7 @@ export function ResearchCard(
               <span className="min-w-0 truncate">{detail}</span>
             </>
           ) : null}
+          {props.autoPicked ? <AutoTag /> : null}
         </span>
       </span>
       {props.threadId !== null ? (
@@ -680,9 +716,7 @@ export function ResearchCard(
       {working ? (
         <div className="mt-2 ps-10">
           {props.progress ? (
-            <p className="truncate text-2xs leading-snug text-muted-foreground/90">
-              {props.progress}
-            </p>
+            <p className="truncate text-2xs leading-snug text-muted-foreground">{props.progress}</p>
           ) : (
             <Skeleton aria-label="Researching" shape="pill" className="h-2.5 w-2/5" />
           )}
@@ -720,7 +754,7 @@ export function ResearchCard(
                 </Tooltip>
               ))}
               {hiddenSites > 0 ? (
-                <span className="text-2xs text-muted-foreground/80">+{hiddenSites}</span>
+                <span className="text-2xs text-muted-foreground">+{hiddenSites}</span>
               ) : null}
             </div>
           ) : null}

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
 import { makeThreadFixture } from "./test-fixtures";
-import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "./worktreeCleanup";
+import {
+  formatWorktreePathForDisplay,
+  getOrphanedWorktreePathForThread,
+  worktreeDeletionQuestion,
+} from "./worktreeCleanup";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
@@ -108,4 +112,16 @@ describe("formatWorktreePathForDisplay", () => {
     const result = formatWorktreePathForDisplay("/tmp/custom-worktrees/my-worktree/");
     expect(result).toBe("my-worktree");
   });
+});
+
+it("says what deleting a worktree takes along", () => {
+  const question = (uncommitted: number | null) =>
+    worktreeDeletionQuestion("/worktrees/thread", uncommitted).split("\n").slice(3);
+  expect(question(0)).toEqual(["Delete the worktree too?"]);
+  expect(question(1)).toEqual([
+    "1 file with uncommitted changes is deleted with it.",
+    "Delete the worktree too?",
+  ]);
+  expect(question(3)[0]).toBe("3 files with uncommitted changes are deleted with it.");
+  expect(question(null)[0]).toBe("SSHCode could not check it for uncommitted changes.");
 });

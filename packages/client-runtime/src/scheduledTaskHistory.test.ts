@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  emptyPlaceholdersLabel,
+  scheduledTaskRunResult,
+  webhookDeliveryTone,
+} from "./scheduledTaskHistory.ts";
+
+describe("scheduledTaskRunResult", () => {
+  it("says whether the run went out and how the agent finished", () => {
+    expect(scheduledTaskRunResult({ dispatchStatus: "dispatched", runStatus: "completed" })).toBe(
+      "Sent · completed",
+    );
+    expect(scheduledTaskRunResult({ dispatchStatus: "dispatched", runStatus: null })).toBe(
+      "Sent · No agent outcome yet",
+    );
+    expect(scheduledTaskRunResult({ dispatchStatus: "skipped", runStatus: null })).toBe(
+      "skipped · No agent outcome yet",
+    );
+  });
+});
+
+describe("webhook deliveries", () => {
+  it("separates requests the task refused by rule from ones that broke", () => {
+    expect(webhookDeliveryTone("accepted")).toBe("success");
+    expect(webhookDeliveryTone("expired")).toBe("warning");
+    expect(webhookDeliveryTone("rejected_signature")).toBe("error");
+    expect(webhookDeliveryTone("dispatch_failed")).toBe("error");
+  });
+
+  it("counts placeholders the request left empty", () => {
+    expect(emptyPlaceholdersLabel([])).toBeNull();
+    expect(emptyPlaceholdersLabel(["body.a"])).toBe("1 empty placeholder");
+    expect(emptyPlaceholdersLabel(["body.a", "query.b"])).toBe("2 empty placeholders");
+  });
+});

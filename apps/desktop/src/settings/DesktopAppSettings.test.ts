@@ -124,6 +124,8 @@ describe("DesktopSettings", () => {
     assert.deepEqual(
       DesktopAppSettings.resolveDefaultDesktopSettings("0.0.17-nightly.20260415.1"),
       {
+        chatWindows: [],
+        lastChatWindowBounds: null,
         linuxPasswordStore: "auto",
         localEnvironmentEnabled: true,
         mainWindowBounds: null,
@@ -154,6 +156,8 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          chatWindows: [],
+          lastChatWindowBounds: null,
           linuxPasswordStore: "gnome-libsecret",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -243,6 +247,61 @@ describe("DesktopSettings", () => {
     ),
   );
 
+  it.effect("comes back from a damaged settings file with what was set before", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* writeSettingsPatch({
+          serverExposureMode: "network-accessible",
+          tailscaleServePort: 8443,
+        });
+        const before = yield* settings.load;
+
+        yield* fileSystem.writeFileString(environment.desktopSettingsPath, '{"serverExpo');
+        assert.deepEqual(yield* settings.load, before);
+
+        // The next save, here of a moved window, must not write defaults over it either.
+        yield* settings.setMainWindowBounds({ x: 1, y: 2, width: 900, height: 700 }, false);
+        const after = yield* settings.load;
+        assert.equal(after.serverExposureMode, "network-accessible");
+        assert.equal(after.tailscaleServePort, 8443);
+      }),
+    ),
+  );
+
+  it.effect("does not bring back network access that was turned off since the start", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* writeSettingsPatch({ serverExposureMode: "network-accessible" });
+        yield* settings.load;
+        yield* settings.setServerExposureMode("local-only");
+        yield* fileSystem.writeFileString(environment.desktopSettingsPath, "");
+        assert.equal((yield* settings.load).serverExposureMode, "local-only");
+      }),
+    ),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps the settings of a file it may not read",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* writeSettingsPatch({ tailscaleServePort: 8443 });
+          yield* settings.load;
+          yield* fileSystem.chmod(environment.desktopSettingsPath, 0);
+          assert.equal((yield* settings.load).tailscaleServePort, 8443);
+        }),
+      ),
+  );
+
   it.effect("loads lenient persisted desktop settings JSON", () =>
     withSettings(
       Effect.gen(function* () {
@@ -262,6 +321,8 @@ describe("DesktopSettings", () => {
         );
 
         assert.deepEqual(yield* settings.load, {
+          chatWindows: [],
+          lastChatWindowBounds: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: { x: 120, y: 80, width: 1280, height: 900 },
@@ -275,6 +336,30 @@ describe("DesktopSettings", () => {
           wslOnly: false,
           wslDistro: null,
         } satisfies DesktopAppSettings.DesktopSettings);
+      }),
+    ),
+  );
+
+  it.effect("keeps chat windows across a restart and skips entries it cannot read", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const bounds = { x: -40, y: 80, width: 760, height: 860 };
+        const window = { environmentId: "mac", threadId: "one", bounds, keepOnTop: true };
+        assert.isTrue((yield* settings.setChatWindows([window], bounds)).changed);
+        assert.isFalse((yield* settings.setChatWindows([window], bounds)).changed);
+        const loaded = yield* settings.load;
+        assert.deepEqual(loaded.chatWindows, [window]);
+        assert.deepEqual(loaded.lastChatWindowBounds, bounds);
+
+        const text = yield* fileSystem.readFileString(environment.desktopSettingsPath);
+        yield* fileSystem.writeFileString(
+          environment.desktopSettingsPath,
+          text.replace(/"chatWindows":\s*\[/, '$&{"threadId":"no computer"},7,'),
+        );
+        assert.deepEqual((yield* settings.load).chatWindows, [window]);
       }),
     ),
   );
@@ -319,6 +404,8 @@ describe("DesktopSettings", () => {
           );
 
           assert.deepEqual(yield* settings.load, {
+            chatWindows: [],
+            lastChatWindowBounds: null,
             linuxPasswordStore: "auto",
             localEnvironmentEnabled: true,
             mainWindowBounds: null,
@@ -396,6 +483,8 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          chatWindows: [],
+          lastChatWindowBounds: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -425,6 +514,8 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          chatWindows: [],
+          lastChatWindowBounds: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -453,6 +544,8 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          chatWindows: [],
+          lastChatWindowBounds: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,

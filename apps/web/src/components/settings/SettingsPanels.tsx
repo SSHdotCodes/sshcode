@@ -17,7 +17,7 @@ import { SettingsGroup } from "./SettingsGroup";
 import { SettingsAdvanced } from "./SettingsAdvanced";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { NotificationSettings } from "./NotificationSettings";
-import { ArchiveX, CheckIcon, ChevronRightIcon, SettingsIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, SearchIcon, SettingsIcon, XIcon } from "lucide-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { CSSProperties, ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -68,7 +68,6 @@ import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
-import { IS_NIGHTLY_BUILD, NightlyMobileBetaRow } from "../NightlyMobileBeta";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import {
   canCheckForUpdate,
@@ -109,6 +108,7 @@ import {
 } from "./useScopedSettings";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { UnarchiveButton } from "./UnarchiveButton";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { HandoffBriefSettingsRows } from "./HandoffBriefSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
@@ -120,13 +120,18 @@ import {
 } from "../../modelSelection";
 import {
   applyProviderInstanceSettings,
+  deriveProviderEntriesByEnvironment,
   deriveProviderInstanceEntries,
   sortProviderInstanceEntries,
 } from "../../providerInstances";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { isMacPlatform } from "../../lib/utils";
-import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
-import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
+import { EMPTY_SERVER_PROVIDERS, environmentServerConfigsAtom } from "../../state/server";
+import { ChatAgentLogo, ChatRowPictureOf } from "../ChatRowPieces";
+import {
+  filterArchivedThreadGroups,
+  useArchivedThreadSnapshots,
+} from "../../lib/archivedThreadsState";
 import { archiveLoadNotice } from "@t3tools/client-runtime/state/threads";
 import { useEnvironments } from "../../state/environments";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
@@ -143,6 +148,7 @@ import {
 } from "../ui/dialog";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { ListState } from "../ui/list-state";
 import {
   DEFAULT_CODE_FONT_STACK,
@@ -167,6 +173,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Switch } from "../ui/switch";
 import { Checkbox } from "../ui/checkbox";
 import { ScopedSwitch } from "./ScopedSwitch";
+import { UsageRingsSettingRow } from "./UsageRingsSettingRow";
 import { useSidebarLayout } from "../sessionBoxes/sidebarLayout";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -316,9 +323,6 @@ function AboutVersionSection() {
   const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.desktopBridge);
   const selectedUpdateChannel = updateState?.channel ?? "latest";
   const selectedHostedAppChannel = hasDesktopBridge ? null : HOSTED_APP_CHANNEL;
-  // Show the beta app links as soon as someone picks Nightly, before the update installs.
-  const showNightlyMobileBeta =
-    IS_NIGHTLY_BUILD || (hasDesktopBridge && selectedUpdateChannel === "nightly");
 
   const handleUpdateChannelChange = useCallback(
     (channel: DesktopUpdateChannel) => {
@@ -596,7 +600,6 @@ function AboutVersionSection() {
           }
         />
       ) : null}
-      {showNightlyMobileBeta ? <NightlyMobileBetaRow /> : null}
       {hasDesktopBridge ? <CliCommandSettingsRow /> : null}
     </>
   );
@@ -657,7 +660,7 @@ export function useSettingsRestore(onRestored?: () => void) {
         : []),
       ...(settings.environmentIdentificationMode !==
       DEFAULT_UNIFIED_SETTINGS.environmentIdentificationMode
-        ? ["Environment identification"]
+        ? ["Computer label"]
         : []),
       ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
         ? ["Time format"]
@@ -714,6 +717,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.persistComposerContextStrip !==
       DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip
         ? ["Composer context"]
+        : []),
+      ...(settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth
+        ? ["Shared panel width"]
         : []),
       ...getChangedTypographySettingLabels(settings),
       ...(settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed
@@ -849,6 +855,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.websiteIconsEnabled,
       settings.responseStreamingMode,
       settings.persistComposerContextStrip,
+      settings.sharedPanelWidth,
       settings.backgroundCompactionEnabled,
       settings.keepIdleClaudeChatsWarm,
       settings.keepAwakeWhileAgentsWork,
@@ -960,6 +967,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       keepAwakeWhileWorking: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileWorking,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
+      sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth,
       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,
       diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
       diffLayout: DEFAULT_UNIFIED_SETTINGS.diffLayout,
@@ -1504,7 +1512,7 @@ export function AppearanceSettingsPanel() {
         <SettingsAdvanced
           id="advanced-interface"
           label="Advanced interface settings"
-          summary="Contrast, glass opacity, and environment labels"
+          summary="Contrast, glass opacity, and computer label"
           targetIds={[
             "setting-appearance-contrast",
             "setting-glass-opacity",
@@ -1615,7 +1623,7 @@ export function AppearanceSettingsPanel() {
                 settings.environmentIdentificationMode !==
                 DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE ? (
                   <SettingResetButton
-                    label="environment identification"
+                    label="computer label"
                     onClick={() =>
                       updateSettings({
                         environmentIdentificationMode: DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE,
@@ -1633,11 +1641,7 @@ export function AppearanceSettingsPanel() {
                     }
                   }}
                 >
-                  <SelectTrigger
-                    size="sm"
-                    className="w-full sm:w-40"
-                    aria-label="Environment identification"
-                  >
+                  <SelectTrigger size="sm" className="w-full sm:w-40" aria-label="Computer label">
                     <SelectValue>{ENVIRONMENT_IDENTIFICATION_LABELS[identification]}</SelectValue>
                   </SelectTrigger>
                   <SelectPopup align="end" alignItemWithTrigger={false}>
@@ -2602,7 +2606,7 @@ export function GeneralSettingsPanel() {
           control={
             !hasServerTargets ? (
               <span className="text-xs text-muted-foreground">
-                Connect an environment to choose its text generation model.
+                Connect a computer to choose its text generation model.
               </span>
             ) : !hasTextGenerationProvider ? (
               <span className="text-xs text-muted-foreground">
@@ -2768,7 +2772,7 @@ export function GeneralSettingsPanel() {
           serverScoped
           settingKeys={["balanceAccounts"]}
           {...searchableSetting("balance-accounts")}
-          description="With two accounts of one provider, new chats, subagents and scheduled tasks start on the one with the most left before its reset. Chats that already run stay on their account. Use only with accounts you own and are allowed to use under the provider's terms."
+          description="With two accounts of one provider, new chats, subagents and scheduled tasks start on the one with the most to spare before its reset, counting what already runs on each. Chats that already run stay on their account. Use only with accounts you own and are allowed to use under the provider's terms."
           control={
             <ScopedSwitch
               settingKeys={["balanceAccounts"]}
@@ -2811,7 +2815,7 @@ export function GeneralSettingsPanel() {
           serverScoped
           settingKeys={["providerIncidentsEnabled"]}
           {...searchableSetting("provider-incident-checks")}
-          description="While a chat is running, check public provider status feeds and mark open incidents. No account or machine details are sent."
+          description="While a chat is running, check public provider status feeds and mark open incidents. No account or computer details are sent."
           resetAction={
             settings.providerIncidentsEnabled !==
             DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled ? (
@@ -2843,7 +2847,7 @@ export function GeneralSettingsPanel() {
           description="Resume interrupted chats after an update, crash, or restart."
           status={
             !supportsRestartContinuation
-              ? "All selected connected environments must support restart continuation."
+              ? "Every selected computer needs an SSHCode that can continue after a restart."
               : undefined
           }
           resetAction={
@@ -2937,7 +2941,7 @@ export function GeneralSettingsPanel() {
                   <SelectItem hideIndicator value="advanced" disabled={!isEnvironmentScope}>
                     {isEnvironmentScope
                       ? BACKGROUND_ACTIVITY_PROFILE_OPTION_LABELS.advanced
-                      : `${BACKGROUND_ACTIVITY_PROFILE_OPTION_LABELS.advanced} (one environment)`}
+                      : `${BACKGROUND_ACTIVITY_PROFILE_OPTION_LABELS.advanced} (one computer)`}
                   </SelectItem>
                 </SelectPopup>
               </Select>
@@ -2990,21 +2994,18 @@ export function GeneralSettingsPanel() {
         {isElectron || HOSTED_APP_CHANNEL ? (
           <AboutVersionSection />
         ) : (
-          <>
-            <SettingsRow
-              id={searchableSetting("app-version").id}
-              title={<AboutVersionTitle />}
-              description="Current version of the application."
-            />
-            {IS_NIGHTLY_BUILD ? <NightlyMobileBetaRow /> : null}
-          </>
+          <SettingsRow
+            id={searchableSetting("app-version").id}
+            title={<AboutVersionTitle />}
+            description="Current version of the application."
+          />
         )}
         <SettingsRow
           {...searchableSetting("diagnostics")}
           description={
             isEnvironmentScope
-              ? "Inspect processes, resource use, and logs on this environment."
-              : "Inspect processes, resource use, and logs on one environment at a time."
+              ? "Inspect processes, resource use, and logs on this computer."
+              : "Inspect processes, resource use, and logs on one computer at a time."
           }
           control={
             <Button
@@ -3067,7 +3068,7 @@ export function ChatsSettingsPanel() {
       <SettingsSection id="chats-sidebar" title="Sidebar">
         <SettingsRow
           {...searchableSetting("project-grouping")}
-          description="Combine matching repositories across environments."
+          description="Show the same repository on several computers as one project."
           resetAction={
             settings.sidebarProjectGroupingMode !==
             DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ? (
@@ -3143,6 +3144,7 @@ export function ChatsSettingsPanel() {
         <SessionBoxesSettingRow />
         <ChatRowDetailsSettingRow />
         <ChatListTabsSettingRow />
+        <UsageRingsSettingRow />
         <SettingsRow
           {...searchableSetting("working-shelf")}
           description="Fold working chats into a Working section. They return to the top when they need you."
@@ -3244,7 +3246,7 @@ export function ChatsSettingsPanel() {
         <SettingsRow
           {...searchableSetting("follow-up-behavior")}
           description={
-            "Steer follows the agent’s native timing and queues when unavailable. Queue waits for the turn to finish. " +
+            "Steer follows the agent’s native timing and queues when unavailable. Queue waits for the turn to finish. Your phone and computers share this choice. " +
             (settings.sendShortcut === "mod-enter-multiline"
               ? `Press ${modifierLabel} + Enter for single-line prompts or ${modifierLabel} + Shift + Enter for multiline prompts to do the opposite for one message.`
               : `Press ${modifierLabel}${settings.sendShortcut === "mod-enter" ? " + Shift" : ""} + Enter to do the opposite for one message.`)
@@ -3368,6 +3370,31 @@ export function ChatsSettingsPanel() {
                   updateSettings({ persistComposerContextStrip: Boolean(checked) })
                 }
                 aria-label="Keep composer context visible in active chats"
+              />
+            }
+          />
+          <SettingsRow
+            {...searchableSetting("shared-panel-width")}
+            description="Use one right panel width across all chats instead of remembering each chat separately."
+            resetAction={
+              settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth ? (
+                <SettingResetButton
+                  label="shared panel width"
+                  onClick={() =>
+                    updateSettings({
+                      sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={settings.sharedPanelWidth}
+                onCheckedChange={(checked) =>
+                  updateSettings({ sharedPanelWidth: Boolean(checked) })
+                }
+                aria-label="Share right panel width across all chats"
               />
             }
           />
@@ -3957,6 +3984,8 @@ export function ArchivedThreadsPanel() {
   const nowMs = useNowMinuteMs();
   const { scope } = useSettingsScope();
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const {
     snapshots: archivedSnapshots,
     failedEnvironmentIds: failedArchiveEnvironmentIds,
@@ -3964,6 +3993,17 @@ export function ArchivedThreadsPanel() {
     refresh: refreshArchivedThreads,
   } = useArchivedThreadSnapshots(scope.environmentIds);
   const { environments } = useEnvironments();
+  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  // Archived rows carry the agent's logo and the chat's picture, as in the sidebar.
+  const providerEntriesByEnvironment = useMemo(
+    () =>
+      deriveProviderEntriesByEnvironment(
+        [...serverConfigs].map(
+          ([environmentId, config]) => [environmentId, config.providers, config.settings] as const,
+        ),
+      ),
+    [serverConfigs],
+  );
   // A computer that is asleep or out of reach is not an error: it gets one quiet line.
   const archiveNotice = useMemo(
     () =>
@@ -4030,6 +4070,21 @@ export function ArchivedThreadsPanel() {
     return groups;
   }, [archivedSnapshots, scope]);
 
+  const environmentLabels = useMemo(
+    () =>
+      new Map(environments.map((environment) => [environment.environmentId, environment.label])),
+    [environments],
+  );
+  const filteredArchivedGroups = useMemo(
+    () => filterArchivedThreadGroups(archivedGroups, searchQuery, environmentLabels),
+    [archivedGroups, environmentLabels, searchQuery],
+  );
+  const hasSearchQuery = searchQuery.trim().length > 0;
+  const totalArchivedCount = useMemo(
+    () => archivedGroups.reduce((count, group) => count + group.threads.length, 0),
+    [archivedGroups],
+  );
+
   const handleArchivedThreadContextMenu = useCallback(
     async (
       threadRef: ScopedThreadRef,
@@ -4085,7 +4140,46 @@ export function ArchivedThreadsPanel() {
 
   return (
     <SettingsPageContainer>
-      {archivedGroups.length === 0 ? (
+      {totalArchivedCount > 0 || hasSearchQuery ? (
+        <div className="mb-3">
+          <InputGroup>
+            <InputGroupAddon align="inline-start">
+              <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
+            </InputGroupAddon>
+            <InputGroupInput
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && searchQuery.length > 0) {
+                  event.preventDefault();
+                  setSearchQuery("");
+                }
+              }}
+              placeholder="Search archived chats"
+              aria-label="Search archived chats"
+            />
+            {searchQuery.length > 0 ? (
+              <InputGroupAddon align="inline-end">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setSearchQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <XIcon className="size-3.5" />
+                </Button>
+              </InputGroupAddon>
+            ) : null}
+          </InputGroup>
+        </div>
+      ) : null}
+      {filteredArchivedGroups.length === 0 ? (
         <SettingsSection
           id={isLoadingArchive ? undefined : searchableSetting("archive").id}
           title={searchableSetting("archive").title}
@@ -4095,21 +4189,31 @@ export function ArchivedThreadsPanel() {
             title={
               isLoadingArchive
                 ? "Loading archived chats…"
-                : archiveError
-                  ? "Could not load archived chats"
-                  : "No archived chats"
+                : hasSearchQuery
+                  ? "No matching archived chats"
+                  : archiveError
+                    ? "Could not load archived chats"
+                    : "No archived chats"
             }
             description={
               isLoadingArchive
-                ? "Checking connected environments."
-                : (archiveError ??
-                  archiveNotice.offline ??
-                  "Chats you archive will appear here. You can restore them anytime.")
+                ? "Checking connected computers."
+                : hasSearchQuery
+                  ? "Try a different title, project, path, or computer name."
+                  : (archiveError ??
+                    archiveNotice.offline ??
+                    "Chats you archive will appear here. You can restore them anytime.")
             }
-          />
+          >
+            {hasSearchQuery ? (
+              <Button type="button" variant="outline" size="xs" onClick={() => setSearchQuery("")}>
+                Clear search
+              </Button>
+            ) : null}
+          </ListState>
         </SettingsSection>
       ) : (
-        archivedGroups.map(({ project, threads: projectThreads }, index) => (
+        filteredArchivedGroups.map(({ project, threads: projectThreads }, index) => (
           <SettingsSection
             key={`${project.environmentId}:${project.id}`}
             id={index === 0 ? searchableSetting("archive").id : undefined}
@@ -4146,7 +4250,12 @@ export function ArchivedThreadsPanel() {
                     }
                   })();
                 }}
-                title={displayThreadTitle(thread.title)}
+                title={
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <ChatRowPictureOf thread={thread} now={nowMs} size={22} />
+                    <span className="min-w-0">{displayThreadTitle(thread.title)}</span>
+                  </span>
+                }
                 description={
                   <>
                     Archived {formatRelativeTimeLabel(thread.archivedAt ?? thread.createdAt, nowMs)}
@@ -4155,33 +4264,38 @@ export function ArchivedThreadsPanel() {
                   </>
                 }
                 control={
-                  thread.source.movedTo !== undefined ? (
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      render={
-                        <Link
-                          to="/$environmentId/$threadId"
-                          params={{ environmentId: thread.environmentId, threadId: thread.id }}
-                        />
-                      }
-                    >
-                      Open chat
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      className="shrink-0"
-                      onClick={() => {
-                        void (async () => {
+                  <span className="flex items-center justify-end gap-3">
+                    {providerEntriesByEnvironment.has(thread.environmentId) ? (
+                      <ChatAgentLogo
+                        thread={thread}
+                        providerEntryByInstanceId={providerEntriesByEnvironment.get(
+                          thread.environmentId,
+                        )!}
+                        column
+                      />
+                    ) : null}
+                    {thread.source.movedTo !== undefined ? (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        render={
+                          <Link
+                            to="/$environmentId/$threadId"
+                            params={{ environmentId: thread.environmentId, threadId: thread.id }}
+                          />
+                        }
+                      >
+                        Open chat
+                      </Button>
+                    ) : (
+                      <UnarchiveButton
+                        unarchive={async () => {
                           const result = await unarchiveThread(
                             scopeThreadRef(thread.environmentId, thread.id),
                           );
                           if (result._tag === "Success") {
                             refreshArchivedThreads();
-                            return;
+                            return true;
                           }
                           if (!isAtomCommandInterrupted(result)) {
                             const error = squashAtomCommandFailure(result);
@@ -4194,13 +4308,11 @@ export function ArchivedThreadsPanel() {
                               }),
                             );
                           }
-                        })();
-                      }}
-                    >
-                      <ArchiveX className="size-3.5" />
-                      <span>Unarchive</span>
-                    </Button>
-                  )
+                          return false;
+                        }}
+                      />
+                    )}
+                  </span>
                 }
               />
             ))}
@@ -4269,7 +4381,7 @@ function ChatRowDetailsSettingRow() {
         ) : null
       }
     >
-      <div className="grid grid-cols-1 gap-x-6 gap-y-2 pb-3 pt-1 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-x-6 gap-y-2 pt-2.5 pb-2 sm:grid-cols-2">
         {chatRowDetailsFor("web").map((detail) => (
           <label
             key={detail.id}
@@ -4300,7 +4412,7 @@ function ChatListTabsSettingRow() {
   return (
     <SettingsRow
       {...searchableSetting("chat-list-tabs")}
-      description="Show tabs for your folders above the chat list"
+      description="Show tabs for your folders above the chat list."
       resetAction={
         enabled === false && canWrite ? (
           <SettingResetButton

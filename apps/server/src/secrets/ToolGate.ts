@@ -38,7 +38,7 @@ type ModelGrant = Endpoint & {
   responses: Set<NodeHttp.ServerResponse>;
   once?: { until: number; used: boolean; timeout: ReturnType<typeof NodeTimers.setTimeout> };
 };
-type AuthHeader = "authorization" | "x-api-key" | "x-goog-api-key";
+type AuthHeader = "authorization" | "x-api-key" | "x-goog-api-key" | "xi-api-key";
 type ParsedAuth = { readonly token: string; readonly header: AuthHeader };
 
 function extractAuth(req: NodeHttp.IncomingMessage): ParsedAuth | undefined {
@@ -46,10 +46,17 @@ function extractAuth(req: NodeHttp.IncomingMessage): ParsedAuth | undefined {
   const rawAuth = req.headers.authorization;
   if (Array.isArray(rawAuth)) return undefined;
   if (typeof rawAuth === "string") {
-    const match = rawAuth.match(/^Bearer ([0-9a-f]{64})$/i);
+    // SDKs send the handle in their provider's own form: fal's `Key` and
+    // W&B's Basic `api:<key>` as well as Bearer.
+    const basic = /^Basic ([A-Za-z0-9+/]+={0,2})$/i.exec(rawAuth)?.[1];
+    const match =
+      /^(?:Bearer|Key) ([0-9a-f]{64})$/i.exec(rawAuth) ??
+      (basic === undefined
+        ? null
+        : /^api:([0-9a-f]{64})$/i.exec(Buffer.from(basic, "base64").toString("latin1")));
     if (match) found.push({ token: match[1]!.toLowerCase(), header: "authorization" });
   }
-  for (const header of ["x-api-key", "x-goog-api-key"] as const) {
+  for (const header of ["x-api-key", "x-goog-api-key", "xi-api-key"] as const) {
     const raw = req.headers[header];
     if (raw === undefined) continue;
     if (Array.isArray(raw)) return undefined;

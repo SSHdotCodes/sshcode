@@ -672,22 +672,28 @@ class LocalFileSpan implements Tracer.Span {
   private readonly delegate: Tracer.Span;
   private readonly push: (record: EffectTraceRecord) => void;
   private readonly isRoutine: (span: LocalFileSpan, durationNanos: bigint) => boolean;
+  private readonly deferRedaction: boolean;
+  private readonly hasExternalDelegate: boolean;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
     delegate: Tracer.Span,
     push: (record: EffectTraceRecord) => void,
     isRoutine: (span: LocalFileSpan, durationNanos: bigint) => boolean = () => false,
+    deferRedaction = false,
+    hasExternalDelegate = true,
   ) {
     this.delegate = delegate;
     this.push = push;
     this.isRoutine = isRoutine;
+    this.deferRedaction = deferRedaction;
+    this.hasExternalDelegate = hasExternalDelegate;
     this.name = delegate.name;
     this.spanId = delegate.spanId;
     this.traceId = delegate.traceId;
     this.parent = options.parent;
     this.annotations = options.annotations;
-    this.links = [...options.links];
+    this.links = options.links.length === 0 ? [] : [...options.links];
     this.sampled = delegate.sampled;
     this.kind = delegate.kind;
     this.status = {
@@ -699,11 +705,22 @@ class LocalFileSpan implements Tracer.Span {
   }
 
   end(endTime: bigint, exit: Exit.Exit<unknown, unknown>): void {
+    const isSuccess = ExitRuntime.isSuccess(exit);
+    const shouldEmit =
+      this.sampled && !(isSuccess && this.isRoutine(this, endTime - this.status.startTime));
+    if (!shouldEmit && !this.hasExternalDelegate) {
+      this.status = {
+        _tag: "Ended",
+        startTime: this.status.startTime,
+        endTime,
+        exit: ExitRuntime.void,
+      };
+      this.delegate.end(endTime, ExitRuntime.void);
+      return;
+    }
     // Cached lookup fibers retain parent spans. Traces need success status, not result payloads.
-    let traceExit: Exit.Exit<unknown, unknown> = ExitRuntime.isSuccess(exit)
-      ? ExitRuntime.void
-      : exit;
-    if (ExitRuntime.isFailure(exit)) {
+    let traceExit: Exit.Exit<unknown, unknown> = isSuccess ? ExitRuntime.void : exit;
+    if (!isSuccess) {
       const pretty = Cause.pretty(exit.cause);
       const safe = redactHttpUrl(pretty);
       if (safe !== pretty) traceExit = ExitRuntime.die(new Error(safe));
@@ -716,15 +733,25 @@ class LocalFileSpan implements Tracer.Span {
     };
     this.delegate.end(endTime, traceExit);
 
-    if (
-      this.sampled &&
-      !(ExitRuntime.isSuccess(exit) && this.isRoutine(this, endTime - this.status.startTime))
-    ) {
+    if (shouldEmit) {
+      if (this.deferRedaction && this.attributes.size > 0) {
+        for (const [key, value] of this.attributes) {
+          const safeValue =
+            key === TOOL_PARAMETERS_ATTRIBUTE
+              ? redactToolParameters(value)
+              : redactHttpAttribute(key, value);
+          if (safeValue !== value) this.attributes.set(key, safeValue);
+        }
+      }
       this.push(spanToTraceRecord(this));
     }
   }
 
   attribute(key: string, value: unknown): void {
+    if (this.deferRedaction) {
+      this.attributes.set(key, value);
+      return;
+    }
     const safeValue =
       key === TOOL_PARAMETERS_ATTRIBUTE
         ? redactToolParameters(value)
@@ -773,6 +800,7 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
       ...(options.onFlush ? { onFlush: options.onFlush } : {}),
     }));
 
+  const hasExternalDelegate = options.delegate !== undefined;
   const delegate =
     options.delegate ??
     Tracer.make({
@@ -786,20 +814,33 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   return Tracer.make({
     span(spanOptions) {
-      const safeOptions = {
-        ...spanOptions,
-        name: redactHttpUrl(spanOptions.name),
-        links: spanOptions.links.map((link) => ({
-          ...link,
-          attributes: Object.fromEntries(
-            Object.entries(link.attributes).map(([key, value]) => [
-              key,
-              redactHttpAttribute(key, value),
-            ]),
-          ),
-        })),
-      };
-      return new LocalFileSpan(safeOptions, delegate.span(safeOptions), sink.push, isRoutine);
+      const safeName = redactHttpUrl(spanOptions.name);
+      const safeLinks =
+        spanOptions.links.length === 0
+          ? spanOptions.links
+          : spanOptions.links.map((link) => ({
+              ...link,
+              attributes: Object.fromEntries(
+                Object.entries(link.attributes).map(([key, value]) => [
+                  key,
+                  redactHttpAttribute(key, value),
+                ]),
+              ),
+            }));
+      const safeOptions =
+        safeName === spanOptions.name && safeLinks === spanOptions.links
+          ? spanOptions
+          : { ...spanOptions, name: safeName, links: safeLinks };
+      const deferRedaction =
+        !hasExternalDelegate && routineMaxNanos > 0n && routineNames.has(safeName);
+      return new LocalFileSpan(
+        safeOptions,
+        delegate.span(safeOptions),
+        sink.push,
+        isRoutine,
+        deferRedaction,
+        hasExternalDelegate,
+      );
     },
     ...(delegate.context ? { context: delegate.context } : {}),
   });

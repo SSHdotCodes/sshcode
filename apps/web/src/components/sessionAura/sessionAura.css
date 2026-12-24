@@ -9,6 +9,7 @@
  * --aura is the chat's color (its picture's, a pick, or its box hue); --aura-2 and --aura-3
  * add depth. Accent details leave the main wash at its original hue.
  * --aura-cycle scales every duration: each chat has its own tempo, and working is faster.
+ * Loops last whole tenths of a second, so their steps fall together (`pace` in appAttention).
  * --lx/--ly place the chat's light source.
  */
 
@@ -115,10 +116,17 @@ html:not(.dark) [data-session-aura][data-presence="rest"][data-tone="unread"] {
 
 [data-session-aura] > *,
 [data-aura~="live"] > *,
+[data-aura~="blend"] > *,
 [data-session-aura] [data-aura~="star"] {
   position: absolute;
   display: block;
   pointer-events: none;
+}
+
+/* Additive layers share one blend pass instead of creating a GPU render surface per spark. */
+[data-aura~="blend"] {
+  inset: 0;
+  mix-blend-mode: var(--aura-blend);
 }
 
 /* Text over a playing effect keeps a soft shadow so titles and times stay readable. */
@@ -186,8 +194,7 @@ html:not(.dark) [data-chat-look-preview] {
     color-mix(in oklch, var(--aura) 14%, transparent) 42%,
     transparent
   );
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-breathe-light calc(5.5s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-breathe-light round(5.5s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 @keyframes aura-breathe-light {
@@ -214,8 +221,8 @@ html:not(.dark) [data-chat-look-preview] {
     color-mix(in oklch, var(--aura-hot) 20%, transparent) 50%,
     transparent 85%
   );
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-sheen calc(18s * var(--aura-cycle)) ease-in-out var(--sheen-d) infinite;
+  animation: aura-sheen round(18s * var(--aura-cycle), 0.1s) ease-in-out round(var(--sheen-d), 0.1s)
+    infinite;
 }
 
 html:not(.dark) [data-aura~="sheen"] {
@@ -258,7 +265,7 @@ html:not(.dark) [data-aura~="sheen"] {
 }
 
 [data-session-aura][data-tone="working"] [data-aura~="rim"] {
-  animation: aura-rim-pulse calc(1.9s * var(--aura-tempo, 1)) ease-in-out infinite alternate;
+  animation: aura-rim-pulse round(1.9s * var(--aura-tempo, 1), 0.1s) ease-in-out infinite alternate;
 }
 
 @keyframes aura-rim-pulse {
@@ -317,9 +324,8 @@ html:not(.dark) [data-aura~="sheen"] {
   opacity: 0.12;
   /* Soft edges, and a logo's dark backdrop adds no light. */
   mask-image: radial-gradient(closest-side, #000 50%, transparent);
-  mix-blend-mode: var(--aura-blend);
   filter: saturate(0.85);
-  animation: aura-float calc(9s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-float round(9s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 html:not(.dark) [data-aura~="emblem"] {
@@ -344,8 +350,8 @@ html:not(.dark) [data-aura~="emblem"] {
   overflow: visible;
   opacity: 0;
   filter: drop-shadow(0 0 2px var(--aura));
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-crackle calc(2.4s * var(--aura-cycle)) steps(1, end) var(--d) infinite;
+  animation: aura-crackle round(2.4s * var(--aura-cycle), 0.1s) steps(1, end) round(var(--d), 0.1s)
+    infinite;
 }
 
 [data-aura~="crackle"] path {
@@ -394,8 +400,7 @@ html:not(.dark) [data-aura~="emblem"] {
     color-mix(in oklch, var(--aura) 28%, transparent) 55%,
     transparent
   );
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-flash calc(7s * var(--aura-cycle)) linear var(--d) infinite;
+  animation: aura-flash round(7s * var(--aura-cycle), 0.1s) linear round(var(--d), 0.1s) infinite;
 }
 
 [data-aura~="bolt"] {
@@ -404,8 +409,7 @@ html:not(.dark) [data-aura~="emblem"] {
   height: 100%;
   overflow: visible;
   opacity: 0;
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-strike calc(7s * var(--aura-cycle)) linear var(--d) infinite;
+  animation: aura-strike round(7s * var(--aura-cycle), 0.1s) linear round(var(--d), 0.1s) infinite;
 }
 
 [data-aura~="bolt"] path {
@@ -509,8 +513,8 @@ html:not(.dark) [data-aura~="emblem"] {
     color-mix(in oklch, var(--c) 40%, transparent),
     transparent
   );
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-sway calc(var(--t) * var(--aura-cycle)) ease-in-out var(--d) infinite alternate;
+  animation: aura-sway round(var(--t) * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s)
+    infinite alternate;
 }
 
 [data-aura~="ribbon-1"] {
@@ -546,8 +550,7 @@ html:not(.dark) [data-aura~="emblem"] {
     transparent 15px calc(21px * var(--aura-spacing, 1))
   );
   mask-image: radial-gradient(42% 75% at var(--lx) 38%, #000, transparent 100%);
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-rays calc(8s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-rays round(8s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 @keyframes aura-rays {
@@ -573,8 +576,8 @@ html:not(.dark) [data-aura~="emblem"] {
     color-mix(in oklch, var(--c) 55%, transparent),
     transparent 78%
   );
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-drift calc(var(--t) * var(--aura-cycle)) ease-in-out var(--d) infinite alternate;
+  animation: aura-drift round(var(--t) * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s)
+    infinite alternate;
 }
 
 [data-aura~="cloud-1"] {
@@ -602,11 +605,11 @@ html:not(.dark) [data-aura~="emblem"] {
 
 [data-aura~="stars"] {
   inset: 0;
-  animation: aura-twinkle calc(4.2s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-twinkle round(4.2s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 [data-aura~="stars-b"] {
-  animation-duration: calc(5.4s * var(--aura-cycle));
+  animation-duration: round(5.4s * var(--aura-cycle), 0.1s);
   animation-delay: -2.6s;
 }
 
@@ -644,8 +647,8 @@ html:not(.dark) [data-aura~="emblem"] {
     ),
     linear-gradient(90deg, transparent, var(--aura-core), transparent) center / 100% 1px no-repeat,
     linear-gradient(transparent, var(--aura-core), transparent) center / 1px 100% no-repeat;
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-flare calc(3.6s * var(--aura-cycle)) ease-in-out var(--d) infinite alternate;
+  animation: aura-flare round(3.6s * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s)
+    infinite alternate;
 }
 
 @keyframes aura-flare {
@@ -667,8 +670,7 @@ html:not(.dark) [data-aura~="emblem"] {
   border-radius: 1px;
   opacity: 0;
   background: linear-gradient(90deg, transparent, var(--aura-core) 80%, var(--aura-hot));
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-meteor calc(11s * var(--aura-cycle)) ease-in var(--d) infinite;
+  animation: aura-meteor round(11s * var(--aura-cycle), 0.1s) ease-in round(var(--d), 0.1s) infinite;
 }
 
 @keyframes aura-meteor {
@@ -702,7 +704,7 @@ html:not(.dark) [data-aura~="emblem"] {
       transparent
     ),
     linear-gradient(to top, color-mix(in oklch, var(--aura) 18%, transparent), transparent);
-  animation: aura-breathe calc(3.6s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-breathe round(3.6s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 @keyframes aura-breathe {
@@ -729,8 +731,8 @@ html:not(.dark) [data-aura~="emblem"] {
     transparent 72%
   );
   box-shadow: 0 0 calc(var(--s) * 1.6) color-mix(in oklch, var(--c) 70%, transparent);
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-rise calc(var(--t) * var(--aura-cycle)) ease-out var(--d) infinite;
+  animation: aura-rise round(var(--t) * var(--aura-cycle), 0.1s) ease-out round(var(--d), 0.1s)
+    infinite;
 }
 
 [data-aura~="ember-alt"] {
@@ -781,7 +783,7 @@ html:not(.dark) [data-aura~="emblem"] {
 }
 
 [data-aura~="sheet"] {
-  animation-duration: calc(13s * var(--aura-cycle));
+  animation-duration: round(13s * var(--aura-cycle), 0.1s);
 }
 
 [data-aura~="rain"] {
@@ -792,7 +794,7 @@ html:not(.dark) [data-aura~="emblem"] {
   background-color: var(--aura-core);
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='46' height='40'%3E%3Cg stroke='white' stroke-width='1.1' stroke-linecap='round'%3E%3Cpath d='M9 2l-2 9M31 13l-2 9M20 26l-2 9M42 31l-1.6 7'/%3E%3C/g%3E%3C/svg%3E");
   mask-repeat: repeat;
-  animation: aura-fall calc(var(--t) * var(--aura-cycle)) linear infinite;
+  animation: aura-fall round(var(--t) * var(--aura-cycle), 0.1s) linear infinite;
 }
 
 [data-flip] [data-aura~="rain"] {
@@ -832,7 +834,7 @@ html:not(.dark) [data-aura~="emblem"] {
   bottom: 0;
   width: 200%;
   height: 100%;
-  animation: aura-slide calc(var(--t) * var(--aura-cycle)) linear infinite;
+  animation: aura-slide round(var(--t) * var(--aura-cycle), 0.1s) linear infinite;
 }
 
 [data-flip] [data-aura~="wave"] {
@@ -882,8 +884,8 @@ html:not(.dark) [data-aura~="emblem"] {
   border-radius: 2px;
   opacity: 0;
   background: radial-gradient(closest-side, var(--aura-hot), transparent);
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-glint calc(var(--t) * var(--aura-cycle)) ease-in-out var(--d) infinite;
+  animation: aura-glint round(var(--t) * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s)
+    infinite;
 }
 
 @keyframes aura-glint {
@@ -918,8 +920,8 @@ html:not(.dark) [data-aura~="emblem"] {
   text-shadow: 0 0 4px var(--aura);
   opacity: 0;
   mask-image: linear-gradient(to bottom, transparent, #000 70%);
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-glyph-fall calc(var(--t) * var(--aura-cycle)) linear var(--d) infinite;
+  animation: aura-glyph-fall round(var(--t) * var(--aura-cycle), 0.1s) linear round(var(--d), 0.1s)
+    infinite;
 }
 
 [data-aura~="glyphs-alt"] {
@@ -964,10 +966,10 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
     transparent 75%
   );
   box-shadow: 0 0 calc(var(--s) * 2.6) color-mix(in oklch, var(--c) 80%, transparent);
-  mix-blend-mode: var(--aura-blend);
   animation:
-    aura-wander calc(var(--t) * var(--aura-cycle)) ease-in-out var(--d) infinite,
-    aura-blink calc(var(--blink) * var(--aura-cycle)) ease-in-out var(--d) infinite alternate;
+    aura-wander round(var(--t) * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s) infinite,
+    aura-blink round(var(--blink) * var(--aura-cycle), 0.1s) ease-in-out round(var(--d), 0.1s)
+      infinite alternate;
 }
 
 [data-aura~="firefly-alt"] {
@@ -1017,8 +1019,7 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
   );
   mask-image: radial-gradient(closest-side, #000 20%, rgb(0 0 0 / 0.5) 55%, transparent);
   opacity: 0.22;
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-spin calc(16s * var(--aura-cycle)) linear infinite;
+  animation: aura-spin round(16s * var(--aura-cycle), 0.1s) linear infinite;
 }
 
 [data-flip] [data-aura~="prism-spin"] {
@@ -1041,8 +1042,7 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
     transparent 28px calc(46px * var(--aura-spacing, 1))
   );
   mask-image: radial-gradient(50% 80% at var(--lx) 50%, #000, transparent);
-  mix-blend-mode: var(--aura-blend);
-  animation: aura-bands calc(7s * var(--aura-cycle)) ease-in-out infinite alternate;
+  animation: aura-bands round(7s * var(--aura-cycle), 0.1s) ease-in-out infinite alternate;
 }
 
 @keyframes aura-bands {
@@ -1087,7 +1087,6 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
     var(--aura-core)
   );
   opacity: 0.6;
-  mix-blend-mode: var(--aura-blend);
 }
 
 [data-aura~="plane"] {
@@ -1118,7 +1117,7 @@ html:not(.dark) [data-aura~="glyphs-alt"] {
       color-mix(in oklch, var(--aura-2) 42%, transparent) 0 1px,
       transparent 1px 18px
     );
-  animation: aura-roll calc(1.6s * var(--aura-cycle)) linear infinite;
+  animation: aura-roll round(1.6s * var(--aura-cycle), 0.1s) linear infinite;
 }
 
 @keyframes aura-roll {

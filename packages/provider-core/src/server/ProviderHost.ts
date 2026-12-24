@@ -54,6 +54,12 @@ export class ProviderHost extends Context.Service<
   ProviderHost,
   {
     readonly paths: ProviderHostPaths;
+    /** Machine-specific instructions when the harness does not load them from its home. */
+    readonly machineInstructions?: (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      agentId?: string,
+    ) => string | undefined;
     readonly prepareChatEnvironment?: (
       input: ChatEnvironmentInput,
     ) => Effect.Effect<NodeJS.ProcessEnv, ProviderAdapterProtocolError, Scope.Scope>;
@@ -68,8 +74,14 @@ export class ProviderHost extends Context.Service<
       /** Changes buffered from the moment the scoped subscription is acquired. */
       readonly subscribe: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
     };
-    /** Waits until the server can serve connections before automatic provider checks start. */
+    /** Completes when a provider may start its first automatic check; the host spreads them out. */
     readonly initialProbeReady?: Effect.Effect<void>;
+    /** Bounds concurrent background provider checks so startup/periodic waves never spawn all agents at once. */
+    readonly withBackgroundProbePermit?: <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    /** In `[0, 1)`: how much sooner a provider's first timed check comes, so they don't all come at once. */
+    readonly nextPeriodicProbeOffsetFraction?: () => number;
     /** Whether background work for `scope` should run now (client demand and host power). */
     readonly shouldRunBackgroundWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
     /**

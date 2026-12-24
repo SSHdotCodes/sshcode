@@ -15,8 +15,8 @@ import {
 /**
  * The server stops mid-command and its event stream ends with no execution
  * end. T3 reconnects to the restarted server, finds the session idle with no
- * outcome, backfills the shell call the history shows cancelled, and ends the
- * turn as interrupted. The next turn runs on the same session.
+ * outcome, backfills the shell call the history shows cancelled, and fails the
+ * turn, since nobody stopped it. The next turn runs on the same session.
  */
 export function assertOpenCode2ResumeAfterRestartOutput(
   result: OrchestratorV2ScenarioResult,
@@ -26,7 +26,7 @@ export function assertOpenCode2ResumeAfterRestartOutput(
     result,
     transcript,
     runCount: 2,
-    runStatuses: ["interrupted", "completed"],
+    runStatuses: ["failed", "completed"],
   });
   const projection = projectionFor(result, transcript.scenario);
   assertSemanticProjectionIntegrity(projection);
@@ -43,7 +43,7 @@ export function assertOpenCode2ResumeAfterRestartOutput(
   assert.deepInclude(shell, { status: "failed", input: "sleep 25 && echo RESUMED" });
   assert.deepEqual(
     projection.providerTurns.map((turn) => turn.status),
-    ["interrupted", "completed"],
+    ["failed", "completed"],
   );
   const reply = projection.turnItems.find(
     (item) => item.type === "assistant_message" && item.runId === second?.id,

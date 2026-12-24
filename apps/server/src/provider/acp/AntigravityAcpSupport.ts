@@ -9,7 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { audioMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 import { GENERIC_MIME_TYPES } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+import { fileMimeType, videoMimeType } from "@t3tools/shared/video";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -134,6 +134,17 @@ export function antigravityGlobalMcpServers(
     },
   );
 }
+
+/**
+ * `agy acp` 1.5.27+ accepts embedded `resource` blocks with a base64 `blob` for
+ * video, audio, image, and PDF (google-antigravity/antigravity-cli#2039). It names itself
+ * "Antigravity ACP Server"; the bundled "antigravity-acp" runtime is a separate program.
+ */
+export const antigravitySupportsEmbeddedMedia = (
+  agentInfo: EffectAcpSchema.InitializeResponse["agentInfo"],
+): boolean =>
+  agentInfo?.name === "Antigravity ACP Server" &&
+  isAntigravityReleaseAtLeast(agentInfo.version, [1, 5, 27]);
 
 /** Older ACP builds keep the compact eager declarations. */
 export const antigravitySupportsMcpDiscovery = (
@@ -309,23 +320,28 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     const explicit = Boolean(input.model) && input.model !== ANTIGRAVITY_DEFAULT_MODEL;
     if (resolved === undefined || (!explicit && resolved === current)) return current;
     const options = antigravityModelOptions(configOptions);
-    const legacyFamily = options.some((option) => option.value === resolved)
-      ? undefined
-      : legacyAntigravityFamily(configOptions, resolved);
-    if (legacyFamily !== undefined) {
+    if (!options.some((option) => option.value === resolved)) {
+      const legacyFamily = legacyAntigravityFamily(configOptions, resolved);
+      const unavailable = EffectAcpErrors.AcpRequestError.invalidParams(
+        `Antigravity model '${resolved}' is unavailable for this Google account. Select an available model.`,
+      );
+      // A session without any models is not ready yet; the caller tries again.
+      if (options.length === 0) return yield* Effect.fail(input.mapError(unavailable));
+      // An open session keeps the list it started with, so agy decides on models added since.
       yield* input.runtime
         .setConfigOption("model", resolved, { allowUnlistedValue: true })
-        .pipe(Effect.mapError(input.mapError));
-      return legacyFamily;
-    }
-    if (!options.some((option) => option.value === resolved)) {
-      return yield* Effect.fail(
-        input.mapError(
-          EffectAcpErrors.AcpRequestError.invalidParams(
-            `Antigravity model '${resolved}' is unavailable for this Google account. Select an available model.`,
+        .pipe(
+          Effect.mapError((error) =>
+            input.mapError(
+              legacyFamily === undefined &&
+                error._tag === "AcpRequestError" &&
+                error.code === -32602
+                ? unavailable
+                : error,
+            ),
           ),
-        ),
-      );
+        );
+      return legacyFamily ?? resolved;
     }
     yield* input.runtime.setModel(resolved).pipe(Effect.mapError(input.mapError));
     return resolved;
@@ -601,6 +617,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   readonly attachmentsDir: string;
   readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
   readonly remainingInlineMediaBytes?: number | undefined;
+  readonly agentInfo?: EffectAcpSchema.InitializeResponse["agentInfo"];
   readonly mediaSpawner?: AntigravityMediaSpawner | undefined;
 }): Effect.fn.Return<
   ReadonlyArray<EffectAcpSchema.ContentBlock>,
@@ -609,6 +626,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
 > {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const supportsEmbeddedMedia = antigravitySupportsEmbeddedMedia(input.agentInfo);
   const blocks: Array<EffectAcpSchema.ContentBlock> = [];
   const text = input.input?.trim();
   if (text) blocks.push({ type: "text", text });
@@ -628,7 +646,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     // ProviderService has already put the file path in the text block. Keep a
     // folded clipboard paste lazy so the agent can search or sample it rather
     // than paying to embed the entire resource in context immediately.
-    const declared = attachment.mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    const declared = fileMimeType(attachment);
     const extension = path.extname(attachment.name).toLowerCase();
     const video = attachment.type === "file" ? videoMimeType(attachment) : null;
     const mimeType =
@@ -684,23 +702,22 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         ),
       );
     const size = Number(info.size);
-    const overBudget = (image || audio) && (remaining <= 0 || base64Bytes(size) > remaining);
+    const media = attachment.type === "file" && (video !== null || mimeType.startsWith("audio/"));
+    const canEmbedMedia =
+      supportsEmbeddedMedia &&
+      input.promptCapabilities?.embeddedContext === true &&
+      !isPastedText &&
+      (media || pdf);
+    const overBudget =
+      (image || audio || canEmbedMedia) && (remaining <= 0 || base64Bytes(size) > remaining);
     const useOriginal = () =>
       blocks.push({
         type: "text",
         text: `Use read_file on ${attachmentPath} to inspect the original ${image ? "image" : "audio file"}.`,
       });
-    const media = attachment.type === "file" && (video !== null || mimeType.startsWith("audio/"));
-    if (
-      media &&
-      (isPathOnly ||
-        size > ANTIGRAVITY_MAX_MEDIA_BYTES ||
-        totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES)
-    ) {
-      // agy 1.5.16 accepts binary resource blocks but drops their media. Its
-      // read_file tool gives Gemini the original video and sound together.
+    const pushMediaLink = Effect.fnUntraced(function* (skipPrepare = overBudget) {
       const mediaPath =
-        !overBudget && mimeType.startsWith("audio/")
+        !skipPrepare && mimeType.startsWith("audio/")
           ? yield* prepareViewerAudio({
               path: attachmentPath,
               extension,
@@ -732,8 +749,68 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
             : mediaPath;
       blocks.push({
         type: "text",
-        text: `${overLimit}Use read_file on ${overBudget ? attachmentPath : viewerPath} for native media.`,
+        text: `${overLimit}Use read_file on ${skipPrepare ? attachmentPath : viewerPath} for native media.`,
       });
+    });
+    const embedAsResource = canEmbedMedia && (video !== null || pdf || isPathOnly);
+    if (
+      embedAsResource &&
+      !overBudget &&
+      size <= ANTIGRAVITY_MAX_MEDIA_BYTES &&
+      totalBytes + size <= MAX_TOTAL_ATTACHMENT_BYTES
+    ) {
+      const bytes = yield* fileSystem
+        .stream(attachmentPath, { bytesToRead: ANTIGRAVITY_MAX_MEDIA_BYTES + 1 })
+        .pipe(
+          Stream.runCollect,
+          Effect.map((chunks) => Buffer.concat(chunks)),
+          Effect.mapError(() =>
+            EffectAcpErrors.AcpRequestError.invalidParams(
+              `Could not read attachment '${attachment.name}'.`,
+            ),
+          ),
+        );
+      if (
+        bytes.length > ANTIGRAVITY_MAX_MEDIA_BYTES ||
+        totalBytes + bytes.length > MAX_TOTAL_ATTACHMENT_BYTES
+      ) {
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+          `Attachment '${attachment.name}' changed while being read and is too large.`,
+        );
+      }
+      if (base64Bytes(bytes.length) <= remaining) {
+        const blob = bytes.toString("base64");
+        remaining -= blob.length;
+        totalBytes += bytes.length;
+        blocks.push({
+          type: "resource",
+          resource: { uri: yield* fileUri(attachmentPath), mimeType, blob },
+        });
+        continue;
+      }
+      if (pdf) {
+        totalBytes += bytes.length;
+        blocks.push({
+          type: "resource_link",
+          uri: yield* fileUri(attachmentPath),
+          name: attachment.name,
+          mimeType,
+        });
+        continue;
+      }
+      yield* pushMediaLink(true);
+      continue;
+    }
+    if (
+      media &&
+      (isPathOnly ||
+        size > ANTIGRAVITY_MAX_MEDIA_BYTES ||
+        totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES ||
+        (video !== null && overBudget))
+    ) {
+      // Older agy builds (before 1.5.27) and antigravity-acp accept binary resource
+      // blocks but drop their media. Their read_file tool sees the original media.
+      yield* pushMediaLink();
       continue;
     }
     if (isPathOnly) {
@@ -766,7 +843,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       remaining >= base64Bytes(VP8L_HEADER_BYTES)
         ? input.mediaSpawner
         : undefined;
-    if (overBudget && !encoder) {
+    if (overBudget && !encoder && !pdf) {
       useOriginal();
       continue;
     }

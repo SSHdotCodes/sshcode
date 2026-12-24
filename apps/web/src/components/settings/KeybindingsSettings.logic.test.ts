@@ -309,6 +309,12 @@ describe("KeybindingsSettings.logic", () => {
     expect(commandLabel("script.setup-db.run")).toBe("Run Script: Setup Db");
   });
 
+  it("calls threads chats, as the rest of the app does", () => {
+    expect(commandLabel("thread.settle")).toBe("Chat: Settle");
+    expect(commandLabel("thread.next")).toBe("Chat: Next");
+    expect(commandLabel("threadPanel.toggle")).toBe("Chat Details: Toggle");
+  });
+
   it("builds known when variable options from defaults without frontend labels", () => {
     const options = buildWhenVariableOptions();
 

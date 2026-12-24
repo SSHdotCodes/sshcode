@@ -139,6 +139,41 @@ describe("resource telemetry process model", () => {
     expect(result.groups.allT3.processStarts).toBe(5);
   });
 
+  it("shows what the process launcher started as started by the server", () => {
+    const launcherPid = SERVER_PID + 1;
+    const merged = mergeProcesses({
+      serverPid: SERVER_PID,
+      launcherPid,
+      sidecarPid: Option.none(),
+      fallbackSampledAtMs: BASE_TIME_MS,
+      nativeSnapshot: Option.some(
+        nativeSnapshot(BASE_TIME_MS, [
+          processSample({ pid: SERVER_PID, ppid: 1, startTimeMs: 1 }),
+          processSample({ pid: launcherPid, ppid: SERVER_PID, startTimeMs: 2 }),
+          processSample({ pid: 200, ppid: launcherPid, startTimeMs: 3 }),
+          processSample({ pid: 201, ppid: 200, startTimeMs: 4 }),
+        ]),
+      ),
+      desktopSnapshot: Option.none(),
+      previous: new Map(),
+      counters: emptyTelemetryCounters(),
+      updatePrevious: true,
+    });
+    expect(
+      merged.processes.map(({ identity, ppid, depth, childPids }) => [
+        identity.pid,
+        ppid,
+        depth,
+        childPids,
+      ]),
+    ).toEqual([
+      [SERVER_PID, 1, 0, [launcherPid, 200]],
+      [launcherPid, SERVER_PID, 1, []],
+      [200, SERVER_PID, 1, [201]],
+      [201, 200, 2, []],
+    ]);
+  });
+
   it("deduplicates Electron metrics and classifies Electron descendants", () => {
     const electronStart = 10_000;
     const result = merge({

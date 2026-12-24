@@ -1,5 +1,7 @@
 import {
   AGENT_MODEL_NOTICE_PREFIX,
+  SCHEDULE_PAUSE_NOTICE_PREFIX,
+  SCHEDULE_PAUSE_QUESTION,
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   CommandId,
   ContextHandoffId,
@@ -530,6 +532,23 @@ describe("buildThreadFeed", () => {
     expect(messageEntry?.message.sourceThreadId).toBe(threadId);
   });
 
+  it("names the sender of a moved chat's message, whose own chat is on another computer", () => {
+    const feed = buildThreadFeed([
+      projected(
+        {
+          ...userMessage(),
+          createdBy: "agent",
+          creationSource: "mcp",
+          awaySender: { threadId: sourceThreadId, title: "Release chat" },
+        },
+        0,
+      ),
+    ]);
+    const message = feed.find((entry) => entry.type === "message")?.message;
+    expect(message?.senderLabel).toBe("Release chat");
+    expect(message?.senderThreadId).toBeUndefined();
+  });
+
   it("keeps a linked chat's identity on its message", () => {
     const linkedPeer = {
       linkId: CommandId.make("pair"),
@@ -663,25 +682,29 @@ describe("buildThreadFeed", () => {
     ]);
   });
 
-  it("gives link notices the link and unlink glyphs instead of the warning cross", () => {
-    const icons = (["Linked with “Peer”", "Unlinked from “Peer”"] as const).map(
-      (message, index) => {
-        const item = {
-          ...base(`link:command-${index}:thread-1`, "2026-06-20T00:00:02.000Z", index + 1),
-          type: "system_notice" as const,
-          message,
-        };
-        const presented = deriveThreadFeedPresentation(
-          buildThreadFeed([projected(item, 0)]),
-          null,
-          new Set(),
-        );
-        return presented.flatMap((entry) =>
-          entry.type === "activity-group" ? entry.activities.map((activity) => activity.icon) : [],
-        );
-      },
-    );
-    expect(icons).toEqual([["link"], ["unlink"]]);
+  it("gives link and schedule notices their own glyphs instead of the warning cross", () => {
+    const icons = (
+      [
+        ["link:command-0:thread-1", "Linked with “Peer”"],
+        ["link:command-1:thread-1", "Unlinked from “Peer”"],
+        [`${SCHEDULE_PAUSE_NOTICE_PREFIX}run-1`, SCHEDULE_PAUSE_QUESTION],
+      ] as const
+    ).map(([id, message], index) => {
+      const item = {
+        ...base(id, "2026-06-20T00:00:02.000Z", index + 1),
+        type: "system_notice" as const,
+        message,
+      };
+      const presented = deriveThreadFeedPresentation(
+        buildThreadFeed([projected(item, 0)]),
+        null,
+        new Set(),
+      );
+      return presented.flatMap((entry) =>
+        entry.type === "activity-group" ? entry.activities.map((activity) => activity.icon) : [],
+      );
+    });
+    expect(icons).toEqual([["link"], ["unlink"], ["message"]]);
   });
 
   it("puts an Antigravity cut's text on its notice row and keeps it current", () => {
@@ -886,13 +909,13 @@ describe("buildThreadFeed", () => {
       }
 
       expect(runningActivity).toMatchObject({
-        summary: "Provider retry",
+        summary: "Retrying provider (2/5)",
         status: "neutral",
         toolLike: false,
       });
       expect(threadFeedActivityIsVisible(runningActivity)).toBe(true);
       expect(recoveredActivity).toMatchObject({
-        summary: "Provider recovered",
+        summary: "Provider recovered (2/5 retries)",
         status: "success",
         toolLike: false,
       });
@@ -909,7 +932,9 @@ describe("buildThreadFeed", () => {
         failedPresentation[0]?.type === "activity-group"
           ? failedPresentation[0].activities[0]?.summary
           : null,
-      ).toBe("Provider retry failed");
+      ).toBe(
+        `${failureClass === "usage_limit" ? "Usage limit reached" : "Provider error"} after 2/5 retries`,
+      );
     },
   );
 
@@ -1809,6 +1834,42 @@ describe("buildThreadFeed", () => {
     expect(presented.some((entry) => entry.type === "thinking")).toBe(false);
   });
 
+  it("drops a retry's error from the group row once the turn got past it", () => {
+    const startedAt = "2026-06-20T00:00:01.000Z";
+    const summaryOf = (status: "running" | "completed") =>
+      deriveThreadFeedPresentation(
+        buildThreadFeed([
+          projected(userMessage(), 0),
+          projected(command(), 1),
+          projected(
+            {
+              ...base("item-retry", "2026-06-20T00:00:03.000Z", 2),
+              type: "error",
+              status,
+              title: "Provider retry",
+              ...(status === "running" ? { completedAt: null } : {}),
+              failure: {
+                class: "provider_error",
+                message: "Muse's model request failed (HTTP 503): server.",
+                code: null,
+                retryable: true,
+              },
+              retry: { attempt: 3, maxAttempts: 10, retryDelayMs: null },
+            },
+            2,
+          ),
+        ]),
+        { runId, status: "running", startedAt, completedAt: null },
+        new Set(),
+        new Set(),
+        startedAt,
+      ).find((row) => row.type === "work-toggle");
+    expect(summaryOf("running")).toMatchObject({
+      summary: "Muse's model request failed (HTTP 503): server.",
+    });
+    expect(summaryOf("completed")).toMatchObject({ summary: "Provider recovered (3/10 retries)" });
+  });
+
   it("stops saying Running mkdir as soon as mkdir exits, even while its turn keeps going", () => {
     const startedAt = "2026-06-20T00:00:01.000Z";
     const run = { runId, status: "running" as const, startedAt, completedAt: null };
@@ -2254,7 +2315,7 @@ describe("buildThreadFeed", () => {
     expect(presented).toMatchObject([
       {
         type: "work-toggle",
-        summary: "Ran 2 commands and sent messages to 3 threads",
+        summary: "Ran 2 commands and sent messages to 3 chats",
         hiddenCount: 5,
         hasFailure: false,
       },

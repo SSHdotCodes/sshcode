@@ -9,7 +9,7 @@ import type {
   TurnItemId,
 } from "@t3tools/contracts";
 import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+import { VIDEO_FILE_EXTENSIONS, videoMimeType } from "@t3tools/shared/video";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
@@ -52,9 +52,19 @@ const markdownCache = new WeakMap<
   { text: string; media: Array<{ href: string; imageEmbed: boolean }> }
 >();
 
+/**
+ * What an answer must contain to show media: an embedded picture, or a link that can name a video,
+ * also with escapes in it. A streamed answer is checked again for every chunk, and parsing one for
+ * its ordinary links costs more the longer it gets.
+ */
+const MAY_SHOW_MEDIA = new RegExp(
+  `!\\[|<img\\b|data:video|%[0-9a-f]{2}|&#?\\w+;|\\.(?:${VIDEO_FILE_EXTENSIONS.join("|")})`,
+  "i",
+);
+
 /** Collect rendered image syntax and explicit video links, excluding code examples. */
 function markdownMedia(markdown: string): Array<{ href: string; imageEmbed: boolean }> {
-  if (!/!\[|<|\]\s*[[(]/u.test(markdown)) return [];
+  if (!MAY_SHOW_MEDIA.test(markdown)) return [];
   const root = parser.parse(markdown);
   const definitions = new Map<string, string>();
   const result: Array<{ href: string; imageEmbed: boolean }> = [];

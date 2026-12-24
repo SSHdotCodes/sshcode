@@ -22,6 +22,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { launcherPid } from "../process/SpawnLauncher.ts";
 import * as DesktopTelemetryReceiver from "./DesktopTelemetryReceiver.ts";
 import {
   emptyTelemetryCounters,
@@ -173,6 +174,7 @@ export const make = Effect.fn("resourceTelemetry.resourceTelemetry.make")(functi
   const initialAttribution = yield* attribution.snapshot;
   const initialMerge = mergeProcesses({
     serverPid: process.pid,
+    launcherPid: launcherPid(),
     sidecarPid: Option.map(initialNativeHealth.hello, (hello) => hello.sidecarPid),
     fallbackSampledAtMs: DateTime.toEpochMillis(initialReadAt),
     nativeSnapshot: Option.none(),
@@ -283,6 +285,7 @@ export const make = Effect.fn("resourceTelemetry.resourceTelemetry.make")(functi
         );
         const merged = mergeProcesses({
           serverPid: process.pid,
+          launcherPid: launcherPid(),
           sidecarPid: Option.map(nativeHealth.hello, (hello) => hello.sidecarPid),
           fallbackSampledAtMs: DateTime.toEpochMillis(current.latest.readAt),
           nativeSnapshot,
@@ -435,6 +438,7 @@ export const make = Effect.fn("resourceTelemetry.resourceTelemetry.make")(functi
         bucketMs: normalizedInput.bucketMs,
         sampleIntervalMs: nativeHealth.sampleIntervalMs,
         serverPid: process.pid,
+        launcherPid: launcherPid(),
         sidecarPid: Option.map(nativeHealth.hello, (hello) => hello.sidecarPid),
         desktopSnapshot: current.desktopSnapshot,
         snapshots: Result.isSuccess(historyResult) ? historyResult.success : [],

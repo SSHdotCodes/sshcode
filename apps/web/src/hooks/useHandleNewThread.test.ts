@@ -8,7 +8,8 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
-import { AsyncResult } from "effect/reactivity";
+import * as Cause from "effect/Cause";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 const testState = vi.hoisted(() => {
   const focusAtEnd = vi.fn();
@@ -49,8 +50,10 @@ const testState = vi.hoisted(() => {
 
   return {
     focusAtEnd,
+    releaseTyping: vi.fn(),
     completeProjectFileRead: (value: null) => completeProjectFileRead(value),
     draftStore,
+    harnessDefaultsState: vi.fn(),
     pickRuntimeMode: vi.fn(),
     updateSettings: vi.fn(),
     get projectFileRead() {
@@ -174,6 +177,7 @@ vi.mock("../lib/chatThreadActions", async (importOriginal) => ({
   hasExplicitComposerModelSelection: () => false,
   resolveNewThreadModelSelectionOverride: () => null,
 }));
+vi.mock("../lib/carryTyping", () => ({ carryTypingToNextField: () => testState.releaseTyping }));
 vi.mock("../lib/t3ProjectFileDefaults", () => ({
   readT3ProjectFile: () => testState.projectFileRead,
 }));
@@ -208,7 +212,10 @@ vi.mock("../state/entities", () => {
 vi.mock("../state/server", () => ({
   environmentServerConfigsAtom: {},
   primaryServerSettingsAtom: "primary-settings",
-  serverEnvironment: { updateSettings: testState.updateSettings },
+  serverEnvironment: {
+    harnessDefaultsState: testState.harnessDefaultsState,
+    updateSettings: testState.updateSettings,
+  },
 }));
 vi.mock("../state/session", () => ({ readEnvironmentScope: () => true }));
 vi.mock("../state/threads", () => ({
@@ -218,15 +225,48 @@ vi.mock("../state/use-atom-command", () => ({ useAtomCommand: (command: unknown)
 vi.mock("../state/use-orchestration-command", () => ({
   useOrchestrationCommand: (command: unknown) => command,
 }));
-vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
+vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: AtomRegistry.make() }));
 vi.mock("../uiStateStore", () => ({
   legacyProjectCwdPreferenceKey: () => "remote-project",
   useUiStateStore: () => [],
 }));
 vi.mock("./useSettings", () => ({ useClientSettings: () => ({}) }));
 
-import { useNewThreadHandler } from "./useHandleNewThread";
+import { readHarnessDefaults, useNewThreadHandler } from "./useHandleNewThread";
 import { usePickChatRuntimeMode } from "./usePickChatRuntimeMode";
+
+describe("readHarnessDefaults", () => {
+  const environmentId = EnvironmentId.make("environment-ssh");
+
+  it.each([
+    ["an interruption", Cause.interrupt()],
+    ["a typed error", Cause.fail(new Error("Unavailable"))],
+    ["a defect", Cause.die(new Error("Invalid response"))],
+  ] as const)("falls back to null when the subscription holds %s", async (_, cause) => {
+    testState.harnessDefaultsState.mockReturnValueOnce(Atom.make(AsyncResult.failure(cause)));
+    await expect(readHarnessDefaults(environmentId)).resolves.toBeNull();
+  });
+
+  it("uses the current defaults while the subscription waits for an update", async () => {
+    const defaults = { harnesses: {} };
+    testState.harnessDefaultsState.mockReturnValueOnce(
+      Atom.make(AsyncResult.success(defaults, { waiting: true })),
+    );
+    await expect(readHarnessDefaults(environmentId)).resolves.toEqual(defaults);
+  });
+
+  it("falls back after three seconds without a snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      testState.harnessDefaultsState.mockReturnValueOnce(Atom.make(AsyncResult.initial()));
+      const pending = readHarnessDefaults(environmentId);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(pending).resolves.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 it.each([true, false])(
   "refocuses the open empty draft (has project mapping: %s)",
@@ -252,6 +292,45 @@ it.each([true, false])(
     expect(testState.draftStore.setDraftThreadContext).not.toHaveBeenCalled();
   },
 );
+
+describe("preparing the next new chat", () => {
+  const projectRef = {
+    environmentId: EnvironmentId.make("environment-ssh"),
+    projectId: ProjectId.make("project-remote"),
+  };
+
+  it("stores an empty draft without opening it", async () => {
+    testState.reset(null);
+    const pending = useNewThreadHandler()(projectRef, { prepareOnly: true });
+    testState.completeProjectFileRead(null);
+    await expect(pending).resolves.toEqual({
+      draftId: "draft-delayed",
+      threadId: "thread-delayed",
+    });
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledOnce();
+    expect(testState.router.navigate).not.toHaveBeenCalled();
+  });
+
+  it("leaves the project's empty draft as it is", async () => {
+    testState.reset({
+      draftId: "draft-existing",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-existing",
+    });
+    const prepared = await useNewThreadHandler()(projectRef, { prepareOnly: true });
+    expect(prepared?.draftId).toBe("draft-existing");
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).not.toHaveBeenCalled();
+    expect(testState.router.navigate).not.toHaveBeenCalled();
+  });
+
+  it("does nothing for a project that was removed", async () => {
+    testState.reset(null);
+    testState.removeProject();
+    await expect(useNewThreadHandler()(projectRef, { prepareOnly: true })).resolves.toBeNull();
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).not.toHaveBeenCalled();
+  });
+});
 
 it.skipIf(DEFAULT_RUNTIME_MODE === "full-access")(
   "starts Mac chats with the build default, then the last mode chosen in a chat",

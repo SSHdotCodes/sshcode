@@ -73,6 +73,14 @@ export function parseReleaseFeed(
   return { owner, repo };
 }
 
+const isHttpsUrl = (value: string): boolean => {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+};
+
 /**
  * The installable disk image in GitHub's "latest release" answer: a published, non-prerelease
  * release with `SSHCode-<version>-<arch>.dmg` and its `.sha256` beside it.
@@ -96,7 +104,13 @@ export function releaseCandidate(release: unknown, arch: string): ReleaseCandida
   const dmgName = `SSHCode-${version}-${arch}.dmg`;
   const dmg = asset(dmgName);
   const sha = asset(`${dmgName}.sha256`);
-  if (!dmg || !sha) return null;
+  if (
+    !dmg ||
+    !sha ||
+    !isHttpsUrl(dmg.browser_download_url) ||
+    !isHttpsUrl(sha.browser_download_url)
+  )
+    return null;
   return {
     version,
     notes: typeof value.body === "string" && value.body.trim() ? value.body : null,
@@ -123,22 +137,42 @@ export function installTarget(
 }
 
 /**
- * Waits for the app to exit, moves the new bundle into place (putting the old one back if that
- * fails), and opens it. Runs detached, so it outlives the app it replaces.
+ * Waits for the app to exit, moves the new bundle into place, and opens it. Whatever goes wrong on
+ * the way, an app is opened at the end: the old one goes back when the new one can't be moved or
+ * opened, and an app that doesn't exit within a minute (its windows and servers are long gone by
+ * then) is ended. Only when nothing opens it says so. Runs detached, so it outlives the app.
  */
 export const INSTALL_SCRIPT = `#!/bin/sh
 pid="$1"; app="$2"; staged="$3"; backup="$4"
-i=0
-while kill -0 "$pid" 2>/dev/null; do
-  i=$((i + 1))
-  [ "$i" -gt 600 ] && exit 1
-  sleep 0.1
-done
-if [ -d "$staged" ]; then
+born=$(ps -o lstart= -p "$pid" 2>/dev/null)
+running() { # still the app, not a new process that got its number
+  kill -0 "$pid" 2>/dev/null && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$born" ]
+}
+wait_gone() { # tenths of a second
+  i=0
+  while running; do
+    i=$((i + 1))
+    [ "$i" -gt "$1" ] && return 1
+    sleep 0.1
+  done
+}
+open_app() {
+  open "$app" && return
+  for try in 1 2 3; do
+    sleep 1
+    open -n "$app" && return
+  done
+  return 1
+}
+wait_gone "\${SSHCODE_QUIT_TENTHS:-600}" ||
+  { kill -TERM "$pid"; wait_gone 50; } ||
+  { kill -KILL "$pid"; wait_gone 50; }
+swapped=
+if ! running && [ -d "$staged" ]; then
   rm -rf "$backup"
   if mv "$app" "$backup"; then
     if mv "$staged" "$app"; then
-      rm -rf "$backup"
+      swapped=1
     else
       rm -rf "$app"
       mv "$backup" "$app"
@@ -146,7 +180,16 @@ if [ -d "$staged" ]; then
   fi
 fi
 xattr -dr com.apple.quarantine "$app" 2>/dev/null
-open "$app" || { sleep 1; open -n "$app"; }
+if open_app; then
+  [ -n "$swapped" ] && rm -rf "$backup"
+  exit 0
+fi
+if [ -n "$swapped" ]; then
+  rm -rf "$app"
+  mv "$backup" "$app"
+  open_app && exit 0
+fi
+osascript -e "display alert \\"SSHCode couldn't open again after the update\\" message \\"Open it from your Applications folder.\\""
 `;
 
 export interface ReleaseDmgUpdaterDeps {
@@ -398,11 +441,17 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
 
       const updatesRoot = deps.updatesDir();
       const dir = NodePath.join(updatesRoot, release.version);
-      await NodeFSP.rm(dir, { recursive: true, force: true });
-      await NodeFSP.mkdir(dir, { recursive: true }).catch((cause) => {
-        throw toReleaseUpdateError("Couldn't prepare the update folder.", cause);
-      });
       const dmg = NodePath.join(dir, "update.dmg");
+      const mount = NodePath.join(dir, "mount");
+      // An app that ended while it unpacked this version left the disk image mounted in there.
+      if (NodeFS.existsSync(mount)) {
+        await deps.run("hdiutil", ["detach", mount, "-quiet", "-force"]).catch(() => "");
+      }
+      await NodeFSP.rm(dir, { recursive: true, force: true })
+        .then(() => NodeFSP.mkdir(dir, { recursive: true }))
+        .catch((cause) => {
+          throw toReleaseUpdateError("Couldn't prepare the update folder.", cause);
+        });
 
       try {
         const actual = await download(release.dmgUrl, dmg, release.dmgSize);
@@ -412,7 +461,6 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
           );
         }
 
-        const mount = NodePath.join(dir, "mount");
         const staged = NodePath.join(dir, NodePath.basename(target.app));
         await NodeFSP.mkdir(mount, { recursive: true });
         await deps
@@ -429,7 +477,15 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
             throw toReleaseUpdateError("Couldn't open the downloaded disk image.", cause);
           });
         try {
-          const bundle = (await NodeFSP.readdir(mount)).find((name) => name.endsWith(".app"));
+          let bundle: string | undefined;
+          for (const name of await NodeFSP.readdir(mount)) {
+            if (!name.endsWith(".app")) continue;
+            const info = await NodeFSP.lstat(NodePath.join(mount, name)).catch(() => null);
+            if (info?.isDirectory()) {
+              bundle = name;
+              break;
+            }
+          }
           if (!bundle) throw new ReleaseUpdateError("The update's disk image holds no app.");
           await deps.run("ditto", [NodePath.join(mount, bundle), staged]).catch((cause) => {
             throw toReleaseUpdateError("Couldn't unpack the downloaded app.", cause);
@@ -505,7 +561,8 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
     const script = NodePath.join(updatesRoot, "install.sh");
     try {
       NodeFS.mkdirSync(updatesRoot, { recursive: true });
-      NodeFS.writeFileSync(script, INSTALL_SCRIPT, { mode: 0o755 });
+      NodeFS.rmSync(script, { force: true });
+      NodeFS.writeFileSync(script, INSTALL_SCRIPT, { mode: 0o700 });
     } catch (cause) {
       throw toReleaseUpdateError("Couldn't prepare the update installer.", cause);
     }
@@ -542,6 +599,13 @@ export function runCommand(command: string, args: ReadonlyArray<string>): Promis
   });
 }
 
+/** Starts a command that outlives the app; throws when it can't be started. */
 export function spawnDetached(command: string, args: ReadonlyArray<string>): void {
-  NodeChildProcess.spawn(command, [...args], { detached: true, stdio: "ignore" }).unref();
+  const child = NodeChildProcess.spawn(command, [...args], { detached: true, stdio: "ignore" });
+  // The failure also comes as an event, which would end the app without a listener.
+  child.on("error", () => undefined);
+  if (child.pid === undefined) {
+    throw new ReleaseUpdateError("Couldn't start the update installer.");
+  }
+  child.unref();
 }

@@ -192,7 +192,7 @@ describe("usage limits report", () => {
       kind: "billing_error",
       outOfCredit: true,
       message: "Budget exhausted.",
-      occurredAt: original.checkedAt,
+      occurredAt: original.checkedAt!,
     } as const;
     const provider = {
       instanceId: original.providerInstanceId,
@@ -242,6 +242,19 @@ describe("usage limits report", () => {
     expect(
       collectUsageLimits([provider], [], nextDay, {}).providers[0]?.accountUnavailable,
     ).toEqual({ reason });
+  });
+
+  it("reports an unauthenticated provider with cached windows as unavailable and hides stale bars", () => {
+    const signedOut: ServerProvider = {
+      ...provider,
+      auth: { status: "unauthenticated" },
+      usageLimits: { checkedAt, windows: [window] },
+    };
+    const row = collectUsageLimits([signedOut], [], now, {}).providers[0];
+    expect(row?.accountUnavailable).toEqual({ reason: "Provider is not authenticated." });
+    expect(row?.windows).toEqual([]);
+    expect(row?.stale).toBe(true);
+    expect(row?.pace).toBeUndefined();
   });
 
   it.each([false, true])(
@@ -528,7 +541,7 @@ describe("usage limits report", () => {
     expect(report.sources[0]?.accounts.map((account) => account.pace?.pointsPerHour)).toEqual([
       13, 13,
     ]);
-    const leaked = JSON.stringify(report.sources[0]?.accounts.map((account) => account.pace));
+    const leaked = JSON.stringify(report.sources[0]?.accounts);
     expect(leaked).not.toContain("person@example.com");
     expect(leaked).not.toContain("fingerprint-secret");
     expect(leaked).not.toContain("credit-secret");

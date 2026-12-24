@@ -95,7 +95,7 @@ export interface AntigravitySideChatOptions {
   readonly defaultModel: AntigravityAdapterV2Options["defaultModel"];
   /** The managed runtime's `GEMINI_HOME`, which holds its sessions. */
   readonly profileDirectory: string;
-  /** The agy CLI's data directory (`~/.gemini/antigravity-cli`), which holds its sessions. */
+  /** The agy CLI's session directory for this instance. */
   readonly cliDataDirectory: string;
 }
 

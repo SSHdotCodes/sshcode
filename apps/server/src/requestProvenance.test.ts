@@ -17,6 +17,7 @@ import {
   hasDirectLocalHost,
   httpRequestProvenance,
   isDirectLocalRequest,
+  isDirectNetworkRequest,
   isDirectOwnerProof,
   isDirectOwnerRoute,
   isLoopbackIpAddress,
@@ -40,6 +41,24 @@ import {
   startOwnerPhonePairing,
 } from "./auth/TrustedOwnerKeys.ts";
 import { sessionCookieOptions } from "./httpSecurity.ts";
+
+it.each([
+  { route: "this machine", peer: "127.0.0.1", headers: {}, direct: true },
+  { route: "a LAN peer", peer: "192.168.1.20", headers: {}, direct: true },
+  { route: "a tailnet peer", peer: "::ffff:100.101.102.103", headers: {}, direct: true },
+  { route: "a public peer", peer: "203.0.113.7", headers: {}, direct: false },
+  { route: "a tunnel", peer: "127.0.0.1", headers: { "cf-ray": "8f1-SJC" }, direct: false },
+  {
+    route: "a proxy on the LAN",
+    peer: "192.168.1.20",
+    headers: { "x-forwarded-for": "203.0.113.7" },
+    direct: false,
+  },
+  { route: "an unknown peer", peer: undefined, headers: {}, direct: false },
+])("$route is a direct network request: $direct", ({ peer, headers, direct }) => {
+  const request = { headers, originalUrl: "/", remoteAddress: Option.fromUndefinedOr(peer) };
+  expect(isDirectNetworkRequest(request as never)).toBe(direct);
+});
 
 const local = { hostname: "localhost", remoteAddress: "127.0.0.1", protocol: "http:", headers: {} };
 it("requires both local host and socket for local capabilities", () => {
@@ -546,12 +565,8 @@ it.live("an owner phone's live connections end when its key stops being trusted"
         yield* Fiber.join(deleted).pipe(Effect.timeout("1 second"), Effect.exit),
       ).toMatchObject({ _tag: "Success" });
 
-      // A key that isn't trusted has no owner rights to end: it never resolves.
-      const untrusted = yield* ownerKeyRemoved("never-added-key-thumbprint-000000000000").pipe(
-        Effect.timeout("50 millis"),
-        Effect.exit,
-      );
-      expect(untrusted._tag).toBe("Failure");
+      // Removed before anyone waited: it resolves at once.
+      yield* ownerKeyRemoved(key).pipe(Effect.timeout("1 second"));
     } finally {
       resetTrustedOwnerKeysForTest();
       NodeFS.rmSync(directory, { recursive: true, force: true });

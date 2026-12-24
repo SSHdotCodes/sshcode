@@ -22,6 +22,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AnswerSoon from "../utils/answerSoon.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import type { McpInvocationScope, McpThreadInvocationScope } from "./McpInvocationContext.ts";
 
@@ -464,33 +465,58 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const handOffAlone = (scope: McpThreadInvocationScope, input: WorktreeMcpHandoffInput) =>
+    // uninterruptibleMask: the guard acquisition and the registration of the
+    // releasing finalizer happen with no interruptible gap in between. An
+    // interrupt landing between a bare add() and the start of an ensured
+    // effect would otherwise leak the guard entry and block every future
+    // handoff for this thread until restart.
+    Effect.uninterruptibleMask((restore) =>
+      Effect.suspend(() => {
+        if (handoffThreadsInFlight.has(scope.thread.threadId)) {
+          return Effect.fail(
+            failure(
+              "handoff_in_progress",
+              `A worktree handoff is already in progress for thread '${scope.thread.threadId}'.`,
+            ),
+          );
+        }
+        handoffThreadsInFlight.add(scope.thread.threadId);
+        return restore(performHandoff(scope, input)).pipe(
+          Effect.ensuring(Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId))),
+        );
+      }),
+    );
+
+  /** Fetching and checking out a large repository outlasts what MCP clients wait for one call. */
+  const handoffSoon = yield* AnswerSoon.make<WorktreeMcpHandoffResult, WorktreeMcpFailure>({
+    keep: () => true,
+    keepFor: "30 minutes",
+  });
+
   const handoff: WorktreeMcpService["Service"]["handoff"] = Effect.fn("WorktreeMcpService.handoff")(
     function* (callerScope, input) {
       yield* requireCapability(callerScope);
       const scope = yield* requireThreadScope(callerScope);
-      // uninterruptibleMask: the guard acquisition and the registration of the
-      // releasing finalizer happen with no interruptible gap in between. An
-      // interrupt landing between a bare add() and the start of an ensured
-      // effect would otherwise leak the guard entry and block every future
-      // handoff for this thread until restart.
-      return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.suspend(() => {
-          if (handoffThreadsInFlight.has(scope.thread.threadId)) {
-            return Effect.fail(
-              failure(
-                "handoff_in_progress",
-                `A worktree handoff is already in progress for thread '${scope.thread.threadId}'.`,
-              ),
-            );
-          }
-          handoffThreadsInFlight.add(scope.thread.threadId);
-          return restore(performHandoff(scope, input)).pipe(
-            Effect.ensuring(
-              Effect.sync(() => handoffThreadsInFlight.delete(scope.thread.threadId)),
+      const { branch, baseRef, startFromOrigin, path, continuationPrompt } = input;
+      return yield* handoffSoon({
+        key: [
+          scope.thread.threadId,
+          branch,
+          baseRef,
+          startFromOrigin,
+          path,
+          continuationPrompt,
+        ].join("\n"),
+        work: handOffAlone(scope, input),
+        still: () =>
+          Effect.fail(
+            failure(
+              "handoff_in_progress",
+              "The worktree is still being created. It goes on; make the same call again to wait for it.",
             ),
-          );
-        }),
-      );
+          ),
+      });
     },
   );
 

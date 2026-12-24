@@ -109,6 +109,37 @@ it.each([undefined, false, true])(
   },
 );
 
+it("reads schedules with, without and with a newer server's pause question", () => {
+  const task = {
+    id: "task:test",
+    title: "Check",
+    prompt: "Check progress",
+    enabled: true,
+    schedule: { type: "interval", everyMs: 60_000 },
+    projectId: "project:test",
+    threadId: null,
+    workspaceStrategy: { type: "root" },
+    modelSelection: { instanceId: "codex", model: "model" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: "2026-11-17T12:00:00Z",
+    updatedAt: "2026-11-17T12:00:00Z",
+    nextRunAt: null,
+    lastRunAt: null,
+    lastRunStatus: "never",
+    lastRunError: null,
+    runCount: 0,
+  };
+  expect(decodeTask(task).pauseQuestion).toBeUndefined();
+  const pauseQuestion = { id: "schedule-pause:run", keepsRunning: true };
+  expect(decodeTask({ ...task, pauseQuestion }).pauseQuestion).toEqual(pauseQuestion);
+  expect(
+    decodeTask({ ...task, pauseQuestion: { ...pauseQuestion, later: 1 } }).pauseQuestion,
+  ).toEqual(pauseQuestion);
+});
+
 describe("webhook schedules", () => {
   it.each([undefined, false, true])(
     "round trips optional showUnsignedRequestParts=%s on reads and writes",

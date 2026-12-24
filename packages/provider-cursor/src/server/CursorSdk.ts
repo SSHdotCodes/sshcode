@@ -3,7 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { Agent, createAgentPlatform, SqliteLocalAgentStore } from "./sdk.ts";
+import { cursorSdk, cursorSdkSqlite } from "./sdk.ts";
 
 /**
  * The Cursor Agent SDK runs in this process and spawns a shell for tool
@@ -63,11 +63,22 @@ function onUnhandledRejection(reason: unknown): void {
 export class CursorSdk extends Context.Service<
   CursorSdk,
   {
-    readonly Agent: typeof Agent;
-    readonly createAgentPlatform: typeof createAgentPlatform;
-    readonly SqliteLocalAgentStore: typeof SqliteLocalAgentStore;
+    readonly Agent: ReturnType<typeof cursorSdk>["Agent"];
+    readonly createAgentPlatform: ReturnType<typeof cursorSdk>["createAgentPlatform"];
+    readonly SqliteLocalAgentStore: ReturnType<typeof cursorSdkSqlite>["SqliteLocalAgentStore"];
   }
 >()("@t3tools/provider-cursor/server/CursorSdk") {}
+
+// Read on use, not when the layer is built at start: `Agent` and the store load the SDK.
+const liveSdk: CursorSdk["Service"] = {
+  get Agent() {
+    return cursorSdk().Agent;
+  },
+  createAgentPlatform: (...args) => cursorSdk().createAgentPlatform(...args),
+  get SqliteLocalAgentStore() {
+    return cursorSdkSqlite().SqliteLocalAgentStore;
+  },
+};
 
 /** Provide once per process: a second guard would defer to the first and swallow real rejections. */
 export const layer = Layer.effect(
@@ -80,5 +91,5 @@ export const layer = Layer.effect(
       Effect.sync(() => {
         process.off("unhandledRejection", onUnhandledRejection);
       }),
-  ).pipe(Effect.as(CursorSdk.of({ Agent, createAgentPlatform, SqliteLocalAgentStore }))),
+  ).pipe(Effect.as(CursorSdk.of(liveSdk))),
 );

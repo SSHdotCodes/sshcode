@@ -37,10 +37,16 @@ export function createPhoneTrustStore(secureStore: SecureStoreApi) {
   const options = { keychainAccessible: secureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
   const operation: ClientTrustStorage["transact"] = (keys, _mode, decide) => {
     const next = pending.then(async () => {
-      const reads = new Map<string, string | undefined>();
-      for (const key of keys) {
-        reads.set(key, (await secureStore.getItemAsync(secureStoreKey(key), options)) ?? undefined);
-      }
+      const entries = await Promise.all(
+        keys.map(
+          async (key) =>
+            [
+              key,
+              (await secureStore.getItemAsync(secureStoreKey(key), options)) ?? undefined,
+            ] as const,
+        ),
+      );
+      const reads = new Map<string, string | undefined>(entries);
       const writes = new Map<string, string | undefined>();
       const result = decide({
         get: (key) => reads.get(key),

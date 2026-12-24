@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
+import { KeptChatPane } from "./KeptChatPane";
 import { SplitChatPaneContext } from "./SplitChatPaneContext";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 
@@ -151,6 +152,36 @@ it("leaves a closed card closed across a narrow canvas and back", async () => {
     canvas.container = wide;
     await renderCard(true);
     expect(container.querySelector("aside")).toBeNull();
+  } finally {
+    canvas.container = wide;
+  }
+});
+
+it("takes a kept chat's popover card off the chat that is now on screen", async () => {
+  const wide = canvas.container;
+  canvas.container = { width: 1000, height: 900 };
+  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "popover", true);
+  const handle = PopoverCreateHandle();
+  const pane = (hidden: boolean) => (
+    <KeptChatPane hidden={hidden}>
+      <ThreadDetailsCard
+        threadRef={threadRef}
+        anchor={{ current: null }}
+        handle={handle}
+        onPresentationChange={() => {}}
+      >
+        {() => <p>Project scripts</p>}
+      </ThreadDetailsCard>
+    </KeptChatPane>
+  );
+  const card = () => document.querySelector('[data-thread-details-panel="popover"]');
+  try {
+    await act(async () => root.render(pane(false)));
+    expect(card()).not.toBeNull();
+    await act(async () => root.render(pane(true)));
+    expect(card()).toBeNull();
+    await act(async () => root.render(pane(false)));
+    expect(card()).not.toBeNull();
   } finally {
     canvas.container = wide;
   }

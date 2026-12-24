@@ -45,7 +45,9 @@ const TESTED_METHODS = [
   WS_METHODS.projectsReadFile,
   WS_METHODS.projectsWriteFile,
   WS_METHODS.filesystemGetMetadata,
+  WS_METHODS.filesystemBrowse,
   WS_METHODS.assetsCreateUrl,
+  WS_METHODS.assetsCreateUrls,
 ] as const;
 
 const FileScopeRpcGroup = WsRpcGroup.omit(
@@ -200,6 +202,7 @@ const makeFixture = Effect.gen(function* () {
   ).pipe(Layer.provideMerge(configLayer), Layer.provideMerge(NodeServices.layer));
 
   const sharedContext = yield* Layer.build(sharedServices);
+  const workspaceScope = yield* WorkspaceScope.WorkspaceScope.pipe(Effect.provide(sharedContext));
 
   const makeClient = (
     scopes: ReadonlyArray<AuthEnvironmentScope>,
@@ -244,6 +247,7 @@ const makeFixture = Effect.gen(function* () {
     }).pipe(Effect.provide(sharedContext));
 
   return {
+    workspaceScope,
     baseDir,
     homeDir,
     outsideDir,
@@ -275,6 +279,77 @@ const makeFixture = Effect.gen(function* () {
 });
 
 describe("Workspace file-scope confinement", () => {
+  it.effect(
+    "attack: blocks a read-only-scoped session from listing folders outside workspaces",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* makeFixture;
+        const reader = yield* fx.makeClient(READ_ONLY_SCOPES);
+
+        for (const partialPath of [
+          "~",
+          "~/",
+          `${fx.outsideDir}/`,
+          // A prefix lists its parent, which holds every other temp folder.
+          fx.outsideDir,
+          `${fx.outsideDir}/missing/`,
+        ]) {
+          const error = yield* reader[WS_METHODS.filesystemBrowse]({ partialPath }).pipe(
+            Effect.flip,
+          );
+          assert.strictEqual(error._tag, "EnvironmentAuthorizationError", partialPath);
+        }
+        const inside = yield* reader[WS_METHODS.filesystemBrowse]({
+          partialPath: `${fx.projectRoot}/`,
+        });
+        assert.isTrue(inside.entries.some((entry) => entry.name === "src"));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "attack: a folder swapped for a symlink after the check cannot redirect a read-only browse",
+    () =>
+      Effect.gen(function* () {
+        // Bug covered: the check resolved the real path, but the browse listed the path again,
+        // so a symlink swapped in between listed folders outside every workspace.
+        const fx = yield* makeFixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.join(fx.outsideDir, "outside-folder"));
+        yield* fs.makeDirectory(path.join(fx.projectRoot, "src", "inside-folder"));
+        let swap: Effect.Effect<void> = Effect.void;
+        const reader = yield* fx.makeClient(READ_ONLY_SCOPES, {
+          workspaceScope: {
+            ...fx.workspaceScope,
+            resolveReadPath: (target, options) =>
+              fx.workspaceScope.resolveReadPath(target, options).pipe(Effect.tap(() => swap)),
+          },
+        });
+
+        // A symlink inside the workspace is pointed outside it.
+        const link = path.join(fx.projectRoot, "swap-link");
+        yield* fs.symlink(path.join(fx.projectRoot, "src"), link);
+        swap = fs.remove(link).pipe(Effect.andThen(fs.symlink(fx.outsideDir, link)), Effect.orDie);
+        const listed = yield* reader[WS_METHODS.filesystemBrowse]({ partialPath: `${link}/` });
+        // Listed as the client asked for it, with what the check allowed.
+        assert.deepStrictEqual(listed, {
+          parentPath: link,
+          entries: [{ name: "inside-folder", fullPath: path.join(link, "inside-folder") }],
+        });
+
+        // A real folder is moved away and a symlink put in its place.
+        const folder = path.join(fx.projectRoot, "docs");
+        swap = fs
+          .rename(folder, path.join(fx.projectRoot, "docs-moved"))
+          .pipe(Effect.andThen(fs.symlink(fx.outsideDir, folder)), Effect.orDie);
+        const error = yield* reader[WS_METHODS.filesystemBrowse]({
+          partialPath: `${folder}/`,
+        }).pipe(Effect.flip);
+        assert.strictEqual(error._tag, "FilesystemBrowseError");
+        assert.notInclude(JSON.stringify(error), "outside-folder");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "attack: blocks a read-only-scoped session from reading a host key file by absolute path",
     () =>
@@ -596,6 +671,19 @@ describe("Workspace file-scope confinement", () => {
         });
         assert.match(projectMedia.relativeUrl, /^\/api\/assets\//);
 
+        // Asked for together, a file outside is still refused, and only that one.
+        const { answers } = yield* reader[WS_METHODS.assetsCreateUrls]({
+          resources: [fx.secretPdfPath, fx.projectPdfPath].map((filePath) => ({
+            _tag: "media-file" as const,
+            threadId: fx.threadId,
+            path: filePath,
+          })),
+        });
+        assert.deepStrictEqual(
+          answers.map((answer) => (answer._tag === "url" ? answer._tag : answer.error._tag)),
+          ["EnvironmentAuthorizationError", "url"],
+        );
+
         // Restricted filesystem:write session still edits inside registered project, worktrees, and scratch folder
         const writer = yield* fx.makeClient(RESTRICTED_READ_WRITE_SCOPES);
         for (const cwd of [
@@ -712,6 +800,8 @@ describe("Workspace file-scope confinement", () => {
               Effect.die("unexpected WorkspaceScope.assertWorkspaceCwd lookup for full session"),
             isReadPathAllowed: () =>
               Effect.die("unexpected WorkspaceScope.isReadPathAllowed lookup for full session"),
+            resolveReadPath: () =>
+              Effect.die("unexpected WorkspaceScope.resolveReadPath lookup for full session"),
           };
           const full = yield* fx.makeClient(FULL_SCOPES, { workspaceScope: failingScope });
 
@@ -763,6 +853,11 @@ describe("Workspace file-scope confinement", () => {
           assert.deepStrictEqual(
             (yield* full[WS_METHODS.filesystemGetMetadata]({ paths: [fx.tempReportPath] })).entries,
             [{ kind: "file", byteLength: 16 }],
+          );
+          assert.isTrue(
+            (yield* full[WS_METHODS.filesystemBrowse]({
+              partialPath: `${fx.homeDir}/`,
+            })).parentPath === fx.homeDir,
           );
           assert.match(
             (yield* full[WS_METHODS.assetsCreateUrl]({

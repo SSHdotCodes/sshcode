@@ -39,7 +39,7 @@ export function useSubscriptionUsage(enabled = true) {
     () =>
       createWidgetRefresher(
         (environmentId: Parameters<typeof refreshProviders>[0]["environmentId"]) =>
-          refreshProviders({ environmentId, input: { omitProviders: true } }),
+          refreshProviders({ environmentId, input: { omitProviders: true, limitsOnly: true } }),
       ),
     [refreshProviders],
   );

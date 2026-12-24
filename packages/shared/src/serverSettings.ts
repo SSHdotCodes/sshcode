@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
+import { mergeSharedChoices } from "./sharedChoices.ts";
 import {
   getBackgroundActivityBaseProfile,
   normalizeBackgroundActivitySettings,
@@ -481,6 +482,8 @@ export function applyServerSettingsPatch(
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
+    // Merged by when each choice was made; deepMerge would mix two devices' ring lists.
+    sharedChoices: sharedChoicesPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
     sharedKeys: sharedKeysPatch,
@@ -653,6 +656,14 @@ export function applyServerSettingsPatch(
         }),
     favorites,
     providerModelPreferences: nextModelPreferences,
+    ...(sharedChoicesPatch === undefined
+      ? {}
+      : { sharedChoices: mergeSharedChoices(current.sharedChoices, sharedChoicesPatch) }),
+    // A seed fills only an unset switch: a choice already saved, or in this patch, wins.
+    ...(next.autoModelEnabled === undefined &&
+    migrateModelPreferences?.autoModelEnabled !== undefined
+      ? { autoModelEnabled: migrateModelPreferences.autoModelEnabled }
+      : {}),
     ...(worktreeCleanupPatch === undefined
       ? {}
       : {

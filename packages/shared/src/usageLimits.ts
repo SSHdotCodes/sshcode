@@ -96,6 +96,8 @@ export type LimitPresentations = ReadonlyMap<
   EnvironmentId,
   {
     readonly entry: { readonly target: { readonly label: string } };
+    /** While not "connected", `serverConfig` is what this device last heard from the computer. */
+    readonly connection?: { readonly phase: string } | undefined;
     readonly serverConfig: {
       readonly providers?: readonly ServerProvider[] | undefined;
       readonly usageLimitSources?: UsageLimitSourceSnapshots | undefined;
@@ -191,8 +193,15 @@ function identitiesCompatible(left: ProviderIdentity, right: ProviderIdentity): 
   );
 }
 
+function isSignedOutProvider(provider: ServerProvider): boolean {
+  return (
+    rememberedAccountFailure(provider)?.kind === "authentication_error" ||
+    provider.auth.status === "unauthenticated"
+  );
+}
+
 function liveReadingWindows(provider: ServerProvider): readonly ServerProviderUsageWindow[] {
-  if (rememberedAccountFailure(provider)?.kind === "authentication_error") return [];
+  if (isSignedOutProvider(provider)) return [];
   return provider.usageLimits?.windows ?? [];
 }
 
@@ -275,6 +284,7 @@ function sameInstanceKeys(
       readonly key: string | null;
       readonly identity: ProviderIdentity;
       readonly credentialFingerprint: string | undefined;
+      readonly signedOut: boolean;
       readonly windows: readonly ServerProviderUsageWindow[];
     }>
   >();
@@ -287,6 +297,7 @@ function sameInstanceKeys(
         key: keyOf(provider),
         identity: providerIdentity(provider),
         credentialFingerprint: provider.usageLimits?.credentialFingerprint,
+        signedOut: isSignedOutProvider(provider),
         windows: liveReadingWindows(provider),
       });
       byInstance.set(instance, entries);
@@ -295,13 +306,14 @@ function sameInstanceKeys(
   const keys = new Map<string, string>();
   for (const [instance, entries] of byInstance) {
     const groups = entries.flatMap((entry) =>
-      entry.key === null || hasExplicitAccountIdentity(entry.identity)
+      entry.key === null || entry.signedOut || hasExplicitAccountIdentity(entry.identity)
         ? []
         : [{ key: entry.key, identity: entry.identity, windows: entry.windows }],
     );
     for (const entry of entries) {
       if (
         entry.key !== null ||
+        entry.signedOut ||
         hasExplicitAccountIdentity(entry.identity) ||
         entry.credentialFingerprint !== undefined
       ) {
@@ -461,6 +473,16 @@ export function olderReadingAt(limits: ServerProviderUsageLimits): number | null
   return Number.isFinite(at) ? at : null;
 }
 
+/** Past this age, numbers last heard from a computer that is away no longer count as live. */
+const AWAY_READING_LIVE_MS = 10 * MINUTE;
+
+/** When a computer that is away read these limits, once that is too long ago to call live. */
+function awayReadingAt(limits: ServerProviderUsageLimits, now: number): number | null {
+  if (!hasUsageReading(limits)) return null;
+  const at = Date.parse(limits.checkedAt);
+  return now - at > AWAY_READING_LIVE_MS ? at : null;
+}
+
 const asOfClock = new Intl.DateTimeFormat(undefined, {
   hour: "numeric",
   minute: "2-digit",
@@ -491,6 +513,70 @@ export function formatAsOf(at: number, now: number, clock?: (ms: number) => stri
   return `as of ${formatReadTime(at, now, clock)}`;
 }
 
+const RESET_PERIOD_TOLERANCE_MS = 10 * MINUTE;
+
+function sameResetPeriod(
+  left: ServerProviderUsageWindow,
+  right: ServerProviderUsageWindow,
+): boolean {
+  const leftAt = resetMillis(left);
+  const rightAt = resetMillis(right);
+  if (leftAt === null && rightAt === null) return true;
+  if (leftAt === null || rightAt === null) return false;
+  return Math.abs(leftAt - rightAt) <= RESET_PERIOD_TOLERANCE_MS;
+}
+
+/**
+ * Two live computers reading one account can see different history depth (e.g.
+ * one restarted recently). Keep pace history and mid-period restarts from the
+ * runner-up when the fresher live read is from the same period and lacks them.
+ */
+function mergeLiveWindowHistory(
+  winner: LimitAccount,
+  loser: LimitAccount,
+): readonly ServerProviderUsageWindow[] {
+  if (winner.asOf !== undefined || loser.asOf !== undefined) return winner.limits.windows;
+  const winnerAt = Date.parse(winner.limits.checkedAt);
+  const loserAt = Date.parse(loser.limits.checkedAt);
+  if (
+    !Number.isFinite(winnerAt) ||
+    !Number.isFinite(loserAt) ||
+    Math.abs(winnerAt - loserAt) > AWAY_READING_LIVE_MS
+  ) {
+    return winner.limits.windows;
+  }
+  return winner.limits.windows.map((window) => {
+    const fallback = loser.limits.windows.find(
+      (candidate) =>
+        candidate.id === window.id &&
+        candidate.kind === window.kind &&
+        sameResetPeriod(candidate, window),
+    );
+    if (!fallback) return window;
+    const hasPace =
+      window.recentPercentPerHour !== undefined ||
+      window.recentUsageFlat !== undefined ||
+      window.recentPaceComparison !== undefined;
+    const copyFlat =
+      !hasPace && fallback.recentUsageFlat === true && window.usedPercent <= fallback.usedPercent;
+    const copyRate = !hasPace && fallback.recentPercentPerHour !== undefined;
+    const copyComparison = !hasPace && fallback.recentPaceComparison !== undefined;
+    const copyDailyRise = window.dailyRise === undefined && fallback.dailyRise !== undefined;
+    const copyRestarted = window.restartedAt === undefined && fallback.restartedAt !== undefined;
+    if (!copyFlat && !copyRate && !copyComparison && !copyDailyRise && !copyRestarted) {
+      return window;
+    }
+    return {
+      ...window,
+      ...(copyRate ? { recentPercentPerHour: fallback.recentPercentPerHour } : {}),
+      ...(copyFlat ? { recentUsageFlat: true as const } : {}),
+      ...(copyComparison ? { recentPaceComparison: fallback.recentPaceComparison } : {}),
+      ...(copyDailyRise ? { dailyRise: fallback.dailyRise } : {}),
+      ...(copyRestarted ? { restartedAt: fallback.restartedAt } : {}),
+    };
+  });
+}
+
 /** Live, then older, then none: a plan's best reading wins wherever else it is reported. */
 function readingRank(account: LimitAccount): number {
   return account.notice !== undefined ? 0 : account.asOf !== undefined ? 1 : 2;
@@ -501,12 +587,22 @@ function readingRank(account: LimitAccount): number {
  * entry per distinct account. The freshest reads supply windows and credits,
  * a live read before an older one; native instances supply names and
  * environment labels. `withNotices` adds the instances with no numbers at
- * all, each with its `notice`, so a view can still list every plan.
+ * all, each with its `notice`, so a view can still list every plan. With
+ * `now`, the last numbers from a computer that is away become older reads.
  */
 export function collectLimitAccounts(
   presentations: LimitPresentations,
-  options?: { readonly withNotices?: boolean },
+  options?: { readonly withNotices?: boolean; readonly now?: number },
 ): readonly LimitAccount[] {
+  const awayAsOf = (
+    presentation: { readonly connection?: { readonly phase: string } | undefined },
+    limits: ServerProviderUsageLimits,
+  ) =>
+    options?.now === undefined ||
+    presentation.connection === undefined ||
+    presentation.connection.phase === "connected"
+      ? null
+      : awayReadingAt(limits, options.now);
   const accounts = new Map<string, LimitAccount>();
   const creditSources = new Map<string, LimitAccount>();
   const hubRedeems = new Map<string, LimitAccount>();
@@ -550,6 +646,7 @@ export function collectLimitAccounts(
       ),
     ];
     const winner = fresher ? next : previous;
+    const loser = fresher ? previous : next;
     // Credits and their redemption target travel together. A failed credit
     // probe must not erase a successful read from another environment.
     const creditSource = creditSources.get(key);
@@ -581,6 +678,7 @@ export function collectLimitAccounts(
         (creditSource ? creditSource.redeem : (winner.redeem ?? previous.redeem ?? next.redeem)),
       limits: {
         ...winner.limits,
+        windows: mergeLiveWindowHistory(winner, loser),
         ...(creditSource?.limits.resetCredits
           ? { resetCredits: creditSource.limits.resetCredits }
           : { resetCredits: undefined }),
@@ -620,8 +718,16 @@ export function collectLimitAccounts(
       if (!provider.usageLimits) continue;
       // A signed-out plan says so: its last numbers no longer stand for anything it can run.
       const signedOut = rememberedAccountFailure(provider);
-      const signInNotice = signedOut?.kind === "authentication_error" ? signedOut.message : null;
-      const asOf = signInNotice === null ? olderReadingAt(provider.usageLimits) : null;
+      const signInNotice =
+        signedOut?.kind === "authentication_error"
+          ? signedOut.message
+          : provider.auth.status === "unauthenticated"
+            ? "Sign in again to read limits."
+            : null;
+      const asOf =
+        signInNotice === null
+          ? (olderReadingAt(provider.usageLimits) ?? awayAsOf(presentation, provider.usageLimits))
+          : null;
       const notice = signInNotice ?? (asOf === null ? limitsNotice(provider.usageLimits) : null);
       // Google subscriptions keep a plan row explaining why they have no windows.
       if (
@@ -634,7 +740,11 @@ export function collectLimitAccounts(
         continue;
       }
       const source = `${environmentId}:${provider.instanceId}`;
-      merge(keyOf(source, provider), {
+      const mergeKey =
+        signInNotice !== null
+          ? `${resolveKey(nativeReport(provider)) ?? source}:signed-out`
+          : keyOf(source, provider);
+      merge(mergeKey, {
         key: source,
         sourceKeys: [source],
         driver: provider.driver,
@@ -665,7 +775,9 @@ export function collectLimitAccounts(
         ? `${presentation.entry.target.label} · ${source.label}`
         : source.label;
       for (const account of source.accounts) {
-        const notice = limitsNotice(account.usageLimits);
+        const asOf =
+          olderReadingAt(account.usageLimits) ?? awayAsOf(presentation, account.usageLimits);
+        const notice = asOf === null ? limitsNotice(account.usageLimits) : null;
         if (
           notice !== null &&
           !(
@@ -698,6 +810,7 @@ export function collectLimitAccounts(
               }
             : null,
           limits: account.usageLimits,
+          ...(asOf === null ? {} : { asOf }),
           ...(notice === null ? {} : { notice }),
         });
       }
@@ -914,6 +1027,23 @@ export function recentUseBySource(presentations: LimitPresentations): Map<string
   return use;
 }
 
+/** Each plan by its own recent use, most used first, whatever its provider. Ties keep their order. */
+export function limitPoolsByUse<T extends Pick<LimitPool, "accounts" | "unread">>(
+  pools: readonly T[],
+  use: ReadonlyMap<string, number>,
+): T[] {
+  const useOf = (pool: T) => {
+    const keys = new Set([...pool.accounts, ...pool.unread].flatMap((item) => item.sourceKeys));
+    let total = 0;
+    for (const key of keys) total += use.get(key) ?? 0;
+    return total;
+  };
+  return pools
+    .map((pool) => ({ pool, use: useOf(pool) }))
+    .sort((left, right) => right.use - left.use)
+    .map(({ pool }) => pool);
+}
+
 /**
  * With `use` (hours per source key, from {@link recentUseBySource}), providers
  * order by their plans' combined use and each provider's plans by their own,
@@ -1071,7 +1201,9 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
     const timed = members.flatMap((m) => {
       if (m.account.asOf !== undefined) return [];
       const share = elapsedShare(m.window, now);
-      return share === null ? [] : [{ used: m.window.usedPercent, elapsed: share }];
+      return share === null
+        ? []
+        : [{ used: isUsageWindowLimited(m.window) ? 100 : m.window.usedPercent, elapsed: share }];
     });
     const timedUsed = timed.reduce((sum, t) => sum + t.used, 0) / timed.length;
     const meanElapsed =
@@ -1079,13 +1211,14 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
     const resets = members
       .flatMap((member) => {
         const at = resetMillis(member.window);
+        const used = isUsageWindowLimited(member.window) ? 100 : member.window.usedPercent;
         return at === null
           ? []
           : [
               {
                 member,
                 at,
-                restoresPercent: Math.round(member.window.usedPercent / members.length),
+                restoresPercent: Math.round(used / members.length),
               },
             ];
       })
@@ -1143,6 +1276,7 @@ export function remainingPercentLabel(window: UsageWindowAmount): string {
 }
 
 export function usedPercentLabel(window: UsageWindowAmount): string {
+  if (isUsageWindowLimited(window)) return "100% used";
   return isUsageWindowAlmostOut(window)
     ? "<1% left"
     : `${Math.round(Math.max(0, Math.min(100, window.usedPercent)))}% used`;
@@ -1154,13 +1288,28 @@ function resetMillis(window: ServerProviderUsageWindow): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
-/** Elapsed share of the window, 0..1, or null when its length or reset is unknown. */
+function effectiveWindowStart(
+  window: ServerProviderUsageWindow,
+  resetsAt: number,
+  lengthMs: number,
+): number {
+  const openedAt = resetsAt - lengthMs;
+  const restarted = window.restartedAt === undefined ? Number.NaN : Date.parse(window.restartedAt);
+  return Number.isFinite(restarted) && restarted > openedAt && restarted < resetsAt
+    ? restarted
+    : openedAt;
+}
+
+/** Elapsed share of the window, 0..1, or null when its length or reset is unknown or passed. */
 export function elapsedShare(window: ServerProviderUsageWindow, now: number): number | null {
   const resetsAt = resetMillis(window);
-  if (resetsAt === null || window.windowDurationMins === undefined) return null;
-  const length = window.windowDurationMins * MINUTE;
+  if (resetsAt === null || resetsAt <= now || window.windowDurationMins === undefined) return null;
+  const fullLength = window.windowDurationMins * MINUTE;
+  if (fullLength <= 0) return null;
+  const start = effectiveWindowStart(window, resetsAt, fullLength);
+  const length = resetsAt - start;
   if (length <= 0) return null;
-  return Math.max(0, Math.min(1, (length - (resetsAt - now)) / length));
+  return Math.max(0, Math.min(1, (now - start) / length));
 }
 
 export type LimitPace = "ahead" | "on" | "under";
@@ -1203,7 +1352,8 @@ export function projectUsageWindow(
     !Number.isFinite(window.usedPercent)
   )
     return null;
-  const elapsed = now - (reset - duration * MINUTE);
+  const start = effectiveWindowStart(window, reset, duration * MINUTE);
+  const elapsed = now - start;
   if (elapsed <= 0) return null;
   if (isUsageWindowLimited(window)) return { kind: "runsOut", at: now };
   const used = Math.max(0, Math.min(100, window.usedPercent));

@@ -75,7 +75,10 @@ export const makeAcpMidTurnQueue = Effect.gen(function* () {
 
   const registerExtensions = (context: AcpAdapterV2ExtensionContext) =>
     context.runtime.handleExtRequest(MID_TURN_DRAIN_METHOD, DrainRequest, ({ sessionId }) =>
-      drain(sessionId),
+      // The reply it stopped for the input ends here, and its answer is the next message.
+      Effect.tap(drain(sessionId), ({ items }) =>
+        items.length === 0 ? Effect.void : context.endReply({ sessionId }),
+      ),
     );
 
   /**

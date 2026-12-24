@@ -14,7 +14,7 @@ import {
  * Kimi Code and Mistral Vibe run on the Mac as steering builds: the publisher's release
  * tag, the owner's steering patches when upstream lacks steering, their tests, then the
  * publisher's own artifact. The owner's updaters (~/.t3/tools/kimi-code-steer,
- * ~/.t3/tools/vibe-steer) build into the live tool and their scratch clone, so automatic
+ * ~/.t3/tools/vibe-steer) build into the live tool and their own source folder, so automatic
  * updates only take their patches, contract test and smoke checks, and build here
  * instead: a private clone pinned to the commit the publisher attested, and no
  * publisher code runs before that commit and the artifact's digest match.
@@ -58,8 +58,10 @@ const KIMI = {
   owner: "kimi-code-steer-updater-v1",
   marker: ".kimi-code-steer-install.json",
   launcher: ".t3/tools/kimi-code-steer/bin/kimi-steer",
-  // The owner's updater keeps its patch series beside its clone.
-  patches: ".t3/scratch/kimi-steering/kimi-code-patches",
+  // The owner's updater keeps its clone and patch series inside the tool's own home.
+  patches: "source/patches",
+  // Legacy scratch path used only for a one-time migration into the tool home.
+  legacyPatches: ".t3/scratch/kimi-steering/kimi-code-patches",
 };
 const VIBE = {
   package: "mistral-vibe",
@@ -168,8 +170,8 @@ async function trustedFile(file: string) {
   return NodeFSP.readFile(file);
 }
 
-/** The owner's steering patches, in series order, with the digest the install records. */
-async function patchSeries(directory: string, pattern: RegExp) {
+/** An owner-only directory, not writable by group/others and not reached through a symlink. */
+async function trustedDirectory(directory: string, message: string) {
   const stat = await NodeFSP.lstat(directory).catch(() => null);
   if (
     !stat?.isDirectory() ||
@@ -177,7 +179,12 @@ async function patchSeries(directory: string, pattern: RegExp) {
     stat.mode & 0o022 ||
     (await NodeFSP.realpath(directory)) !== directory
   )
-    refuse("The steering patches are missing.");
+    refuse(message);
+}
+
+/** The owner's steering patches, in series order, with the digest the install records. */
+async function patchSeries(directory: string, pattern: RegExp) {
+  await trustedDirectory(directory, "The steering patches are missing.");
   const names = (await NodeFSP.readdir(directory)).filter((name) => pattern.test(name)).sort();
   if (names.length === 0) refuse("The steering patch series is empty.");
   const digest = NodeCrypto.createHash("sha256");
@@ -193,6 +200,72 @@ async function patchSeries(directory: string, pattern: RegExp) {
     });
   }
   return { patches, sha256: digest.digest("hex") };
+}
+
+/**
+ * Kimi's patch series under the tool's own home. Falls back to the legacy scratch
+ * directory only when the durable path does not exist yet, migrating the verified
+ * patches once into an owner-only directory.
+ */
+async function kimiPatchSeries(tools: string, home: string) {
+  const pattern = /^\d+.*\.patch$/;
+  const primary = NodePath.join(tools, KIMI.patches);
+  const exists = await NodeFSP.lstat(primary).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
+  if (exists) return patchSeries(primary, pattern);
+
+  const legacy = NodePath.join(home, KIMI.legacyPatches);
+  const series = await patchSeries(legacy, pattern);
+  await trustedDirectory(tools, "Unrecognized steering updater.");
+  const sourceDir = NodePath.dirname(primary);
+  const sourceExists = await NodeFSP.lstat(sourceDir).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
+  if (!sourceExists) {
+    await NodeFSP.mkdir(sourceDir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+  }
+  await trustedDirectory(sourceDir, "Unrecognized steering updater.");
+
+  const temporary = NodePath.join(
+    sourceDir,
+    ".patches-migrate-" + NodeCrypto.randomBytes(8).toString("hex"),
+  );
+  await NodeFSP.mkdir(temporary, { mode: 0o700 });
+  try {
+    for (const patch of series.patches) {
+      await writePrivate(NodePath.join(temporary, patch.name), patch.body, 0o600);
+    }
+    try {
+      await NodeFSP.rename(temporary, primary);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ENOTEMPTY") {
+        await NodeFSP.rm(temporary, { recursive: true, force: true }).catch(() => {});
+        return patchSeries(primary, pattern);
+      }
+      throw error;
+    }
+  } catch (error) {
+    await NodeFSP.rm(temporary, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+
+  for (const patch of series.patches) {
+    await NodeFSP.unlink(NodePath.join(legacy, patch.name)).catch(() => {});
+  }
+  await NodeFSP.rmdir(legacy).catch(() => {});
+  return series;
 }
 
 async function writePrivate(file: string, body: string | Uint8Array, mode = 0o600) {
@@ -453,7 +526,7 @@ async function stageKimi(
     /steering\s*:\s*\{\s*supported\s*:\s*true/s.test(server);
   let patchHash: string | null = null;
   if (!native) {
-    const series = await patchSeries(NodePath.join(home, KIMI.patches), /^\d+.*\.patch$/);
+    const series = await kimiPatchSeries(tools, home);
     await applySeries(git, source, NodePath.join(steer, "patches"), series);
     patchHash = series.sha256;
   }
@@ -651,10 +724,13 @@ async function stageVibe(
     ? null
     : await patchSeries(NodePath.join(tools, "patches"), /^[A-Za-z0-9_.-]+\.patch$/);
   if (series) await applySeries(git, source, NodePath.join(steer, "patches"), series);
-  await NodeFSP.copyFile(
-    NodePath.join(lib, "steering_contract.py"),
-    NodePath.join(source, VIBE.contract),
-  );
+  // Nothing in the clone is verified yet: replace the contract test without writing through
+  // a link the release put at it or at its folder.
+  const contract = NodePath.join(source, VIBE.contract);
+  if ((await NodeFSP.realpath(NodePath.dirname(contract))) !== NodePath.dirname(contract))
+    refuse("The release's contract test folder is a link.");
+  await NodeFSP.rm(contract, { force: true });
+  await writePrivate(contract, await NodeFSP.readFile(NodePath.join(lib, "steering_contract.py")));
 
   const release = NodePath.join(steer, desired);
   const python = NodePath.join(release, "venv/bin/python");

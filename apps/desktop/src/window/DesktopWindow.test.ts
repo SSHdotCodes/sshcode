@@ -212,6 +212,15 @@ const layerDesktopEnvironment = DesktopEnvironment.layer(environmentInput).pipe(
   ),
 );
 
+const layerPackagedEnvironment = DesktopEnvironment.layer({
+  ...environmentInput,
+  isPackaged: true,
+}).pipe(
+  Layer.provide(
+    Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_PORT: "3773" })),
+  ),
+);
+
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(
   DesktopAppSettings.DesktopWindowBoundsSchema,
 );
@@ -232,8 +241,11 @@ function layerTest(input: {
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
   readonly registeredOrigins?: string[];
+  readonly registeredRoles?: unknown[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
+  /** The installed app, which brings its own page; a development run by default. */
+  readonly packaged?: boolean;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -258,6 +270,11 @@ function layerTest(input: {
           input.mainWindowMaximizedUpdates?.push(isMaximized);
         }
         return { settings: desktopSettings, changed };
+      }),
+    setChatWindows: (chatWindows, lastChatWindowBounds) =>
+      Effect.sync(() => {
+        desktopSettings = { ...desktopSettings, chatWindows, lastChatWindowBounds };
+        return { settings: desktopSettings, changed: true };
       }),
     setServerExposureMode: () => Effect.die("unexpected server exposure update"),
     setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
@@ -302,7 +319,7 @@ function layerTest(input: {
           recordMetrics: () => Effect.void,
           shutdown: Effect.void,
         }),
-        layerDesktopEnvironment,
+        input.packaged ? layerPackagedEnvironment : layerDesktopEnvironment,
         layerDesktopAppSettings,
         layerDesktopClientSettings,
         layerDesktopServerExposure,
@@ -332,6 +349,7 @@ function layerTest(input: {
           registerWindow: (_window, options) =>
             Effect.sync(() => {
               input.registeredOrigins?.push(options.allowedOriginUrl);
+              input.registeredRoles?.push(options.role);
             }),
         }),
         Layer.mock(PreviewPasskeys.PreviewPasskeys)({
@@ -693,6 +711,30 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("opens the installed app's window while its server is down", () =>
+    Effect.gen(function* () {
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = layerTest({
+        window: makeFakeBrowserWindow().window,
+        createCount,
+        mainWindow,
+        createdWindowOptions: [],
+        packaged: true,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.activate;
+        assert.equal(yield* Ref.get(createCount), 1);
+
+        yield* Ref.set(mainWindow, Option.none());
+        yield* desktopWindow.dispatchMenuAction("new-thread");
+        assert.equal(yield* Ref.get(createCount), 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect(
     "opens and reopens the window without backend readiness when local execution is disabled",
     () =>
@@ -767,6 +809,64 @@ describe("DesktopWindow", () => {
         assert.isFalse(prevented);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "opens a chat's own window under the main window's rules, without web pages in it",
+    () =>
+      Effect.gen(function* () {
+        const main = makeFakeBrowserWindow();
+        const chat = makeFakeBrowserWindow();
+        const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+        const registeredRoles: unknown[] = [];
+        const layer = layerTest({
+          window: chat.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make(Option.some(main.window)),
+          createdWindowOptions,
+          registeredRoles,
+          focusedWindow: chat.window,
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.chatWindows.open({ environmentId: "mac", threadId: "a chat" });
+
+          assert.deepStrictEqual(registeredRoles, ["chat"]);
+          assert.deepStrictEqual(chat.loadURL.mock.calls, [["t3code-dev://app/#/mac/a%20chat"]]);
+          const { minWidth, minHeight, show, webPreferences } = createdWindowOptions[0]!;
+          assert.deepStrictEqual([minWidth, minHeight, show], [420, 480, false]);
+          assert.include(webPreferences, {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            webSecurity: true,
+            webviewTag: false,
+          });
+          assert.include(webPreferences?.preload, "preload.cjs");
+          for (const [event, args] of [
+            ["will-attach-webview", []],
+            ["will-navigate", ["https://example.com/"]],
+          ] as const) {
+            let prevented = false;
+            chat.webContentsListeners.get(event)!(
+              { preventDefault: () => (prevented = true) },
+              ...args,
+            );
+            assert.isTrue(prevented, event);
+          }
+
+          // With the chat window in front, menu entries act where they belong.
+          yield* desktopWindow.dispatchMenuAction("open-settings");
+          assert.deepStrictEqual(main.send.mock.calls, [[MENU_ACTION_CHANNEL, "open-settings"]]);
+          yield* desktopWindow.dispatchMenuAction("paste-as-text", { reveal: false });
+          yield* desktopWindow.runMainContentsCommand("reload");
+          assert.deepInclude(chat.send.mock.calls, [MENU_ACTION_CHANNEL, "paste-as-text"]);
+          assert.strictEqual(chat.reload.mock.calls.length, 1);
+          assert.strictEqual(main.reload.mock.calls.length, 0);
+          chat.windowListeners.get("closed")!();
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("forwards native trackpad release to the renderer", () =>

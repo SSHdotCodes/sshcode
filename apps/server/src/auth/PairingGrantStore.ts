@@ -443,8 +443,8 @@ export const make = Effect.gen(function* () {
         cause: new Error("Proof key thumbprint must not be empty."),
       });
     }
-    // A relay mint (`cloud-connect`) is refused under require.
-    if (E2eRequire.refusesSubject(policy(), subject)) {
+    // An untrusted relay mint (`cloud-connect`): never under require.
+    if (E2eRequire.refusesSubject(policy(), subject, input?.proofKeyThumbprint)) {
       return yield* new PairingCredentialIssueError({
         pairingLinkId: "",
         subject,
@@ -671,13 +671,19 @@ export const make = Effect.gen(function* () {
 
       if (Option.isSome(consumed)) {
         yield* emitRemoved(consumed.value.id);
+        const currentPolicy = policy();
         if (
           consumed.value.subject === DESKTOP_BOOTSTRAP_SUBJECT ||
           consumed.value.method === "desktop-bootstrap" ||
-          !E2eRequire.allowsLink(policy(), {
+          !E2eRequire.allowsLink(currentPolicy, {
             id: consumed.value.id,
             createdAt: consumed.value.createdAt.epochMilliseconds,
-          })
+          }) ||
+          E2eRequire.refusesSubject(
+            currentPolicy,
+            consumed.value.subject,
+            consumed.value.proofKeyThumbprint ?? undefined,
+          )
         ) {
           return yield* new UnknownBootstrapCredentialError({});
         }

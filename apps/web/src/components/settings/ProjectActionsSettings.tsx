@@ -199,8 +199,8 @@ export function ProjectActionsSettings() {
       />
       {mixed ? (
         <SettingsRow
-          title="Different actions across environments"
-          description="Choose one environment to edit its list. Adding an action here adds it on every selected environment."
+          title="Different actions across computers"
+          description="Choose one computer to edit its list. Adding an action here adds it on every selected computer."
         />
       ) : (
         <ProjectActionsList

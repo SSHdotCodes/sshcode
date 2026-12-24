@@ -946,9 +946,7 @@ function KeybindingRowWhen({
 }) {
   return (
     <span className="flex h-6 items-center gap-1.5">
-      <span className="text-xs leading-none text-muted-foreground dark:text-muted-foreground/70">
-        When
-      </span>
+      <span className="text-xs leading-none text-muted-foreground">When</span>
       <WhenClauseControl
         label={commandLabel(row.command)}
         expression={editor.whenDraftExpression}
@@ -969,13 +967,16 @@ function KeybindingHoverRowMenu(props: {
   onRemove: (row: KeybindingRow) => void;
 }) {
   return (
-    <span className="flex items-center opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100 has-data-popup-open:opacity-100 pointer-coarse:opacity-100">
+    <span className="flex items-center opacity-0 transition-opacity @max-[32rem]/settings-row:order-last group-focus-within/row:opacity-100 group-hover/row:opacity-100 has-data-popup-open:opacity-100 pointer-coarse:opacity-100">
       <KeybindingRowMenu {...props} />
     </span>
   );
 }
 
-/** One binding as a settings row: pills flush right, actions fading in beside them on hover. */
+/**
+ * One binding as a settings row: pills flush right, actions fading in beside them on hover. A
+ * narrow row stacks, with the pills flush left under the name.
+ */
 function KeybindingSettingsRow(props: KeybindingRowProps) {
   const { row, isSaving, anchorId, allRows, variables, onSave, onReset, onRemove } = props;
   const editor = useKeybindingRowEditor({ row, allRows, onSave });
@@ -999,7 +1000,7 @@ function KeybindingSettingsRow(props: KeybindingRowProps) {
             row={row}
             editor={editor}
             isSaving={isSaving}
-            pillClassName="-mr-1.5"
+            pillClassName="-mr-1.5 @max-[32rem]/settings-row:-ml-1.5"
           />
         </div>
       }
@@ -1195,9 +1196,7 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
       title="New keybinding"
       description={
         <span className="flex h-6 items-center gap-1.5">
-          <span className="text-xs leading-none text-muted-foreground dark:text-muted-foreground/70">
-            When
-          </span>
+          <span className="text-xs leading-none text-muted-foreground">When</span>
           <NewKeybindingWhen draft={draft} variables={variables} />
         </span>
       }
@@ -1490,7 +1489,7 @@ export function KeybindingsSettingsPanel() {
       {!canWriteSettings ? (
         <p className="text-xs text-muted-foreground">
           {connectedEnvironments.length === 0
-            ? "Connect an environment to change keybindings."
+            ? "Connect a computer to change keybindings."
             : "This connection can view keybindings but cannot change them."}
         </p>
       ) : null}

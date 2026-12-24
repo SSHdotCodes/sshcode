@@ -48,6 +48,7 @@ vi.mock("../features/observability/tracing", async () => ({
 }));
 vi.mock("../native/nativeWebSocket", async () => ({
   layer: (await import("effect/Layer")).empty,
+  openE2eWireSocket: undefined,
   supportsUpgradeHeaders: true,
 }));
 vi.mock("../persistence/boot-snapshot", () => ({

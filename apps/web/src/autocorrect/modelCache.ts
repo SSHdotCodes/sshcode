@@ -41,7 +41,10 @@ interface StoredFile {
 export function createIndexedDbModelCache(factory: IDBFactory): ModelFileCache {
   let database: Promise<IDBDatabase> | null = null;
   const store = async (mode: IDBTransactionMode) => {
-    database ??= openDatabase(factory);
+    database ??= openDatabase(factory).catch((error) => {
+      database = null;
+      throw error;
+    });
     return (await database).transaction(STORE, mode).objectStore(STORE);
   };
   return {

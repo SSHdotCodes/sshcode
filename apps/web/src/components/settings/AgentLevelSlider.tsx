@@ -147,9 +147,7 @@ export function AgentLevelSlider(props: {
               "justify-self-center rounded-sm px-1 text-xs transition-colors duration-120",
               stop === shown
                 ? "font-medium text-foreground"
-                : locked
-                  ? "text-muted-foreground/70"
-                  : "text-muted-foreground hover:text-foreground",
+                : cn("text-muted-foreground", !locked && "hover:text-foreground"),
               locked ? "cursor-default" : "cursor-pointer",
             )}
             onClick={() => (locked ? props.onLockedPress?.() : commit(stop))}

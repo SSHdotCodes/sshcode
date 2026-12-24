@@ -476,6 +476,8 @@ const make = Effect.gen(function* () {
       return yield* failed("unsupported-provider");
     }
     const modelSelection = yield* resolveSelection(thread.modelSelection);
+    if (modelSelection === null)
+      return yield* failed("failed", "Choose an effort in the model picker first.");
     const runtimePolicy = yield* runtimePolicies
       .resolve({ thread, modelSelection })
       .pipe(Effect.mapError((cause) => failed("failed", errorText(cause))));
@@ -514,6 +516,8 @@ const make = Effect.gen(function* () {
                   providerSessionId: null,
                 };
           const selection = yield* resolveSelection(latest.thread.modelSelection);
+          if (selection === null)
+            return yield* failed("failed", "Choose an effort in the model picker first.");
           const policy = yield* runtimePolicies.resolve({
             thread: latest.thread,
             modelSelection: selection,

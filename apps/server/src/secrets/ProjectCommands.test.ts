@@ -27,8 +27,9 @@ import { ApiKeyVault } from "./ApiKeyVault.ts";
 import { makeToolGate } from "./ToolGate.ts";
 import { makeProjectCommands, type ProjectCaller } from "./ProjectCommands.ts";
 import { makeProjectKeyUsage } from "./ProjectKeyUsage.ts";
+import { addSavedApproval } from "./ProjectAccess.ts";
 import { repositoryAt } from "./ProjectWorkspace.ts";
-import type { StoredKey } from "./ApiKeyLedger.ts";
+import { exportKey, type StoredKey } from "./ApiKeyLedger.ts";
 
 const thread = ThreadId.make("owner");
 const id = ThreadId.make("another");
@@ -47,6 +48,7 @@ const privacy = {
   lineageOf: (t: string) => lineage.get(t),
 };
 const gates: ReturnType<typeof makeToolGate>[] = [];
+const usages: ReturnType<typeof makeProjectKeyUsage>[] = [];
 beforeEach(async () => {
   shared = false;
   lineage.clear();
@@ -56,6 +58,10 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const gate of gates) gate.close();
   gates.length = 0;
+  // The gate records each request's usage in the background, into `home`. Let those writes land
+  // first: one that creates a file while `rm` empties the directory fails it with ENOTEMPTY.
+  await Promise.all(usages.map((usage) => usage.withUsage([])));
+  usages.length = 0;
   unregisterThreadLinkAndLineageCheck(privacy);
   await NodeFSP.rm(home, { recursive: true, force: true });
 });
@@ -115,6 +121,7 @@ function fixture(
   const gate = makeToolGate(send ?? (async () => new Response("ok")));
   gates.push(gate);
   const usage = makeProjectKeyUsage(NodePath.join(home, "use.json"), "Remote");
+  usages.push(usage);
   const persist = (next: readonly StoredKey[]) =>
     Effect.sync(() => {
       rows = next;
@@ -256,17 +263,110 @@ it.live("a ticket read from argv hands out no command token without the vault us
   }),
 );
 
-it.live("does not turn a standard name into an enduring grant, even under a repo approval", () =>
+it.live("one approval covers a key that is no default for the whole chat until it is revoked", () =>
+  Effect.gen(function* () {
+    const extra = { ...row(openai, "SECOND_OPENAI"), projectKey: null, provider: openai };
+    const f = fixture([extra]);
+    const { access } = yield* f.request(["SECOND_OPENAI"]);
+    expect(access?.keys[0]).toMatchObject({ savedAs: "SECOND_OPENAI", once: false });
+    const grant = yield* f.approve(["SECOND_OPENAI"]);
+    for (const caller of [chat(), chat(), { ...chat(id), ancestors: [thread] }])
+      expect((yield* f.request(["SECOND_OPENAI"], caller)).ticket).toBeTruthy();
+    expect((yield* f.request(["SECOND_OPENAI"], chat(id))).access).toBeDefined();
+    // It stays on this computer, so nothing about the shared entry changed.
+    expect(f.rows()[0]?.revision).toEqual(extra.revision);
+    expect(exportKey(f.rows()[0]!)?.projectPermissions).toBeUndefined();
+    const { ticket } = yield* f.request(["SECOND_OPENAI"]);
+    yield* f.commands.revoke(grant);
+    yield* Effect.promise(() =>
+      expect(f.run(ticket!, [process.execPath, "-e", "process.exit(2)"])).rejects.toThrow(),
+    );
+    expect((yield* f.request(["SECOND_OPENAI"])).access).toBeDefined();
+  }),
+);
+it.live("a card from before approvals covered the whole chat can still be answered", () =>
   Effect.gen(function* () {
     const f = fixture([{ ...row(openai), projectKey: null }]);
-    const caller = { ...chat(), repo: { name: "Repo", root: home } };
-    const { access } = yield* f.request(single, caller);
-    expect(access?.keys[0]?.once).toBe(true);
-    expect(yield* Effect.isFailure(f.approve(single, caller, true))).toBe(true);
-    yield* f.approve(single, caller);
-    expect((yield* f.request(single, chat(id))).access).toBeDefined();
-    expect((yield* f.request(single, caller)).ticket).toBeTruthy();
-    expect((yield* f.request(single, caller)).access).toBeDefined();
+    const { access } = yield* f.request(single);
+    const old = { ...access!, keys: access!.keys.map((key) => ({ ...key, once: true })) };
+    yield* f.commands.approve(thread, old);
+    expect((yield* f.request(single)).ticket).toBeTruthy();
+  }),
+);
+it.live("saving an all-chat key from a chat's card approves it for that chat only", () =>
+  Effect.gen(function* () {
+    const saved = { ...row("unused", "SAVED_HERE"), projectKey: undefined, provider: openai };
+    const unknown = { ...row("unused", "NO_PROVIDER"), projectKey: undefined };
+    const f = fixture([saved, unknown]);
+    yield* f.commands.approveSaved(chat().chat, saved.id);
+    yield* f.commands.approveSaved(chat().chat, saved.id);
+    expect(f.rows()[0]?.projectPermissions).toHaveLength(1);
+    expect((yield* f.request(["SAVED_HERE"])).ticket).toBeTruthy();
+    expect((yield* f.request(["SAVED_HERE"], chat(id))).access).toBeDefined();
+    expect((yield* Effect.flip(f.commands.approveSaved(chat().chat, unknown.id))).reason).toBe(
+      "no_provider",
+    );
+    expect(f.rows()[1]?.projectPermissions).toBeUndefined();
+    // A shared chat never gets one.
+    shared = true;
+    expect(yield* Effect.isFailure(f.commands.approveSaved(chat(id).chat, saved.id))).toBe(true);
+  }),
+);
+it.live("a key chosen for another name runs under that name, in that chat and its subagents", () =>
+  Effect.gen(function* () {
+    const key: StoredKey = {
+      ...row(openai, "MY_GPT"),
+      projectKey: undefined,
+      provider: openai,
+    };
+    const f = fixture([key]);
+    const asked = "PI_OPENAI_KEY";
+    expect((yield* f.request([asked]).pipe(Effect.flip)).reason).toBe("unavailable");
+    const grant = NodeCrypto.randomUUID();
+    yield* f.persist(addSavedApproval(f.rows(), chat().chat, key.id, "Remote", grant, 1, asked)!);
+    const { ticket } = yield* f.request([asked]);
+    const { code, out } = yield* Effect.promise(() =>
+      f.run(ticket!, [
+        process.execPath,
+        "-e",
+        `const e=process.env;console.log(e.${asked}===e.OPENAI_API_KEY,!!e.OPENAI_BASE_URL)`,
+      ]),
+    );
+    expect([code, out.trim()]).toEqual([0, "true true"]);
+    // The saved name needs no second card, a fork is another chat, a subagent is this one.
+    expect(yield* f.request(["MY_GPT"])).toHaveProperty("ticket");
+    expect((yield* f.request([asked], chat(id)).pipe(Effect.flip)).reason).toBe("unavailable");
+    expect(yield* f.request([asked], { ...chat(id), ancestors: [thread] })).toHaveProperty(
+      "ticket",
+    );
+    // A key later saved as that very name wins over the choice.
+    const own = { ...key, id: NodeCrypto.randomUUID(), name: asked };
+    yield* f.persist([...f.rows(), own]);
+    expect((yield* f.request([asked])).access?.keys[0]).toMatchObject({ id: own.id });
+    yield* f.persist(f.rows().filter((saved) => saved !== own));
+    // Revoking the approval takes the name away with it.
+    yield* f.commands.revoke(grant);
+    expect((yield* f.request([asked]).pipe(Effect.flip)).reason).toBe("unavailable");
+  }),
+);
+
+it.live("the oldest approval makes room for a new chat", () =>
+  Effect.gen(function* () {
+    const f = fixture([row(openai)]);
+    for (let n = 0; n <= 64; n++) yield* f.approve(single, chat(ThreadId.make("chat-" + n)));
+    expect(f.rows()[0]?.projectPermissions).toHaveLength(64);
+    expect((yield* f.request(single, chat(ThreadId.make("chat-0")))).access).toBeDefined();
+    expect((yield* f.request(single, chat(ThreadId.make("chat-64")))).ticket).toBeTruthy();
+  }),
+);
+it.live("a repo approval for a key kept on this computer leaves out the other root", () =>
+  Effect.gen(function* () {
+    const { revision: _, ...local } = row(openai, "OPENAI_SAMPLE");
+    const f = fixture([local]);
+    const repo = { name: "Repo", root: home };
+    yield* f.approve(single, { ...chat(), repo: { ...repo, otherRoot: "/paired/Repo" } }, true);
+    expect(f.rows()[0]?.projectPermissions?.[0]?.repo).toEqual(repo);
+    expect((yield* f.request(single, { ...chat(id), repo })).ticket).toBeTruthy();
   }),
 );
 function chatKey(name: string, provider?: string): StoredKey {
@@ -293,18 +393,9 @@ it.live("a custom-named chat key saved with its provider reaches only that provi
       sent.push(url.href);
       return new Response("ok");
     });
-    const ask = yield* f.request([name]);
-    expect(ask.access?.keys).toEqual([
-      expect.objectContaining({
-        name,
-        variable: "OPENROUTER_API_KEY",
-        title: "OpenRouter",
-        endpoint: "https://openrouter.ai",
-        once: true,
-      }),
-    ]);
     expect((yield* Effect.flip(f.request([name], chat(id)))).reason).toBe("unavailable");
-    yield* f.approve([name]);
+    // The owner saved it for this chat, so no card asks again, on the first command or later.
+    expect((yield* f.request([name])).ticket).toBeTruthy();
     const { ticket } = yield* f.request([name]);
     // Scripts read the requested name; SDKs also get the provider's own variables.
     const code = `const e=process.env;fetch(e.OPENROUTER_BASE_URL+"/models",{headers:{authorization:"Bearer "+e.${name}}}).then(r=>process.exit(r.ok&&e.OPENROUTER_API_KEY===e.${name}?0:3),()=>process.exit(4))`;
@@ -345,13 +436,7 @@ it.live("a key without a provider says so, and a recorded provider cannot be red
       "https://openrouter.ai",
     );
     // A standard name keeps resolving by its name alone.
-    expect((yield* f.request(["OPENROUTER_API_KEY"])).access?.keys).toEqual([
-      expect.objectContaining({
-        variable: "OPENROUTER_API_KEY",
-        endpoint: "https://openrouter.ai",
-        once: true,
-      }),
-    ]);
+    expect((yield* f.request(["OPENROUTER_API_KEY"])).ticket).toBeTruthy();
   }),
 );
 it.live(

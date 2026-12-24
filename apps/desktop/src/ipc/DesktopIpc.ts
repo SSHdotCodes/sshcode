@@ -62,18 +62,31 @@ export const DesktopIpcError = Schema.Union([
 ]);
 export type DesktopIpcError = typeof DesktopIpcError.Type;
 
+/** The app's own windows: the main one, and chats opened in a window of their own. */
+export type DesktopIpcWindowRole = "main" | "chat";
+
+/** Methods answer the main window only, unless they say who else may call them. */
+const DEFAULT_CALLERS: ReadonlyArray<DesktopIpcWindowRole> = ["main"];
+/** For methods that act on whichever of the app's windows called. */
+export const ANY_APP_WINDOW: ReadonlyArray<DesktopIpcWindowRole> = ["main", "chat"];
+export const CHAT_WINDOWS_ONLY: ReadonlyArray<DesktopIpcWindowRole> = ["chat"];
+
 export interface DesktopIpcMethod<E, R> {
   readonly channel: string;
+  readonly callers?: ReadonlyArray<DesktopIpcWindowRole>;
   readonly handler: (raw: unknown, event?: DesktopIpcInvokeEvent) => Effect.Effect<unknown, E, R>;
 }
 
 export interface DesktopSyncIpcMethod<E, R> {
   readonly channel: string;
-  readonly handler: () => Effect.Effect<unknown, E, R>;
+  readonly callers?: ReadonlyArray<DesktopIpcWindowRole>;
+  readonly handler: (event?: DesktopIpcInvokeEvent) => Effect.Effect<unknown, E, R>;
 }
 
 export interface DesktopIpcRegisterWindowOptions {
   readonly allowedOriginUrl: string;
+  /** Fixed by the code that created the window. A page cannot change it. */
+  readonly role?: DesktopIpcWindowRole;
 }
 
 export class DesktopIpc extends Context.Service<
@@ -83,7 +96,10 @@ export class DesktopIpc extends Context.Service<
       window: Pick<Electron.BrowserWindow, "webContents" | "isDestroyed">,
       options: DesktopIpcRegisterWindowOptions,
     ) => Effect.Effect<void>;
-    readonly isTrustedEvent: (event: DesktopIpcInvokeEvent | undefined) => boolean;
+    readonly isTrustedEvent: (
+      event: DesktopIpcInvokeEvent | undefined,
+      callers?: ReadonlyArray<DesktopIpcWindowRole>,
+    ) => boolean;
     readonly handle: <E, R>(
       input: DesktopIpcMethod<E, R>,
     ) => Effect.Effect<void, DesktopIpcRegistrationError, R | Scope.Scope>;
@@ -99,12 +115,16 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
     {
       readonly window: Pick<Electron.BrowserWindow, "webContents" | "isDestroyed">;
       readonly allowedOriginUrl: string;
+      readonly role: DesktopIpcWindowRole;
     }
   >();
-  const trusted = (event: DesktopIpcInvokeEvent | undefined) => {
+  const trusted = (
+    event: DesktopIpcInvokeEvent | undefined,
+    callers: ReadonlyArray<DesktopIpcWindowRole> = DEFAULT_CALLERS,
+  ) => {
     if (event === undefined) return false;
     const entry = windows.get(event.sender);
-    if (entry === undefined) return false;
+    if (entry === undefined || !callers.includes(entry.role)) return false;
     return isTrustedMainFrameSender({
       event,
       window: entry.window,
@@ -117,11 +137,13 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
         windows.set(window.webContents, {
           window,
           allowedOriginUrl: options.allowedOriginUrl,
+          role: options.role ?? "main",
         });
       }),
     isTrustedEvent: trusted,
     handle: Effect.fn("desktop.ipc.registerInvoke")(function* <E, R>({
       channel,
+      callers,
       handler,
     }: DesktopIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
@@ -133,7 +155,7 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
           try: () => {
             ipcMain.removeHandler(channel);
             ipcMain.handle(channel, (event, raw) => {
-              if (!trusted(event))
+              if (!trusted(event, callers))
                 return Promise.reject(
                   new Error("IPC sender is not a registered application frame."),
                 );
@@ -159,6 +181,7 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
 
     handleSync: Effect.fn("desktop.ipc.registerSync")(function* <E, R>({
       channel,
+      callers,
       handler,
     }: DesktopSyncIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
@@ -170,14 +193,14 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] => {
           try: () => {
             ipcMain.removeAllListeners(channel);
             ipcMain.on(channel, (event) => {
-              if (!trusted(event)) {
+              if (!trusted(event, callers)) {
                 event.returnValue = undefined;
                 return;
               }
               event.returnValue = runSync(
                 Effect.gen(function* () {
                   yield* Effect.annotateCurrentSpan({ channel });
-                  return yield* handler();
+                  return yield* handler(event);
                 }).pipe(
                   Effect.annotateLogs({ channel }),
                   Effect.withSpan("desktop.ipc.invokeSync"),
@@ -218,6 +241,7 @@ export interface DesktopIpcMethodRegistration<
   ResultEncodingServices = never,
 > {
   readonly channel: string;
+  readonly callers?: ReadonlyArray<DesktopIpcWindowRole>;
   readonly payload: Schema.Codec<
     Payload,
     EncodedPayload,
@@ -266,6 +290,7 @@ export const makeIpcMethod = <
 
   return {
     channel: method.channel,
+    ...(method.callers === undefined ? {} : { callers: method.callers }),
     handler: (raw, event) =>
       decode(raw).pipe(
         Effect.flatMap((input) => method.handler(input, event)),
@@ -284,13 +309,14 @@ export interface DesktopSyncIpcMethodRegistration<
   ResultEncodingServices = never,
 > {
   readonly channel: string;
+  readonly callers?: ReadonlyArray<DesktopIpcWindowRole>;
   readonly result: Schema.Codec<
     Result,
     EncodedResult,
     ResultDecodingServices,
     ResultEncodingServices
   >;
-  readonly handler: () => Effect.Effect<Result, E, R>;
+  readonly handler: (event?: DesktopIpcInvokeEvent) => Effect.Effect<Result, E, R>;
 }
 
 export const makeSyncIpcMethod = <
@@ -314,9 +340,10 @@ export const makeSyncIpcMethod = <
 
   return {
     channel: method.channel,
-    handler: () =>
+    ...(method.callers === undefined ? {} : { callers: method.callers }),
+    handler: (event) =>
       method
-        .handler()
+        .handler(event)
         .pipe(
           Effect.flatMap(encode),
           Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),

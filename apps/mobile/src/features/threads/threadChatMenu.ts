@@ -21,6 +21,8 @@ export interface ThreadChatMenuState {
   /** False while the user has turned automatic settlement off for this chat. */
   readonly autoSettleEnabled: boolean;
   readonly isRegeneratingTitle: boolean;
+  /** The user muted this chat: nothing in it alerts. */
+  readonly isMuted?: boolean;
   /** Privacy mode hides titles, so renaming (which shows the title) is left out. */
   readonly privacy: boolean;
   readonly supports: {
@@ -30,6 +32,8 @@ export interface ThreadChatMenuState {
     /** Server understands thread.auto-settle.set. */
     readonly autoSettleOptOut: boolean;
     readonly titleRegeneration: boolean;
+    /** Server keeps the chat muted. Not for a subagent, whose alerts are its lead chat's. */
+    readonly muting?: boolean;
   };
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
 }
@@ -63,7 +67,7 @@ export function parseAutoSettleMenuId(id: string): boolean | null {
 
 /**
  * The open chat's own actions, with the Mac chat header menu's labels and order (Pin, Settle,
- * Snooze, Rename, Regenerate title, Auto-settle). Move, Archive and Delete stay where the
+ * Snooze, Mute, Rename, Regenerate title, Auto-settle). Move, Archive and Delete stay where the
  * phone's More menu already puts them, last.
  */
 export function buildThreadChatMenuItems(
@@ -102,6 +106,13 @@ export function buildThreadChatMenuItems(
                   { id: "snooze:custom", label: "Custom…" },
                 ],
               },
+        ]
+      : []),
+    ...(state.supports.muting
+      ? [
+          state.isMuted
+            ? { id: "unmute", label: "Unmute", icon: "bell" }
+            : { id: "mute", label: "Mute", icon: "bell.slash" },
         ]
       : []),
     ...(state.privacy ? [] : [{ id: "rename", label: "Rename", icon: "square.and.pencil" }]),

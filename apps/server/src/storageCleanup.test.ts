@@ -38,6 +38,7 @@ import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
+import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EventId,
@@ -823,6 +824,36 @@ describe("subagent worktree ownership", () => {
           outcome: "kept",
           reason: "Contains a project checkout",
         });
+      }),
+    ),
+  );
+
+  it.live("holds the canonical checkout lease Git mutations take under a linked parent", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* pausedMeasurementFixture();
+        const path = yield* Path.Path;
+        const alias = fixture.repo + "/linked-root";
+        yield* fixture.fs.symlink(path.dirname(fixture.worktree), alias);
+        fixture.setThreads([
+          shell({ branch: "feature", worktreePath: path.join(alias, "feature") }),
+        ]);
+        fixture.setStoredWorktreePaths([]);
+        const cleanup = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(fixture.measuring);
+        // GitWorkflowService leases the canonical path for checkout, commit and branch switches.
+        let mutated = false;
+        const mutation = yield* withWorkspaceLease(
+          fixture.worktree,
+          Effect.sync(() => {
+            mutated = true;
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        expect(mutated).toBe(false);
+        yield* Deferred.succeed(fixture.resume, undefined);
+        expect((yield* Fiber.join(cleanup)).entries[0]).toMatchObject({ outcome: "removed" });
+        yield* Fiber.join(mutation);
+        expect(mutated).toBe(true);
       }),
     ),
   );

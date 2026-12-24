@@ -13,7 +13,7 @@ import {
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts";
-import { AcpRegistrySettings } from "../settings.ts";
+import { AcpRegistrySettings, isRegistryAcpInstance } from "../settings.ts";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -425,6 +425,16 @@ function currentModelOptions(configOptions: ReadonlyArray<EffectAcpSchema.Sessio
 }
 
 /**
+ * Which of a session's models need no reading: their saved options were read from the same
+ * version, model list and sign-in. Asked once per check, after the agent listed its models.
+ */
+export type AcpRegistrySavedModelIds = (session: {
+  readonly modelIds: ReadonlyArray<string>;
+  /** The version the agent gave for itself; its settings may only name a program. */
+  readonly agentVersion: string | null;
+}) => Effect.Effect<ReadonlySet<string>>;
+
+/**
  * Agents such as Devin describe effort levels and speeds only for the session's current
  * model, so the probe switches its throwaway session through the listed models once to read
  * them, then switches back in case the agent remembers the last pick.
@@ -436,6 +446,7 @@ export const readAcpRegistryModelOptions = Effect.fnUntraced(function* (
   knownModels: ReadonlyArray<ServerProviderModel> = [],
   sweep: {
     readonly readModelIds?: ReadonlySet<string>;
+    readonly savedModelIds?: AcpRegistrySavedModelIds;
     readonly probeWithoutInitialOptions?: boolean;
     readonly onProgress?: (
       found: ReadonlyMap<string, ReadonlyArray<ProviderOptionDescriptor>>,
@@ -475,9 +486,16 @@ export const readAcpRegistryModelOptions = Effect.fnUntraced(function* (
       model.reasoningEffort === undefined &&
       isListedAcpRegistryModel(model.id, hiddenModelPrefixes),
   );
+  const saved = sweep.savedModelIds
+    ? yield* sweep.savedModelIds({
+        modelIds: live.models.map((model) => model.id),
+        agentVersion: started.initializeResult?.agentInfo?.version ?? null,
+      })
+    : new Set<string>();
+  const unsaved = listed.filter((model) => !saved.has(model.id));
   const targets = [
-    ...listed.filter((model) => !known.has(model.id)),
-    ...listed.filter((model) => known.has(model.id)),
+    ...unsaved.filter((model) => !known.has(model.id)),
+    ...unsaved.filter((model) => known.has(model.id)),
   ].slice(0, MAX_SWEPT_MODELS);
   if (targets.length === 0) return found;
   if (sweep.onProgress) yield* sweep.onProgress(found);
@@ -544,6 +562,7 @@ export interface AcpRegistryConfigurationProbeInput {
   /** The models an earlier check published; ones whose own options it knew are read last. */
   readonly knownModels?: ReadonlyArray<ServerProviderModel>;
   readonly readModelIds?: ReadonlySet<string>;
+  readonly savedModelIds?: AcpRegistrySavedModelIds;
   readonly onInitialized?: (
     authMethods: ReadonlyArray<AcpRegistryProbeAuthMethod>,
   ) => Effect.Effect<void>;
@@ -729,8 +748,9 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           input.knownModels,
           {
             ...(input.readModelIds === undefined ? {} : { readModelIds: input.readModelIds }),
+            ...(input.savedModelIds === undefined ? {} : { savedModelIds: input.savedModelIds }),
             probeWithoutInitialOptions:
-              input.settings.source === "registry" && input.settings.agentId === "devin",
+              isRegistryAcpInstance(input.settings) && input.settings.agentId === "devin",
             ...(onProgress === undefined
               ? {}
               : { onProgress: (found) => onProgress(result(found)) }),

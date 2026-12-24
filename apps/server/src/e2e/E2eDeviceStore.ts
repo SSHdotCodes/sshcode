@@ -15,6 +15,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 const STATIC = "e2e-static-x25519";
 const CURRENT = "e2e-devices";
 const PREVIOUS = "e2e-devices-prev";
+const CONNECTED_DEVICES = "e2e-connected-devices";
 const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 const primitives = nodeNoisePrimitives;
 
@@ -141,7 +142,13 @@ type State =
     };
 
 export class DeviceStoreError extends Schema.TaggedError<DeviceStoreError>()("DeviceStoreError", {
-  reason: Schema.Literals(["locked", "persist", "key-conflict", "invalid-device"]),
+  reason: Schema.Literals([
+    "locked",
+    "persist",
+    "key-conflict",
+    "invalid-device",
+    "no-encrypted-client",
+  ]),
 }) {
   override get message(): string {
     switch (this.reason) {
@@ -153,6 +160,8 @@ export class DeviceStoreError extends Schema.TaggedError<DeviceStoreError>()("De
         return "This device key is unavailable.";
       case "invalid-device":
         return "Invalid device.";
+      case "no-encrypted-client":
+        return "Open this computer on your phone once before turning this on.";
     }
   }
 }
@@ -194,12 +203,20 @@ export class E2eDeviceStore extends Context.Service<
     ) => Effect.Effect<void, DeviceStoreError>;
     readonly prunePlaintext: Effect.Effect<void, DeviceStoreError>;
     readonly outsideAgentsEnabled: Effect.Effect<void>;
+    readonly noteDeviceEncryptedConnection: (deviceId: string) => Effect.Effect<void>;
+    readonly hasVerifiedEncryptedDevice: Effect.Effect<boolean>;
   }
 >()("t3/e2e/E2eDeviceStore") {}
 
 const decodeDocument = Schema.decodeUnknownOption(Document, { onExcessProperty: "error" });
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const encodeDocument = Schema.encodeOption(Schema.fromJsonString(Document));
+const decodeConnectedDevices = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+const encodeConnectedDevices = Schema.encodeOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
 const isDevice = Schema.is(Device);
 const isPolicy = Schema.is(Policy);
 
@@ -311,6 +328,7 @@ const make = Effect.gen(function* () {
   const changes = yield* PubSub.sliding<DeviceChange>(128);
   const stateChanges = yield* PubSub.sliding<void>(1);
   let identity: NoiseIdentity | undefined;
+  let connectedDeviceIds = new Set<string>();
   const lockedState = (requireWasOn: boolean): State => ({
     status: "locked",
     require: true,
@@ -367,6 +385,15 @@ const make = Effect.gen(function* () {
     return document;
   });
 
+  const persistConnectedDevices = (ids: ReadonlySet<string>) => {
+    const encoded = encodeConnectedDevices([...ids]);
+    if (Option.isNone(encoded)) return Effect.void;
+    const bytes = new TextEncoder().encode(encoded.value);
+    return secrets
+      .set(CONNECTED_DEVICES, bytes, { durable: true })
+      .pipe(Effect.ensuring(Effect.sync(() => bytes.fill(0))), Effect.ignore);
+  };
+
   const writeNewIdentity = Effect.fnUntraced(function* (reset: boolean) {
     const raw = primitives.randomBytes(32);
     const generated = yield* Effect.try({
@@ -377,17 +404,22 @@ const make = Effect.gen(function* () {
       },
     });
     return yield* Effect.gen(function* () {
-      // A reset of unreadable keys starts require mode again only where it was on: the
-      // logins issued under the lost settings are unknown, so none of them stay valid.
-      const at = reset && state.status === "locked" && state.requireWasOn ? yield* nowIso : null;
+      // A reset wipes keys and enrolled devices, so it always leaves require mode off
+      // to avoid locking the owner out with zero enrolled devices or phones.
       const staticKeyId = keyId(generated);
       const replacement =
         state.status === "locked"
-          ? emptyDocument(staticKeyId, at)
+          ? emptyDocument(staticKeyId, null)
           : {
               ...state.document,
               generation: state.document.generation + 1,
               staticKeyId,
+              require: false,
+              requireOnAt: null,
+              revokedAt: null,
+              notValidBefore: null,
+              plainSessions: [],
+              plainLinks: [],
               devices: [],
             };
       yield* (
@@ -396,6 +428,8 @@ const make = Effect.gen(function* () {
       const document = yield* persist(replacement);
       identity?.close();
       identity = generated;
+      connectedDeviceIds = new Set();
+      if (reset) yield* persistConnectedDevices(connectedDeviceIds);
       setState({ status: "normal", require: document.require, document });
     }).pipe(
       Effect.onError(() =>
@@ -407,6 +441,25 @@ const make = Effect.gen(function* () {
       Effect.ensuring(Effect.sync(() => raw.fill(0))),
     );
   });
+
+  yield* read(CONNECTED_DEVICES, 64 * 1024).pipe(
+    Effect.map((bytes) => {
+      if (bytes === undefined) return;
+      try {
+        const decoded = decodeConnectedDevices(
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        );
+        if (Option.isSome(decoded)) {
+          connectedDeviceIds = new Set(decoded.value);
+        }
+      } catch {
+        // Best-effort tracking only; missing or invalid bytes start empty.
+      } finally {
+        bytes.fill(0);
+      }
+    }),
+    Effect.ignore,
+  );
 
   // Require mode as any stored copy shows it, including one this start cannot otherwise use.
   let requireSeen = false;
@@ -613,6 +666,9 @@ const make = Effect.gen(function* () {
             ...document,
             devices: document.devices.filter((entry) => entry.id !== id),
           });
+          if (connectedDeviceIds.delete(id)) {
+            yield* persistConnectedDevices(connectedDeviceIds);
+          }
           yield* changed({ change: "removed", label: device.label, deviceId: id }, at);
           return true;
         }).pipe(Effect.uninterruptible),
@@ -647,6 +703,25 @@ const make = Effect.gen(function* () {
     ),
     outsideAgentsEnabled: Effect.gen(function* () {
       yield* changed({ change: "outside-agents-on", label: "" }, yield* nowIso);
+    }),
+    noteDeviceEncryptedConnection: (deviceId) =>
+      mutex.withPermits(1)(
+        Effect.gen(function* () {
+          if (state.status === "locked") return;
+          if (!state.document.devices.some((device) => device.id === deviceId)) return;
+          if (connectedDeviceIds.has(deviceId)) return;
+          connectedDeviceIds.add(deviceId);
+          yield* persistConnectedDevices(connectedDeviceIds);
+        }),
+      ),
+    hasVerifiedEncryptedDevice: Effect.sync(() => {
+      if (state.status === "locked") return false;
+      return state.document.devices.some(
+        (device) =>
+          device.enrolledVia === "qr" ||
+          device.enrolledVia === "typed" ||
+          connectedDeviceIds.has(device.id),
+      );
     }),
   });
 });

@@ -53,7 +53,7 @@ export function WizardFooter({
   readonly leading?: ReactNode;
 }) {
   return (
-    <DialogFooter variant="bare" className={leading ? "sm:justify-between" : undefined}>
+    <DialogFooter variant="bare" className={cn("empty:hidden", leading && "sm:justify-between")}>
       {leading}
       {leading ? (
         <div className="flex flex-col-reverse gap-2 sm:flex-row">{children}</div>
@@ -82,7 +82,8 @@ export function WizardSteps({
   const Step = onStepChange ? "button" : "div";
   return (
     <ol
-      className="grid auto-cols-fr grid-flow-col gap-1 rounded-xl bg-background p-1 ring-1 ring-black/5 dark:bg-white/4 dark:ring-white/5"
+      // The header keeps its right side free for the close button above; the steps sit below it.
+      className="grid auto-cols-fr grid-flow-col gap-1 rounded-xl bg-background p-1 ring-1 ring-black/5 in-[[data-slot=dialog-popup]:has(>[data-slot=dialog-close])]:-me-8 dark:bg-white/4 dark:ring-white/5"
       role="list"
       aria-label="Setup progress"
     >

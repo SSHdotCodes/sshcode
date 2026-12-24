@@ -9,12 +9,19 @@ const test = vi.hoisted(() => ({
   answer: vi.fn(),
   allowed: true,
   access: "unknown" as ConnectionOwnerAccess,
+  keys: [] as Array<Record<string, unknown>>,
 }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "owner-access" ? test.access : test.allowed),
 }));
 vi.mock("../../state/server", () => ({
-  serverEnvironment: { answerSecretRequest: { permissionAtom: () => null } },
+  serverEnvironment: {
+    answerSecretRequest: { permissionAtom: () => null },
+    apiKeys: () => "saved-keys",
+  },
+}));
+vi.mock("../../state/query", () => ({
+  useEnvironmentQuery: (atom: unknown) => ({ data: atom === "saved-keys" ? test.keys : null }),
 }));
 vi.mock("../../state/session", () => ({
   environmentSession: { ownerAccessAtom: () => "owner-access" },
@@ -78,8 +85,8 @@ it("starts each approval in this chat, names the repo on explicit opt-in, and ne
     );
   };
   const radios = () => view!.root.findAllByType("input");
-  const confirm = () =>
-    view!.root.findAllByType("button").find((b) => b.children.includes("Allow access"))!;
+  const confirm = (label: string) =>
+    view!.root.findAllByType("button").find((b) => b.children.includes(label))!;
   try {
     await act(async () => {
       view = create(render("one", true));
@@ -90,7 +97,7 @@ it("starts each approval in this chat, names the repo on explicit opt-in, and ne
     ]);
     await act(async () => radios()[1]!.props.onChange());
     expect(JSON.stringify(view!.toJSON())).toContain("/work/project");
-    await act(async () => confirm().props.onClick());
+    await act(async () => confirm("Allow for this repo").props.onClick());
     expect(test.answer).toHaveBeenCalledWith({
       environmentId: "device",
       input: {
@@ -103,7 +110,7 @@ it("starts each approval in this chat, names the repo on explicit opt-in, and ne
     expect(radios().map((r) => r.props.checked)).toEqual([true, false]);
     await act(async () => view!.update(render("scratch", false)));
     expect(radios()).toHaveLength(0);
-    await act(async () => confirm().props.onClick());
+    await act(async () => confirm("Allow for this chat").props.onClick());
     expect(test.answer).toHaveBeenLastCalledWith({
       environmentId: "device",
       input: {
@@ -324,7 +331,7 @@ it("over T3 Connect says where to approve instead of offering buttons the Mac re
       );
     });
     const buttons = view!.root.findAllByType("button").map((b) => b.children.join(""));
-    expect(buttons).not.toContain("Allow access");
+    expect(buttons).not.toContain("Allow for this chat");
     expect(buttons).not.toContain("Decline");
     expect(JSON.stringify(view!.toJSON())).toContain(
       "Approve this on the computer running SSHCode",
@@ -364,3 +371,117 @@ it.each(["t3-connect", "not-owner"] as const)(
     }
   },
 );
+
+const savedClaude = {
+  id: "saved-key-id",
+  name: "MY_CLAUDE",
+  label: "My Claude",
+  provider: "ANTHROPIC_API_KEY",
+  scope: "all",
+  threadId: null,
+  createdAt: 0,
+  expiresAt: null,
+};
+
+it("offers a fitting saved key above the paste box, and one tap answers with its id alone", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  test.answer.mockClear().mockResolvedValue({ _tag: "Success" });
+  test.allowed = true;
+  test.keys = [savedClaude, { ...savedClaude, id: "other", provider: "OPENAI_API_KEY" }];
+  const { apiKey: _, ...secret } = item;
+  const card = (label: string) => (
+    <SecretRequestCard
+      environmentId={EnvironmentId.make("fake-env")}
+      item={{ ...secret, label, delivery: "file" }}
+      visibility="local"
+    />
+  );
+  let view: ReactTestRenderer | undefined;
+  const use = () =>
+    view!.root.findAllByType("button").filter((button) => button.children.includes("Copy"));
+  try {
+    await act(async () => {
+      view = create(card("PI_ANTHROPIC_API_KEY"));
+    });
+    const text = JSON.stringify(view!.toJSON());
+    expect(text.indexOf("Use a saved key")).toBeGreaterThan(0);
+    expect(text.indexOf("or paste one")).toBeGreaterThan(text.indexOf("Use a saved key"));
+    expect(text).toContain("MY_CLAUDE · Anthropic · Never expires");
+    expect(text).toContain("in a private file this agent's commands can read for 24 hours");
+    expect(view!.root.findAllByType("input")).toHaveLength(1);
+    // The agent gets the value itself here, so the card says so before the tap.
+    expect(text).toContain("Copies it to a private file for 24 hours");
+    expect(use().map((button) => button.props["aria-label"])).toEqual(["Copy My Claude"]);
+    await act(async () => use()[0]!.props.onClick());
+    expect(test.answer).toHaveBeenCalledWith({
+      environmentId: "fake-env",
+      input: {
+        threadId: item.threadId,
+        turnItemId: item.id,
+        answer: { type: "use-saved", keyId: "saved-key-id" },
+      },
+    });
+    // A key card approves the key instead, and copies nothing.
+    await act(async () =>
+      view!.update(
+        <SecretRequestCard
+          environmentId={EnvironmentId.make("fake-env")}
+          item={{ ...item, apiKey: { name: "PI_KEY", provider: "ANTHROPIC_API_KEY" } }}
+          visibility="local"
+        />,
+      ),
+    );
+    expect(use()).toHaveLength(0);
+    expect(
+      view!.root.findAllByProps({ "aria-label": "Use My Claude" }, { deep: false }),
+    ).toHaveLength(1);
+    expect(JSON.stringify(view!.toJSON())).not.toContain("Copies it");
+    // Nothing fits: the card is the one it always was.
+    await act(async () => view!.update(card("Mac administrator password")));
+    expect(use()).toHaveLength(0);
+    expect(JSON.stringify(view!.toJSON())).not.toContain("paste one");
+    // Without permission the keys are not even asked for.
+    test.allowed = false;
+    await act(async () => view!.update(card("PI_ANTHROPIC_API_KEY")));
+    expect(use()).toHaveLength(0);
+  } finally {
+    test.allowed = true;
+    test.keys = [];
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("asks to confirm the provider of a saved key instead of pasting it again", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  test.answer.mockClear().mockResolvedValue({ _tag: "Success" });
+  test.allowed = true;
+  let view: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      view = create(
+        <SecretRequestCard
+          environmentId={EnvironmentId.make("fake-env")}
+          item={{
+            ...item,
+            apiKey: { name: "SIDE_KEY", provider: "OPENROUTER_API_KEY", savedId: "saved-side" },
+          }}
+          visibility="local"
+        />,
+      );
+    });
+    expect(view!.root.findAllByType("input")).toHaveLength(0);
+    expect(JSON.stringify(view!.toJSON())).toContain("Use SIDE_KEY with OpenRouter?");
+    const confirm = view!.root
+      .findAllByType("button")
+      .find((button) => button.children.includes("Use this key"))!;
+    await act(async () => confirm.props.onClick());
+    expect(test.answer.mock.lastCall?.[0].input.answer).toEqual({
+      type: "use-saved",
+      keyId: "saved-side",
+    });
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});

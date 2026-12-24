@@ -21,6 +21,9 @@ export type ThreadActionMenuId =
   | "snooze"
   | `snooze:${string}`
   | "unsnooze"
+  | "mute-notifications"
+  | "unmute-notifications"
+  | "message-subagents"
   | "move-chat"
   | "rename"
   | "regenerate-title"
@@ -90,6 +93,9 @@ export interface ThreadActionMenuState {
   /** False while the user has turned automatic settlement off for this thread. */
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
+  readonly isMuted: boolean;
+  /** The chat has working or waiting subagents this client can write to. */
+  readonly canMessageSubagents?: boolean;
   readonly move?: { readonly label: string; readonly reason: string | null };
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects a thread with an attached provider, so disable it here rather than let the action fail. */
@@ -99,6 +105,8 @@ export interface ThreadActionMenuState {
     /** Server understands thread.auto-settle.set. */
     readonly autoSettleOptOut: boolean;
     readonly snooze: boolean;
+    /** Server keeps the chat muted. False for a subagent, whose alerts are its lead chat's. */
+    readonly muting: boolean;
     readonly pinning: boolean;
     readonly titleRegeneration: boolean;
   };
@@ -169,6 +177,22 @@ export function buildThreadActionMenuItems(
                   { id: "snooze:custom" as const, label: "Custom…", separatorBefore: true },
                 ],
               },
+        ]
+      : []),
+    ...(state.supports.muting
+      ? [
+          state.isMuted
+            ? { id: "unmute-notifications" as const, label: "Unmute notifications", icon: "bell" }
+            : { id: "mute-notifications" as const, label: "Mute notifications", icon: "bell-off" },
+        ]
+      : []),
+    ...(state.canMessageSubagents
+      ? [
+          {
+            id: "message-subagents" as const,
+            label: "Message all subagents",
+            icon: "messages-square",
+          },
         ]
       : []),
     { id: "rename", label: "Rename", icon: "pencil", separatorBefore: true },
@@ -248,6 +272,7 @@ export function buildThreadActionMenuItems(
           {
             id: "move-chat" as const,
             label: state.move.label,
+            icon: "monitor-up",
             separatorBefore: true,
             ...(state.move.reason === null ? {} : { sublabel: state.move.reason, disabled: true }),
           },

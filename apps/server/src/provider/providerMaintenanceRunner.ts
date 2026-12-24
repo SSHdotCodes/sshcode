@@ -1,4 +1,5 @@
 import {
+  HarnessUpdateDeferredError,
   installRelease,
   lastUpdate,
   recoverUpdate,
@@ -727,6 +728,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               }
               yield* setRunningMessage(`Checking ${name} ${candidateVersion}`);
               let attempted = false;
+              let deferredMessage: string | null = null;
               const record = yield* Effect.tryPromise({
                 try: async () => {
                   const signal = AbortSignal.timeout(command.timeoutMs ?? 21 * 60_000);
@@ -734,20 +736,28 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   if (automatic && pending && skipRelease(pending, candidateVersion))
                     return pending;
                   attempted = true;
-                  return installRelease(
-                    installation,
-                    previousVersion,
-                    candidateVersion,
-                    async () => {
-                      if (!command.run)
-                        throw new ProviderMaintenanceCommandError({
-                          message: "Missing release selector.",
-                          cause: undefined,
-                        });
-                      await Effect.runPromise(command.run, { signal });
-                    },
-                    signal,
-                  );
+                  try {
+                    return await installRelease(
+                      installation,
+                      previousVersion,
+                      candidateVersion,
+                      async () => {
+                        if (!command.run)
+                          throw new ProviderMaintenanceCommandError({
+                            message: "Missing release selector.",
+                            cause: undefined,
+                          });
+                        await Effect.runPromise(command.run, { signal });
+                      },
+                      signal,
+                    );
+                  } catch (error) {
+                    if (error instanceof HarnessUpdateDeferredError) {
+                      deferredMessage = error.message;
+                      return null;
+                    }
+                    throw error;
+                  }
                 },
                 catch: (cause) =>
                   new ProviderMaintenanceCommandError({
@@ -755,6 +765,16 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     cause,
                   }),
               }).pipe(Effect.uninterruptible);
+              if (record === null) {
+                return yield* finish(
+                  makeUpdateState({
+                    status: "unchanged",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: deferredMessage ?? "Waiting for another update to finish.",
+                  }),
+                );
+              }
               // Only this attempt's outcome: a skipped release was logged when it failed.
               if (attempted && record.phase !== "updated")
                 yield* Effect.logWarning("Provider update did not install", {

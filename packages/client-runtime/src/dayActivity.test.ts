@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildDayActivity, dayActivitySummary } from "./dayActivity.ts";
+import { buildDayActivity, createDayActivityReader, dayActivitySummary } from "./dayActivity.ts";
 
 const DAY_START = Date.parse("2026-11-25T05:00:00.000Z");
 const at = (hour: number, minute = 0) =>
@@ -79,6 +79,18 @@ describe("buildDayActivity", () => {
     expect(activity.levels[15]).toBeGreaterThan(0);
   });
 
+  it("reads the same chat again when the minute passes or the shown day moves", () => {
+    const working = thread({ run: [at(14, 50), null], working: true });
+    const lit = (now: number, start: number) =>
+      buildDayActivity([working], now, start).levels.flatMap((level, hour) =>
+        level > 0 ? [hour] : [],
+      );
+    expect(lit(NOW, DAY_START)).toEqual([14, 15]);
+    expect(lit(NOW, DAY_START)).toEqual([14, 15]);
+    expect(lit(Date.parse(at(16, 1)), DAY_START)).toEqual([14, 15, 16]);
+    expect(lit(NOW, Date.parse(at(10)))).toEqual([4, 5]);
+  });
+
   it("leaves a subagent that only started, without running, out", () => {
     const activity = buildDayActivity(
       [thread({ createdAt: at(3), subagent: true })],
@@ -87,6 +99,33 @@ describe("buildDayActivity", () => {
     );
     expect(activity.subagents).toBe(0);
     expect(dayActivitySummary(activity)).toBe("Nothing yet");
+  });
+});
+
+describe("createDayActivityReader", () => {
+  it("keeps its answer while updates change nothing about the day, and counts again when they do", () => {
+    const read = createDayActivityReader();
+    const other = thread({ run: [at(9), at(9, 30)] });
+    const working = () => thread({ run: [at(14), null], working: true, subagent: true });
+    const first = read([other, working()], NOW, DAY_START);
+    expect(read([other, working()], NOW, DAY_START)).toBe(first);
+
+    const changes: Array<[Thread[], number]> = [
+      [[other, thread({ run: [at(14), at(15)], subagent: true })], NOW],
+      [[other, thread({ run: [at(12), null], working: true, subagent: true })], NOW],
+      [[other, thread({ run: [at(14), null], working: true })], NOW],
+      [
+        [other, thread({ run: [at(14), null], working: true, subagent: true, instance: "codex" })],
+        NOW,
+      ],
+      [[other], NOW],
+      [[other, working()], NOW + 3_600_000],
+    ];
+    for (const [threads, now] of changes) {
+      read([other, working()], NOW, DAY_START);
+      expect(read(threads, now, DAY_START)).toEqual(buildDayActivity(threads, now, DAY_START));
+      expect(read(threads, now, DAY_START)).not.toEqual(first);
+    }
   });
 });
 

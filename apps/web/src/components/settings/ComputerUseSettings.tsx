@@ -28,6 +28,12 @@ import { searchableSetting } from "./settingsSearch";
 
 type PendingAction = "settings" | "refresh" | "setup" | "resume";
 
+const DRIVER_PLATFORM_LABELS: Readonly<Record<string, string>> = {
+  darwin: "macOS",
+  linux: "Linux",
+  win32: "Windows",
+};
+
 function commandError(
   result: Extract<Parameters<typeof isAtomCommandInterrupted>[0], { _tag: "Failure" }>,
 ) {
@@ -44,7 +50,7 @@ export function ComputerUseSettingsPanel() {
         <p className="px-3 py-6 text-sm text-muted-foreground sm:px-4">
           {scope.kind === "environment"
             ? `Reconnect ${scope.label} to manage computer use.`
-            : "Connect an environment to manage computer use."}
+            : "Connect a computer to manage computer use."}
         </p>
       </SettingsPageContainer>
     );
@@ -54,8 +60,8 @@ export function ComputerUseSettingsPanel() {
       <SettingsPageContainer>
         <SettingsSection {...searchableSetting("computer-use")}>
           <ListState
-            title="Update this environment to use computer control"
-            description="This host does not support Computer use settings yet. No request was sent to the older host."
+            title="Update this computer to use Computer use"
+            description="Its SSHCode is too old for these settings."
           />
         </SettingsSection>
       </SettingsPageContainer>
@@ -246,20 +252,22 @@ function ComputerUseEnvironmentSettings({
   }, [busy, runAction, settings.enabled, status]);
 
   const setupSummary = status ? computerUseSetupSummary(status.driver, status.supported) : null;
-  const platform = status?.driver.platform === "darwin" ? "macOS" : status?.driver.platform;
+  const platform =
+    status == null
+      ? undefined
+      : (DRIVER_PLATFORM_LABELS[status.driver.platform] ?? status.driver.platform);
 
   return (
     <SettingsPageContainer>
       <p className="max-w-2xl px-3 text-xs leading-relaxed text-muted-foreground sm:px-4">
-        Let agents use apps on this environment with mouse and keyboard input. One environment
-        opt-in covers instructed tasks across providers, without per-app or per-action approval
-        cards.
+        Agents use apps on this computer with the mouse and keyboard when a task needs it. One
+        switch covers every agent, and they don't ask again for each app or action.
       </p>
 
       <SettingsSection {...searchableSetting("computer-use")}>
         <SettingsRow
           title="Enable Computer use"
-          description="Allow agents to control apps on this environment. It is off by default and can be turned off at any time."
+          description="Agents can control apps on this computer. Off until you turn it on."
           control={
             <Switch
               aria-label="Enable Computer use"
@@ -350,7 +358,7 @@ function ComputerUseEnvironmentSettings({
             />
             <SettingsRow
               title="Agent input"
-              description="Take control to stop and revoke all agent mouse and keyboard input. Resume when agents may continue."
+              description="Take control to stop every agent's mouse and keyboard at once. Resume when they may continue."
               control={
                 <Button
                   size="sm"
@@ -375,8 +383,8 @@ function ComputerUseEnvironmentSettings({
 
           <SettingsSection title="App access">
             <SettingsRow
-              title="Blocked app identifiers"
-              description="Optional bundle or application identifiers, one per line. Leave empty to allow every app."
+              title="Blocked apps"
+              description="Agents never touch these apps. One app identifier per line, or empty to allow every app."
               control={
                 <Button
                   size="sm"
@@ -395,7 +403,7 @@ function ComputerUseEnvironmentSettings({
             >
               <div className="px-0 pb-2 pt-2">
                 <Textarea
-                  aria-label="Blocked app identifiers"
+                  aria-label="Blocked apps"
                   autoCapitalize="off"
                   autoCorrect="off"
                   spellCheck={false}

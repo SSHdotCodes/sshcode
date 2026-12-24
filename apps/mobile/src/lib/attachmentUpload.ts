@@ -4,10 +4,13 @@ import type { File } from "expo-file-system";
 import { environmentFetch } from "./environmentFetch";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
-  clampFileAttachmentUploadBytes,
+  type AttachmentTransfer,
+  encryptedAttachmentTransfer,
   fileAttachmentTooLargeMessage,
   isAssetAttachmentNotFoundFailure,
+  runAttachmentTransfer,
   runAttachmentUploadCycle,
+  streamedFileUploadBytes,
   verifyPersistedAttachmentUpload,
 } from "@t3tools/client-runtime/state/attachments";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -71,7 +74,7 @@ export function validateDraftFileAttachments(input: {
   if (capabilities.attachmentUploads !== true || capabilities.fileAttachments === undefined) {
     return "This server does not support file attachments.";
   }
-  const maxBytes = clampFileAttachmentUploadBytes(capabilities.fileAttachments.maxUploadBytes);
+  const maxBytes = streamedFileUploadBytes(capabilities.fileAttachments.maxUploadBytes);
   const oversized = files.find((attachment) => attachment.sizeBytes > maxBytes);
   return oversized ? fileAttachmentTooLargeMessage(oversized.name, maxBytes) : null;
 }
@@ -290,71 +293,49 @@ async function composerImageAttachmentDataUrl(
   }
 }
 
-const UPLOAD_CHUNK_BYTES = 256 * 1024;
-
 async function uploadEncryptedFile(
   file: File,
   url: string,
   attachment: DraftComposerAttachment,
   signal: AbortSignal,
   onProgress?: (fraction: number) => void,
-): Promise<number> {
+): Promise<void> {
   const { FileMode } = await import("expo-file-system");
   if (signal.aborted) throw new Error("Upload cancelled.");
   const handle = file.open(FileMode.ReadOnly);
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal.addEventListener("abort", abort, { once: true });
-  let offset = 0;
-  let readFailure: unknown;
   try {
     // Native file sizes can be BigInt even though the Expo types say number.
     if (handle.size === null || Number(handle.size) !== attachment.sizeBytes)
       throw new Error("The attachment changed before upload.");
-    const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
-      {
-        async pull(stream) {
-          try {
-            // E10a requests another chunk only after writing the previous one with credit.
-            if (offset > 0) onProgress?.(offset / attachment.sizeBytes);
-            if (offset === attachment.sizeBytes) {
-              stream.close();
-              return;
-            }
-            const bytes = await handle.readBytes(
-              Math.min(UPLOAD_CHUNK_BYTES, attachment.sizeBytes - offset),
-            );
-            if (bytes.length === 0)
-              throw new Error("The attachment ended before its expected size.");
-            offset += bytes.length;
-            stream.enqueue(bytes);
-          } catch (error) {
-            readFailure = error;
-            stream.error(error);
-            abort();
-          }
+    const initialMtime = file.modificationTime;
+    await sendTransfer(
+      encryptedAttachmentTransfer({
+        url,
+        sizeBytes: attachment.sizeBytes,
+        mimeType: composerAttachmentWireMimeType(attachment),
+        fetch: environmentFetch,
+        verifyUnchanged: async () =>
+          handle.size !== null &&
+          Number(handle.size) === attachment.sizeBytes &&
+          (initialMtime === undefined || file.modificationTime === initialMtime),
+        read: async (offset, maxBytes) => {
+          handle.offset = offset;
+          return handle.readBytes(maxBytes);
         },
-      },
-      { highWaterMark: 0 },
+        onProgress,
+      }),
+      signal,
     );
-    const response = await environmentFetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": composerAttachmentWireMimeType(attachment),
-        "Content-Length": String(attachment.sizeBytes),
-      },
-      body,
-      signal: controller.signal,
-    });
-    await response.body?.cancel();
-    return response.status;
-  } catch (error) {
-    throw readFailure ?? error;
   } finally {
-    signal.removeEventListener("abort", abort);
     handle.close();
   }
 }
+
+const sendTransfer = (transfer: AttachmentTransfer, signal: AbortSignal) => {
+  const upload = runAttachmentTransfer(transfer);
+  signal.addEventListener("abort", upload.abort, { once: true });
+  return upload.done.finally(() => signal.removeEventListener("abort", upload.abort));
+};
 
 async function uploadFileBytes(
   environmentId: EnvironmentId,
@@ -386,31 +367,37 @@ async function uploadFileBytes(
         encoding: "base64",
       });
     }
-    let status: number;
     if (pseudoOriginTarget(url) !== null) {
-      status = await uploadEncryptedFile(file, url, attachment, signal, onProgress);
-    } else {
-      // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Only plain URLs reach the native uploader.
-      const result = await file.upload(url, {
-        httpMethod: "POST",
-        uploadType: UploadType.BINARY_CONTENT,
-        headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
-        signal,
-        ...(onProgress
-          ? {
-              // Native Int64 counts arrive as BigInt despite the number type.
-              onProgress: ({ bytesSent, totalBytes }) => {
-                const total = Number(totalBytes);
-                if (total > 0) onProgress(Number(bytesSent) / total);
-              },
-            }
-          : {}),
-      });
-      status = result.status;
+      await uploadEncryptedFile(file, url, attachment, signal, onProgress);
+      return;
     }
-    if (status < 200 || status >= 300) {
-      throw new Error(`Upload failed for '${attachment.name}' (${status}).`);
-    }
+    // The native uploader cannot start in the middle of a file, so a broken upload starts over.
+    await sendTransfer(
+      {
+        sizeBytes: attachment.sizeBytes,
+        received: async () => null,
+        send: async (_offset, sendSignal) => {
+          // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Only plain URLs reach the native uploader.
+          const result = await file.upload(url, {
+            httpMethod: "POST",
+            uploadType: UploadType.BINARY_CONTENT,
+            headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
+            signal: sendSignal,
+            ...(onProgress
+              ? {
+                  // Native Int64 counts arrive as BigInt despite the number type.
+                  onProgress: ({ bytesSent, totalBytes }) => {
+                    const total = Number(totalBytes);
+                    if (total > 0) onProgress(Number(bytesSent) / total);
+                  },
+                }
+              : {}),
+          });
+          return result.status;
+        },
+      },
+      signal,
+    );
   } finally {
     if (fileUri === undefined && file.exists) file.delete();
   }

@@ -53,8 +53,10 @@ import { structuralRefusalStatus } from "./routeGate.ts";
 import {
   entriesForRegistration,
   guardRoutes,
+  InnerRouteExpectation,
   layerRouteGuard,
   OTHER_LISTENER_ENTRIES,
+  plaintextRequirePolicy,
   registerMcpHttp,
   registerRoute,
   registerRoutes,
@@ -68,6 +70,7 @@ import {
   useRouter,
   type RouteDecision,
   type RouteEntry,
+  type RouteGateSettings,
   type RouteInstall,
   type RouteMethod,
   type RouteRegistrationId,
@@ -199,6 +202,13 @@ const SEPARATE_LISTENERS: Readonly<
       site: "NodeNet.createServer((client)",
       reason:
         "preview SOCKS proxy on loopback: unauthenticated SOCKS today, egress to public destinations only; A-H0 adds a password",
+    },
+  ],
+  "process/SpawnLauncher.ts": [
+    {
+      site: ".createServer((socket) => {",
+      reason:
+        "the process launcher's Unix socket in a private folder: each connection becomes one stdio stream of a command the server asked for, after a random token",
     },
   ],
   "preview/QaSandboxHost.ts": [
@@ -592,6 +602,9 @@ describe("route registry against the router", () => {
         otlpTraces: yield* recordRouterCalls(ServerHttp.layerOtlpTracesProxyRoute),
         assets: yield* recordRouterCalls(ServerHttp.layerAssetRoute),
         attachmentUpload: yield* recordRouterCalls(ServerHttp.layerAttachmentUploadRoute),
+        attachmentUploadStatus: yield* recordRouterCalls(
+          ServerHttp.layerAttachmentUploadStatusRoute,
+        ),
         debugLog: yield* recordRouterCalls(DebugLogHttp.layer),
         deviceHub: yield* recordRouterCalls(DeviceHubProxy.layer),
         apiKeyTicket: yield* recordRouterCalls(ApiKeyHttp.layer),
@@ -697,18 +710,17 @@ const harnessServices = (outsideAgentsOn: () => boolean) =>
     Layer.mock(OutsideAgents.OutsideAgents)({ enabled: Effect.sync(outsideAgentsOn) }),
   ).pipe(Layer.provideMerge(NodeServices.layer));
 
-/** Builds a web handler for `app` behind the guard in observe mode, collecting decisions. */
+/** Builds a web handler for `app` behind the guard, collecting decisions. */
 const observed = <E, R, A2 = never, E2 = never>(
   app: Layer.Layer<never, E, R>,
   services?: Layer.Layer<A2, E2, never>,
+  gate: Omit<RouteGateSettings, "onDecision"> = { mode: "observe" },
 ) => {
   const decisions: Array<RouteDecision> = [];
   const web = HttpRouter.toWebHandler(
     app.pipe(
       Layer.provide(layerRouteGuard),
-      Layer.provide(
-        Layer.succeed(RouteGate, { mode: "observe", onDecision: (d) => decisions.push(d) }),
-      ),
+      Layer.provide(Layer.succeed(RouteGate, { ...gate, onDecision: (d) => decisions.push(d) })),
       Layer.provideMerge(services ?? Layer.empty),
     ) as unknown as Layer.Layer<never>,
     { disableLogger: true, routerConfig: { maxParamLength: ROUTER_MAX_PARAM_LENGTH } },
@@ -1753,4 +1765,238 @@ describe("routes-2 independent review 2 regressions", () => {
         ]);
       }).pipe(Effect.scoped),
   );
+});
+
+describe("route guard require-mode enforcement", () => {
+  effectIt.effect(
+    "denies a route whose policy requires an encrypted connection before its handler on plaintext, and accepts it through the encrypted inner route",
+    () =>
+      Effect.gen(function* () {
+        let handlerCalls = 0;
+        const decisions: Array<RouteDecision> = [];
+        let enforced = true;
+        const app = yield* HttpRouter.toHttpEffect(
+          registerRoutes("environmentHttpApi", [
+            HttpRouter.route(
+              "GET",
+              "/api/orchestration/shell",
+              Effect.sync(() => {
+                handlerCalls += 1;
+                return HttpServerResponse.text("shell-data");
+              }),
+            ),
+          ]).pipe(
+            guardRoutes,
+            Layer.provide(
+              Layer.succeed(RouteGate, {
+                mode: "require",
+                isEnforced: () => enforced,
+                policyFor: (entry) =>
+                  entry.id === "orchestration.shellSnapshot"
+                    ? "require-encrypted"
+                    : plaintextRequirePolicy(entry),
+                onDecision: (decision) => decisions.push(decision),
+              }),
+            ),
+          ),
+        );
+        const request = HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1/api/orchestration/shell", { method: "GET" }),
+        );
+
+        // Require ON on plaintext: refused with 404 before handler executes.
+        const plainRefused = yield* app.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        );
+        expect(plainRefused.status).toBe(404);
+        expect(handlerCalls).toBe(0);
+        expect(decisions.at(-1)?.entryId).toBe("orchestration.shellSnapshot");
+        expect(decisions.at(-1)?.refused).toBe(404);
+
+        // Require ON through the encrypted inner route: accepted and handler runs.
+        const encryptedAccepted = yield* app.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+          Effect.provideService(InnerRouteExpectation, {
+            entryId: "orchestration.shellSnapshot",
+          }),
+        );
+        expect(encryptedAccepted.status).toBe(200);
+        expect(handlerCalls).toBe(1);
+        expect(decisions.at(-1)?.refused).toBeUndefined();
+
+        // Inner request expecting a different entry is still denied before the handler.
+        const mismatchedInner = yield* app.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+          Effect.provideService(InnerRouteExpectation, {
+            entryId: "projects.snapshot",
+          }),
+        );
+        expect(mismatchedInner.status).toBe(404);
+        expect(handlerCalls).toBe(1);
+
+        // Require OFF on plaintext: behavior stays identical to today, handler runs.
+        enforced = false;
+        const plainAllowed = yield* app.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        );
+        expect(plainAllowed.status).toBe(200);
+        expect(handlerCalls).toBe(2);
+      }).pipe(Effect.scoped),
+  );
+
+  it("preserves every route across the table when require is OFF, and enforces only the require-denied routes and fail-closed checks when require is ON", async () => {
+    let requireOn = false;
+    let outsideAgentsOn = true;
+    const handlerCalls = new Map<string, number>();
+    const countedStub = (registration: string) =>
+      Effect.sync(() => {
+        handlerCalls.set(registration, (handlerCalls.get(registration) ?? 0) + 1);
+        return HttpServerResponse.text(registration);
+      });
+    const countedMainStubs = Layer.mergeAll(
+      ...([
+        ...Object.values(ROUTE_REGISTRATIONS).flatMap((registration) =>
+          registration.listener === "main" && "routes" in registration
+            ? registration.routes.map((route) =>
+                registerRoute(
+                  registration.id,
+                  route.method,
+                  route.path as HttpRouter.PathInput,
+                  countedStub(registration.id),
+                ),
+              )
+            : [],
+        ),
+        registerRoutes(
+          "environmentHttpApi",
+          ROUTE_ENTRIES.filter((entry) => entry.registration === "environmentHttpApi").flatMap(
+            (entry) =>
+              entry.methods
+                .filter((method) => method !== "HEAD")
+                .map((method) =>
+                  HttpRouter.route(
+                    method as "GET",
+                    entry.path as HttpRouter.PathInput,
+                    countedStub("environmentHttpApi"),
+                  ),
+                ),
+          ),
+        ),
+      ] as [Layer.Layer<never>]),
+    );
+    const app = Layer.mergeAll(
+      countedMainStubs,
+      ServerHttp.layerBrowserApiCors,
+      McpOAuthHttp.layerOutsideAgentsGate,
+    );
+    const observeHarness = observed(
+      app,
+      harnessServices(() => outsideAgentsOn),
+      {
+        mode: "observe",
+      },
+    );
+    const requireHarness = observed(
+      app,
+      harnessServices(() => outsideAgentsOn),
+      {
+        mode: "require",
+        isEnforced: () => requireOn,
+      },
+    );
+    const DENIED_ON_PLAINTEXT = new Set([
+      "debugLog.capture",
+      "local.activity",
+      "web.reservedFallback",
+    ]);
+    try {
+      // 1. Require OFF: every single entry in the route table behaves identically to observe mode.
+      const diffsWhenOff: Array<string> = [];
+      for (const entry of MAIN_ENTRIES) {
+        if (
+          entry.id === "outsideAgents.off" ||
+          entry.id === "link.token" ||
+          entry.id === "router.notFound"
+        )
+          continue;
+        const target =
+          entry.id === "web.reservedFallback" ? "/api/unknown-route" : samplePath(entry);
+        for (const method of entry.methods) {
+          const headers = entry.upgrade === "required" ? UPGRADE : {};
+          const expected = await observeHarness.send(method, target, headers);
+          const actual = await requireHarness.send(method, target, headers);
+          if (actual.status !== expected.status || actual.body !== expected.body) {
+            diffsWhenOff.push(
+              `${entry.id} ${method} ${target}: expected ${expected.status}/${expected.body}, got ${actual.status}/${actual.body}`,
+            );
+          }
+        }
+      }
+      expect(diffsWhenOff).toEqual([]);
+
+      // 2. Flip require ON live: only the declared require-denied entries are blocked before their handlers.
+      requireOn = true;
+      const changedWhenOn: Array<string> = [];
+      const unexpectedWhenOn: Array<string> = [];
+      for (const entry of MAIN_ENTRIES) {
+        if (
+          entry.id === "outsideAgents.off" ||
+          entry.id === "link.token" ||
+          entry.id === "router.notFound"
+        )
+          continue;
+        const target =
+          entry.id === "web.reservedFallback" ? "/api/unknown-route" : samplePath(entry);
+        for (const method of entry.methods) {
+          const headers = entry.upgrade === "required" ? UPGRADE : {};
+          const before = handlerCalls.get(entry.registration) ?? 0;
+          const actual = await requireHarness.send(method, target, headers);
+          const called = (handlerCalls.get(entry.registration) ?? 0) - before;
+          if (DENIED_ON_PLAINTEXT.has(entry.id)) {
+            if (actual.status !== 404 || called !== 0) {
+              unexpectedWhenOn.push(
+                `expected ${entry.id} ${method} denied (404, 0 calls), got ${actual.status} (${called} calls)`,
+              );
+            } else if (!changedWhenOn.includes(entry.id)) {
+              changedWhenOn.push(entry.id);
+            }
+          } else if (entry.id === "cors.preflight") {
+            if (actual.status !== 204) {
+              unexpectedWhenOn.push(`cors.preflight got ${actual.status}`);
+            }
+          } else if (actual.status !== 200 || called !== 1) {
+            unexpectedWhenOn.push(
+              `expected ${entry.id} ${method} allowed (200, 1 call), got ${actual.status} (${called} calls)`,
+            );
+          }
+        }
+      }
+      expect(unexpectedWhenOn).toEqual([]);
+      expect(changedWhenOn.toSorted()).toEqual([...DENIED_ON_PLAINTEXT].toSorted());
+
+      // 3. Fail-closed checks under require ON: non-canonical targets (400), upgrade mismatches (404), unknown sub-routes (404).
+      const beforeFailClosed = handlerCalls.get("environmentHttpApi") ?? 0;
+      const nonCanonical = await requireHarness.send("GET", "/%61pi/orchestration/shell");
+      expect(nonCanonical.status).toBe(400);
+      const plainToUpgrade = await requireHarness.send("GET", "/api/e2e/ws");
+      expect(plainToUpgrade.status).toBe(404);
+      const upgradeToPlain = await requireHarness.send("GET", "/api/orchestration/shell", UPGRADE);
+      expect(upgradeToPlain.status).toBe(404);
+      const unknownHubSubroute = await requireHarness.send(
+        "POST",
+        `${DEVICE_HUB_ROUTE_PREFIX}/vendor/serve-sim/api/exec`,
+      );
+      expect(unknownHubSubroute.status).toBe(404);
+      expect(handlerCalls.get("environmentHttpApi") ?? 0).toBe(beforeFailClosed);
+
+      // 4. Flip require OFF live: previously denied routes immediately work again.
+      requireOn = false;
+      expect((await requireHarness.send("GET", "/api/local/activity")).status).toBe(200);
+      expect((await requireHarness.send("POST", "/api/debug-log/s1/t1")).status).toBe(200);
+      expect((await requireHarness.send("GET", "/api/unknown-route")).status).toBe(200);
+    } finally {
+      await observeHarness.dispose();
+      await requireHarness.dispose();
+    }
+  });
 });

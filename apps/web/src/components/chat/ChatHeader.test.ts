@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { resolveRenameCommit } from "./ChatHeader";
+import { resolveRenameCommit } from "../../lib/renameCommit";
 
 describe("resolveRenameCommit", () => {
   it("commits a trimmed changed title", () => {

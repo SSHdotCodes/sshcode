@@ -149,6 +149,30 @@ export function conflictsWithProjectProvider(name: string, provider: ProjectProv
   }
   return false;
 }
+const words = (text: string) =>
+  text
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+const brandsOf = (p: ProjectProvider) => [
+  p.provider.replace(/_(?:API_KEY|API_TOKEN|TOKEN|KEY)$/, ""),
+  ...p.title.split(/[()]/).flatMap((part) => {
+    const name = words(part);
+    return name ? [name, name.replaceAll("_", "")] : [];
+  }),
+];
+/** The one provider a label or key name mentions, e.g. "OpenRouter key for Pi". Several, or a
+ * reseller such as Azure, count as none. A hint for the owner, never a destination. */
+export function mentionedProvider(text: string): ProjectProvider | undefined {
+  const name = words(text);
+  if (/(?:^|_)AZURE(?:_|$)/.test(name)) return;
+  const found = projectProviders.filter(
+    (p) =>
+      brandsOf(p).some((brand) => ("_" + name + "_").includes("_" + brand + "_")) &&
+      !conflictsWithProjectProvider(name, p),
+  );
+  return found.length === 1 ? found[0] : undefined;
+}
 export const sameProjectSlot = (a: ProjectKey, b: ProjectKey) =>
   a.provider === b.provider && a.account?.toLowerCase() === b.account?.toLowerCase();
 

@@ -14,10 +14,8 @@ import {
   type ModelRouteMemory,
   type ModelRouteRef,
   modelMakerMark,
-  type ModelMakerUse,
   type ModelRouteSource,
-  orderMakerModelsByUse,
-  orderMakersByUse,
+  orderMakerGroupsByUse,
   parseModelRouteMemory,
   rememberChosenModelRoute,
 } from "@t3tools/client-runtime/model-makers";
@@ -58,26 +56,7 @@ export function modelOptionRoute(option: ModelOption): ModelOptionRoute {
   };
 }
 
-/**
- * The maker groups, the ones used most lately first (chats someone started, recent ones
- * counting more), and each maker's models ordered the same way: the same order as web.
- * Makers and models never used keep their catalog places.
- */
-export function orderMakerGroupsByUse(
-  groups: ReadonlyArray<ModelOptionMakerGroup>,
-  uses: ReadonlyArray<ModelMakerUse>,
-  sources: ReadonlyArray<ModelRouteSource>,
-  now: number,
-): ModelOptionMakerGroup[] {
-  const orderedModels = orderMakerModelsByUse(groups, uses, sources, now);
-  const byMaker = new Map(orderedModels.map((group) => [group.maker, group]));
-  return orderMakersByUse(
-    orderedModels.map((group) => group.maker),
-    uses,
-    sources,
-    now,
-  ).map((maker) => byMaker.get(maker)!);
-}
+export { orderMakerGroupsByUse };
 
 export const routeOptions = (model: ModelOptionMakerModel) =>
   model.routes.flatMap((route) => route.sources.map((source) => source.option));
@@ -144,7 +123,8 @@ export function makerModelRoute(
     const available = model.routes.filter(isAvailable);
     const candidates = available.length > 0 ? available : model.routes;
     return (
-      account(activeRoute, candidates, model.routes, memory[model.key]?.instanceId) ?? activeRoute
+      account(activeRoute, candidates, model.routes, memory[model.key]?.instanceId, model) ??
+      activeRoute
     );
   }
   return modelPickerRowRoute(model, {

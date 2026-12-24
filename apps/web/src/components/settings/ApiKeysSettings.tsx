@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { ApiKeyConnection, ApiKeyMetadata, EnvironmentId } from "@t3tools/contracts";
 import {
+  apiKeySaveError,
   apiKeySaveInput,
   apiKeyDescription,
   apiKeyConnectionLabel,
@@ -15,6 +16,7 @@ import { useRef, useId, useContext, useMemo, useState, type KeyboardEvent } from
 import { Atom, AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ApiKeyExpiryPicker } from "../chat/ApiKeyExpiryPicker";
@@ -80,9 +82,12 @@ function ApiKeyEditor({
         return;
       }
       setError(
-        item
-          ? "Couldn’t replace this key. Refresh the list and try again."
-          : "Couldn’t add the key. Check the name and use Replace if it’s already saved.",
+        apiKeySaveError(
+          squashAtomCommandFailure(result),
+          item
+            ? "Couldn’t replace this key. Refresh the list and try again."
+            : "Couldn’t add the key. Check the name and use Replace if it’s already saved.",
+        ),
       );
     } catch {
       setError("Couldn’t confirm the save. Check your keys before trying again.");
@@ -280,7 +285,7 @@ export function ApiKeysSettings({
         ) : null
       }
     >
-      {editor && canAdd ? (
+      {editor ? (
         <ApiKeyEditor
           {...editor}
           onClose={() => setEditor(null)}
@@ -334,7 +339,7 @@ export function ApiKeysSettings({
           <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
             Other keys <span className="text-muted-foreground">{catalog.other.length}</span>
             {catalog.other.some((k) => k.proposals?.length) ? (
-              <span className="ml-2 text-warning">Connection requested</span>
+              <span className="ml-2 text-warning-foreground">Connection requested</span>
             ) : null}
           </summary>
           {catalog.other.map(manage)}

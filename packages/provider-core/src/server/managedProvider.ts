@@ -134,12 +134,22 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     readonly snapshot: ServerProvider;
     readonly getSnapshot: Effect.Effect<ServerProvider>;
     readonly publishSnapshot: (snapshot: ServerProvider) => Effect.Effect<void>;
+    /** True when triggered by startup, periodic, or background refresh rather than an explicit user action. */
+    readonly background?: boolean;
+    /**
+     * Wraps the finite discovery/probe work inside `enrichSnapshot` (never long-lived
+     * watcher streams) so background probes share the host concurrency limit and are
+     * not interrupted by an unchanged background refresh.
+     */
+    readonly runProbe?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }) => Effect.Effect<void>;
   readonly refreshInterval?: Duration.Input;
   readonly refreshOnInterval?: boolean | ((snapshot: ServerProvider) => boolean);
   readonly checkProviderOnSettingsChange?: (previous: Settings, next: Settings) => boolean;
   /** Sign-in files to stat every 30 seconds; a changed size, modification time, or existence refreshes once. */
   readonly signInFiles?: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>;
+  /** Runs when watched sign-in files change, right before invalidating and refreshing. */
+  readonly onSignInFilesChanged?: Effect.Effect<void>;
 }): Effect.fn.Return<
   ManagedServerProvider,
   ServerSettingsError,
@@ -147,6 +157,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 > {
   const host = yield* ProviderHost.ProviderHost;
   const refreshSlot = ++refreshSlots;
+  const periodicOffsetFraction = host.nextPeriodicProbeOffsetFraction
+    ? host.nextPeriodicProbeOffsetFraction()
+    : 0;
+  let appliedPeriodicOffset = false;
+  let activeEnrichmentGeneration: number | null = null;
   const refreshSemaphore = yield* Semaphore.make(1);
   const changesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<ServerProvider>(),
@@ -360,11 +375,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     settings: Settings,
     snapshot: ServerProvider,
     generation: number,
+    options?: { readonly background?: boolean },
   ) {
     const previousFiber = yield* Ref.getAndSet(enrichmentFiberRef, null);
     if (previousFiber) {
       yield* Fiber.interrupt(previousFiber).pipe(Effect.ignore);
     }
+    activeEnrichmentGeneration = null;
 
     // Enrichment resolves binaries and package-manager state, which a disabled
     // provider has no use for.
@@ -386,6 +403,25 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     const usageLimits = input.checkUsageLimits
       ? runUsageLimitsProbe(generation).pipe(Effect.asVoid)
       : undefined;
+    const isBackground = options?.background === true;
+    const runProbe = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+      const guarded =
+        isBackground && host.withBackgroundProbePermit
+          ? host.withBackgroundProbePermit(effect)
+          : effect;
+      return Effect.acquireUseRelease(
+        Effect.sync(() => {
+          activeEnrichmentGeneration = generation;
+        }),
+        () => guarded,
+        () =>
+          Effect.sync(() => {
+            if (activeEnrichmentGeneration === generation) {
+              activeEnrichmentGeneration = null;
+            }
+          }),
+      );
+    };
     const fiber = yield* Effect.all(
       [
         usageLimits ? ignoreNonInterrupt(usageLimits) : Effect.void,
@@ -397,6 +433,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                 getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
                 publishSnapshot: (nextSnapshot) =>
                   publishEnrichedSnapshot(generation, nextSnapshot),
+                ...(options?.background === undefined ? {} : { background: options.background }),
+                runProbe,
               }),
             )
           : Effect.void,
@@ -409,9 +447,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
-    options?: { readonly forceRefresh?: boolean },
+    options?: { readonly forceRefresh?: boolean; readonly background?: boolean },
   ) {
     const forceRefresh = options?.forceRefresh === true;
+    const isBackground = options?.background === true;
     const previousSettings = yield* Ref.get(settingsRef);
     if (!forceRefresh && !input.haveSettingsChanged(previousSettings, nextSettings)) {
       yield* Ref.set(settingsRef, nextSettings);
@@ -429,22 +468,33 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         enrichmentGeneration: nextGeneration,
       });
       yield* Ref.set(settingsRef, nextSettings);
-      yield* restartSnapshotEnrichment(nextSettings, state.snapshot, nextGeneration);
+      yield* restartSnapshotEnrichment(nextSettings, state.snapshot, nextGeneration, {
+        background: false,
+      });
       return state.snapshot;
     }
 
-    const probedSnapshot = yield* input.checkProvider;
+    const previousProbedFindings = yield* Ref.get(lastProbedFindingsRef);
+    const probedSnapshot = yield* isBackground && host.withBackgroundProbePermit
+      ? host.withBackgroundProbePermit(input.checkProvider)
+      : input.checkProvider;
+    const nextProbedFindings = snapshotFindings(probedSnapshot);
+    const keepRunningEnrichment =
+      isBackground &&
+      activeEnrichmentGeneration !== null &&
+      previousProbedFindings !== null &&
+      previousProbedFindings === nextProbedFindings;
     // The result is fixed now. A refresh from a subscriber to this publication
     // must not join the old check while its enrichment fiber is starting.
     yield* Ref.update(refreshEpochRef, (epoch) => epoch + 1);
-    yield* Ref.set(lastProbedFindingsRef, snapshotFindings(probedSnapshot));
+    yield* Ref.set(lastProbedFindingsRef, nextProbedFindings);
     yield* Ref.set(lastRefreshCompletedAtRef, yield* Clock.currentTimeMillis);
     yield* rebaselineSignInFiles(probedSnapshot.enabled);
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
       (state) => {
         const generation =
-          input.enrichSnapshot || input.checkUsageLimits
+          !keepRunningEnrichment && (input.enrichSnapshot || input.checkUsageLimits)
             ? state.enrichmentGeneration + 1
             : state.enrichmentGeneration;
         // Only merge usage readings for the same account.
@@ -490,10 +540,17 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
     yield* Ref.set(settingsRef, nextSettings);
     yield* PubSub.publish(changesPubSub, nextSnapshot);
-    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
+    if (!keepRunningEnrichment) {
+      yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration, {
+        background: isBackground,
+      });
+    }
     return nextSnapshot;
   });
-  const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
+  const applySnapshot = (
+    nextSettings: Settings,
+    options?: { readonly forceRefresh?: boolean; readonly background?: boolean },
+  ) =>
     refreshSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const before = (yield* Ref.get(snapshotStateRef)).snapshot;
@@ -533,14 +590,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       });
       if (snapshotToPublish !== null) {
         yield* PubSub.publish(changesPubSub, snapshotToPublish);
-        yield* resumePlainInterval;
       }
     });
 
   // Reserving a shared check and starting its worker must happen together.
   // Closing the picker can cancel a waiter, never strand other callers on a
   // completion whose worker hasn't started. The worker belongs to the provider.
-  const startOrJoin = Effect.fnUntraced(function* (kind: RefreshKind) {
+  const startOrJoin = Effect.fnUntraced(function* (kind: RefreshKind, background: boolean) {
     const currentEpoch = yield* Ref.get(refreshEpochRef);
     type RefreshDecision = {
       readonly action: "join" | "wait-and-retry" | "run";
@@ -567,7 +623,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
     if (decision.action === "run") {
       const run = input.getSettings.pipe(
-        Effect.flatMap((nextSettings) => applySnapshot(nextSettings, { forceRefresh: true })),
+        Effect.flatMap((nextSettings) =>
+          applySnapshot(nextSettings, { forceRefresh: true, background }),
+        ),
         Effect.onExit((exit) =>
           Ref.update(inFlightRefreshRef, (current) =>
             Option.isSome(current) && current.value.completion === decision.completion
@@ -586,13 +644,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   // fresh check. These internal passes can bypass the registry's own queue.
   const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (reason: RefreshReason) {
     const kind: RefreshKind = reason === "startup" || reason === "explicit" ? reason : "background";
+    const background = reason !== "explicit" && reason !== "sign-in";
     yield* Effect.annotateCurrentSpan({
       "provider.refresh.slot": refreshSlot,
       "provider.refresh.reason": reason,
     });
     let retriedInterruptedCheck = false;
     for (let waits = 0; ; waits += 1) {
-      const decision = yield* startOrJoin(kind);
+      const decision = yield* startOrJoin(kind, background);
       if (decision.action !== "wait-and-retry") {
         // `waits` counts checks this caller sat out first: a stale or
         // background check it could not share, or a joined one interrupted.
@@ -637,6 +696,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         previous.length === next.length &&
         previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
       if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
+        yield* input.onSignInFilesChanged ?? Effect.void;
         yield* invalidate;
         yield* refreshSnapshot("sign-in").pipe(Effect.ignoreCause({ log: true }));
       }
@@ -736,12 +796,18 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
             intervalMs > 0 && elapsedSinceRefresh > 0 && elapsedSinceRefresh < plainWaitMs
               ? Math.max(1, plainWaitMs - elapsedSinceRefresh)
               : plainWaitMs;
+          // Up to half an interval sooner, once: spread out, and nothing is noticed later.
+          const phaseOffsetMs =
+            intervalMs > 0 && !appliedPeriodicOffset
+              ? Math.round((intervalMs * periodicOffsetFraction) / 2)
+              : 0;
+          const staggeredPlainWaitMs = Math.max(1, remainingPlainWaitMs - phaseOffsetMs);
           const errorWaitMs =
             intervalMs > 0 && inError(state.snapshot) && mayCheckOnTimer(state.snapshot)
               ? ERROR_RECHECK_WAITS_MS[rechecks]
               : undefined;
-          const recheckError = errorWaitMs !== undefined && errorWaitMs <= remainingPlainWaitMs;
-          const waitMs = recheckError ? errorWaitMs : remainingPlainWaitMs;
+          const recheckError = errorWaitMs !== undefined && errorWaitMs <= staggeredPlainWaitMs;
+          const waitMs = recheckError ? errorWaitMs : staggeredPlainWaitMs;
           // Races the wait against a settings change or a sign of use, not a timeout.
           return Effect.raceFirst(
             Effect.sleep(Duration.millis(waitMs)).pipe(Effect.as(true)),
@@ -770,10 +836,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                 if (
                   latestCompletedAt !== null &&
                   latestCompletedAt !== lastCompletedAt &&
-                  now - latestCompletedAt < plainWaitMs
+                  now - latestCompletedAt < plainWaitMs - phaseOffsetMs
                 ) {
                   return;
                 }
+                appliedPeriodicOffset = true;
                 const shouldRefresh = yield* hasProviderStatusDemand;
                 if (shouldRefresh) {
                   yield* periodicRefresh("periodic");
@@ -787,8 +854,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     ),
   ).pipe(Effect.forkScoped);
 
+  // The host can hold this check back for a while; one asked for meanwhile has done its work.
   const initialCheck = host.initialProbeReady
-    ? host.initialProbeReady.pipe(Effect.andThen(refreshSnapshot("startup")))
+    ? host.initialProbeReady.pipe(
+        Effect.andThen(Ref.get(lastRefreshCompletedAtRef)),
+        Effect.flatMap((checkedAt) =>
+          checkedAt === null ? refreshSnapshot("startup") : Effect.void,
+        ),
+      )
     : refreshSnapshot("startup");
   yield* initialCheck.pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
 

@@ -1,6 +1,7 @@
 import type {
   ModelSelection,
   OrchestrationV2Subagent,
+  OrchestrationV2UsageLimitPause,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
   OrchestrationProjectShell,
@@ -10,7 +11,8 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { fileBasename } from "@t3tools/shared/path";
 import { composerModelName, effortChoiceLabel } from "../composerModelDisplay.ts";
-import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import { reportedStepText } from "./sessionBoxes.ts";
+import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
 
 export type SubagentSpeed = "fast" | "ultrafast";
 
@@ -41,27 +43,68 @@ export const ULTRAFAST_BOLTS = {
   front: "m11 2-10 12h7l-1 8 10-12h-7l1-8Z",
 } as const;
 
+const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+
+export function subagentUsageLimitStatusLine(pause: OrchestrationV2UsageLimitPause): string {
+  return `Paused · ${pause.planName} limit · resumes ${LOCAL_CLOCK.format(Date.parse(pause.resetAt))}`;
+}
+
 /** Sibling cards from one burst fold under one row from this many; fewer stay as cards. */
 export const SUBAGENT_GROUP_MIN_SIZE = 3;
 
 /** What a group member is doing now, as its group row counts it. */
-export type SubagentGroupState = "needs-you" | "working" | "done" | "failed" | "stopped" | "idle";
+export type SubagentGroupState =
+  | "needs-you"
+  | "working"
+  | "done"
+  | "failed"
+  | "stopped"
+  | "idle"
+  | "paused";
 
 /** The order a reader scans a group: what waits on the owner, what still runs, then outcomes. */
 const SUBAGENT_GROUP_STATES: ReadonlyArray<SubagentGroupState> = [
   "needs-you",
   "working",
+  "paused",
   "done",
   "failed",
   "stopped",
   "idle",
 ];
 
+const SUBAGENT_STATUS_LABELS: Readonly<Record<OrchestrationV2TurnItemStatus, string>> = {
+  pending: "Queued",
+  running: "Running",
+  waiting: "Waiting",
+  idle: "Idle · resumable",
+  completed: "Finished",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Stopped",
+};
+
+/** The word on a subagent's card. Research says what it does while it works and when it is done. */
+export function subagentStatusLabel(
+  status: OrchestrationV2TurnItemStatus,
+  research = false,
+): string {
+  if (research && isActiveSubagentStatus(status)) return "Researching…";
+  if (research && status === "completed") return "Research done";
+  return SUBAGENT_STATUS_LABELS[status];
+}
+
 /** In-flight states all count as working, the way the agents panel does; waiting on the owner outranks them. */
 export function subagentGroupState(
   status: OrchestrationV2TurnItemStatus,
   needsYou = false,
+  usageLimitPause?: OrchestrationV2UsageLimitPause,
 ): SubagentGroupState {
+  if (usageLimitPause !== undefined) return "paused";
   if (needsYou) return "needs-you";
   if (status === "pending" || status === "running" || status === "waiting") return "working";
   if (status === "completed") return "done";
@@ -72,7 +115,7 @@ export function subagentGroupState(
 
 /** A folded group still shows these members' own cards, so their links and controls stay one tap away. */
 export function subagentGroupKeepsShown(state: SubagentGroupState): boolean {
-  return state === "needs-you" || state === "failed";
+  return state === "needs-you" || state === "failed" || state === "paused";
 }
 
 /**
@@ -85,6 +128,7 @@ export function summarizeSubagentGroup(
   const tally: Record<SubagentGroupState, number> = {
     "needs-you": 0,
     working: 0,
+    paused: 0,
     done: 0,
     failed: 0,
     stopped: 0,
@@ -118,6 +162,9 @@ export function subagentChatsNeedingYou(
   }
   return chats;
 }
+
+/** What a subagent says while its lead, not the user, has its question. */
+export const SUBAGENT_WAITS_ON_LEAD = "Waiting for the lead’s answer";
 
 const TRAILING_JOINERS = new Set([
   "a",
@@ -291,6 +338,10 @@ export function resolveSubagentMetadata(input: {
   return { modelLabel, workspace };
 }
 
+/** A failed task's result ends with this next step for its lead agent; people never need it. */
+const withoutLeadInstruction = (detail: string) =>
+  detail.replace(/\s*Continue this subagent with t3_thread_send\.\s*$/u, "");
+
 /** Live work leads with progress; settled work leads with its result. */
 export function subagentDetailPreview(input: {
   readonly status: OrchestrationV2TurnItemStatus;
@@ -300,7 +351,8 @@ export function subagentDetailPreview(input: {
   const terminal = isTerminalSubagentStatus(input.status);
   const preferred = terminal ? input.result : input.progress;
   const fallback = terminal ? input.progress : input.result;
-  const detail = preferred?.trimStart() || fallback?.trimStart() || "";
+  const detail = withoutLeadInstruction(preferred?.trimStart() || fallback?.trimStart() || "");
+  if (NO_REPORT.test(detail)) return "Finished without a report";
   if (detail.length <= 280) return detail.trimEnd().replace(/\s+/gu, " ") || null;
   const whitespace = /\s+/uy;
   let compact = "";
@@ -321,13 +373,131 @@ export function subagentDetailPreview(input: {
 export function subagentCardDetail(detail: string | null | undefined): string | null {
   if (!detail || /^Child task ended with status\b/i.test(detail)) return null;
   return (
-    detail
-      .replace(/!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
+    withoutLeadInstruction(detail)
+      // Brackets that are no link are matched and kept whole: retrying from each `[` is quadratic.
+      .replace(
+        /!?\[([^\]]+)(?:$|\](\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))?)/g,
+        (match, label: string, destination?: string) => (destination === undefined ? match : label),
+      )
       .replace(/`/g, "")
-      .replace(/^[ \t]*[-*][ \t]+/gm, "")
+      .replace(/\*\*(?=\S)(.+?)\*\*/g, "$1")
+      .replace(/^[ \t]*(?:[-*]|#{1,6})[ \t]+/gm, "")
       .replace(/\s+/g, " ")
       .trim() || null
   );
+}
+
+/** A failed task's detail ends with what the subagent said last; the reason alone fits one line. */
+const withoutLastWords = (detail: string) =>
+  detail.replace(/\s*Last assistant message before the run failed:[\s\S]*$/u, "");
+
+// A line that only names what follows: "## Result", "**Verdict**", "Final report:".
+const REPORT_LABEL_LINE = /^(?:#{1,6}\s.*|\*\*[^*]{1,60}\*\*:?|[\p{L}\d ]{1,40}:)$/u;
+
+// The server's words for a run that ended without a reply (`EMPTY_CHILD_RESULT_TEXT`).
+const NO_REPORT = /^Child task completed without an assistant result\b/u;
+
+/**
+ * What came of a finished subagent, in one plain line: the first sentence or two of its report,
+ * past any heading, table or code above it. A failed one gives its reason.
+ */
+export function subagentResultLine(result: string | null | undefined): string | null {
+  if (!result) return null;
+  if (NO_REPORT.test(result)) return "Finished without a report";
+  let fenced = false;
+  const opening: string[] = [];
+  // A report can be long and a list draws many of them; its opening is near the top.
+  const top = withoutLastWords(withoutLeadInstruction(result.slice(0, 4_000)));
+  for (const raw of top.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || line.startsWith("|") || /^[-*_]{3,}$/u.test(line)) continue;
+    if (line === "") {
+      if (opening.length > 0) break;
+      continue;
+    }
+    if (opening.length === 0 && REPORT_LABEL_LINE.test(line)) continue;
+    opening.push(line);
+  }
+  const line = subagentCardDetail(opening.length > 0 ? opening.join("\n") : top);
+  return line !== null && line.length > 280 ? `${line.slice(0, 280).trimEnd()}…` : line;
+}
+
+/**
+ * What a working subagent is doing, in one line: its own latest words in this run, or the kind
+ * of step it is on while it has said nothing. The words change every minute or so where the step
+ * changes every few seconds, so a list of many stays still enough to read.
+ */
+export function subagentActivityLine(
+  shell: Pick<OrchestrationV2ThreadShell, "currentStep" | "replyPreview"> | null | undefined,
+): string | null {
+  const words = shell?.replyPreview?.trim();
+  if (words) return words;
+  return shell?.currentStep ? reportedStepText(shell.currentStep) : null;
+}
+
+/** What a subagent's one-line row says after its name, in every state. */
+export interface SubagentLine {
+  /** A state worth its own word before the detail; plain work and success need none. */
+  readonly lead: string | null;
+  readonly tone: "needs-you" | "failed" | "plain";
+  readonly detail: string | null;
+}
+
+/**
+ * One line for a list row: what a working subagent is doing, what came of a finished one, why one
+ * failed, or what one needs from the owner. Every state has a line, so a row keeps its height.
+ */
+export function subagentLine(input: {
+  readonly status: OrchestrationV2TurnItemStatus;
+  readonly needsYou?: "approval" | "input" | null | undefined;
+  readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
+  /** What it waits on after its turn ended ("Waiting on 2 subagents"). */
+  readonly waitLabel?: string | null | undefined;
+  /** The step of getting it going on the other computer. */
+  readonly preparing?: string | null | undefined;
+  readonly activity?: string | null | undefined;
+  readonly progress?: string | null | undefined;
+  readonly result?: string | null | undefined;
+}): SubagentLine {
+  if (input.usageLimitPause !== undefined) {
+    return {
+      lead: null,
+      tone: "plain",
+      detail: subagentUsageLimitStatusLine(input.usageLimitPause),
+    };
+  }
+  if (input.needsYou) {
+    const lead = input.needsYou === "approval" ? "Needs your approval" : "Needs your answer";
+    return { lead, tone: "needs-you", detail: null };
+  }
+  const came = subagentResultLine(input.result) ?? subagentCardDetail(input.progress);
+  switch (input.status) {
+    case "completed":
+      return { lead: null, tone: "plain", detail: came ?? "Finished" };
+    case "failed":
+      return { lead: "Failed", tone: "failed", detail: came };
+    case "cancelled":
+    case "interrupted":
+      return { lead: "Stopped", tone: "plain", detail: came };
+    case "idle":
+      return { lead: null, tone: "plain", detail: subagentStatusLabel("idle") };
+    case "pending":
+      return { lead: null, tone: "plain", detail: input.preparing ?? "Starting" };
+    default:
+      return {
+        lead: null,
+        tone: "plain",
+        detail:
+          input.waitLabel ??
+          input.activity ??
+          subagentCardDetail(input.progress) ??
+          "Getting started",
+      };
+  }
 }
 
 /** Built-in provider research subagents: code search (Explore/explorer) and web readers. */
@@ -386,7 +556,11 @@ export function researchReportPreview(
   let length = 0;
   for (const rawLine of report.split("\n")) {
     const line = rawLine
-      .replace(/!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
+      // Brackets that are no link are matched and kept whole: retrying from each `[` is quadratic.
+      .replace(
+        /!?\[([^\]]+)(?:$|\](\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))?)/g,
+        (match, label: string, destination?: string) => (destination === undefined ? match : label),
+      )
       .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/u, "")
       .replace(/[`*_]|^\|.*\|$|^-{3,}$/gu, "")
       .replace(REPORT_LINK, "")

@@ -129,6 +129,9 @@ export function useThreadFind({
   );
   const counting = remote.data?.complete === false;
   const navigationId = localSelection?.navigationId ?? remote.navigationId;
+  // The bar is handed on through a context above the whole timeline. A new function per streamed
+  // chunk would make React walk every message for it, so its handlers read the latest step here.
+  const stepRef = useRef((_delta: number) => {});
   const step = (delta: number) => {
     if (count === 0 || counting) return;
     setState((previous) => {
@@ -186,6 +189,12 @@ export function useThreadFind({
       };
     });
   };
+
+  useLayoutEffect(() => {
+    stepRef.current = step;
+  });
+  const onNext = useCallback(() => stepRef.current(1), []);
+  const onPrevious = useCallback(() => stepRef.current(-1), []);
 
   // Refresh at most once per 300 ms, even while tokens continue arriving.
   // An identity anchor keeps newly inserted matches from shifting the selection.
@@ -287,8 +296,8 @@ export function useThreadFind({
           requestId: previous.navigationId + 1,
         }));
       },
-      onNext: () => step(1),
-      onPrevious: () => step(-1),
+      onNext,
+      onPrevious,
       onClose: close,
     },
     timelineProps,

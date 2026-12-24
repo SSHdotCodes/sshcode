@@ -188,6 +188,20 @@ describe("durable side questions and card answers", () => {
     expect(h.sends()).toEqual([side]);
   });
 
+  it("lets a new side question replace one whose delivery failed", async () => {
+    const h = harness();
+    await h.manager.enqueue(side);
+    await h.manager.fail(side, "Side chat is unavailable");
+    const replacement = {
+      ...side,
+      id: CommandId.make("second-question"),
+      prompt: "another question",
+    };
+    await h.manager.enqueue(replacement);
+    expect(h.sends()).toEqual([replacement]);
+    expect([...h.saved.values()]).toEqual([replacement]);
+  });
+
   it("does not resurrect a delivered question when a late retry arrives", async () => {
     const h = harness();
     await h.manager.enqueue(side);

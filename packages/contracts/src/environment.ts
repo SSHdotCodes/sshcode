@@ -121,6 +121,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Missing on older servers, which still accept inline image attachments. */
   attachmentUploads: Schema.optionalKey(Schema.Boolean),
   autoModelFeedback: Schema.optionalKey(Schema.Boolean),
+  /** The owner's Auto switch lives in this server's settings (`autoModelEnabled`). */
+  autoModelSwitch: Schema.optionalKey(Schema.Boolean),
+  /** Server can pick a new chat's model itself (`autoModel` on a launch). Absent without a
+      model router, so clients then offer no Auto. */
+  autoModelRouting: Schema.optionalKey(Schema.Boolean),
+  /** Holds and merges the choices the owner's devices share (`sharedChoices` in settings). */
+  sharedChoices: Schema.optionalKey(Schema.Boolean),
   /** Uploaded files may accompany question answers. */
   questionAttachments: Schema.optionalKey(Schema.Boolean),
   /** Missing on servers that only accept image attachments. */
@@ -204,6 +211,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server understands thread.auto-settle.set (per-thread auto-settle off).
       Same version-skew contract as threadSettlement. */
   threadAutoSettleOptOut: Schema.optionalKey(Schema.Boolean),
+  /** Server keeps notificationsMuted on chats, sends no phone alerts from muted ones, and
+      carries it in moves. Same version-skew contract as threadSettlement. */
+  threadNotificationMute: Schema.optionalKey(Schema.Boolean),
   /** Server understands regenerateTitle on thread.meta.update. Absent on
       older servers, so clients hide the action instead of sending it. */
   threadTitleRegeneration: Schema.optionalKey(Schema.Boolean),
@@ -273,6 +283,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** This connection may do owner-only actions such as releasing saved keys (a direct owner
       connection, not T3 Connect or an encrypted link). Absent on older servers. */
   directOwnerConnection: Schema.optionalKey(Schema.Boolean),
+  /** This computer receives the owner's phone from a primary Mac (`ownerPhones.sync`), never by a
+      code of its own. Absent on computers that manage their own phone list. */
+  ownerPhoneSync: Schema.optionalKey(Schema.Boolean),
   /** Server keeps its host awake while runs are active (`keepAwakeWhileAgentsWork`). Absent on
       desktop-hosted servers, whose app keeps the computer awake itself. */
   serverKeepAwake: Schema.optionalKey(Schema.Boolean),

@@ -1125,7 +1125,7 @@ describe("agent reply footers", () => {
       role,
       text: "text",
       attachments: [],
-      runId: RunId.make(runId),
+      runId: runId === "" ? null : RunId.make(runId),
       streaming: false,
       visibility: "local",
       sourceThreadId: v2ThreadId,
@@ -1159,6 +1159,46 @@ describe("agent reply footers", () => {
       "a-2",
       "a-3",
       "a-4",
+    ]);
+  });
+
+  it("finishes the replies a moved chat brought along, which have no run", () => {
+    const summary = threadFeedSummary([
+      message("u-1", "user", ""),
+      message("a-1", "assistant", ""),
+      message("a-2", "assistant", ""),
+      message("u-2", "user", ""),
+      message("a-3", "assistant", ""),
+    ]);
+    expect([...threadFeedFinalAssistantMessageIds(summary, null)]).toEqual(["a-2", "a-3"]);
+    // A provider's own subagent has no run either, and may still add to its reply.
+    expect([...threadFeedFinalAssistantMessageIds(summary, null, true)]).toEqual(["a-2"]);
+    // A wake began a new turn on the other computer; an update while the agent worked did not.
+    const notice = (id: string, wokeAt?: DateTime.Utc) =>
+      ({
+        type: "activity-group",
+        id,
+        createdAt: DateTime.formatIso(v2Now),
+        runId: null,
+        activities: [{ projectedItem: { item: { type: "notification", wokeAt } } }],
+      }) as unknown as ThreadFeedEntry;
+    const woken = threadFeedSummary([
+      message("u-1", "user", ""),
+      message("a-1", "assistant", ""),
+      notice("wake", v2Now),
+      message("a-2", "assistant", ""),
+      notice("update"),
+      message("a-3", "assistant", ""),
+    ]);
+    expect([...threadFeedFinalAssistantMessageIds(woken, null)]).toEqual(["a-1", "a-3"]);
+    // A new run after them leaves them finished.
+    const continued = threadFeedSummary([
+      message("a-1", "assistant", ""),
+      message("u-1", "user", "run-1"),
+      message("a-2", "assistant", "run-1"),
+    ]);
+    expect([...threadFeedFinalAssistantMessageIds(continued, RunId.make("run-1"))]).toEqual([
+      "a-1",
     ]);
   });
 

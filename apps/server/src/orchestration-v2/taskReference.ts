@@ -9,6 +9,11 @@ export const encodeRequestPart = (value: string): string =>
     ? encodeURIComponent(value)
     : `%u${encodeURIComponent(JSON.stringify(value))}`;
 
+export const decodeRequestPart = (part: string): string =>
+  part.startsWith("%u")
+    ? (JSON.parse(decodeURIComponent(part.slice(2))) as string)
+    : decodeURIComponent(part);
+
 /** Stable across restarts and retries; canonical ids stay in events and commands. */
 export const taskReference = (id: string): NodeId =>
   NodeId.make(

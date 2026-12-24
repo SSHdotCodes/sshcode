@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import type { Project, Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
@@ -14,6 +15,7 @@ import {
   filterCommandPaletteGroups,
   findHighlightedCommandPaletteItem,
   reduceCommandPaletteUiState,
+  threadsForSecondPane,
   withThreadContentSearchMatches,
   type CommandPaletteActionItem,
   type CommandPaletteGroup,
@@ -552,6 +554,30 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
   });
 }
 
+describe("threadsForSecondPane", () => {
+  it("offers the chats used last first and subagents' chats after them", () => {
+    const lead = ThreadId.make("lead");
+    const chat = (id: string, day: number, overrides: Partial<Thread> = {}) =>
+      makeThread({
+        id: ThreadId.make(id),
+        updatedAt: `2026-03-0${day}T00:00:00.000Z`,
+        ...overrides,
+      });
+    const subagent = {
+      lineage: { rootThreadId: lead, parentThreadId: lead, relationshipToParent: "subagent" },
+    } as const;
+    expect(
+      threadsForSecondPane([
+        chat("sub-old", 3, subagent),
+        chat("lead", 2),
+        chat("sub-new", 8, subagent),
+        chat("archived", 9, { archivedAt: "2026-03-09T00:00:00.000Z" }),
+        chat("newest", 7),
+      ]).map((thread) => thread.id),
+    ).toEqual(["newest", "lead", "sub-new", "sub-old"]);
+  });
+});
+
 describe("buildProjectActionItems", () => {
   it("shows the grouped display name but keeps the real title for icons", () => {
     const project = makeProject({ title: "fleet", workspaceRoot: "/Users/theo/Code/p/fleet" });
@@ -693,6 +719,111 @@ describe("buildThreadActionItems", () => {
       "thread:old-prefix",
       "thread:recent-content",
     ]);
+  });
+
+  it("puts a live chat above the archived chat it moved from", () => {
+    const live = makeThread({
+      id: ThreadId.make("live"),
+      title: "Moss report",
+      updatedAt: "2026-03-20T00:00:00.000Z",
+    });
+    const between = makeThread({
+      id: ThreadId.make("between"),
+      title: "Moss report notes",
+      updatedAt: "2026-03-21T00:00:00.000Z",
+    });
+    const originalRef = { environmentId: live.environmentId, threadId: ThreadId.make("original") };
+    const search = (
+      movedFrom: typeof originalRef | undefined,
+      movedTo: typeof originalRef | undefined,
+    ) =>
+      filterCommandPaletteGroups({
+        activeGroups: [],
+        query: "moss report",
+        isInSubmenu: false,
+        projectSearchItems: [],
+        threadSearchItems: [
+          ...buildThreadActionItems({
+            threads: [
+              {
+                ...live,
+                ...(movedFrom ? { source: { movedFrom: { ...movedFrom, label: "Tower" } } } : {}),
+              },
+              between,
+            ],
+            projectTitleById: new Map(),
+            sortOrder: "updated_at",
+            icon: null,
+            runThread: async () => undefined,
+          }),
+          {
+            kind: "action",
+            value: "search:original",
+            threadSearchKey: threadSearchMatchKey(originalRef),
+            title: "Moss report",
+            icon: null,
+            searchTerms: ["Moss report", ""],
+            threadContentMatch: {
+              source: "user",
+              snippet: "",
+              query: "moss report",
+              literal: true,
+              about: true,
+              matchStrength: 9,
+              archived: true,
+              ...(movedTo ? { movedTo } : {}),
+            },
+            run: async () => undefined,
+          },
+        ],
+      })[0]?.items.map((item) => item.value);
+
+    const liveFirst = ["thread:live", "search:original", "thread:between"];
+    expect(search(originalRef, undefined)).toEqual(liveFirst);
+    expect(search(undefined, { environmentId: live.environmentId, threadId: live.id })).toEqual(
+      liveFirst,
+    );
+    expect(search(undefined, undefined)).toEqual([
+      "search:original",
+      "thread:between",
+      "thread:live",
+    ]);
+  });
+
+  it("puts a live chat above a loaded original that says where it went", () => {
+    const live = makeThread({
+      id: ThreadId.make("live"),
+      title: "Moss report",
+      updatedAt: "2026-03-20T00:00:00.000Z",
+    });
+    const original = {
+      ...makeThread({
+        id: ThreadId.make("original"),
+        title: "Moss report",
+        updatedAt: "2026-03-21T00:00:00.000Z",
+      }),
+      source: {
+        movedTo: {
+          environmentId: live.environmentId,
+          threadId: live.id,
+          movedAt: "2026-03-21T00:00:00.000Z",
+        },
+      },
+    };
+    const [group] = filterCommandPaletteGroups({
+      activeGroups: [],
+      query: "moss report",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: buildThreadActionItems({
+        threads: [original, { ...live, source: {} }],
+        projectTitleById: new Map(),
+        sortOrder: "updated_at",
+        icon: null,
+        runThread: async () => undefined,
+      }),
+    });
+    expect(group?.items.map((item) => item.value)).toEqual(["thread:live", "thread:original"]);
   });
 
   it("preserves thread project-name matches when there is no stronger title match", () => {

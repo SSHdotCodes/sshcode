@@ -237,11 +237,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     lock.withPermits(1)(
       Effect.gen(function* () {
         if (operation !== "idle" || processes.size > 0) return;
-        const check = task.pipe(
-          Effect.scoped,
-          Effect.timeoutOption("90 seconds"),
-          Effect.ignore,
-        );
+        const check = task.pipe(Effect.scoped, Effect.timeoutOption("90 seconds"), Effect.ignore);
         if (savedSignIn) {
           // A refresh during cleanup can observe a new file. Coalesce such refreshes into
           // one trailing check, whose version guard still skips an unchanged file.
@@ -260,10 +256,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             next = pendingSavedSignIn;
             pendingSavedSignIn = undefined;
           }
-        }).pipe(
-          Effect.interruptible,
-          Effect.forkIn(instanceScope),
-        );
+        }).pipe(Effect.interruptible, Effect.forkIn(instanceScope));
         savedSignIn = fiber;
         fiber.addObserver(() => {
           if (savedSignIn === fiber) {
@@ -344,18 +337,37 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             if (activeFlow !== flow || operation !== "auth") return;
             if (flow.pending) {
               if (flow.pending.authorizationUrl === authorization.authorizationUrl) return;
-              return yield* new AcpErrors.AcpTransportError({
-                detail: "Antigravity started more than one Google sign-in request.",
-                cause: undefined,
-              });
+              // Continue with Google can be clicked again; the newest Google request wins.
+              if (flow.pending.kind === "google-v2" || authorization.kind !== "google") {
+                return yield* new AcpErrors.AcpTransportError({
+                  detail: "Antigravity started more than one Google sign-in request.",
+                  cause: undefined,
+                });
+              }
             }
+            // agy's onboarding server serves HTTP but cannot upgrade the page's WebSocket.
+            const authorizationUrl =
+              authorization.kind === "onboarding"
+                ? `${authorization.authorizationUrl}&useWebSocket=false`
+                : authorization.authorizationUrl;
             flow.pending = authorization;
             yield* publishFlow(flow, {
               ...flow.state,
               phase: "waiting",
-              authorizationUrl: authorization.authorizationUrl,
+              authorizationUrl,
+              interaction: {
+                type: "browser",
+                id: flow.id,
+                url: authorizationUrl,
+                requiresConsent: false,
+                acceptsCallback: authorization.kind === "google-v2",
+              },
               message:
-                "Open the Google sign-in link. If you are remote, paste the redirect URL here.",
+                authorization.kind === "onboarding"
+                  ? "On the computer running Antigravity, open the link and choose Continue with Google."
+                  : authorization.kind === "google"
+                    ? "Finish on Google's page on the computer running Antigravity. If it didn't open, open the Google link."
+                    : "Open the Google sign-in link. If you are remote, paste the redirect URL here.",
             });
           }),
         ),
@@ -394,9 +406,9 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   const runSignIn = (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) =>
     Effect.gen(function* () {
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
-      let runtime = yield* options.makeRuntime({
-        onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url),
-      });
+      let runtime = yield* options.makeRuntime(
+        usesBrowser ? { onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url) } : {},
+      );
       const startupHint = yield* publishStartingHint(flow, STARTUP_HINT_MS, NOT_STARTED_MESSAGE);
       // `start` reuses this memoized handshake.
       yield* runtime.initialize();
@@ -596,6 +608,12 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                 : "Wait for the Google sign-in link before you send a redirect URL.",
             );
           }
+          if (flow.pending.kind !== "google-v2") {
+            return yield* setupError(
+              "complete",
+              "Finish this sign-in in the browser on the computer running Antigravity.",
+            );
+          }
           const callback = yield* validateAntigravityCallbackUrl(
             options.instanceId,
             flow.pending,
@@ -606,6 +624,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             ...flow.state,
             phase: "verifying",
             authorizationUrl: null,
+            interaction: null,
             message: "Waiting for Google to finish sign-in.",
           });
           // The instance owns delivery and its failure handling. The RPC that
@@ -742,16 +761,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
           return {
             ...state,
             credentialOwner: "provider" as const,
-            interaction:
-              state.phase === "waiting" && state.authorizationUrl && state.flowId
-                ? {
-                    type: "browser" as const,
-                    id: state.flowId,
-                    url: state.authorizationUrl,
-                    requiresConsent: false,
-                    acceptsCallback: true,
-                  }
-                : (state.interaction ?? null),
+            interaction: state.interaction ?? null,
           };
         }),
         Stream.interruptWhen(Deferred.await(closed)),

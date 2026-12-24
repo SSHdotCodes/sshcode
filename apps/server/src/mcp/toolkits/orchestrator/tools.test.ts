@@ -3,6 +3,7 @@ import { NodeId, ProviderInstanceId } from "@t3tools/contracts";
 import { Tool } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
+import { withAutoTarget } from "../../AgentToolCatalog.ts";
 import { deferMcpCatalogFor } from "../../DeferredMcpCatalog.ts";
 import { withCompactAgentCatalog } from "../../EagerAgentToolCatalog.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
@@ -16,6 +17,25 @@ import {
   ScheduleTaskTool,
   ThreadUpdateTool,
 } from "./tools.ts";
+
+describe("delegate_task without a target", () => {
+  it("says so in both catalogs where a router picks, and never mentions Auto elsewhere", () => {
+    const full = {
+      name: "delegate_task",
+      description: Tool.getDescription(DelegateTaskTool),
+      inputSchema: advertisedJsonSchema(DelegateTaskTool),
+    };
+    for (const tool of [full, withCompactAgentCatalog(full)]) {
+      const unrouted = JSON.stringify(withAutoTarget(false)(tool).inputSchema);
+      assert.match(unrouted, /omit to inherit/i);
+      assert.notInclude(unrouted, "modelReason");
+      const routed = JSON.stringify(withAutoTarget(true)(tool).inputSchema);
+      assert.include(routed, "Omit: Auto knows the user's preferences");
+      assert.include(routed, "modelReason");
+      assert.notMatch(routed, /omit to inherit/i);
+    }
+  });
+});
 
 describe("orchestrator MCP tool guidance", () => {
   it("advertises the team board post limits and commit rule in both catalogs", () => {
@@ -97,7 +117,8 @@ describe("orchestrator MCP tool guidance", () => {
       [tools.monitor_start, "restartable:true"],
       [tools.monitor_start, "silenceMs"],
       [tools.monitor_start, "persistent:true"],
-      [tools.request_secret, "delivery:'file'"],
+      [tools.request_secret, "file (default)"],
+      [tools.request_secret, "only for a tool that takes one"],
       [tools.request_secret, "sudo password"],
       [tools.delegate_task, "last local commit, without uncommitted edits"],
     ] as const)
@@ -150,7 +171,7 @@ describe("orchestrator MCP tool guidance", () => {
     };
     assert.equal(schema.type, "object");
     assert.deepEqual(schema.required ?? [], []);
-    assert.hasAllKeys(schema.properties ?? {}, ["providerInstanceId"]);
+    assert.hasAllKeys(schema.properties ?? {}, ["providerInstanceId", "includeDetails"]);
   });
 
   it("directs subagent requests to delegation instead of ordinary threads", () => {

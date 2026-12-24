@@ -239,6 +239,7 @@ function makeHarness(options: {
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
       mayHaveThreadLink: () => Effect.succeed(false),
+      getOwnSubagentIds: (id) => Effect.succeed(projectionFor(id).subagents),
       getThreadRecords: (id) => Effect.succeed(projectionFor(id)),
       getProjectThreadRecords: ({ threadId }) => Effect.succeed(projectionFor(threadId)),
       dispatch: (command) =>

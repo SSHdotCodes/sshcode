@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  isThreadPictureAssetId,
   parseThreadSegmentFromAttachmentId,
   resolveAttachmentOriginalPathById,
   resolveAttachmentPathById,
@@ -145,6 +146,20 @@ export const layer = Layer.effect(
           }
         }
         const retained = new Set<string>();
+        // Older subagents share their lead's picture. The file goes with the last chat showing it.
+        for (const pictureId of attachmentIds.filter(isThreadPictureAssetId)) {
+          const shown = yield* sql<{ readonly found: number }>`
+            SELECT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE deleted_at IS NULL AND instr(payload_json, ${pictureId}) > 0
+            ) AS found
+          `.pipe(
+            Effect.mapError(
+              (cause) => new ResourceCleanupError({ operation: "attachment", cause }),
+            ),
+          );
+          if (shown[0]?.found === 1) retained.add(pictureId);
+        }
         const candidateIds = [...candidates];
         for (let start = 0; start < candidateIds.length; start += 100) {
           for (let offset = 0; offset < attachmentIds.length; offset += 100) {

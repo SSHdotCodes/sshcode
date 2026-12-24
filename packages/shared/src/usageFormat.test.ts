@@ -172,5 +172,12 @@ describe("threadUsageRows", () => {
       value: "2 runs · 12.5K tokens",
       details: ["qa-balanced 2 runs · 12.5K tokens"],
     });
+
+    const [updatingRow] = threadUsageRows(
+      { ...multiRun, refreshing: true },
+      ThreadId.make("t-1"),
+      () => "12:00 PM",
+    );
+    expect(updatingRow?.details[0]).toBe("Updating usage…");
   });
 });

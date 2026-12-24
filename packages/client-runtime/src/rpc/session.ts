@@ -38,6 +38,7 @@ import {
   makeBootstrapProtocolAdapter,
 } from "./bootstrapProtocol.ts";
 import { inflatingJson, withMessageCompression } from "./messageCompression.ts";
+import { withFastStreamCodecs } from "./fastCodec.ts";
 import { E2eClient } from "../e2e/client.ts";
 import { e2eConnectionError } from "../e2e/failures.ts";
 import { inflateRpcBounded } from "../e2e/inflate.ts";
@@ -65,6 +66,7 @@ import { orchestrationProtocolCompatibilityError } from "../connection/compatibi
 import { environmentMismatchError } from "../connection/errors.ts";
 import { markLoad } from "../loadMarks.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { savedDigest, usableDigest, withSavedCatalogDigests } from "../platform/savedDigest.ts";
 
 /** A session-mode login for the shared client: its proof is made for the handshake it is given. */
 const sessionLogin =
@@ -142,8 +144,14 @@ const upgradeStatusOf = (socket: Socket.WebSocketLike | undefined) =>
 
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
+  /** Optional raw RPC protocol context for dynamically merged extension RPC groups. */
+  readonly protocol?: Context.Context<RpcClient.Protocol>;
   /** The exact URL dialed by this session's socket (including compression params when enabled). */
   readonly socketUrl?: string;
+  /** The HTTP base URL of the route this session opened against. */
+  readonly httpBaseUrl?: string;
+  /** The prepared route connection this session opened against. */
+  readonly prepared?: PreparedConnection;
   readonly initialConfig: Effect.Effect<ServerConfig, ConnectionAttemptError>;
   /** Replays snapshots from the session's existing config stream. */
   readonly configSnapshots?: Stream.Stream<ServerConfig>;
@@ -362,39 +370,37 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       !encrypted && options.messageCompression === true ? inflatingJson : RpcSerialization.json;
     const layerSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
       ...serialization,
+      codecFor: withFastStreamCodecs(serialization.codecFor),
       makeUnsafe: () => {
         const parser = serialization.makeUnsafe();
         return {
           decode: (data) => {
-            if (data.length > 0) receivedAt = clock.monotonicTimeNanosUnsafe();
+            const hasBytes = data.length > 0;
+            if (hasBytes) receivedAt = clock.monotonicTimeNanosUnsafe();
             const responses = parser.decode(data);
+            let hasRpcPayload = false;
+            let hasPong = false;
+            const checkPong = typeof data === "string" && pingSentAt !== undefined;
+            for (let i = 0; i < responses.length; i++) {
+              const value = responses[i];
+              if (typeof value !== "object" || value === null || !("_tag" in value)) continue;
+              const tag = (value as { readonly _tag: unknown })._tag;
+              if (tag === "Chunk" || tag === "Exit" || tag === "Defect") {
+                hasRpcPayload = true;
+              } else if (checkPong && tag === "Pong") {
+                hasPong = true;
+              }
+            }
             if (
-              data.length > 0 &&
-              ((typeof data !== "string" && responses.length === 0) ||
-                responses.some(
-                  (value) =>
-                    typeof value === "object" &&
-                    value !== null &&
-                    "_tag" in value &&
-                    (value._tag === "Chunk" || value._tag === "Exit" || value._tag === "Defect"),
-                ))
+              hasBytes &&
+              ((typeof data !== "string" && responses.length === 0) || hasRpcPayload)
             ) {
               rpcReceivedAt = receivedAt;
               progress?.received();
             }
             // Only an actual pong supplies a round-trip sample. Incomplete
             // compressed messages still advance the receive timestamp above.
-            if (
-              typeof data === "string" &&
-              pingSentAt !== undefined &&
-              responses.some(
-                (value) =>
-                  typeof value === "object" &&
-                  value !== null &&
-                  "_tag" in value &&
-                  value._tag === "Pong",
-              )
-            ) {
+            if (hasPong && pingSentAt !== undefined) {
               const suspendedSinceTick =
                 Number(receivedAt - watchdogTickAt) / 1_000_000 >= WATCHDOG_SUSPENSION_THRESHOLD_MS;
               if (!suspendedSinceTick) {
@@ -541,7 +547,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               orchestrationProtocol: ORCHESTRATION_PROTOCOL_VERSION,
               client: e2e.value.platform.client,
               ...(e2e.value.platform.textCodec ? { textCodec: e2e.value.platform.textCodec } : {}),
-              inflateRpc: inflateRpcBounded,
+              inflateRpc: e2e.value.platform.inflateRpc ?? inflateRpcBounded,
               // Session mode: this route's login rides inside the handshake, proved for it.
               ...(connection.session === undefined
                 ? {}
@@ -604,13 +610,15 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           retryTransientErrors: false,
           retryPolicy: Schedule.recurs(0),
         });
-        // Teardown sends an interrupt per open stream, and a write to a closed
-        // socket waits out the client's 1s interrupt timeout before reconnecting.
-        // Requests still go through, so they fail with the protocol error.
+        // Teardown sends an interrupt per open stream, and a write to a closed or
+        // never-opened socket waits out the client's 1s interrupt timeout before
+        // releasing a losing route or reconnecting. Requests still go through,
+        // so they fail with the protocol error.
         const guardedProtocol: RpcClient.Protocol["Service"] = {
           ...baseProtocol,
           send: (clientId, request, transferables) =>
-            request._tag === "Request" || !Deferred.isDoneUnsafe(disconnected)
+            request._tag === "Request" ||
+            (Deferred.isDoneUnsafe(connected) && !Deferred.isDoneUnsafe(disconnected))
               ? baseProtocol.send(clientId, request, transferables)
               : Effect.void,
         };
@@ -709,8 +717,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const ramCached = cachedConfigs.get(connection.environmentId);
     const knownConfigDigest =
       ramCached?.digest ??
-      digestCache.getSync(connection.environmentId) ??
-      bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest;
+      usableDigest(
+        digestCache.getSync(connection.environmentId) ??
+          bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest,
+      );
     // Avoid blocking subscribeServerConfig on disk loadServerConfig when a knownConfigDigest
     // is already available synchronously; if the server answers with snapshotUnchanged: true
     // we hydrate lazily from RAM or cache (falling back to serverGetConfig if cache is missing).
@@ -728,15 +738,16 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         config: withoutEnvironmentThemes(config),
         digest,
       });
-      if (digestCache.getSync(connection.environmentId) !== digest) {
-        digestCache.set(connection.environmentId, digest);
+      const saved = savedDigest(digest);
+      if (digestCache.getSync(connection.environmentId) !== saved) {
+        digestCache.set(connection.environmentId, saved);
       }
       // Skip the mirror cursor write when ServerConfigDigestCache shares the same backing store.
-      if (bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest === digest) {
+      if (bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest === saved) {
         return Effect.void;
       }
       return bootCursorStore
-        .save(connection.environmentId, { serverConfigDigest: digest })
+        .save(connection.environmentId, { serverConfigDigest: saved })
         .pipe(Effect.ignore);
     };
     const serverConfigSource = protocolClient[WS_METHODS.subscribeServerConfig]({
@@ -745,14 +756,15 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       ...(held === undefined
         ? {}
         : {
-            heldCatalogs: held.flatMap(({ instanceId, catalogDigest }) =>
-              catalogDigest === undefined ? [] : [{ instanceId, catalogDigest }],
-            ),
+            heldCatalogs: held.flatMap(({ instanceId, catalogDigest: saved }) => {
+              const catalogDigest = usableDigest(saved);
+              return catalogDigest === undefined ? [] : [{ instanceId, catalogDigest }];
+            }),
           }),
     }).pipe(
       Stream.runForEach((wireEvent) =>
         Effect.gen(function* () {
-          let effectiveEvent = wireEvent;
+          let effectiveEvent = withSavedCatalogDigests(wireEvent);
           let cachedBase: ServerConfig | undefined = ramCached?.config;
           if (wireEvent.type === "snapshot" && wireEvent.snapshotUnchanged === true) {
             if (cachedBase === undefined && Option.isSome(cache)) {
@@ -974,7 +986,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     return {
       client: { ...protocolClient, [WS_METHODS.subscribeServerConfig]: subscribeRawServerConfig },
+      protocol: protocolContext,
       socketUrl,
+      httpBaseUrl: connection.httpBaseUrl,
+      prepared: connection,
       initialConfig,
       configSnapshots: serverConfigEvents.pipe(
         Stream.filter((event) => event.type === "snapshot"),

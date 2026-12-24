@@ -21,9 +21,51 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
 import { modelPickerModelKey } from "./modelPickerKeys";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { QuietTag } from "./QuietTag";
+
+export function ModelFavoriteButton(props: {
+  readonly isFavorite: boolean;
+  readonly disabled?: boolean | undefined;
+  readonly onToggle: () => void;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            size="icon-xs"
+            variant="ghost-muted"
+            className="-mr-1 shrink-0"
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onToggle();
+            }}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+            }}
+            disabled={props.disabled}
+            aria-label={props.isFavorite ? "Remove from favorites" : "Add to favorites"}
+          >
+            <StarIcon
+              className={cn(
+                "size-3.5 transition-[color,transform] duration-150 ease-out motion-reduce:transition-none sm:size-3",
+                props.isFavorite && "fill-current text-warning",
+              )}
+            />
+          </Button>
+        }
+      />
+      <TooltipPopup side="top" align="center">
+        {props.isFavorite ? "Remove from favorites" : "Add to favorites"}
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
 
 export const ModelListRow = memo(function ModelListRow(props: {
   index: number;
+  /** The row's own key, where one list shows a model twice. Its model key otherwise. */
+  itemKey?: string;
   model: ModelEsque;
   /** Instance the model belongs to — the routing key used in combobox values. */
   instanceId: ProviderInstanceId;
@@ -64,7 +106,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
     <ComboboxItem
       hideIndicator
       index={props.index}
-      value={modelPickerModelKey(props.instanceId, props.model.slug)}
+      value={props.itemKey ?? modelPickerModelKey(props.instanceId, props.model.slug)}
       disabled={Boolean(props.disabledReason)}
       className={cn(
         "group relative w-full !min-w-0 max-w-full cursor-pointer",
@@ -96,11 +138,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
               New
             </span>
           ) : null}
-          {props.showPreviewTag ? (
-            <span className="inline-flex h-4 shrink-0 items-center rounded-sm border border-border px-1 text-3xs font-medium leading-none text-muted-foreground">
-              Preview
-            </span>
-          ) : null}
+          {props.showPreviewTag ? <QuietTag>Preview</QuietTag> : null}
           {props.rankingTier ? (
             <Tooltip>
               <TooltipTrigger
@@ -165,7 +203,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
               className="size-3"
               iconClassName="size-3"
             />
-            <span className="truncate text-xs font-normal leading-snug text-muted-foreground dark:text-muted-foreground/70">
+            <span className="truncate text-xs font-normal leading-snug text-muted-foreground">
               {providerLabel}
             </span>
           </div>
@@ -178,36 +216,11 @@ export const ModelListRow = memo(function ModelListRow(props: {
         ) : null}
         {props.jumpLabel ? <Kbd>{props.jumpLabel}</Kbd> : null}
         {props.reorderHandle}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost-muted"
-                className="-mr-1 shrink-0"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  props.onToggleFavorite();
-                }}
-                onKeyDown={(event) => {
-                  event.stopPropagation();
-                }}
-                disabled={Boolean(props.disabledReason)}
-                aria-label={props.isFavorite ? "Remove from favorites" : "Add to favorites"}
-              >
-                <StarIcon
-                  className={cn(
-                    "size-3.5 transition-[color,transform] duration-150 ease-out motion-reduce:transition-none sm:size-3",
-                    props.isFavorite && "fill-current text-warning",
-                  )}
-                />
-              </Button>
-            }
-          />
-          <TooltipPopup side="top" align="center">
-            {props.isFavorite ? "Remove from favorites" : "Add to favorites"}
-          </TooltipPopup>
-        </Tooltip>
+        <ModelFavoriteButton
+          isFavorite={props.isFavorite}
+          disabled={Boolean(props.disabledReason)}
+          onToggle={props.onToggleFavorite}
+        />
       </div>
     </ComboboxItem>
   );

@@ -21,10 +21,14 @@ const MODEL_PICKER_FAVORITE_SCORE_BOOST = 24;
 // Far below any token-scored match, favorites included.
 const MODEL_PICKER_EXACT_NAME_SCORE = -1000;
 
-function getModelPickerSearchFields(model: ModelPickerSearchableModel): string[] {
+function getModelPickerSearchFields(
+  model: ModelPickerSearchableModel,
+  name: string,
+  shortName: string,
+): string[] {
   return [
-    normalizeSearchQuery(model.name),
-    ...(model.shortName ? [normalizeSearchQuery(model.shortName)] : []),
+    name,
+    ...(shortName ? [shortName] : []),
     ...(model.subProvider ? [normalizeSearchQuery(model.subProvider)] : []),
     normalizeSearchQuery(model.driverKind),
     normalizeSearchQuery(model.providerDisplayName),
@@ -32,12 +36,8 @@ function getModelPickerSearchFields(model: ModelPickerSearchableModel): string[]
   ];
 }
 
-function scoreModelPickerSearchToken(
-  field: string,
-  token: string,
-  fieldBase: number,
-): number | null {
-  const direct = scoreQueryMatch({
+function scoreNonFuzzyQueryMatch(field: string, token: string, fieldBase: number): number | null {
+  return scoreQueryMatch({
     value: field,
     query: token,
     exactBase: fieldBase,
@@ -46,7 +46,9 @@ function scoreModelPickerSearchToken(
     includesBase: fieldBase + 6,
     ignorePosition: true,
   });
-  if (direct !== null || token.length < 3) return direct;
+}
+
+function scoreFuzzyFieldMatch(field: string, token: string, fieldBase: number): number | null {
   // A typo stays inside one word ("coplt" → Copilot): letters spread across words
   // ("glimmer" in "Gemini Helium") aren't a match.
   let best: number | null = null;
@@ -63,9 +65,7 @@ function scoreModelPickerSearchToken(
   return best;
 }
 
-function normalizeModelName(name: string): string {
-  return normalizeSearchQuery(name).replace(/\s+/gu, " ");
-}
+const collapseSearchWhitespace = (value: string) => value.replace(/\s+/gu, " ");
 
 export function buildModelPickerSearchText(model: ModelPickerSearchableModel): string {
   return normalizeSearchQuery(
@@ -75,35 +75,43 @@ export function buildModelPickerSearchText(model: ModelPickerSearchableModel): s
   );
 }
 
-export function scoreModelPickerSearch(
-  model: ModelPickerSearchableModel,
-  query: string,
-): number | null {
+function parseModelPickerQuery(query: string) {
   const tokens = normalizeSearchQuery(query)
     .split(/\s+/u)
     .filter((token) => token.length > 0);
+  return tokens.length === 0 ? null : { tokens, normalizedQuery: tokens.join(" ") };
+}
 
-  if (tokens.length === 0) {
-    return 0;
-  }
-
-  const normalizedQuery = tokens.join(" ");
+function scoreParsedModelPickerSearch(
+  model: ModelPickerSearchableModel,
+  parsed: { tokens: string[]; normalizedQuery: string },
+): number | null {
+  const name = normalizeSearchQuery(model.name);
+  const shortName = model.shortName ? normalizeSearchQuery(model.shortName) : "";
   if (
-    normalizedQuery === normalizeModelName(model.name) ||
-    normalizedQuery === normalizeModelName(model.shortName ?? "")
+    parsed.normalizedQuery === collapseSearchWhitespace(name) ||
+    parsed.normalizedQuery === collapseSearchWhitespace(shortName)
   ) {
     return MODEL_PICKER_EXACT_NAME_SCORE;
   }
 
-  const fields = getModelPickerSearchFields(model);
+  const fields = getModelPickerSearchFields(model, name, shortName);
   let score = 0;
 
-  for (const token of tokens) {
-    const tokenScores: Array<number> = [];
+  for (const token of parsed.tokens) {
+    let best = Number.POSITIVE_INFINITY;
+    // Direct hits score at most index * 10 + 6 and fuzzy hits at least 100, so the first direct hit wins.
     for (let index = 0; index < fields.length; index += 1) {
-      const fieldScore = scoreModelPickerSearchToken(fields[index]!, token, index * 10);
-      if (fieldScore !== null) {
-        tokenScores.push(fieldScore);
+      const hit = scoreNonFuzzyQueryMatch(fields[index]!, token, index * 10);
+      if (hit !== null) {
+        best = hit;
+        break;
+      }
+    }
+    if (best === Number.POSITIVE_INFINITY && token.length >= 3) {
+      for (let index = 0; index < fields.length && index * 10 + 100 < best; index += 1) {
+        const fuzzy = scoreFuzzyFieldMatch(fields[index]!, token, index * 10);
+        if (fuzzy !== null) best = Math.min(best, fuzzy);
       }
     }
 
@@ -117,17 +125,25 @@ export function scoreModelPickerSearch(
         includesBase: fields.length * 10 + 6,
         ignorePosition: true,
       });
-      if (slugScore !== null) tokenScores.push(slugScore);
+      if (slugScore !== null) best = Math.min(best, slugScore);
     }
 
-    if (tokenScores.length === 0) {
+    if (best === Number.POSITIVE_INFINITY) {
       return null;
     }
 
-    score += Math.min(...tokenScores);
+    score += best;
   }
 
   return model.isFavorite ? score - MODEL_PICKER_FAVORITE_SCORE_BOOST : score;
+}
+
+export function scoreModelPickerSearch(
+  model: ModelPickerSearchableModel,
+  query: string,
+): number | null {
+  const parsed = parseModelPickerQuery(query);
+  return parsed === null ? 0 : scoreParsedModelPickerSearch(model, parsed);
 }
 
 /**
@@ -139,6 +155,7 @@ export function rankModelPickerSearch<T>(
   query: string,
   toSearchable: (item: T) => ModelPickerSearchableModel,
 ): T[] {
+  const parsed = parseModelPickerQuery(query);
   const ranked: Array<{
     item: T;
     score: number;
@@ -147,7 +164,7 @@ export function rankModelPickerSearch<T>(
   }> = [];
   items.forEach((item, order) => {
     const searchable = toSearchable(item);
-    const score = scoreModelPickerSearch(searchable, query);
+    const score = parsed === null ? 0 : scoreParsedModelPickerSearch(searchable, parsed);
     if (score !== null) {
       ranked.push({
         item,

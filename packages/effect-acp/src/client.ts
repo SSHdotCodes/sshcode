@@ -51,6 +51,7 @@ const decodeLegacyPlanUpdate = Schema.decodeUnknownOption(
     entries: Schema.Array(AcpSchemaV2.PlanEntry),
   }),
 );
+const decodeMessageMcpNotification = Schema.decodeUnknownEffect(AcpSchemaV2.MessageMcpNotification);
 
 export interface AcpClientOptions {
   readonly logIncoming?: boolean;
@@ -60,6 +61,9 @@ export interface AcpClientOptions {
   readonly onTermination?: AcpProtocol.AcpPatchedProtocolOptions["onTermination"];
   readonly onOutgoingResponseFailure?: AcpProtocol.AcpPatchedProtocolOptions["onOutgoingResponseFailure"];
   readonly onOutgoingResponse?: AcpProtocol.AcpPatchedProtocolOptions["onOutgoingResponse"];
+  /** See `AcpPatchedProtocolOptions`. */
+  readonly inputEnd?: AcpProtocol.AcpPatchedProtocolOptions["inputEnd"];
+  readonly bufferIncoming?: AcpProtocol.AcpPatchedProtocolOptions["bufferIncoming"];
   /** Transforms child output before protocol logging and parsing. */
   readonly transformStdout?: (
     stdout: ChildProcessSpawner.ChildProcessHandle["stdout"],
@@ -74,7 +78,7 @@ type AcpClientRaw = {
   /**
    * Inbound notifications. Unread ones are kept best-effort: the newest 32 whose
    * JSON lines fit in 16Mi characters, always including the latest. Ends with the
-   * connection.
+   * connection. Empty when the client was made with `bufferIncoming: false`.
    */
   readonly notifications: Stream.Stream<AcpProtocol.AcpIncomingNotification>;
   readonly request: (method: string, payload: unknown) => Effect.Effect<unknown, AcpError.AcpError>;
@@ -893,13 +897,21 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
   const runNotificationHandlers = <A>(
     registration: BufferedNotificationHandler<A>,
     notification: A,
-  ) =>
-    // One handler failing or dying does not stop the others, or the reader.
-    Effect.forEach(
-      registration.handlers,
-      (handler) => isolateNotificationHandler(handler(notification)),
-      { discard: true },
-    );
+  ) => runHandlersFrom(registration.handlers, 0, notification);
+
+  /** One handler failing or dying does not stop the others, or the reader. */
+  const runHandlersFrom = <A>(
+    handlers: BufferedNotificationHandler<A>["handlers"],
+    index: number,
+    notification: A,
+  ): Effect.Effect<void> => {
+    const handler = handlers[index];
+    if (handler === undefined) return Effect.void;
+    const handled = isolateNotificationHandler(Effect.suspend(() => handler(notification)));
+    return index + 1 === handlers.length
+      ? handled
+      : Effect.flatMap(handled, () => runHandlersFrom(handlers, index + 1, notification));
+  };
 
   const flushBufferedNotifications = <A>(registration: BufferedNotificationHandler<A>) =>
     Effect.suspend(() => {
@@ -938,15 +950,13 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
                   ...(idle._meta === undefined ? {} : { _meta: idle._meta }),
                 }).pipe(Effect.asVoid);
               })
-            : Effect.void;
+            : undefined;
         if (notificationHandlers.sessionUpdate.handlers.length === 0) {
           notificationHandlers.sessionUpdate.pending.push(normalized);
-          return completePrompt;
+          return completePrompt ?? Effect.void;
         }
-        return Effect.all(
-          [completePrompt, runNotificationHandlers(notificationHandlers.sessionUpdate, normalized)],
-          { discard: true },
-        );
+        const handled = runNotificationHandlers(notificationHandlers.sessionUpdate, normalized);
+        return completePrompt === undefined ? handled : Effect.andThen(completePrompt, handled);
       }
       case "ElicitationComplete": {
         if (notificationHandlers.elicitationComplete.handlers.length === 0) {
@@ -987,6 +997,8 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
   const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
     stdio: stdio,
     ...(terminationError ? { terminationError } : {}),
+    ...(options.inputEnd ? { inputEnd: options.inputEnd } : {}),
+    ...(options.bufferIncoming !== undefined ? { bufferIncoming: options.bufferIncoming } : {}),
     serverRequestMethods: new Set(AcpRpcs.CompatClientRpcs.requests.keys()),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
@@ -1409,7 +1421,7 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
     handleMcpNotification: (handler) =>
       Effect.sync(() => {
         extNotificationHandlers.set(CLIENT_METHODS.mcp_message, (params) =>
-          Schema.decodeUnknownEffect(AcpSchemaV2.MessageMcpNotification)(params).pipe(
+          decodeMessageMcpNotification(params).pipe(
             Effect.mapError(() => AcpError.AcpRequestError.invalidParams()),
             Effect.flatMap(handler),
           ),

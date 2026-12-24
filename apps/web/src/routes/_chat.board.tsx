@@ -22,6 +22,7 @@ import {
   resolveThreadLastVisitedAt,
 } from "../components/Sidebar.logic";
 import { NewChatBackdrop } from "../components/chat/NewChatDashboard";
+import { ThreadMutedMark } from "../components/ThreadMutedMark";
 import { SessionBox } from "../components/sessionBoxes/SessionBox";
 import { Button } from "../components/ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
@@ -141,7 +142,7 @@ function BoardPage() {
         <span className="text-xs text-muted-foreground">
           {groups.needsYou.length > 0
             ? `${groups.needsYou.length} need you · ${groups.working.length} working`
-            : `${groups.working.length} working · ${total} chats`}
+            : `${groups.working.length} working · ${total} ${total === 1 ? "chat" : "chats"}`}
         </span>
       </WorkspacePageHeader>
       <div className="relative min-h-0 flex-1 overflow-y-auto px-5 pt-3 pb-10">
@@ -151,7 +152,7 @@ function BoardPage() {
           if (entries.length === 0) return null;
           return (
             <section key={group} className="mb-6">
-              <h2 className="mb-2 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+              <h2 className="mb-2 text-xs font-medium text-muted-foreground">
                 {GROUP_LABELS[group]}
                 <span className="ml-1.5 font-normal opacity-70">{groups[group].length}</span>
               </h2>
@@ -192,6 +193,7 @@ function BoardPage() {
                                 isActive={false}
                                 isSelected={false}
                                 isPinned={thread.pinnedAt !== null}
+                                accessory={thread.notificationsMuted ? <ThreadMutedMark /> : null}
                                 machineLabel={
                                   thread.environmentId === primaryEnvironmentId
                                     ? null

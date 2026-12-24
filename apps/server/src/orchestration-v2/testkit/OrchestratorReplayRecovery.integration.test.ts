@@ -144,7 +144,6 @@ const readClaudeCancelledSubagentResumeTranscript = Effect.fn(
               content: [
                 "SSHCode restarted and stopped this work. Resume or restart what you need and wait for results.",
                 "- subagent: Audit src/math.ts (id a44c0ed810da9e4f3)",
-                "Durable jobs survive: check monitor_list and logPath before relaunching.",
                 "",
                 "User message:",
                 frame.message.message.content,

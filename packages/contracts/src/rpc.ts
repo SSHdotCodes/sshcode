@@ -1,5 +1,10 @@
 import { ThreadAppearanceCommand, ThreadAppearanceError } from "./threadAppearance.ts";
-import { AutoModelAdvice, AutoModelDecisionInput, AutoModelFeedback } from "./autoModel.ts";
+import {
+  AutoModelAdvice,
+  AutoModelDecisionInput,
+  AutoModelFeedback,
+  AutoModelReport,
+} from "./autoModel.ts";
 import { XPostPreview } from "./xPostPreview.ts";
 import { BenchmarkFeed } from "./benchmarkFeed.ts";
 import {
@@ -75,7 +80,7 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   CodexAuthCallbackInput,
   CodexAuthCallbackState,
@@ -128,6 +133,9 @@ import {
   E2eDeviceRemoveResult,
 } from "./e2eDevices.ts";
 import {
+  EncryptedOnlySetInput,
+  EncryptedOnlySetResult,
+  EncryptedOnlyStatusResult,
   OwnerPhoneClaimInput,
   OwnerPhoneClaimResult,
   OwnerPhoneError,
@@ -135,6 +143,8 @@ import {
   OwnerPhonePairingCode,
   OwnerPhoneRemoveInput,
   OwnerPhoneRemoveResult,
+  OwnerPhoneSyncInput,
+  OwnerPhoneSyncResult,
 } from "./ownerPhones.ts";
 import {
   BackgroundPolicySnapshot,
@@ -170,6 +180,8 @@ import {
 import {
   AssetAccessError,
   AssetCreateUrlInput,
+  AssetCreateUrlsInput,
+  AssetCreateUrlsResult,
   AssetCreateUrlResult,
   AttachmentCreateUploadUrlInput,
   AttachmentCreateUploadUrlResult,
@@ -536,6 +548,7 @@ export const WS_METHODS = {
   agentSessionsImport: "agentSessions.import",
   threadAppearanceSet: "threadAppearance.set",
   assetsCreateUrl: "assets.createUrl",
+  assetsCreateUrls: "assets.createUrls",
   assetsPersistChatAttachments: "assets.persistChatAttachments",
   attachmentsCreateUploadUrl: "attachments.createUploadUrl",
   attachmentsDelete: "attachments.delete",
@@ -682,6 +695,8 @@ export const WS_METHODS = {
   serverGetBenchmarkFeed: "server.getBenchmarkFeed",
   serverRecordAutoModelFeedback: "server.recordAutoModelFeedback",
   serverDecideAutoModelTask: "server.decideAutoModelTask",
+  serverPrepareAutoModel: "server.prepareAutoModel",
+  serverGetAutoModelReport: "server.getAutoModelReport",
   serverUpdateSettings: "server.updateSettings",
   serverReplaceProviderCredential: "server.replaceProviderCredential",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -731,6 +746,9 @@ export const WS_METHODS = {
   ownerPhonesRemove: "ownerPhones.remove",
   ownerPhonesStartPairing: "ownerPhones.startPairing",
   ownerPhonesClaim: "ownerPhones.claim",
+  ownerPhonesSync: "ownerPhones.sync",
+  ownerPhonesEncryptedOnlyGet: "ownerPhones.encryptedOnlyGet",
+  ownerPhonesEncryptedOnlySet: "ownerPhones.encryptedOnlySet",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
 
@@ -847,6 +865,8 @@ const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProviders, 
     refreshModels: Schema.optional(Schema.Boolean),
     /** Model pickers stream catalog changes and do not need quota, disk or update checks. */
     catalogOnly: Schema.optional(Schema.Boolean),
+    /** Usage-limits surfaces only need quota readings, not full CLI status probes on every provider. */
+    limitsOnly: Schema.optional(Schema.Boolean),
     clearOutOfCredit: Schema.optional(Schema.Boolean),
     /** Return an empty provider list after refreshing, except for a targeted workspace refresh. */
     omitProviders: Schema.optional(Schema.Boolean),
@@ -1024,6 +1044,23 @@ const WsServerDecideAutoModelTaskRpc = Rpc.make(WS_METHODS.serverDecideAutoModel
   error: EnvironmentAuthorizationError,
 });
 
+/**
+ * A new chat is on Auto: gets the model router ready, so its first pick needn't wait for it to
+ * load. Only on servers with the `autoModelRouting` capability.
+ */
+const WsServerPrepareAutoModelRpc = Rpc.make(WS_METHODS.serverPrepareAutoModel, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: EnvironmentAuthorizationError,
+});
+
+/** Null without a router. Only on servers with the `autoModelRouting` capability. */
+const WsServerGetAutoModelReportRpc = Rpc.make(WS_METHODS.serverGetAutoModelReport, {
+  payload: Schema.Struct({ since: IsoDateTime }),
+  success: Schema.NullOr(AutoModelReport),
+  error: EnvironmentAuthorizationError,
+});
+
 const WsServerGetBenchmarkFeedRpc = Rpc.make(WS_METHODS.serverGetBenchmarkFeed, {
   payload: Schema.Struct({}),
   success: Schema.NullOr(BenchmarkFeed),
@@ -1062,6 +1099,24 @@ const WsOwnerPhonesStartPairingRpc = Rpc.make(WS_METHODS.ownerPhonesStartPairing
 const WsOwnerPhonesClaimRpc = Rpc.make(WS_METHODS.ownerPhonesClaim, {
   payload: OwnerPhoneClaimInput,
   success: OwnerPhoneClaimResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesSyncRpc = Rpc.make(WS_METHODS.ownerPhonesSync, {
+  payload: OwnerPhoneSyncInput,
+  success: OwnerPhoneSyncResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesEncryptedOnlyGetRpc = Rpc.make(WS_METHODS.ownerPhonesEncryptedOnlyGet, {
+  payload: Schema.Struct({}),
+  success: EncryptedOnlyStatusResult,
+  error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
+});
+
+const WsOwnerPhonesEncryptedOnlySetRpc = Rpc.make(WS_METHODS.ownerPhonesEncryptedOnlySet, {
+  payload: EncryptedOnlySetInput,
+  success: EncryptedOnlySetResult,
   error: Schema.Union([OwnerPhoneError, EnvironmentAuthorizationError]),
 });
 const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
@@ -1692,6 +1747,12 @@ const WsAssetsCreateUrlRpc = Rpc.make(WS_METHODS.assetsCreateUrl, {
   payload: AssetCreateUrlInput,
   success: AssetCreateUrlResult,
   error: Schema.Union([AssetAccessError, EnvironmentAuthorizationError]),
+});
+
+const WsAssetsCreateUrlsRpc = Rpc.make(WS_METHODS.assetsCreateUrls, {
+  payload: AssetCreateUrlsInput,
+  success: AssetCreateUrlsResult,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsAssetsPersistChatAttachmentsRpc = Rpc.make(WS_METHODS.assetsPersistChatAttachments, {
@@ -2700,6 +2761,8 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerGetBenchmarkFeedRpc,
   WsServerRecordAutoModelFeedbackRpc,
   WsServerDecideAutoModelTaskRpc,
+  WsServerPrepareAutoModelRpc,
+  WsServerGetAutoModelReportRpc,
   WsServerUpdateSettingsRpc,
   WsServerReplaceProviderCredentialRpc,
   WsServerDiscoverSourceControlRpc,
@@ -2749,6 +2812,9 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsOwnerPhonesRemoveRpc,
   WsOwnerPhonesStartPairingRpc,
   WsOwnerPhonesClaimRpc,
+  WsOwnerPhonesSyncRpc,
+  WsOwnerPhonesEncryptedOnlyGetRpc,
+  WsOwnerPhonesEncryptedOnlySetRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,
@@ -2824,6 +2890,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsAgentSessionsImportRpc,
   WsThreadAppearanceSetRpc,
   WsAssetsCreateUrlRpc,
+  WsAssetsCreateUrlsRpc,
   WsAssetsPersistChatAttachmentsRpc,
   WsAttachmentsCreateUploadUrlRpc,
   WsAttachmentsDeleteRpc,

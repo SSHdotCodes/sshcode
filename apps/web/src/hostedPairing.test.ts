@@ -3,25 +3,74 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   buildHostedChannelSelectionUrl,
   buildHostedPairingUrl,
-  hasHostedPairingRequest,
+  clearOpenedHostedPairingRequest,
+  openedHostedPairingRequest,
   isHostedStaticApp,
   readHostedPairingRequest,
 } from "./hostedPairing";
 
 describe("hostedPairing", () => {
   afterEach(() => {
+    clearOpenedHostedPairingRequest();
     vi.unstubAllEnvs();
   });
 
-  it("reads hosted pairing host and query token parameters", () => {
+  it("reads hosted pairing host as a normalized origin with non-default ports preserved", () => {
     const url = new URL("https://app.t3.codes/pair?host=100.64.1.2:3773&token=ABCD1234");
 
     expect(readHostedPairingRequest(url)).toEqual({
-      host: "100.64.1.2:3773",
+      host: "https://100.64.1.2:3773",
       token: "ABCD1234",
       label: "",
     });
-    expect(hasHostedPairingRequest(url)).toBe(true);
+
+    const withPathAndUpper = new URL(
+      "https://app.t3.codes/pair?host=https%3A%2F%2FMy-Mac.Example.com%3A8443%2Ffake%3Fq%3D1#token=ABCD1234",
+    );
+    expect(readHostedPairingRequest(withPathAndUpper)).toEqual({
+      host: "https://my-mac.example.com:8443",
+      token: "ABCD1234",
+      label: "",
+    });
+  });
+
+  it("refuses hosted pairing hosts with username/password or non-https public addresses", () => {
+    expect(
+      readHostedPairingRequest(
+        new URL(
+          "https://app.t3.codes/pair?host=https%3A%2F%2Fmy-mac.local%40evil.example%3A8443#token=ABCD1234",
+        ),
+      ),
+    ).toEqual({
+      host: "",
+      token: "ABCD1234",
+      label: "",
+      hostError: "credentials",
+    });
+
+    expect(
+      readHostedPairingRequest(
+        new URL(
+          "https://app.t3.codes/pair?host=http%3A%2F%2Fpublic.example.com%3A3773#token=ABCD1234",
+        ),
+      ),
+    ).toEqual({
+      host: "",
+      token: "ABCD1234",
+      label: "",
+      hostError: "insecure",
+    });
+
+    // Loopback and private networks remain allowed over http.
+    expect(
+      readHostedPairingRequest(
+        new URL("https://app.t3.codes/pair?host=http%3A%2F%2F192.168.1.20%3A3773#token=ABCD1234"),
+      ),
+    ).toEqual({
+      host: "http://192.168.1.20:3773",
+      token: "ABCD1234",
+      label: "",
+    });
   });
 
   it("prefers hash tokens so generated hosted links do not put credentials in search params", () => {
@@ -97,13 +146,24 @@ describe("hostedPairing", () => {
     expect(url.searchParams.has("next")).toBe(false);
   });
 
+  it("keeps the link a page was opened with until it is explicitly cleared", () => {
+    const opened = new URL("https://app.t3.codes/pair?host=backend.example.com#token=ABCD1234");
+    const request = openedHostedPairingRequest(opened);
+    expect(request?.token).toBe("ABCD1234");
+    opened.hash = "";
+    expect(openedHostedPairingRequest(opened)).toBe(request);
+
+    clearOpenedHostedPairingRequest();
+    expect(openedHostedPairingRequest(opened)).toBeNull();
+  });
+
   it("ignores incomplete hosted pairing requests", () => {
     expect(
-      hasHostedPairingRequest(new URL("https://app.t3.codes/pair?host=backend.example.com")),
-    ).toBe(false);
-    expect(hasHostedPairingRequest(new URL("https://app.t3.codes/pair?token=ABCD1234"))).toBe(
-      false,
-    );
+      readHostedPairingRequest(new URL("https://app.t3.codes/pair?host=backend.example.com")),
+    ).toBeNull();
+    expect(
+      readHostedPairingRequest(new URL("https://app.t3.codes/pair?token=ABCD1234")),
+    ).toBeNull();
   });
 
   it("detects the hosted static app only when no backend URL is configured", () => {

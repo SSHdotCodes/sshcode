@@ -13,6 +13,15 @@ export type ThreadRouteTarget =
       draftId: DraftId;
     };
 
+export function sameThreadRouteTarget(left: ThreadRouteTarget, right: ThreadRouteTarget): boolean {
+  if (left.kind === "draft") return right.kind === "draft" && left.draftId === right.draftId;
+  return (
+    right.kind === "server" &&
+    left.threadRef.environmentId === right.threadRef.environmentId &&
+    left.threadRef.threadId === right.threadRef.threadId
+  );
+}
+
 type DraftThreadRouteState = {
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -58,6 +67,30 @@ export function buildDraftThreadRouteParams(draftId: DraftId): {
   return { draftId };
 }
 
+type ServerThreadRouteTarget = Extract<ThreadRouteTarget, { kind: "server" }>;
+type DraftThreadRouteTarget = Extract<ThreadRouteTarget, { kind: "draft" }>;
+
+const serverTargets = new Map<string, ServerThreadRouteTarget>();
+const draftTargets = new Map<string, DraftThreadRouteTarget>();
+
+/**
+ * One object per chat. The sidebar and the chat read the route on every render, and a new object
+ * each time would redo everything built from it whenever any chat makes progress.
+ */
+function serverThreadRouteTarget(environmentId: string, threadId: string): ServerThreadRouteTarget {
+  const key = `${environmentId}:${threadId}`;
+  let target = serverTargets.get(key);
+  if (target === undefined) {
+    target = {
+      kind: "server",
+      threadRef: scopeThreadRef(environmentId as EnvironmentId, threadId as ThreadId),
+    };
+    serverTargets.set(key, target);
+  }
+  return target;
+}
+
+/** The same object every time for the same chat. */
 export function resolveThreadRouteRef(
   params: Partial<Record<"environmentId" | "threadId", string | undefined>>,
 ): ScopedThreadRef | null {
@@ -65,27 +98,27 @@ export function resolveThreadRouteRef(
     return null;
   }
 
-  return scopeThreadRef(params.environmentId as EnvironmentId, params.threadId as ThreadId);
+  return serverThreadRouteTarget(params.environmentId, params.threadId).threadRef;
 }
 
+/** The same object every time for the same chat. */
 export function resolveThreadRouteTarget(
   params: Partial<Record<"environmentId" | "threadId" | "draftId", string | undefined>>,
 ): ThreadRouteTarget | null {
   if (params.environmentId && params.threadId) {
-    return {
-      kind: "server",
-      threadRef: scopeThreadRef(params.environmentId as EnvironmentId, params.threadId as ThreadId),
-    };
+    return serverThreadRouteTarget(params.environmentId, params.threadId);
   }
 
   if (!params.draftId) {
     return null;
   }
 
-  return {
-    kind: "draft",
-    draftId: params.draftId as DraftId,
-  };
+  let target = draftTargets.get(params.draftId);
+  if (target === undefined) {
+    target = { kind: "draft", draftId: params.draftId as DraftId };
+    draftTargets.set(params.draftId, target);
+  }
+  return target;
 }
 
 /**

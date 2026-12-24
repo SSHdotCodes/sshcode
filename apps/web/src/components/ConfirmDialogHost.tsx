@@ -74,6 +74,7 @@ export function ConfirmDialogHost() {
 
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message);
   const confirmVariant = state.status === "idle" ? "default" : state.variant;
+  const choices = state.status === "idle" ? undefined : state.choices;
   const onCancel = () => respondToConfirmDialog(false);
   const onConfirm = () => respondToConfirmDialog(true);
 
@@ -87,7 +88,7 @@ export function ConfirmDialogHost() {
         if (!open) completeConfirmDialogClose();
       }}
     >
-      <AlertDialogPopup>
+      <AlertDialogPopup aboveMedia>
         <AlertDialogHeader>
           <AlertDialogTitle>{copy.title}</AlertDialogTitle>
           {copy.description ? (
@@ -98,9 +99,21 @@ export function ConfirmDialogHost() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
-          <Button variant={confirmVariant} onClick={onConfirm}>
-            {confirmButtonLabel(copy.title)}
-          </Button>
+          {choices ? (
+            choices.map((choice) => (
+              <Button
+                key={choice.id}
+                variant={choice.variant}
+                onClick={() => respondToConfirmDialog(choice.id)}
+              >
+                {choice.label}
+              </Button>
+            ))
+          ) : (
+            <Button variant={confirmVariant} onClick={onConfirm}>
+              {confirmButtonLabel(copy.title)}
+            </Button>
+          )}
         </AlertDialogFooter>
       </AlertDialogPopup>
     </AlertDialog>

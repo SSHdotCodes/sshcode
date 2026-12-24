@@ -58,11 +58,11 @@ describe("resolveT3McpToolPresentation", () => {
 
   it("pretty prints worktree T3 MCP tool names", () => {
     expect(resolveT3McpToolPresentation("mcp__t3-code__t3_worktree_handoff")).toEqual({
-      displayName: "Hand off thread to a git worktree",
+      displayName: "Hand off a chat to its own worktree",
       logo: "t3-code",
     });
     expect(resolveT3McpToolPresentation("t3-code.t3_worktree_status")).toEqual({
-      displayName: "Get thread worktree status",
+      displayName: "Get the chat's worktree status",
       logo: "t3-code",
     });
   });
@@ -89,7 +89,7 @@ describe("resolveT3McpToolPresentation", () => {
       "SSHCode delegate_task",
       "t3-code__delegate_task",
     ]) {
-      expect(resolveT3McpToolPresentation(name)?.displayName).toBe("Delegate a child task");
+      expect(resolveT3McpToolPresentation(name)?.displayName).toBe("Start a subagent");
     }
   });
 
@@ -110,7 +110,7 @@ describe("resolveT3McpToolPresentation", () => {
   it("matches OpenCode 2's per-thread server names, whose thread ids hold underscores", () => {
     expect(
       resolveT3McpToolPresentation("t3-code-thread_opencode2-adapter_delegate_task")?.displayName,
-    ).toBe("Delegate a child task");
+    ).toBe("Start a subagent");
     expect(resolveT3McpToolPresentation("t3-code-thread_opencode2-adapter_not_a_tool")).toBeNull();
   });
 

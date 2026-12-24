@@ -282,6 +282,34 @@ it("edits an older Mac key from Remote through the Mac and drops the edit when t
   });
   expect(state.save.mock.calls[0]?.[0].input).not.toHaveProperty("secret");
 });
+it("routes managing a Mac-managed default key from a remote host to the Mac", async () => {
+  const keyOnMac = key({
+    name: "JUDGE_KEY",
+    storedOn: "Mac",
+    macManaged: true,
+    projectKey: { provider: "OPENAI_API_KEY" },
+  });
+  state.rows = [{ ...keyOnMac, storedOn: "Remote", originalMacCopy: true }];
+  state.mac = [keyOnMac];
+  act(() =>
+    root.render(
+      <ApiKeysSettings
+        environmentId={EnvironmentId.make("demo")}
+        macId={EnvironmentId.make("mac")}
+      />,
+    ),
+  );
+  act(() => button("OpenAI").click());
+  act(() => button("Manage saved key").click());
+  act(() => button("Example · JUDGE_KEY").click());
+  act(() => button("30 days").click());
+  state.save.mockResolvedValue({ _tag: "Success" });
+  await act(async () => button("Save expiry").click());
+  expect(state.save.mock.calls[0]?.[0]).toMatchObject({
+    environmentId: "mac",
+    input: { action: "update", id: keyOnMac.id },
+  });
+});
 it("uses a saved key in a project, folds other keys and offers a named second account", async () => {
   state.rows = [key({ name: "JUDGE_KEY" })];
   render();

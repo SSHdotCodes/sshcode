@@ -9,6 +9,29 @@ const SIGNED_ASSET_PATH = /^\/api\/assets\/[^/]+\/(.+)$/;
 const CACHE_DIRECTORY = /^[a-f0-9]{64}$/;
 const STRONG_ETAG = /^"[^"]*"$/;
 
+type FileSystemModule = typeof import("expo-file-system");
+type CryptoModule = typeof import("expo-crypto");
+let cachedNativeModules: Promise<readonly [FileSystemModule, CryptoModule]> | undefined;
+function loadNativeModules(): Promise<readonly [FileSystemModule, CryptoModule]> {
+  return (cachedNativeModules ??= Promise.all([import("expo-file-system"), import("expo-crypto")]));
+}
+
+function canonicalCacheInput(
+  uri: string,
+  identity: string | undefined,
+): { readonly input: string; readonly url: URL } | null {
+  const target = pseudoOriginTarget(uri);
+  if (!target?.secure || target.label === null) return null;
+  const url = new URL(uri);
+  const signed = SIGNED_ASSET_PATH.exec(url.pathname);
+  url.searchParams.delete("token");
+  if (signed && identity === undefined) return null;
+  return {
+    url,
+    input: JSON.stringify([url.origin, signed ? signed[1] : url.pathname, url.search, identity]),
+  };
+}
+
 export function environmentFileIdentity(
   resource: AssetResource | null | undefined,
 ): string | undefined {
@@ -71,7 +94,48 @@ export function createEnvironmentFileCache(
     }
   >();
   const accessed = new Map<string, number>();
+  /** Files already found this session. iOS can empty the cache folder, so each hit is checked. */
+  const resolvedByInput = new Map<
+    string,
+    { readonly key: string; readonly file: { readonly uri: string; readonly exists: boolean } }
+  >();
+  const inputByKey = new Map<string, string>();
   let accessOrder = 0;
+
+  function rememberResolved(
+    input: string,
+    key: string,
+    file: { readonly uri: string; readonly exists: boolean },
+  ) {
+    resolvedByInput.set(input, { key, file });
+    inputByKey.set(key, input);
+  }
+
+  function forgetKey(key: string) {
+    const input = inputByKey.get(key);
+    if (input !== undefined) {
+      resolvedByInput.delete(input);
+      inputByKey.delete(key);
+    }
+  }
+
+  function resolved(input: string): string | null {
+    const hit = resolvedByInput.get(input);
+    if (hit === undefined) return null;
+    if (!hit.file.exists) {
+      forgetKey(hit.key);
+      return null;
+    }
+    accessed.set(hit.key, ++accessOrder);
+    return hit.file.uri;
+  }
+
+  function peek(uri: string, identity?: string): string | null {
+    const canonical = canonicalCacheInput(uri, identity);
+    if (canonical === null) return null;
+    const file = resolved(canonical.input);
+    return file === null ? null : file + canonical.url.hash;
+  }
 
   async function load(
     uri: string,
@@ -86,12 +150,17 @@ export function createEnvironmentFileCache(
     url.searchParams.delete("token");
     if (signed && identity === undefined)
       throw new Error("The encrypted file needs an asset identity.");
+    const cacheInput = JSON.stringify([
+      url.origin,
+      signed ? signed[1] : url.pathname,
+      url.search,
+      identity,
+    ]);
+    const memoryHit = resolved(cacheInput);
+    if (memoryHit !== null) return memoryHit + url.hash;
     const [{ Directory, File, FileMode, Paths }, { CryptoDigestAlgorithm, digestStringAsync }] =
-      await Promise.all([import("expo-file-system"), import("expo-crypto")]);
-    const key = await digestStringAsync(
-      CryptoDigestAlgorithm.SHA256,
-      JSON.stringify([url.origin, signed ? signed[1] : url.pathname, url.search, identity]),
-    );
+      await loadNativeModules();
+    const key = await digestStringAsync(CryptoDigestAlgorithm.SHA256, cacheInput);
     assertNotAborted(options.signal);
     const root = new Directory(Paths.cache, "e2e-files");
     const directory = new Directory(root, key);
@@ -106,40 +175,47 @@ export function createEnvironmentFileCache(
       used.writeSync("");
     };
     const trim = () => {
-      const entries = root.list().flatMap((entry: File | Directory) => {
-        if (!(entry instanceof Directory) || !CACHE_DIRECTORY.test(entry.name)) return [];
-        const files = entry.list();
-        return [
-          {
-            entry,
-            size: files.reduce(
-              (total, file) => total + (file instanceof File ? Number(file.size) : 0),
-              0,
-            ),
-          },
-        ];
-      });
-      let total = entries.reduce((sum, entry) => sum + entry.size, 0);
-      if (total <= maxBytes) return;
-      // The process-local access order is unique. Only older entries need a
-      // filesystem timestamp, and only when there is actually something to evict.
-      const candidates = entries.flatMap(({ entry, size }) => {
-        const name = entry.name;
-        if (name === key || jobs.has(name)) return [];
-        const use = accessed.get(name) ?? 0;
-        const priorUse = use === 0 ? Number(new File(entry, "used").modificationTime ?? 0) : 0;
-        return [{ entry, size, name, use, priorUse }];
-      });
-      candidates.sort((a, b) => a.use - b.use || a.priorUse - b.priorUse);
-      for (const { entry, name, size } of candidates) {
-        if (total <= maxBytes) break;
-        entry.delete();
-        accessed.delete(name);
-        total -= size;
+      if (!root.exists) return;
+      try {
+        const entries = root.list().flatMap((entry: File | Directory) => {
+          if (!(entry instanceof Directory) || !CACHE_DIRECTORY.test(entry.name)) return [];
+          const files = entry.list();
+          return [
+            {
+              entry,
+              size: files.reduce(
+                (total, file) => total + (file instanceof File ? Number(file.size) : 0),
+                0,
+              ),
+            },
+          ];
+        });
+        let total = entries.reduce((sum, entry) => sum + entry.size, 0);
+        if (total <= maxBytes) return;
+        // The process-local access order is unique. Only older entries need a
+        // filesystem timestamp, and only when there is actually something to evict.
+        const candidates = entries.flatMap(({ entry, size }) => {
+          const name = entry.name;
+          if (name === key || jobs.has(name)) return [];
+          const use = accessed.get(name) ?? 0;
+          const priorUse = use === 0 ? Number(new File(entry, "used").modificationTime ?? 0) : 0;
+          return [{ entry, size, name, use, priorUse }];
+        });
+        candidates.sort((a, b) => a.use - b.use || a.priorUse - b.priorUse);
+        for (const { entry, name, size } of candidates) {
+          if (total <= maxBytes) break;
+          entry.delete();
+          accessed.delete(name);
+          forgetKey(name);
+          total -= size;
+        }
+      } catch {
+        // Eviction is best-effort; clear() may remove the root while a download unwinds.
       }
     };
     if (file.exists) {
       touch();
+      rememberResolved(cacheInput, key, file);
       return file.uri + url.hash;
     }
 
@@ -249,6 +325,7 @@ export function createEnvironmentFileCache(
           await partial.move(file);
           remove(validator);
           touch();
+          rememberResolved(cacheInput, key, file);
           return file.uri;
         } catch (error) {
           if (!validator.exists) remove(partial);
@@ -305,8 +382,10 @@ export function createEnvironmentFileCache(
     }
     jobs.clear();
     accessed.clear();
+    resolvedByInput.clear();
+    inputByKey.clear();
     try {
-      const { Directory, Paths } = await import("expo-file-system");
+      const [{ Directory, Paths }] = await loadNativeModules();
       const root = new Directory(Paths.cache, "e2e-files");
       if (root.exists) {
         root.delete();
@@ -315,7 +394,7 @@ export function createEnvironmentFileCache(
       // Cache removal is best-effort; callers never fail sign-out on missing sandbox paths.
     }
   }
-  return { load, clear };
+  return { load, peek, clear };
 }
 
 const cache = createEnvironmentFileCache(environmentFetch);
@@ -323,6 +402,11 @@ const cache = createEnvironmentFileCache(environmentFetch);
 /** Clears decrypted E2E file cache copies from device storage (e.g. on cloud sign-out). */
 export function clearEncryptedFileCache(): Promise<void> {
   return cache.clear();
+}
+
+/** Synchronous hit check for encrypted URLs already resolved in this session. */
+export function peekEnvironmentFile(uri: string, identity?: string): string | null {
+  return pseudoOriginTarget(uri) === null ? uri : cache.peek(uri, identity);
 }
 
 /** Resolves encrypted URLs to local files. Other URLs retain their existing transport. */

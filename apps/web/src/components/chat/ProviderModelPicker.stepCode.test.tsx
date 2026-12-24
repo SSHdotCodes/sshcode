@@ -163,8 +163,8 @@ it("lists detected Step Code models under StepFun and picks the plan ahead of Op
 });
 
 it.each([
-  [{ status: "authenticated", canLogout: false, label: "Step Plan" }, "Authenticated · Step Plan"],
-  [{ status: "authenticated", canLogout: false }, "Authenticated"],
+  [{ status: "authenticated", canLogout: false, label: "Step Plan" }, "Signed in · Step Plan"],
+  [{ status: "authenticated", canLogout: false }, "Signed in"],
 ] as const)("uses the optional Step Code plan name in provider status", (auth, headline) => {
   expect(getProviderSummary({ ...providers[1]!, auth }).headline).toBe(headline);
 });

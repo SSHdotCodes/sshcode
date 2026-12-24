@@ -34,8 +34,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag } from "effect/cli";
+import { lock } from "proper-lockfile";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as ServerConfig from "../config.ts";
 import {
   MAX_THEME_FILE_BYTES,
@@ -247,14 +249,42 @@ const readSettingsObject = Effect.fn(function* (settingsPath: string) {
  * still possible; the server's own watcher reconciles the file either way.
  */
 const CONCURRENT_WRITE_ATTEMPTS = 5;
+const SETTINGS_LOCK_RETRIES = 20;
+const SETTINGS_LOCK_STALE_MS = 30_000;
 
-const writeDefaultTheme = Effect.fn(function* (input: {
+const isLockedError = (cause: unknown) =>
+  (cause as { readonly code?: unknown } | null)?.code === "ELOCKED";
+
+export const writeDefaultTheme = Effect.fn(function* (input: {
   readonly settingsPath: string;
   readonly themeId: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const targetPath = yield* resolveSymlinkTarget(input.settingsPath).pipe(
+    Effect.mapError(
+      (cause) => new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),
+    ),
+  );
+  const targetDirectory = path.dirname(targetPath);
+  yield* fs
+    .makeDirectory(targetDirectory, { recursive: true })
+    .pipe(
+      Effect.mapError(
+        (cause) => new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),
+      ),
+    );
+  const canonicalDirectory = yield* fs
+    .realPath(targetDirectory)
+    .pipe(
+      Effect.mapError(
+        (cause) => new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),
+      ),
+    );
+  const lockTargetPath = path.join(canonicalDirectory, path.basename(targetPath));
+  const lockfilePath = path.join(canonicalDirectory, `.${path.basename(targetPath)}.lock`);
 
-  for (let attempt = 1; ; attempt++) {
+  const attemptUpdate = Effect.gen(function* () {
     const { raw, settings } = yield* readSettingsObject(input.settingsPath);
     const setAt = DateTime.formatIso(yield* DateTime.now);
     const next =
@@ -271,31 +301,79 @@ const writeDefaultTheme = Effect.fn(function* (input: {
           );
 
     const contents = yield* encodeSettingsJson(next);
-    const current = yield* fs
-      .readFileString(input.settingsPath)
-      .pipe(Effect.orElseSucceed(() => ""));
-    if (current !== raw) {
-      // Falling through here would overwrite whatever landed in between, which
-      // is exactly the loss this loop exists to prevent.
-      if (attempt >= CONCURRENT_WRITE_ATTEMPTS) {
-        return yield* new ThemeSettingsBusyError({
-          settingsPath: input.settingsPath,
-          attempts: CONCURRENT_WRITE_ATTEMPTS,
-        });
-      }
-      continue;
-    }
-
     yield* writeFileStringAtomically({
-      filePath: input.settingsPath,
+      filePath: lockTargetPath,
       contents: `${contents}\n`,
-    }).pipe(
-      Effect.mapError(
-        (cause) => new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),
+      // The server does not take the lock, and a process suspended past its lease loses it, so
+      // the file can still change until the rename.
+      beforeRename: fs.readFileString(lockTargetPath).pipe(
+        Effect.orElseSucceed(() => ""),
+        Effect.flatMap((current) =>
+          current === raw
+            ? Effect.void
+            : Effect.fail(
+                new ThemeSettingsBusyError({
+                  settingsPath: input.settingsPath,
+                  attempts: CONCURRENT_WRITE_ATTEMPTS,
+                }),
+              ),
+        ),
       ),
+    }).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          Effect.fail(new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause })),
+      }),
     );
-    return;
-  }
+  });
+
+  yield* Effect.scoped(
+    Effect.acquireRelease(
+      Effect.tryPromise({
+        try: () =>
+          // Lock the directory so a first-run write before settings.json exists still serializes.
+          lock(canonicalDirectory, {
+            realpath: false,
+            lockfilePath,
+            stale: SETTINGS_LOCK_STALE_MS,
+            retries: {
+              retries: SETTINGS_LOCK_RETRIES,
+              factor: 1.5,
+              minTimeout: 20,
+              maxTimeout: 200,
+            },
+            // The check before the rename covers a lost lease; the default handler throws.
+            onCompromised: () => {},
+          }),
+        catch: (cause) =>
+          isLockedError(cause)
+            ? new ThemeSettingsBusyError({
+                settingsPath: input.settingsPath,
+                attempts: SETTINGS_LOCK_RETRIES + 1,
+              })
+            : new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),
+      }),
+      (release) => Effect.promise(() => release().catch(() => undefined)),
+    ).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          for (let attempt = 1; ; attempt++) {
+            const busy = yield* attemptUpdate.pipe(
+              Effect.as(false),
+              Effect.catchTags({ ThemeSettingsBusyError: () => Effect.succeed(true) }),
+            );
+            if (!busy) return;
+            if (attempt >= CONCURRENT_WRITE_ATTEMPTS) {
+              return yield* new ThemeSettingsBusyError({
+                settingsPath: input.settingsPath,
+                attempts: CONCURRENT_WRITE_ATTEMPTS,
+              });
+            }
+          }
+        }),
+      ),
+    ),
+  );
 });
 
 /** Publishes a theme file into the environment's themes directory and returns

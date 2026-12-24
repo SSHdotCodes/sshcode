@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
@@ -116,6 +117,19 @@ const layerFailingSessionLookupCredential = Layer.effect(
 );
 
 it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
+  it.effect("a sandbox's sign-in lasts a day, so its cookies do not pile up", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const { expiresAt } = yield* sessions.issue();
+      expect(expiresAt.epochMilliseconds - (yield* DateTime.now).epochMilliseconds).toBe(
+        Duration.toMillis(Duration.days(1)),
+      );
+    }).pipe(
+      Effect.provide(layerSessionStore()),
+      Effect.provideService(HostProcess.Environment, { T3CODE_QA_SANDBOX: "1" }),
+    ),
+  );
+
   it.effect.each(["revoke", "revokeAllExcept", "replace"] as const)(
     "invalidates every connection for a session on %s and leaves other sessions active",
     (operation) =>

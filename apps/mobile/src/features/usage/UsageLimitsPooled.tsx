@@ -1,3 +1,10 @@
+import {
+  isAwaitingLimits,
+  limitAccountName,
+  limitBarFill,
+  limitCard,
+  limitUnreadNotice,
+} from "@t3tools/client-runtime/state/limit-card";
 import { planActivityKey, planVerdict } from "@t3tools/client-runtime/state/usage-contributors";
 import { PlanActivity, PlanDetails } from "./PlanActivity";
 import { getProviderClient } from "../../lib/providerClients";
@@ -14,26 +21,19 @@ import {
   formatAsOf,
   formatReadTime,
   formatUsageBalance,
-  isUsageWindowAlmostOut,
-  mistralPayAsYouGoNotices,
-  monthlyBudgetDetail,
+  isUsageWindowLimited,
   usedPercentLabel,
   type LimitPool,
   type LimitPoolWindow,
   type LimitPoolMember,
   formatResetsIn,
+  limitPoolsByUse,
   recentUseBySource,
   limitPoolIconUrl,
 } from "@t3tools/shared/usageLimits";
 import { newSessionAccountKeys } from "@t3tools/shared/accountBalance";
 import { collectStorage, describeStorage } from "@t3tools/shared/storageUsage";
-import {
-  bankedResetTip,
-  borrowedPoolForecast,
-  currentResetCredits,
-  describeBankedResetTip,
-  describeLimitForecast,
-} from "@t3tools/shared/usageLimitForecast";
+import { currentResetCredits } from "@t3tools/shared/usageLimitForecast";
 import { Fragment, type ReactNode, useState } from "react";
 import { type LayoutChangeEvent, Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -48,7 +48,6 @@ import { environmentPresentations } from "../../state/presentation";
 import {
   LIMIT_TONE_COLOR,
   limitTone,
-  resetsInLabel,
   summarizeProviderLimits,
   type ProviderLimits,
 } from "./limitsGlance";
@@ -62,16 +61,6 @@ const BUILT_IN_DRIVER_LABEL: Partial<Record<string, string>> = {
 };
 const providerLabel = (driver: string) =>
   BUILT_IN_DRIVER_LABEL[driver] ?? getProviderClient(driver)?.label ?? driver;
-
-type Verdict = ReturnType<typeof planVerdict>;
-
-/** Most urgent first; equal priorities keep their incoming order. */
-function byUrgency<T>(items: readonly T[], priority: (item: T) => number): T[] {
-  return items
-    .map((item, index) => ({ item, index, priority: priority(item) }))
-    .sort((a, b) => b.priority - a.priority || a.index - b.index)
-    .map(({ item }) => item);
-}
 
 /** Content width from which two columns still show every line in full; below it, one column. */
 const TWO_COLUMN_MIN_WIDTH = 880;
@@ -113,9 +102,9 @@ function LimitBar({
         <View
           className="h-full rounded-full"
           style={{
-            width: `${Math.max(window.usedPercent, window.usedPercent > 0 ? 2 : 0)}%`,
-            ...(isUsageWindowAlmostOut(window) ? { maxWidth: "99%" } : {}),
-            backgroundColor: LIMIT_TONE_COLOR[limitTone(window.usedPercent)],
+            width: `${limitBarFill(window)}%`,
+            backgroundColor:
+              LIMIT_TONE_COLOR[limitTone(isUsageWindowLimited(window) ? 100 : window.usedPercent)],
           }}
         />
       </View>
@@ -136,7 +125,6 @@ function ProviderLimitsCard({
   now,
   environmentIds,
   startsNewChats,
-  verdicts,
 }: {
   readonly pool: LimitPool;
   /** Null when no plan in the section has numbers to draw. */
@@ -145,27 +133,14 @@ function ProviderLimitsCard({
   readonly environmentIds: readonly string[] | null;
   /** Of the user's accounts of this provider, the one new chats start on. */
   readonly startsNewChats: boolean;
-  readonly verdicts: ReadonlyMap<string, Verdict>;
 }) {
   const navigation = useNavigation();
   const windows = limits?.windows ?? [];
   const accounts = [...pool.accounts, ...pool.unread];
   const plan = accounts.length === 1 ? accounts[0]?.plan : undefined;
-  const accountName = (account: LimitPool["accounts"][number]) =>
-    account.displayName ??
-    `Account ${accounts.findIndex((candidate) => candidate.key === account.key) + 1}`;
-  const ranked = byUrgency(
-    pool.accounts,
-    (account) => verdicts.get(account.key)?.priority ?? Number.NEGATIVE_INFINITY,
-  );
-  const rank = new Map(ranked.map((account, index) => [account.key, index]));
-  // The verdict is the card's one forecast: a sentence for each account that
-  // needs action, else the most urgent account's, named when the pool has several.
-  const flagged = ranked.filter((account) => verdicts.get(account.key)?.attention);
-  const verdictLines = (flagged.length ? flagged : ranked.slice(0, 1)).flatMap((account) => {
-    const verdict = verdicts.get(account.key);
-    return verdict?.text ? [{ account, verdict }] : [];
-  });
+  const accountName = (account: LimitPool["accounts"][number]) => limitAccountName(pool, account);
+  const card = limitCard(pool, now, providerLabel(pool.driver));
+  const rank = new Map(card.accounts.map((account, index) => [account.key, index]));
   // With one account, its per-window rows would only repeat the bars above them, so the
   // card ends in a single row that opens the account instead.
   const soleAccountWindow =
@@ -173,13 +148,6 @@ function ProviderLimitsCard({
       ? windows.find((window) => window.members.length === 1)
       : undefined;
   const soleMember = soleAccountWindow?.members[0];
-  const incidents = [
-    ...new Map(
-      accounts.flatMap((account) =>
-        account.incident === undefined ? [] : [[account.incident.url, account.incident] as const],
-      ),
-    ).values(),
-  ];
   const openAccount = (window: LimitPoolWindow, member: LimitPoolMember) => {
     navigation.navigate("SettingsSheet", {
       screen: "SettingsContent",
@@ -216,20 +184,20 @@ function ProviderLimitsCard({
             <Text className="max-w-[60%] text-right text-xs text-foreground-muted">{plan}</Text>
           ) : null}
         </View>
-        {verdictLines.map(({ account, verdict }) => (
+        {card.verdicts.map((verdict) => (
           <Text
-            key={`verdict:${account.key}`}
+            key={`verdict:${verdict.key}`}
             className={
               verdict.attention
                 ? "text-sm font-t3-medium text-warning-foreground"
                 : "text-sm text-foreground"
             }
           >
-            {pool.accounts.length > 1 ? `${accountName(account)}: ${verdict.text}` : verdict.text}
+            {verdict.text}
           </Text>
         ))}
       </View>
-      {incidents.map((incident) => (
+      {card.incidents.map((incident) => (
         <Pressable
           key={incident.url}
           accessibilityRole="link"
@@ -245,27 +213,16 @@ function ProviderLimitsCard({
           <Text className="min-w-0 flex-1 text-sm text-warning-foreground">{incident.title}</Text>
         </Pressable>
       ))}
-      {mistralPayAsYouGoNotices(windows).map((notice) => (
+      {card.billing.map((notice) => (
         <Text key={notice} className="text-sm text-foreground-muted">
           {notice}
         </Text>
       ))}
-      {ranked.map((account) => {
-        // An older reading stopped counting when it was read; its pace says nothing now.
-        const tip = account.asOf === undefined ? bankedResetTip(account.limits, now) : null;
-        // The verdict already carries the forecast; a banked reset adds a line only
-        // when it asks for something now or before the credit expires.
-        if (!tip || tip.kind === "notNeeded" || tip.kind === "atRunOut") return null;
-        const spent = tip.kind === "now" && tip.out;
+      {card.bankedResets.map(({ account, spent, text }) => {
         const window = windows.find((candidate) =>
           candidate.members.some((member) => member.account.key === account.key),
         );
         const member = window?.members.find((candidate) => candidate.account.key === account.key);
-        const text = describeBankedResetTip(
-          tip,
-          account.displayName ?? pool.label ?? providerLabel(pool.driver),
-          now,
-        );
         // Spent with days to go: the line opens the account, where the reset is redeemed.
         return spent && window && member ? (
           <Pressable
@@ -286,30 +243,17 @@ function ProviderLimitsCard({
           </View>
         );
       })}
-      {windows.map((window) => {
-        const details = pool.driver === "cursor" ? cursorUsageWindowDetails(window.id) : undefined;
-        const resetsIn = resetsInLabel(window, now);
-        const description = details?.description ?? monthlyBudgetDetail(window);
-        // A Google plan's verdict follows Gemini; the pool it shares out to Claude and GPT
-        // keeps its own warning, as it is not the verdict's limit.
-        const shared = borrowedPoolForecast(pool.driver, window, now);
-        const sharedText = shared ? describeLimitForecast(shared, now) : null;
+      {card.bars.map(({ key, window, label, meta, warning }) => {
         return (
-          <View key={`${window.kind}:${window.id}`} className="gap-1.5">
-            <LimitBar
-              label={details?.label ?? window.label}
-              window={window}
-              meta={[resetsIn, description].filter(Boolean).join(" · ") || null}
-            />
-            {sharedText ? (
+          <View key={key} className="gap-1.5">
+            <LimitBar label={label} window={window} meta={meta} />
+            {warning ? (
               <Text
                 className={
-                  sharedText.warn
-                    ? "text-xs text-warning-foreground"
-                    : "text-xs text-foreground-muted"
+                  warning.warn ? "text-xs text-warning-foreground" : "text-xs text-foreground-muted"
                 }
               >
-                {sharedText.text}
+                {warning.text}
               </Text>
             ) : null}
             {/* Sort a copy so the original account order survives. Hermes supports this form. */}
@@ -352,7 +296,7 @@ function ProviderLimitsCard({
           </View>
         );
       })}
-      {ranked.flatMap((account) => {
+      {card.accounts.flatMap((account) => {
         const balance = account.limits.balance;
         if (balance === undefined) return [];
         return [
@@ -401,14 +345,7 @@ function ProviderLimitsCard({
         </Pressable>
       ) : null}
       {pool.unread.map((account) => {
-        const notice = [
-          account.notice,
-          account.limits.requiredApiKey
-            ? `Add ${account.limits.requiredApiKey} to this provider’s environment variables in web or desktop Settings.`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" ");
+        const notice = limitUnreadNotice(account);
         // A card that is only this plan: its header already names it, so just the notice.
         if (pool.accounts.length === 0 && pool.unread.length === 1)
           return (
@@ -499,47 +436,26 @@ export function UsageLimitsSection({
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
   const { width, onLayout, wide } = useContentWidth();
-  // The hours each plan's chats and subagents ran this past week order the pools,
-  // then the most urgent account in each moves its pool up. Ties keep that order.
-  const pools = collectLimitPools(
-    collectLimitAccounts(selected, { withNotices: true }),
-    now,
-    recentUseBySource(selected),
+  // The hours each plan's chats and subagents ran this past week order the cards.
+  // One running out says so in its own card.
+  const use = recentUseBySource(selected);
+  const pools = limitPoolsByUse(
+    collectLimitPools(collectLimitAccounts(selected, { withNotices: true, now }), now, use),
+    use,
   );
-  const verdicts = new Map(
-    pools.flatMap((pool) =>
-      [...pool.accounts, ...pool.unread].map(
-        (account) => [account.key, planVerdict(account, now)] as const,
-      ),
-    ),
+  const summaries = new Map(
+    summarizeProviderLimits(pools, now).map((entry) => [entry.pool.key, entry]),
   );
-  const summaries = new Map(summarizeProviderLimits(pools).map((entry) => [entry.pool.key, entry]));
   // Every plan keeps its card: with bars, a balance, or its notice.
-  const cards = byUrgency(
-    pools.filter(
-      (pool) =>
-        summaries.has(pool.key) ||
-        pool.unread.length > 0 ||
-        pool.accounts.some((account) => account.limits.balance !== undefined),
-    ),
+  const cards = pools.filter(
     (pool) =>
-      Math.max(
-        ...[...pool.accounts, ...pool.unread].map(
-          (account) => verdicts.get(account.key)?.priority ?? Number.NEGATIVE_INFINITY,
-        ),
-      ),
+      summaries.has(pool.key) ||
+      pool.unread.length > 0 ||
+      pool.accounts.some((account) => account.limits.balance !== undefined),
   );
   const startsNewChats = newSessionAccountKeys(selected, now);
   const notices = collectLimitNotices(selected, now);
-  // A selected machine on its first connection attempt, or connected without
-  // its provider snapshot yet, may still report limits: no data and no error
-  // yet. A reconnect in backoff has failed already and can retry forever.
-  const awaitingProviders = [...selected.values()].some(
-    (presentation) =>
-      presentation.serverConfig === null &&
-      (presentation.connection.phase === "connecting" ||
-        presentation.connection.phase === "connected"),
-  );
+  const awaitingProviders = isAwaitingLimits(selected);
   const externalLinks = collectExternalUsageLinks(selected);
   const storage = collectStorage(selected);
   const cursorPromptAt =
@@ -628,7 +544,6 @@ export function UsageLimitsSection({
                   startsNewChats={[...pool.accounts, ...pool.unread].some((account) =>
                     account.sourceKeys.some((key) => startsNewChats.has(key)),
                   )}
-                  verdicts={verdicts}
                 />
               </View>
             </Fragment>
@@ -687,7 +602,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
     selectedIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
-  const accounts = collectLimitAccounts(selected);
+  const accounts = collectLimitAccounts(selected, { now });
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const credits = currentResetCredits(account?.limits.resetCredits, now);
   const activity = account ? planActivityKey(account, now) : null;

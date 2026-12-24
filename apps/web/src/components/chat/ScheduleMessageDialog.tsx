@@ -67,7 +67,7 @@ export function ScheduleMessageDialog(props: {
         <DialogHeader>
           <DialogTitle>Schedule message</DialogTitle>
           <DialogDescription>
-            Steer the agent if it is working, or start a turn if it is idle.
+            It goes out at this time. An agent that is still working reads it as it works.
           </DialogDescription>
         </DialogHeader>
         <form
@@ -93,8 +93,9 @@ export function ScheduleMessageDialog(props: {
                 }}
               />
               <p className="text-xs text-muted-foreground">
-                {Intl.DateTimeFormat().resolvedOptions().timeZone}. If the environment is offline,
-                delivery waits until it returns. You can close the app.
+                Time zone: {Intl.DateTimeFormat().resolvedOptions().timeZone.replaceAll("_", " ")}.
+                You can close the app. If the computer is offline, the message waits until it is
+                back.
               </p>
             </div>
             {props.prompt.trim() ? (
@@ -106,9 +107,14 @@ export function ScheduleMessageDialog(props: {
                 Write a message in the composer first.
               </div>
             ) : null}
-            {props.disabledReason || error ? (
+            {props.disabledReason ? (
+              // Nothing went wrong yet: this says what to do first.
+              <p role="status" className="text-sm text-muted-foreground">
+                {props.disabledReason}
+              </p>
+            ) : error ? (
               <p role="alert" className="text-sm text-destructive">
-                {props.disabledReason ?? error}
+                {error}
               </p>
             ) : null}
           </DialogPanel>

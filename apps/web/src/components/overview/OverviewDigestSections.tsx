@@ -16,13 +16,15 @@ import { type ReactNode, useState } from "react";
 
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useEnvironment } from "../../state/environments";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import { cn, newMessageId } from "../../lib/utils";
+import { cn } from "../../lib/utils";
 import { threadEnvironment } from "../../state/threads";
+import { sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 
@@ -225,24 +227,33 @@ export function OverviewStuckChat({
     setBusy(true);
     try {
       if (kind === "no-progress" && shell.activeRunId !== null) {
-        await stop({ environmentId, input: { threadId: shell.id, runId: shell.activeRunId } });
+        toastCommandFailure(
+          await stop({ environmentId, input: { threadId: shell.id, runId: shell.activeRunId } }),
+          "Could not stop the chat",
+        );
       } else if (kind === "failed") {
-        await start({
-          environmentId,
-          input: {
-            threadId: shell.id,
-            ...failedRunContinuation(shell),
-            message: {
-              messageId: newMessageId(),
-              role: "user",
-              text: NEEDS_YOU_CONTINUE_TEXT,
-              attachments: [],
+        const words = ["continue", environmentId, shell.id, shell.latestRunId];
+        const result = await sendOnce(words, (id) => {
+          const { commandId, messageId } = sentMessageIds(id);
+          return start({
+            environmentId,
+            input: {
+              commandId,
+              threadId: shell.id,
+              ...failedRunContinuation(shell),
+              message: {
+                messageId,
+                role: "user",
+                text: NEEDS_YOU_CONTINUE_TEXT,
+                attachments: [],
+              },
+              runtimeMode: shell.runtimeMode,
+              interactionMode: shell.interactionMode,
+              dispatchMode: "start",
             },
-            runtimeMode: shell.runtimeMode,
-            interactionMode: shell.interactionMode,
-            dispatchMode: "start",
-          },
+          });
         });
+        toastCommandFailure(result, "Could not continue the chat");
       }
     } finally {
       setBusy(false);

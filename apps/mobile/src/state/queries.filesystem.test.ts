@@ -88,7 +88,7 @@ it("shows a confirmed denial and a connection failure separately", () => {
   state.phase = "offline";
   expect(useComposerPathSearch(target)).toMatchObject({
     entries: [],
-    error: "This environment is not connected.",
+    error: "This computer is not connected.",
     isPending: false,
   });
 });

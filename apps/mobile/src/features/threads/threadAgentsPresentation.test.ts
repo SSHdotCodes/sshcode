@@ -16,7 +16,7 @@ describe("resolveSubagentRowPresentation", () => {
     ["running", "Running"],
     ["waiting", "Waiting"],
     ["idle", "Idle · resumable"],
-    ["completed", "Completed"],
+    ["completed", "Finished"],
     ["failed", "Failed"],
     ["cancelled", "Stopped"],
     ["interrupted", "Stopped"],
@@ -69,7 +69,7 @@ describe("resolveSubagentRowPresentation", () => {
 
     expect(row.detail).toBe("Found two problems");
     expect(row.tone).toBe("completed");
-    expect(row.statusLabel).toBe("Completed");
+    expect(row.statusLabel).toBe("Finished");
   });
 
   it("shows a failure's text, since that is where the error lands", () => {

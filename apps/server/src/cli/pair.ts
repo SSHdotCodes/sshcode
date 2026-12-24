@@ -55,6 +55,7 @@ import {
   resolveHeadlessConnectionString,
 } from "../startupAccess.ts";
 import { authScopesFlag } from "./authScopes.ts";
+import { tryControlCreatePairingLink } from "./auth.ts";
 import { baseDirFlag, DurationFromString } from "./config.ts";
 
 const WELL_KNOWN_ENVIRONMENT_PATH = "/.well-known/t3/environment";
@@ -128,7 +129,7 @@ export class ServePortOccupiedError extends Schema.TaggedError<ServePortOccupied
   { servePort: Schema.Number },
 ) {
   override get message(): string {
-    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not a SSHCode server. Pass --tailscale-serve-port to publish this one on another port.`;
+    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not an SSHCode server. Pass --tailscale-serve-port to publish this one on another port.`;
   }
 }
 
@@ -468,14 +469,20 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly ttl: Option.Option<Duration.Duration>;
   readonly label: Option.Option<string>;
 }) {
+  const request = {
+    scopes: input.scopes,
+    subject: "one-time-token",
+    label: Option.getOrElse(input.label, () => "sshcode pair"),
+    ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
+  };
+  const viaControl = yield* tryControlCreatePairingLink(
+    input.config.serverRuntimeStatePath,
+    request,
+  );
+  if (viaControl !== undefined) return viaControl;
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    return yield* environmentAuth.createPairingLink({
-      scopes: input.scopes,
-      subject: "one-time-token",
-      label: Option.getOrElse(input.label, () => "sshcode pair"),
-      ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
-    });
+    return yield* environmentAuth.createPairingLink(request);
   }).pipe(
     Effect.provide(
       EnvironmentAuth.layerRuntime.pipe(

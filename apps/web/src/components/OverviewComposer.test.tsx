@@ -6,6 +6,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { serializeEditorDoc } from "../composer-rich-text-doc";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { overviewDraftTarget, returnOverviewQuestion } from "../lib/overviewComposer";
 import { OverviewComposer } from "./OverviewComposer";
 
 const env = EnvironmentId.make("env-1");
@@ -44,7 +46,7 @@ const { shells } = vi.hoisted(() => ({
   ],
 }));
 vi.mock("../state/entities", () => ({ useThreadShells: () => shells }));
-vi.mock("../hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
+vi.mock("../hooks/useTheme", () => ({ useResolvedTheme: () => "dark" }));
 vi.mock("./ThreadContextChip", () => ({
   ThreadContextChip: ({ record }: { record: { title: string } }) => <span>{record.title}</span>,
 }));
@@ -81,6 +83,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  useComposerDraftStore.getState().clearComposerContent(overviewDraftTarget(env));
   container.remove();
   Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   Reflect.deleteProperty(Element.prototype, "getAnimations");
@@ -112,7 +115,7 @@ it("offers working chats at @, filters titles, picks with the keyboard and sends
   await type("How is @");
   expect(
     [...container.querySelectorAll("[data-composer-item-id]")].map((item) => item.textContent),
-  ).toEqual(["Login workingWorking chat", "Login idleThread"]);
+  ).toEqual(["Login workingWorking chat", "Login idleChat"]);
   await type("working");
   expect(container.querySelectorAll("[data-composer-item-id]")).toHaveLength(1);
   await press("Enter");
@@ -196,4 +199,38 @@ it("inserts Quest dictation at the caret and sends through the existing context 
   } finally {
     sessionStorage.clear();
   }
+});
+
+const question = () => serializeEditorDoc(editor().state.doc).value;
+const showOverview = (onSend = vi.fn()) =>
+  act(async () =>
+    root.render(<OverviewComposer environmentId={env} onSend={onSend} autoFocus={false} />),
+  );
+
+it("keeps a half-typed question while another page is open", async () => {
+  await showOverview();
+  await type("What is left in ");
+  await act(async () => root.render(<p>Another page</p>));
+  await showOverview();
+  expect(question()).toBe("What is left in ");
+});
+
+it("gives a question that could not be sent back, but not over a new one", async () => {
+  const onSend = vi.fn();
+  await showOverview(onSend);
+  await type("How is @working");
+  await press("Enter");
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledOnce();
+  expect(question()).toBe("");
+
+  const [text, context] = onSend.mock.calls[0]!;
+  await act(async () => returnOverviewQuestion(env, text, context));
+  expect(question()).toBe(text);
+  await press("Enter");
+  expect(onSend).toHaveBeenLastCalledWith(text, context);
+
+  await type("Something new");
+  await act(async () => returnOverviewQuestion(env, text, context));
+  expect(question()).toBe("Something new");
 });

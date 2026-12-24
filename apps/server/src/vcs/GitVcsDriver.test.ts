@@ -1058,6 +1058,68 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("a restore leaves files alone that were ignored since the checkpoint", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    for (const nested of [false, true]) {
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ignored-since-" });
+      yield* runGit(root, ["init"]);
+      yield* runGit(root, ["config", "user.email", "test@test.com"]);
+      yield* runGit(root, ["config", "user.name", "Test"]);
+      const cwd = nested ? path.join(root, "apps", "my app [1]") : root;
+      yield* fileSystem.makeDirectory(cwd, { recursive: true });
+      const write = (file: string, text: string) =>
+        fileSystem
+          .makeDirectory(path.dirname(path.join(cwd, file)), { recursive: true })
+          .pipe(Effect.andThen(fileSystem.writeFileString(path.join(cwd, file), text)));
+      const read = (file: string) => fileSystem.readFileString(path.join(cwd, file));
+      yield* write("code.ts", "before\n");
+      yield* write(".env", "EMPTY=\n");
+      yield* write("cache/old.txt", "old\n");
+      yield* write("cache/gone.txt", "gone\n");
+      const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/ignored-since");
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+
+      // The turn hides these files, and the user fills them in.
+      yield* write(".gitignore", ".env*\ncache/\n*.key\n");
+      yield* write("code.ts", "after\n");
+      yield* write("added.ts", "new\n");
+      yield* write(".env", "SECRET=1\n");
+      yield* write(".env.local", "SECRET=2\n");
+      yield* write("deep/er/a *[b]?.key", "SECRET=3\n");
+      yield* write("deep/er/plain.txt", "new\n");
+      yield* write("cache/old.txt", "newer\n");
+      yield* write("cache/new.txt", "new\n");
+      yield* fileSystem.remove(path.join(cwd, "cache/gone.txt"));
+
+      for (const _again of [1, 2]) {
+        assert.isTrue(
+          yield* driver.checkpoints.restoreCheckpoint({
+            cwd,
+            checkpointRef,
+            fallbackToHead: false,
+          }),
+        );
+        assert.strictEqual(yield* read("code.ts"), "before\n");
+        assert.isFalse(yield* fileSystem.exists(path.join(cwd, "added.ts")));
+        assert.isFalse(yield* fileSystem.exists(path.join(cwd, ".gitignore")));
+        assert.isFalse(yield* fileSystem.exists(path.join(cwd, "deep/er/plain.txt")));
+        assert.strictEqual(yield* read(".env"), "SECRET=1\n");
+        assert.strictEqual(yield* read(".env.local"), "SECRET=2\n");
+        assert.strictEqual(yield* read("deep/er/a *[b]?.key"), "SECRET=3\n");
+        assert.strictEqual(yield* read("cache/old.txt"), "newer\n");
+        assert.strictEqual(yield* read("cache/new.txt"), "new\n");
+        // Deleted since, so there is nothing to lose by bringing it back.
+        assert.strictEqual(yield* read("cache/gone.txt"), "gone\n");
+        yield* write(".gitignore", ".env*\ncache/\n*.key\n");
+        yield* write("code.ts", "after\n");
+      }
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("restores empty checkpoints without changing paths outside the workspace", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -1234,3 +1296,57 @@ it.effect("GitVcsDriver flushes checkpoint objects and refs to disk before publi
     ),
   );
 });
+
+it.effect("writes every ref of a shared checkpoint in one step, or none of them", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-checkpoint-shared-" });
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "ignored.txt\n");
+    yield* fileSystem.writeFileString(path.join(cwd, "ignored.txt"), "ignored\n");
+    yield* fileSystem.writeFileString(path.join(cwd, "new.txt"), "new\n");
+    const refs = ["one", "two", "three"].map((name) =>
+      CheckpointRef.make(`refs/t3/checkpoints/shared/${name}`),
+    );
+    const [first, ...additionalRefs] = refs;
+    const { checkpoints } = driver;
+    assert.deepStrictEqual(
+      yield* checkpoints.missingCheckpointRefs({ cwd, checkpointRefs: refs }),
+      refs,
+    );
+
+    // One ref that cannot be written keeps all of them unwritten.
+    const blocking = `${refs[1]}/blocks-its-parent`;
+    yield* git(["update-ref", blocking, "HEAD"]);
+    const failed = yield* Effect.exit(
+      checkpoints.captureCheckpoint({ cwd, checkpointRef: first!, additionalRefs }),
+    );
+    assert.isTrue(Exit.isFailure(failed));
+    assert.deepStrictEqual(
+      yield* checkpoints.missingCheckpointRefs({ cwd, checkpointRefs: refs }),
+      refs,
+    );
+    yield* git(["update-ref", "-d", blocking]);
+
+    yield* checkpoints.captureCheckpoint({ cwd, checkpointRef: first!, additionalRefs });
+    // The same files as a checkpoint of its own: ignored ones stay out.
+    yield* checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    const treeOf = (ref: CheckpointRef) =>
+      git(["rev-parse", `${ref}^{tree}`]).pipe(Effect.map(({ stdout }) => stdout.trim()));
+    const own = yield* treeOf(checkpointRef);
+    for (const ref of refs) assert.strictEqual(yield* treeOf(ref), own);
+    const files = (yield* git(["ls-tree", "-r", "--name-only", refs[2]!])).stdout;
+    assert.include(files, "new.txt");
+    assert.notInclude(files, "ignored.txt");
+    const unknown = CheckpointRef.make("refs/t3/checkpoints/shared/unknown");
+    assert.deepStrictEqual(
+      yield* checkpoints.missingCheckpointRefs({
+        cwd,
+        checkpointRefs: [refs[0]!, unknown, refs[2]!],
+      }),
+      [unknown],
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerGitCaptureContract)),
+);

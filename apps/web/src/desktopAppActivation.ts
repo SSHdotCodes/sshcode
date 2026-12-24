@@ -60,11 +60,7 @@ export async function handleDesktopAppActivationRequest(
 ): Promise<DesktopAppActivationResponse> {
   const target = dependencies.getTarget();
   if (target === null) {
-    return failure(
-      request.requestId,
-      "environment-unavailable",
-      "The desktop app's primary local environment is not connected.",
-    );
+    return failure(request.requestId, "environment-unavailable", "This computer is not connected.");
   }
 
   const requestPlatform = desktopPlatformToEnvironmentOs(request.platform);
@@ -72,7 +68,7 @@ export async function handleDesktopAppActivationRequest(
     return failure(
       request.requestId,
       "platform-mismatch",
-      `The command path is for ${requestPlatform}, but the desktop app's primary environment uses ${target.platform}. Cross-platform path mapping is not supported.`,
+      `The command path is for ${requestPlatform}, but the desktop app's main computer uses ${target.platform}. Cross-platform path mapping is not supported.`,
     );
   }
 

@@ -321,13 +321,13 @@ function ownerFixture(tool: "kimiCode" | "vibePython") {
   const folder = NodePath.join(root, "slot");
   NodeFS.mkdirSync(NodePath.join(folder, "home"), { recursive: true, mode: 0o700 });
   NodeFS.mkdirSync(NodePath.join(folder, "tmp"), { mode: 0o700 });
-  const live = NodePath.join(home, ".t3/scratch/kimi-steering/kimi-code");
+  const live = NodePath.join(home, ".t3/tools/kimi-code-steer/source/kimi-code");
   write(NodePath.join(live, "README.md"), "live clone");
   if (tool === "kimiCode") {
     const tools = NodePath.join(home, ".t3/tools/kimi-code-steer");
     write(NodePath.join(tools, "bin/kimi-steer"), "#!/bin/sh\n", 0o755);
     write(NodePath.join(tools, "bin/acp-smoke.mjs"), "// smoke");
-    const patches = NodePath.join(home, ".t3/scratch/kimi-steering/kimi-code-patches");
+    const patches = NodePath.join(tools, "source/patches");
     write(NodePath.join(patches, "0002-steer-session.patch"), "second");
     write(NodePath.join(patches, "0001-steer-server.patch"), "first");
     write(NodePath.join(patches, "notes.txt"), "ignored");
@@ -604,6 +604,130 @@ describe("Kimi Code steering stage", () => {
     ).rejects.toThrow(/Unrecognized steering updater/);
     expect(runsCode(second.calls)).toEqual([]);
   });
+
+  it("migrates legacy scratch patches into the tool home once while preserving trust checks", async () => {
+    const fixture = ownerFixture("kimiCode");
+    NodeFS.rmSync(fixture.patches, { recursive: true });
+    const legacy = NodePath.join(fixture.home, ".t3/scratch/kimi-steering/kimi-code-patches");
+    write(NodePath.join(legacy, "0001-steer-server.patch"), "first");
+    write(NodePath.join(legacy, "0002-steer-session.patch"), "second");
+    const { host } = fakeHost({ checkout: kimiSource() });
+
+    await stageMacSteeringWith(
+      host,
+      "kimiCode",
+      fixture.command,
+      fixture.folder,
+      "2.10.2",
+      new AbortController().signal,
+      approvedKimi,
+    );
+
+    expect(NodeFS.readdirSync(fixture.patches).sort()).toEqual([
+      "0001-steer-server.patch",
+      "0002-steer-session.patch",
+    ]);
+    expect(NodeFS.lstatSync(fixture.patches).mode & 0o077).toBe(0);
+    expect(NodeFS.lstatSync(NodePath.join(fixture.patches, "0001-steer-server.patch")).mode & 0o077).toBe(
+      0,
+    );
+    expect(NodeFS.existsSync(legacy)).toBe(false);
+
+    // Subsequent runs read directly from the tool home without scratch.
+    const nextSlot = NodePath.join(NodePath.dirname(fixture.folder), "slot-2");
+    NodeFS.mkdirSync(NodePath.join(nextSlot, "home"), { recursive: true, mode: 0o700 });
+    NodeFS.mkdirSync(NodePath.join(nextSlot, "tmp"), { mode: 0o700 });
+    const second = fakeHost({ checkout: kimiSource() });
+    await stageMacSteeringWith(
+      second.host,
+      "kimiCode",
+      fixture.command,
+      nextSlot,
+      "2.10.2",
+      new AbortController().signal,
+      approvedKimi,
+    );
+    expect(
+      JSON.parse(
+        NodeFS.readFileSync(
+          NodePath.join(nextSlot, "steer/2.10.2/.kimi-code-steer-install.json"),
+          "utf8",
+        ),
+      ),
+    ).toMatchObject({ patchHash: sha256("firstsecond") });
+  });
+
+  it("refuses untrusted legacy scratch patches and never falls back when the durable path exists", async () => {
+    // Symlinked legacy patches directory is refused before creating source/patches.
+    const symlinked = ownerFixture("kimiCode");
+    NodeFS.rmSync(symlinked.patches, { recursive: true });
+    const realLegacy = NodePath.join(symlinked.home, "other-patches");
+    write(NodePath.join(realLegacy, "0001-steer.patch"), "first");
+    const legacyLink = NodePath.join(symlinked.home, ".t3/scratch/kimi-steering/kimi-code-patches");
+    NodeFS.mkdirSync(NodePath.dirname(legacyLink), { recursive: true });
+    NodeFS.symlinkSync(realLegacy, legacyLink);
+    const first = fakeHost({ checkout: kimiSource() });
+    await expect(
+      stageMacSteeringWith(
+        first.host,
+        "kimiCode",
+        symlinked.command,
+        symlinked.folder,
+        "2.10.2",
+        new AbortController().signal,
+        approvedKimi,
+      ),
+    ).rejects.toThrow(/steering patches are missing/);
+    expect(NodeFS.existsSync(symlinked.patches)).toBe(false);
+    expect(runsCode(first.calls)).toEqual([]);
+
+    // Group-writable legacy patch file is refused.
+    const writable = ownerFixture("kimiCode");
+    NodeFS.rmSync(writable.patches, { recursive: true });
+    const legacyWritable = NodePath.join(
+      writable.home,
+      ".t3/scratch/kimi-steering/kimi-code-patches",
+    );
+    write(NodePath.join(legacyWritable, "0001-steer.patch"), "first", 0o664);
+    const second = fakeHost({ checkout: kimiSource() });
+    await expect(
+      stageMacSteeringWith(
+        second.host,
+        "kimiCode",
+        writable.command,
+        writable.folder,
+        "2.10.2",
+        new AbortController().signal,
+        approvedKimi,
+      ),
+    ).rejects.toThrow(/Unrecognized steering updater/);
+    expect(NodeFS.existsSync(writable.patches)).toBe(false);
+    expect(runsCode(second.calls)).toEqual([]);
+
+    // Existing durable path (even empty or symlinked) never falls back to legacy.
+    const emptyPrimary = ownerFixture("kimiCode");
+    for (const file of NodeFS.readdirSync(emptyPrimary.patches)) {
+      NodeFS.unlinkSync(NodePath.join(emptyPrimary.patches, file));
+    }
+    const legacyValid = NodePath.join(
+      emptyPrimary.home,
+      ".t3/scratch/kimi-steering/kimi-code-patches",
+    );
+    write(NodePath.join(legacyValid, "0001-steer.patch"), "first");
+    const third = fakeHost({ checkout: kimiSource() });
+    await expect(
+      stageMacSteeringWith(
+        third.host,
+        "kimiCode",
+        emptyPrimary.command,
+        emptyPrimary.folder,
+        "2.10.2",
+        new AbortController().signal,
+        approvedKimi,
+      ),
+    ).rejects.toThrow(/patch series is empty/);
+    expect(runsCode(third.calls)).toEqual([]);
+  });
 });
 
 describe("Mistral Vibe steering stage", () => {
@@ -703,6 +827,33 @@ describe("Mistral Vibe steering stage", () => {
       }),
     ).rejects.toThrow(/repository changed/);
     expect(calls).toEqual([]);
+  });
+
+  it("never writes the contract test through a link the release planted", async () => {
+    for (const planted of ["file", "folder"] as const) {
+      const fixture = ownerFixture("vibePython");
+      const outside = NodePath.join(NodePath.dirname(fixture.home), "outside");
+      const victim = NodePath.join(outside, "test_local_steering_contract.py");
+      write(victim, "owner's file");
+      const { host } = fakeHost({ checkout: vibeSource });
+      const planting: MacSteeringHost = {
+        ...host,
+        exec: async (program, args, options) => {
+          const output = await host.exec(program, args, options);
+          if (program === GIT && args[4] === "checkout") {
+            const folder = NodePath.join(options.cwd, "tests/app_server/backend_contract");
+            if (planted === "folder") {
+              NodeFS.rmSync(folder, { recursive: true });
+              NodeFS.symlinkSync(outside, folder);
+            } else NodeFS.symlinkSync(victim, NodePath.join(folder, NodePath.basename(victim)));
+          }
+          return output;
+        },
+      };
+      // Offline, the stage stops at PyPI either way; the owner's file must be untouched.
+      await expect(stage(planting, fixture)).rejects.toThrow();
+      expect(NodeFS.readFileSync(victim, "utf8")).toBe("owner's file");
+    }
   });
 
   it("requires the release workflow's PyPI provenance for this exact wheel", async () => {

@@ -87,10 +87,8 @@ it("maps current Codex model capability fields", () => {
           id: "super-high",
           label: "Super-high",
           description: "Maximum reasoning",
-          isDefault: true,
         },
       ],
-      currentValue: "super-high",
     },
     {
       id: "serviceTier",
@@ -115,10 +113,10 @@ it("maps current Codex model capability fields", () => {
   ]);
 });
 
-it("names Persistent and keeps its catalog line, while ranked efforts stay bare", () => {
+it("keeps Persistent as an explicit choice even when Astra advertises it as the default", () => {
   const capabilities = mapCodexModelCapabilities({
     additionalSpeedTiers: [],
-    defaultReasoningEffort: "medium",
+    defaultReasoningEffort: "persistent",
     defaultServiceTier: null,
     description: "Test model",
     displayName: "GPT-6.3-Astra",
@@ -151,6 +149,33 @@ it("names Persistent and keeps its catalog line, while ranked efforts stay bare"
       currentValue: "medium",
     },
   ]);
+});
+
+it("honors ranked defaults across Codex releases and falls back only to supported levels", () => {
+  for (const [model, catalog, expected] of [
+    ["gpt-6-astra", "high", "high"],
+    ["openai.gpt-6.3-astra", "persistent", "low"],
+    ["future-model", "new-mode", "low"],
+  ] as const) {
+    const effort = mapCodexModelCapabilities({
+      additionalSpeedTiers: [],
+      defaultReasoningEffort: catalog,
+      description: "",
+      displayName: model,
+      hidden: false,
+      id: model,
+      isDefault: true,
+      model,
+      supportedReasoningEfforts: ["persistent", "new-mode", "low", "high"].map(
+        (reasoningEffort) => ({ reasoningEffort, description: "" }),
+      ),
+    }).optionDescriptors?.[0];
+    assert.strictEqual(effort?.currentValue, expected);
+    assert.deepStrictEqual(
+      effort?.type === "select" && effort.options.filter((o) => o.isDefault).map((o) => o.id),
+      [expected],
+    );
+  }
 });
 
 it("uses standard routing when the catalog has no default service tier", () => {

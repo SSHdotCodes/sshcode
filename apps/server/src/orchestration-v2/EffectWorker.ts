@@ -3,7 +3,7 @@ import { deliverThreadSendCompletion } from "./ThreadSendCompletion.ts";
 import { steerRecovery } from "./MidTurnMessageReplay.ts";
 import { threadSendFields } from "./NotificationMailbox.ts";
 import { createdChatFailureCommand } from "./createdChatFailure.ts";
-import { CommandId } from "@t3tools/contracts";
+import { CommandId, type OrchestrationV2ThreadShell, type ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -18,7 +18,6 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as SqlError from "effect/sql/SqlError";
 
 import {
   increment,
@@ -38,10 +37,17 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  isStorageUnavailable,
+  ProviderStorageRetry,
+  repeatUntilStorageAvailable,
+} from "../persistence/retrySqliteFull.ts";
+import * as QuietRuns from "../scheduledTasks/QuietRuns.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadAccess from "../mcp/threadAccess.ts";
 
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
   "OrchestrationEffectExecutionError",
@@ -51,6 +57,21 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+/**
+ * Effects that spend their time waiting for a provider process or a model, not on this
+ * server's own work. Each belongs to one chat and the outbox already runs a chat's effects
+ * one at a time, so holding a worker slot would only make other chats wait: sixty agents
+ * started together would come up four at a time.
+ */
+const WAITS_ON_PROVIDER: ReadonlySet<EffectOutbox.OrchestrationEffectRequestV2["type"]> = new Set([
+  ...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+  "provider-session.detach",
+  "thread-title.generate",
+]);
+
+/** Seen failed at two of these in a row, a turn's unanswered steer is given up. */
+const UNANSWERED_STEER_CHECK = "5 seconds";
 
 /**
  * Pure interrupt races with hard process teardown or a dead session produce
@@ -109,6 +130,7 @@ export const layerExecutor: Layer.Layer<
   | ThreadTitleRegenerationService.ThreadTitleRegenerationService
   | ThreadManagementService.ThreadManagementService
   | ServerSettings.ServerSettingsService
+  | EffectOutbox.EffectOutboxV2
 > = Layer.effect(
   OrchestrationEffectExecutorV2,
   Effect.gen(function* () {
@@ -123,12 +145,16 @@ export const layerExecutor: Layer.Layer<
       yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
     // Prepares the workspace of a restarted run. Test runtimes without
     // workspaces leave such a run preparing.
     const threadLaunch = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
     const handoffBriefs = yield* Effect.serviceOption(HandoffBriefService.HandoffBriefService);
+    const quietRuns = yield* Effect.serviceOption(QuietRuns.QuietRuns);
     const teamBoard = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
     const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+    const mayStillRead = (reader: OrchestrationV2ThreadShell, threadId: ThreadId) =>
+      ThreadAccess.mayStillRead(threads, reader, threadId);
     return OrchestrationEffectExecutorV2.of({
       execute: (effect, options) => {
         const willRetry = options?.willRetry ?? false;
@@ -157,6 +183,7 @@ export const layerExecutor: Layer.Layer<
               effect.threadId,
               effect.commandId,
               effect.request,
+              mayStillRead,
               fileSystem,
             ).pipe(
               Effect.mapError(
@@ -168,11 +195,16 @@ export const layerExecutor: Layer.Layer<
                   }),
               ),
             );
+          case "scheduled-run.ended":
+            return Option.isSome(quietRuns)
+              ? quietRuns.value.runEnded({ threadId: effect.threadId, ...effect.request })
+              : Effect.void;
           case "created-chat.failure": {
             const request = effect.request;
             return Effect.gen(function* () {
               const creator = yield* threads.getThreadShell(request.creatorThreadId);
               if (creator === null || creator.deletedAt !== null) return;
+              if (!(yield* mayStillRead(creator, effect.threadId))) return;
               yield* threads.dispatch(createdChatFailureCommand(effect.threadId, request));
             }).pipe(
               Effect.mapError(
@@ -288,7 +320,12 @@ export const layerExecutor: Layer.Layer<
           }
           case "provider-turn.start":
             return providerTurnStart
-              .start({ threadId: effect.threadId, runId: effect.request.runId, willRetry })
+              .start({
+                threadId: effect.threadId,
+                runId: effect.request.runId,
+                willRetry,
+                attempt: effect.attemptCount,
+              })
               .pipe(
                 Effect.mapError(
                   (cause) =>
@@ -392,14 +429,44 @@ export const layerExecutor: Layer.Layer<
                   }),
                 )
               : steer;
+            // A provider that failed its turn may never answer the steer, and the checkpoint and
+            // every later send wait behind it. One that does answer says the turn is over, and
+            // the message then goes on as the next turn, so it gets time to.
+            const turnFailedWithoutAnswer = Effect.gen(function* () {
+              let failedBefore = false;
+              while (true) {
+                yield* Effect.sleep(UNANSWERED_STEER_CHECK);
+                const { messages } = yield* threads.getThreadRecords(
+                  effect.threadId,
+                  ["messages"],
+                  { messageIds: [request.messageId] },
+                );
+                const runId = messages[0]?.runId;
+                if (runId == null) continue;
+                const { runs } = yield* threads.getThreadRecords(effect.threadId, ["runs"], {
+                  runIds: [runId],
+                });
+                const failed = runs[0]?.status === "failed";
+                if (failed && failedBefore) break;
+                failedBefore = failed;
+              }
+              yield* Effect.logWarning("Gave up on a steer its provider never answered", {
+                effectId: effect.id,
+                threadId: effect.threadId,
+              });
+              return true as const;
+            }).pipe(Effect.catch(() => Effect.never));
             return deliver.pipe(
-              Effect.tap(() =>
+              Effect.raceFirst(turnFailedWithoutAnswer),
+              Effect.tap((gaveUp) =>
                 Effect.gen(function* () {
+                  // Not accepted, so a subagent's result it carried is delivered again.
+                  if (gaveUp === true) return;
                   if (boardSteer || effect.request.type !== "provider-turn.steer") return;
                   const messageId = effect.request.messageId;
                   const projection = yield* threads.getThreadRecords(
                     effect.threadId,
-                    ["messages", "runs"],
+                    ["messages"],
                     { messageIds: [effect.request.messageId] },
                   );
                   const message = projection.messages.find((row) => row.id === messageId);
@@ -410,7 +477,11 @@ export const layerExecutor: Layer.Layer<
                     threadId: effect.threadId,
                     messageId: message.id,
                   });
-                }),
+                  // The model has read it: failing here would steer it in a second time.
+                }).pipe(
+                  repeatUntilStorageAvailable,
+                  Effect.provideService(ProviderStorageRetry, "until_available"),
+                ),
               ),
               Effect.catch((error) =>
                 Effect.gen(function* () {
@@ -427,7 +498,7 @@ export const layerExecutor: Layer.Layer<
                     effect.threadId,
                     ["messages", "runs", "turnItems"],
                     {
-                      messageIds: [messageId],
+                      messageDelivery: { messageId },
                       turnItemTypes: ["user_message"],
                       turnItemMessageIds: [messageId],
                     },
@@ -444,6 +515,23 @@ export const layerExecutor: Layer.Layer<
                   const message = projection.messages.find((item) => item.id === messageId);
                   const run = projection.runs.find((item) => item.id === message?.runId);
                   if (message === undefined || run === undefined) return yield* error;
+                  // The turn can end while Stop is still on its way. Starting a follow-up
+                  // then would undo the Stop.
+                  const { turnItems: stops } = yield* threads.getThreadRecords(
+                    effect.threadId,
+                    ["turnItems"],
+                    { turnItemTypes: ["run_interrupt_request"], turnItemRunIds: [run.id] },
+                  );
+                  if (
+                    stops.some(
+                      (stop) => stop.type === "run_interrupt_request" && !stop.forAccountMove,
+                    )
+                  ) {
+                    return;
+                  }
+                  // The continuation of a turn that a restart cut repeats what it left unread.
+                  if ((yield* outbox.pendingRestartContinuation(effect.threadId)) === run.id)
+                    return;
                   // Notifications must be queued messages.
                   const queued =
                     message.delegatedCompletion !== undefined || message.notification !== undefined;
@@ -744,23 +832,32 @@ export class OrchestrationEffectWorkerError extends Schema.TaggedError<Orchestra
 const isOrchestrationEffectWorkerError = Schema.is(OrchestrationEffectWorkerError);
 
 // Only the claiming worker settles its row, and a running row blocks every later effect on its
-// thread until the server restarts. onError masks interruption, so retries must restore it.
-const isLockTimeout = (error: EffectOutbox.EffectOutboxError) =>
-  SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
-const lockRetrySchedule = Schedule.spaced(Duration.millis(100));
-const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
+// thread until the server restarts. So settling waits out a database that is locked, full or
+// unwritable. onError masks interruption, so retries must restore it.
+const settlementRetrySchedule = Schedule.exponential("100 millis").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.seconds(5))),
+  ),
+);
+const retryWhileUnavailable = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
   Effect.interruptible(
-    Effect.retry(settlement, { schedule: lockRetrySchedule, while: isLockTimeout }),
+    Effect.retry(settlement, { schedule: settlementRetrySchedule, while: isStorageUnavailable }),
   );
 
-export interface OrchestrationEffectWorkerV2Shape {
+interface EffectWorkerLane {
   readonly awaitWork: Effect.Effect<void>;
   readonly runOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
-  readonly runRecoveryOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly nextClaimableAt: Effect.Effect<
     Option.Option<DateTime.Utc>,
     OrchestrationEffectWorkerError
   >;
+}
+
+export interface OrchestrationEffectWorkerV2Shape extends EffectWorkerLane {
+  readonly reservedLanes: Effect.Effect<
+    Readonly<Record<EffectOutbox.ReservedEffectClaimLane, EffectWorkerLane>>
+  >;
+  readonly runRecoveryOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly drain: (maxEffects?: number) => Effect.Effect<number, OrchestrationEffectWorkerError>;
 }
 
@@ -813,7 +910,7 @@ export const layerWithOptions = (
                 delayMs: 0,
               })
               .pipe(
-                retryWhileLocked,
+                retryWhileUnavailable,
                 Effect.flatMap((requeued) =>
                   requeued
                     ? Effect.logWarning("Requeued effect after unexpected worker failure", {
@@ -845,7 +942,7 @@ export const layerWithOptions = (
             error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
           })
           .pipe(
-            retryWhileLocked,
+            retryWhileUnavailable,
             Effect.flatMap((failed) =>
               failed
                 ? Effect.logError("Terminalized process-bound effect after settlement failure", {
@@ -882,10 +979,13 @@ export const layerWithOptions = (
           ? requeueClaim(effect, cause)
           : terminalizeClaim(effect, cause);
 
-      const runOnce = (excludeRestartContinuations = false) =>
+      const runOnce = (
+        lane: EffectOutbox.EffectClaimLane = "all",
+        excludeRestartContinuations = false,
+      ) =>
         Effect.gen(function* () {
           const claimExit = yield* Effect.exit(
-            outbox.claimNext({ workerId, leaseDurationMs, excludeRestartContinuations }),
+            outbox.claimNext({ workerId, leaseDurationMs, excludeRestartContinuations, lane }),
           );
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
@@ -932,6 +1032,9 @@ export const layerWithOptions = (
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (cancelledBeforeExecution) return true;
 
+          // From here the effect settles its own row whenever it ends, slot or not.
+          if (WAITS_ON_PROVIDER.has(effect.request.type)) yield* (yield* EffectWorkerSlot).release;
+
           const execution = executor
             .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
             .pipe(Effect.as("executed" as const));
@@ -943,7 +1046,10 @@ export const layerWithOptions = (
           }
           if (Exit.isSuccess(exit)) {
             return yield* Effect.gen(function* () {
-              const completed = yield* outbox.succeed({ effectId: effect.id, workerId });
+              // Going back in line here would do the work twice, such as repeat a steer.
+              const completed = yield* outbox
+                .succeed({ effectId: effect.id, workerId })
+                .pipe(retryWhileUnavailable);
               if (!completed) {
                 if (yield* wasCancelled(effect.id)) return true;
                 return yield* new OrchestrationEffectWorkerError({
@@ -1000,11 +1106,13 @@ export const layerWithOptions = (
           ),
         );
 
-      return OrchestrationEffectWorkerV2.of({
-        awaitWork: outbox.awaitAvailable,
-        runOnce: runOnce(),
-        runRecoveryOnce: runOnce(true),
-        nextClaimableAt: outbox.nextClaimableAt.pipe(
+      const forLane = (
+        lane: EffectOutbox.EffectClaimLane,
+        availability: EffectOutbox.EffectAvailability,
+      ): EffectWorkerLane => ({
+        awaitWork: availability.awaitAvailable,
+        runOnce: runOnce(lane),
+        nextClaimableAt: availability.nextClaimableAt.pipe(
           Effect.mapError(
             (cause) =>
               new OrchestrationEffectWorkerError({
@@ -1013,6 +1121,17 @@ export const layerWithOptions = (
               }),
           ),
         ),
+      });
+
+      return OrchestrationEffectWorkerV2.of({
+        ...forLane("all", outbox),
+        reservedLanes: outbox.reservedLanes.pipe(
+          Effect.map((lanes) => ({
+            "non-start": forLane("non-start", lanes["non-start"]),
+            "interactive-start": forLane("interactive-start", lanes["interactive-start"]),
+          })),
+        ),
+        runRecoveryOnce: runOnce("all", true),
         drain: (maxEffects = Number.MAX_SAFE_INTEGER) =>
           Effect.gen(function* () {
             let completed = 0;
@@ -1043,6 +1162,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
+      const reservedLanes = yield* worker.reservedLanes;
       const scope = yield* Effect.scope;
       const requestedConcurrency = options.concurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
       const concurrency = Number.isFinite(requestedConcurrency)
@@ -1056,11 +1176,11 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // Post-commit notifications are the low-latency path. `availableAt` is the
       // durable retry schedule, and the long liveness poll only recovers from a
       // missed in-process notification or work inserted by another process.
-      const runWorker = Effect.gen(function* () {
+      const runWorker = Effect.fnUntraced(function* (lane: EffectWorkerLane) {
         while (true) {
           // An effect waiting on a busy model slot gives its slot back right away.
           const released = yield* Deferred.make<void>();
-          const attempt = yield* worker.runOnce.pipe(
+          const attempt = yield* lane.runOnce.pipe(
             Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
             Effect.catchCause((cause) =>
               Effect.logWarning("Orchestration effect worker failed", cause).pipe(
@@ -1089,7 +1209,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             continue;
           }
 
-          const nextClaimableAt = yield* worker.nextClaimableAt.pipe(
+          const nextClaimableAt = yield* lane.nextClaimableAt.pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning(
                 "Failed to read the next orchestration effect deadline",
@@ -1106,14 +1226,20 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             },
           });
           yield* Effect.raceFirst(
-            worker.awaitWork.pipe(Effect.as("notified" as const)),
+            lane.awaitWork.pipe(Effect.as("notified" as const)),
             Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
           );
         }
       });
 
       return yield* Effect.all(
-        Array.from({ length: concurrency }, () => runWorker),
+        [
+          ...Array.from({ length: concurrency }, () => runWorker(worker)),
+          // Reserve capacity for completion and controls even during a start
+          // burst, and for a user's own start while agent starts fill the pool.
+          runWorker(reservedLanes["non-start"]),
+          runWorker(reservedLanes["interactive-start"]),
+        ],
         {
           concurrency: "unbounded",
           discard: true,

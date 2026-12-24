@@ -179,6 +179,7 @@ function createSource({ reducedMotion = false } = {}) {
     },
   );
   vi.stubGlobal("CSS", { highlights });
+  vi.stubGlobal("document", { documentElement: { toggleAttribute: vi.fn() } });
 
   const scrollNode = new TestElement();
   const container = new TestElement();

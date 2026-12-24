@@ -1,3 +1,4 @@
+import { subagentUsageLimitStatusLine } from "@t3tools/client-runtime/state/subagent-display";
 import {
   pendingQuestionLine,
   threadRowPreview,
@@ -32,6 +33,7 @@ import {
   sessionBoxConnectionPresentation,
   workStatusLines,
 } from "@t3tools/client-runtime/state/session-boxes";
+import { hasSubagentsToMessage, openBroadcast } from "../state/broadcast";
 import { environmentPresentations } from "../state/presentation";
 import { serverEnvironment } from "../state/server";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
@@ -44,7 +46,7 @@ import {
   ThreadHoverCardLastMessage,
   ThreadHoverCardPopup,
 } from "./ThreadHoverCard";
-import { resolveRenameCommit } from "./chat/ChatHeader";
+import { resolveRenameCommit } from "../lib/renameCommit";
 import { Collapsible, CollapsiblePanel } from "./ui/collapsible";
 import { useSidebarChatTabSelection } from "./sidebar/useSidebarChatTabSelection";
 import { CollapsibleSectionHeader } from "./ui/collapsible-section-header";
@@ -71,6 +73,7 @@ import {
   turnWaitLabel,
 } from "@t3tools/shared/chatControls";
 import {
+  antigravityCommandWaitLine,
   antigravityCommandWaitMinutes,
   presentBackgroundWaitInThreadRow,
   waitingChatProgress,
@@ -114,7 +117,6 @@ import {
   type EnvironmentThreadSearchMatch,
 } from "@t3tools/client-runtime/state/thread-search";
 import {
-  resolveThreadProviderStack,
   resolveThreadWaitingStartedAt,
   threadRuntimeCanArchive,
   type EnvironmentThreadShell,
@@ -231,6 +233,13 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { useTerminalFocus } from "../hooks/useTerminalFocus";
+import {
+  CHAT_WINDOW_MENU_ID,
+  type ChatWindowMenuId,
+  chatWindowMenuItems,
+  runChatWindowMenuItem,
+  useHasChatWindow,
+} from "../chatWindow/chatWindows";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
@@ -246,7 +255,7 @@ import {
   parseChatTabMenuId,
   type ChatTabMenuId,
 } from "./sidebar/chatTabMenus";
-import { SessionBox, SessionBoxPainting, type SessionBoxPaint } from "./sessionBoxes/SessionBox";
+import { SessionBox, type SessionBoxPaint } from "./sessionBoxes/SessionBox";
 import {
   auraLookProps,
   RowAura,
@@ -254,7 +263,7 @@ import {
   RowWorkingGlow,
   type RowAuraBase,
 } from "./sessionAura/RowAura";
-import { SessionAvatar } from "./sessionAura/SessionAvatar";
+import { ChatAgentLogo, ChatRowPicture } from "./ChatRowPieces";
 import { ChatLookDialogFor } from "./sessionAura/ChatLookDialogFor";
 import { useThreadAppearance } from "../state/threadAppearance";
 import {
@@ -293,11 +302,14 @@ import {
   usePrimaryEnvironmentId,
   usePrimaryEnvironmentPending,
 } from "../state/environments";
+import { ThreadMutedMark } from "./ThreadMutedMark";
+import { ChatWindowMark } from "./ChatWindowMark";
 import {
+  readEnvironmentSupportsNotificationMute,
   readThreadShell,
   useAllEnvironmentShellsBootstrapped,
   useProjects,
-  useThreadShells,
+  useAttentionThreadShells,
 } from "../state/entities";
 import { environmentServerConfigsAtom, primaryServerKeybindingsAtom } from "../state/server";
 import { vcsEnvironment } from "../state/vcs";
@@ -353,6 +365,7 @@ import {
   type SidebarDropVerb,
   resolveSidebarThreadStatus,
   resolveSidebarDisplayStatus,
+  resolveCollapsedGroupStatus,
   resolveThreadLastVisitedAt,
   rankSidebarSearchResults,
   shouldCreateNewThreadInCurrentProject,
@@ -366,8 +379,6 @@ import {
   sidebarLastMessagePreview,
   isSidebarSubagentThread,
   sidebarThreadIsUnread,
-  sidebarThreadAttentionLabel,
-  sidebarThreadNeedsYou,
   sidebarMarkerId,
   sidebarThreadKeyAtY,
   sortPinnedThreadsForSidebar,
@@ -375,6 +386,7 @@ import {
   sidebarSessionActivityAt,
   sidebarSessionNeedsYou,
   holdSidebarOrder,
+  sidebarOrderKeys,
   sortSidebarSessions,
   sortWorkingThreadsBySend,
   useThreadJumpHintVisibility,
@@ -388,6 +400,8 @@ import {
   type SidebarSection,
   type SidebarQuickFilter,
   statusSlotIdentity,
+  pausableListeners,
+  createSidebarListKeepers,
 } from "./Sidebar.logic";
 import { resolveLocalCheckoutBranchMismatch } from "./BranchToolbar.logic";
 import {
@@ -420,6 +434,7 @@ import {
   HighlightedSearchText,
   ThreadSearchMatchExcerpt,
   ThreadSearchMoreButton,
+  threadSearchMatchHasExcerpt,
 } from "./ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
@@ -455,7 +470,7 @@ import { SidebarBoardLink } from "./sidebar/SidebarBoardLink";
 import { SidebarOverviewLink } from "./sidebar/SidebarOverviewLink";
 import { SidebarQuickLinks } from "./sidebar/SidebarQuickLinks";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "./ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
 import { MiddleTruncate } from "./ui/middle-truncate";
 import {
@@ -513,15 +528,6 @@ function checkThreadOperations(
 function compactSidebarTimeLabel(label: string): string {
   if (label === "just now") return "now";
   return label.endsWith(" ago") ? label.slice(0, -4) : label;
-}
-
-// Same timestamp the session list sorts by, so a row never reads older than
-// the row below it.
-function threadTimeLabel(thread: SidebarThreadSummary, nowMs: number): string {
-  const timestamp = sidebarSessionActivityAt(thread);
-  return timestamp === null
-    ? ""
-    : compactSidebarTimeLabel(formatRelativeTimeLabel(timestamp, nowMs));
 }
 
 // A minute tick only needs to update the timestamp on an idle row. Spelled out ("1h ago")
@@ -582,26 +588,54 @@ function JumpHintBadge(props: { label: string }) {
 }
 
 /**
+ * Watches the held modifier keys for the chat list. It sits beside the list instead of in it:
+ * every Cmd, Ctrl, Shift and Alt press renders whoever watches them.
+ */
+function ThreadJumpHintKeys(props: {
+  terminalOpen: boolean;
+  onShouldShowChange: (shouldShow: boolean) => void;
+}) {
+  const { onShouldShowChange } = props;
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const shortcutModifiers = useShortcutModifierState();
+  const terminalFocused = useTerminalFocus();
+  // Same predicate as v1: hints show only while the held modifiers exactly
+  // match a thread-jump binding. Adding Shift (screenshots) or Alt no
+  // longer matches ⌘1..9, so the overlay hides for chords like ⌘⇧4.
+  const shouldShow = shouldShowThreadJumpHintsForModifiers(shortcutModifiers, keybindings, {
+    platform: navigator.platform,
+    context: {
+      terminalFocus: terminalFocused,
+      terminalOpen: props.terminalOpen,
+      modelPickerOpen: isModelPickerOpen(),
+      isWeb: !isElectron,
+      isDesktop: isElectron,
+    },
+  });
+  useEffect(() => {
+    onShouldShowChange(shouldShow);
+  }, [onShouldShowChange, shouldShow]);
+  return null;
+}
+
+/**
  * True once a working chat has shown no activity for SIDEBAR_QUIET_AFTER_MS. One timer per
  * working row, re-armed by every new event, so an active chat never ticks for this.
  */
 function useQuietTurn(lastActivityAt: string | null): boolean {
   const lastActivityMs = lastActivityAt === null ? Number.NaN : Date.parse(lastActivityAt);
-  const [quiet, setQuiet] = useState(
-    () => !Number.isNaN(lastActivityMs) && msUntilQuiet(lastActivityMs, Date.now()) === 0,
+  const [quietForMs, setQuietForMs] = useState<number | null>(() =>
+    !Number.isNaN(lastActivityMs) && msUntilQuiet(lastActivityMs, Date.now()) === 0
+      ? lastActivityMs
+      : null,
   );
   useEffect(() => {
-    if (Number.isNaN(lastActivityMs)) {
-      setQuiet(false);
-      return;
-    }
+    if (Number.isNaN(lastActivityMs)) return;
     const remaining = msUntilQuiet(lastActivityMs, Date.now());
-    setQuiet(remaining === 0);
-    if (remaining === 0) return;
-    const id = window.setTimeout(() => setQuiet(true), remaining);
+    const id = window.setTimeout(() => setQuietForMs(lastActivityMs), remaining);
     return () => window.clearTimeout(id);
   }, [lastActivityMs]);
-  return quiet;
+  return !Number.isNaN(lastActivityMs) && quietForMs === lastActivityMs;
 }
 
 // Only the duration re-renders when the displayed label changes, sharing one clock across all running rows.
@@ -617,59 +651,6 @@ function WorkingDuration(props: { startedAt: string | null }) {
 
 function terminalProcessLabel(count: number): string {
   return `${count} terminal ${count === 1 ? "process" : "processes"} running`;
-}
-
-function SidebarProviderStack(props: {
-  thread: SidebarThreadSummary;
-  providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
-  /** The logo stands alone at the end of a picture row, a size up from an inline mark. */
-  column?: boolean;
-}) {
-  const stack = resolveThreadProviderStack(props.thread);
-  const currentInstanceId = stack[stack.length - 1]!;
-  const currentEntry = props.providerEntryByInstanceId.get(currentInstanceId) ?? null;
-  if (currentEntry === null) return null;
-  const showInstanceBadge = shouldShowInstanceBadge(
-    currentEntry,
-    props.providerEntryByInstanceId.values(),
-  );
-  const current = (
-    <ProviderInstanceIcon
-      model={props.thread.modelSelection.model}
-      driverKind={currentEntry.driverKind}
-      displayName={currentEntry.displayName}
-      accentColor={currentEntry.accentColor}
-      acpRegistryAgentId={currentEntry.acpRegistryAgentId}
-      acpRegistryIconUrl={currentEntry.acpRegistryIconUrl}
-      showBadge={showInstanceBadge}
-      // Glyph dims, badge stays saturated; offset matches the composer trigger.
-      iconClassName={props.column ? "size-4 opacity-80" : "size-3.5 opacity-60"}
-    />
-  );
-  if (stack.length === 1) {
-    return <span className="inline-flex shrink-0 items-center">{current}</span>;
-  }
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1.5">
-      {stack.slice(0, -1).map((instanceId) => {
-        const entry = props.providerEntryByInstanceId.get(instanceId);
-        if (entry === undefined) return null;
-        return (
-          <ProviderInstanceIcon
-            key={instanceId}
-            driverKind={entry.driverKind}
-            displayName={entry.displayName}
-            acpRegistryAgentId={entry.acpRegistryAgentId}
-            acpRegistryIconUrl={entry.acpRegistryIconUrl}
-            iconClassName={
-              props.column ? "size-3.5 opacity-35 grayscale" : "size-3 opacity-35 grayscale"
-            }
-          />
-        );
-      })}
-      <span className="relative z-10 inline-flex items-center">{current}</span>
-    </span>
-  );
 }
 
 type SidebarPreview = ReturnType<typeof sidebarMessagePreview>;
@@ -794,8 +775,14 @@ function useSidebarPrefetchIntent(
   const pointerDown = useRef<(() => void) | null>(null);
   const pointerDownTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focus = useRef<(() => void) | null>(null);
-  useEffect(
-    () => () => {
+  const lastPrefetchScopeRef = useRef<{
+    key: string;
+    prefetch: SidebarPrefetch;
+    threadPrefetch: SidebarThreadPrefetch;
+  } | null>(null);
+  useEffect(() => {
+    lastPrefetchScopeRef.current = { key, prefetch, threadPrefetch };
+    return () => {
       pointer.current?.();
       focus.current?.();
       if (pointerDownTimer.current !== null) {
@@ -804,9 +791,8 @@ function useSidebarPrefetchIntent(
       }
       pointerDown.current?.();
       pointerDown.current = null;
-    },
-    [key, prefetch, threadPrefetch],
-  );
+    };
+  }, [key, prefetch, threadPrefetch]);
   return {
     onPointerEnter: (event: ReactPointerEvent) => {
       if (event.pointerType !== "mouse" || event.buttons !== 0) return;
@@ -1055,9 +1041,7 @@ function SidebarThreadTooltip({
           >
             <CircleAlertIcon className="size-3 shrink-0 stroke-current" />
             <div className="min-w-0 truncate">
-              {thread.runtime.lastErrorClass === "usage_limit"
-                ? "Usage limit reached"
-                : "Error occurred"}
+              {thread.runtime.lastErrorClass === "usage_limit" ? "Usage limit reached" : "Failed"}
             </div>
           </div>
         ) : null}
@@ -1116,7 +1100,9 @@ function SnoozeMenuButton(props: {
             }}
           >
             {preset.label}
-            <MenuShortcut>{preset.whenLabel}</MenuShortcut>
+            <span className="ms-auto text-xs text-muted-foreground tabular-nums">
+              {preset.whenLabel}
+            </span>
           </MenuItem>
         ))}
         <MenuSeparator />
@@ -1144,24 +1130,57 @@ type SortableThreadRowBag = Pick<
   "listeners" | "setNodeRef" | "transform" | "transition" | "isDragging"
 >;
 
-function SortableThreadRow(props: {
-  id: string;
-  disabled: boolean;
-  contextDrag: boolean;
-  environmentId: EnvironmentId;
-  children: (bag: SortableThreadRowBag) => ReactNode;
-}) {
-  const canOperateThread = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+/** What a row shows that the list works out for all its rows at once. */
+interface SidebarRowFacts {
+  readonly presentation: SessionBoxPresentation | undefined;
+  readonly jumpLabel: string | null;
+  readonly wokeAt: string | null;
+  readonly snoozeWakeLabelText: string | null;
+}
+
+type RenderThreadRow = (
+  thread: EnvironmentThreadShell,
+  section: SidebarSection | "archived",
+  facts: SidebarRowFacts,
+  sortable?: SortableThreadRowBag,
+  box?: SessionBoxPresentation,
+  searchOption?: SidebarRowSearchOption,
+) => ReactNode;
+
+/**
+ * A row's place in the drag order. While agents work the list updates several times a second for
+ * one chat or none in it, so each fact is its own prop and only the rows it changed for redraw.
+ */
+const SortableThreadRow = memo(function SortableThreadRow(
+  props: {
+    id: string;
+    disabled: boolean;
+    /** Drags wait while another chat's action is on its way, in every row at once. */
+    paused: boolean;
+    contextDrag: boolean;
+    thread: EnvironmentThreadShell;
+    section: SidebarSection;
+    render: RenderThreadRow;
+  } & SidebarRowFacts,
+) {
+  const canOperateThread = useEnvironmentScope(
+    props.thread.environmentId,
+    AuthOrchestrationOperateScope,
+  );
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: props.id,
     disabled: { draggable: props.disabled || !canOperateThread },
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
+  // Disabling dnd-kit's draggable drops its listeners, so a pause would rerender every
+  // memoized row, and again when it ends. The listeners stay and ignore the press instead.
+  const isPaused = useStableCallback(() => props.paused);
+  const rowListeners = useMemo(() => pausableListeners(listeners, isPaused), [listeners, isPaused]);
   // dnd-kit memoizes each field but not the bag, so the memoized row would
   // rerender on every shell update without this.
   const bag = useMemo(
     () => ({
-      listeners,
+      listeners: rowListeners,
       setNodeRef,
       transform: props.contextDrag ? null : transform,
       // The lifted row normally follows the pointer without a transition.
@@ -1169,10 +1188,16 @@ function SortableThreadRow(props: {
       transition: props.contextDrag && isDragging ? "transform 150ms ease-out" : transition,
       isDragging: isDragging && !props.contextDrag,
     }),
-    [listeners, setNodeRef, transform, transition, isDragging, props.contextDrag],
+    [rowListeners, setNodeRef, transform, transition, isDragging, props.contextDrag],
   );
-  return props.children(bag);
-}
+  const { presentation, jumpLabel, wokeAt, snoozeWakeLabelText } = props;
+  return props.render(
+    props.thread,
+    props.section,
+    { presentation, jumpLabel, wokeAt, snoozeWakeLabelText },
+    bag,
+  );
+});
 
 // Unsent work shares one look: the new-thread draft rows and thread rows
 // with unsent composer text both use this tint and pen so they read alike.
@@ -1273,7 +1298,7 @@ function SidebarDragBoundary(props: {
           data-sidebar-section-head=""
           className={cn(
             "flex h-full items-end px-2 pb-1.25 text-2xs font-semibold tracking-wide transition-colors motion-reduce:transition-none",
-            props.isDropTarget ? "text-primary" : "text-muted-foreground/60",
+            props.isDropTarget ? "text-primary" : "text-muted-foreground",
           )}
         >
           {props.head}
@@ -1347,9 +1372,7 @@ function SidebarSectionHeader(props: {
         data-testid={`sidebar-${shelf}-shelf-toggle`}
         accessory={
           count !== null ? (
-            <span className="font-normal text-sidebar-muted-foreground/80 tabular-nums">
-              {count}
-            </span>
+            <span className="font-normal text-sidebar-muted-foreground tabular-nums">{count}</span>
           ) : null
         }
       >
@@ -1646,6 +1669,18 @@ const dropVerbBadge: Record<SidebarDropVerb, ReactNode> = {
   ),
 };
 
+interface SidebarRowSearchOption {
+  readonly id: string;
+  readonly index: number;
+  readonly count: number;
+  readonly highlighted: boolean;
+  /** The search words, marked in the title; empty for a filter alone. */
+  readonly query: string;
+  readonly match: EnvironmentThreadSearchMatch | null;
+  readonly onHighlight: () => void;
+  readonly onSelect: () => void;
+}
+
 const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   thread: SidebarThreadSummary;
   /** What an idle chat has out ("Waiting on 2 monitors", "Next run 5:00 AM"), under its title. */
@@ -1731,6 +1766,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     threadKey: string,
     snapshot: ThreadChangeRequestSnapshot | null,
   ) => void;
+  /** In the filter and search list the row is an option of the listbox the search box drives. */
+  searchOption?: SidebarRowSearchOption | undefined;
 }) {
   const {
     isRenaming,
@@ -1753,6 +1790,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     onUnpin,
     readOpensPullRequestsInRightPanel,
     renamingTitle,
+    searchOption,
     thread,
     variant,
     variantAction,
@@ -1764,6 +1802,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     [thread.environmentId, thread.id],
   );
   const threadKey = scopedThreadKey(threadRef);
+  const hasChatWindow = useHasChatWindow(threadRef);
   const prefetchIntent = useSidebarPrefetchIntent(
     threadKey,
     props.prefetch,
@@ -1832,7 +1871,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const isUnread =
     (variant !== "discord" || !props.isActive) &&
     sidebarThreadIsUnread(thread, localLastVisitedAt, variant === "discord");
-  const rawStatus = resolveSidebarThreadStatus(thread);
+  const pause =
+    thread.source.limitRecovery?.autoResume &&
+    thread.source.limitRecovery.runId === thread.source.latestRunId
+      ? thread.source.limitRecovery.delegated
+      : undefined;
+  const rawStatus = pause ? "ready" : resolveSidebarThreadStatus(thread);
   const connection = useAtomValue(environmentPresentations.presentationAtom(thread.environmentId));
   const status = resolveSidebarDisplayStatus(rawStatus, connection?.connection.phase);
   const connectionStatus =
@@ -1856,12 +1900,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // A real picture (found logo or upload) wins; otherwise the chat's painting. A chat set
   // to no picture shows neither; "Paintings only" keeps the original paintings.
   const hidesPicture = appearance.picture.kind === "none";
-  const pictureAt = (size: number, showBadge = true) =>
-    paint === undefined || hidesPicture ? null : look.picture && rowLook !== "classic" ? (
-      <SessionAvatar picture={look.picture} size={size} />
-    ) : (
-      <SessionBoxPainting box={paint} size={size} showBadge={showBadge} />
-    );
+  const pictureAt = (size: number, showBadge = true) => (
+    <ChatRowPicture appearance={appearance} paint={paint} size={size} showBadge={showBadge} />
+  );
   // A list row's picture carries no status badge, so the states that want the owner keep
   // their mark beside the label: the working ring and the question marks. The rest of a
   // painted row's statuses are words alone, as in the mock.
@@ -2115,6 +2156,38 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     },
     [isRenaming, onStartRename, thread.title, threadRef],
   );
+  // How the row is pressed. A search option keeps focus in the search box, which owns the
+  // keys (aria-activedescendant): a focused row would lose focus as the results close, and
+  // its recovery scrolls the list away from the opened chat.
+  const rowPress = searchOption
+    ? {
+        id: searchOption.id,
+        role: "option",
+        tabIndex: -1,
+        "aria-selected": searchOption.highlighted,
+        "aria-posinset": searchOption.index + 1,
+        "aria-setsize": searchOption.count,
+        onMouseMove: searchOption.onHighlight,
+        onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+          prefetchIntent.onPointerDown(event);
+          event.preventDefault();
+        },
+        onClick: searchOption.onSelect,
+      }
+    : {
+        role: "button",
+        tabIndex: 0,
+        onClick: handleClick,
+        onDoubleClick: handleDoubleClick,
+        onKeyDown: handleKeyDown,
+      };
+  const searchExcerpt =
+    searchOption?.match && !privacy && threadSearchMatchHasExcerpt(searchOption.match) ? (
+      <ThreadSearchMatchExcerpt
+        compact
+        match={{ ...searchOption.match, query: searchOption.query }}
+      />
+    ) : null;
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const fileDropHandlers = useMemo(
     () =>
@@ -2233,9 +2306,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // hover actions, and the effect clears the raw state so the popover
   // doesn't resurrect if the button later remounts.
   const snoozeMenuOpen = snoozeMenuOpenRaw && showSnoozeButton;
-  useEffect(() => {
-    if (!showSnoozeButton) setSnoozeMenuOpen(false);
-  }, [showSnoozeButton]);
+  if (!showSnoozeButton && snoozeMenuOpenRaw) {
+    setSnoozeMenuOpen(false);
+  }
   const handlePrClick = useCallback(
     (event: ReactMouseEvent<HTMLElement>, targetUrl?: string) => {
       const url = targetUrl ?? pr?.url ?? currentLinkedPr?.url;
@@ -2283,6 +2356,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       !props.sortable?.isDragging && "active:scale-[0.99] motion-reduce:active:scale-100",
       isFileDragOver && "ring-1 ring-inset ring-primary/70",
       isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
+      // The search result the arrow keys are on.
+      searchOption?.highlighted && !props.isActive && "bg-sidebar-row-hover",
       // The lifted row is an opaque card so the rows beneath it never show
       // through. The row tint is translucent in dark themes and the pointer
       // keeps the hover color applied, so both the tint and the solid sidebar
@@ -2379,12 +2454,22 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       ? waitingChatProgress(thread.pendingBackgroundTasks, progressAt)
       : null;
   const progress =
-    quietMinutes !== null ? `Command quiet for ${quietMinutes} min` : (background?.line ?? "");
+    !privacy && pause
+      ? subagentUsageLimitStatusLine(pause)
+      : quietMinutes !== null
+        ? antigravityCommandWaitLine(quietMinutes)
+        : (background?.line ?? "");
+  const shownStatus = question || progress || (topStatus?.label ?? (isUnread ? "Unread" : null));
+  const mutedLabel = thread.notificationsMuted ? "Notifications muted" : null;
+  // Kept out of the call below: the React Compiler can't take a condition inside its ||.
+  const rowStatusLabel =
+    shownStatus && mutedLabel ? `${shownStatus}, ${mutedLabel}` : shownStatus || mutedLabel;
   const accessibility = resolveSidebarRowAccessibility({
     title: privateLabel("Chat", thread.id, thread.title),
     // The row's label replaces its contents for screen readers, so the
     // unread dot's own "Unread" label is never read; carry it here.
-    statusLabel: question || progress || (topStatus?.label ?? (isUnread ? "Unread" : null)),
+    // The mute mark's label is lost the same way.
+    statusLabel: rowStatusLabel,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -2463,7 +2548,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     !shownBranch &&
     !showsScratchMachine &&
     diff === null &&
-    !showsPullRequest;
+    !showsPullRequest &&
+    // A search result keeps a line under its title for what matched.
+    !searchOption?.query;
   // A lone Settle (28px) fits inside the time's slot (at least 32px), so the title stays whole.
   const settleFitsStatusSlot =
     placement.titleEnd === "time" &&
@@ -2529,7 +2616,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       )}
       style={{ "--title-fade-reach": `${titleFadeReach}px` } as CSSProperties}
     >
-      {privateLabel("Chat", thread.id, thread.title)}
+      {searchOption?.query && !privacy ? (
+        <HighlightedSearchText
+          text={displayThreadTitle(thread.title)}
+          query={searchOption.query}
+          correction={searchOption.match?.titleCorrection}
+        />
+      ) : (
+        privateLabel("Chat", thread.id, thread.title)
+      )}
     </span>
   );
   const title =
@@ -2584,6 +2679,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       onOpenPullRequest={handlePrClick}
     />
   ) : null;
+  // A search for a pull request names the one that matched, when the row shows none.
+  const searchPrNumber =
+    searchOption?.query && !showsPullRequest ? (
+      <ThreadSearchPullRequestNumber
+        thread={thread}
+        query={searchOption.query}
+        enabled={leaseLiveStatus}
+        settled={variant === "slim"}
+      />
+    ) : null;
   const processStatusIcons = rowDetails.activity ? (
     <>
       <ThreadTerminalStatusButton
@@ -2612,6 +2717,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       <TooltipPopup side="top">Unsent draft</TooltipPopup>
     </Tooltip>
   ) : null;
+  const rowMarks =
+    thread.notificationsMuted || hasChatWindow ? (
+      <>
+        {thread.notificationsMuted ? <ThreadMutedMark /> : null}
+        {hasChatWindow ? <ChatWindowMark threadRef={threadRef} /> : null}
+      </>
+    ) : null;
   const showPin =
     props.isPinned && (!sortable?.isDragging || (props.dragOverPinned && props.dropVerb === null));
   const canUnpin = showPin && props.pinningSupported && canOperateThread && !sortable?.isDragging;
@@ -2661,6 +2773,17 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     )
   ) : null;
 
+  // The agent's logo ends picture cards and compact rows alike.
+  const agentLogo = rowDetails.agent ? (
+    <span aria-hidden data-row-agent className="pointer-events-none inline-flex shrink-0">
+      <ChatAgentLogo
+        thread={thread}
+        providerEntryByInstanceId={props.providerEntryByInstanceId}
+        column
+      />
+    </span>
+  ) : null;
+
   if (variant === "box" && box) {
     return (
       <li data-thread-item={threadKey} {...(fileDropHandlers ?? {})} className="list-none">
@@ -2699,7 +2822,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               isSelected={isSelected}
               isPinned={props.isPinned}
               machineLabel={isRemote ? props.environmentLabel : null}
-              accessory={draftIndicator}
+              accessory={
+                draftIndicator || rowMarks ? (
+                  <>
+                    {draftIndicator}
+                    {rowMarks}
+                  </>
+                ) : null
+              }
             />
             {isRenaming && canOperateThread && !privacy ? (
               <div className="absolute inset-x-1 bottom-1 flex">{title}</div>
@@ -2721,6 +2851,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     return (
       <li
         data-thread-item={threadKey}
+        role={searchOption ? "presentation" : undefined}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className="dc-channel-item list-none [content-visibility:auto] [contain-intrinsic-size:auto_34px]"
@@ -2733,17 +2864,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 {...prefetchIntent}
                 data-sidebar-thread-row
                 data-sidebar-pending={props.isPending || undefined}
-                role="button"
-                tabIndex={0}
+                {...rowPress}
                 aria-label={`${accessibility.label}${count ? `, ${count} need you` : ""}`}
                 aria-current={accessibility.current}
-                data-selected={props.isActive || isSelected}
+                data-selected={props.isActive || isSelected || searchOption?.highlighted}
                 aria-busy={props.isPending || undefined}
                 data-unread={isUnread}
                 className="dc-channel-row group/sidebar-row"
-                onClick={handleClick}
-                onDoubleClick={handleDoubleClick}
-                onKeyDown={handleKeyDown}
                 onContextMenu={handleContextMenu}
               />
             }
@@ -2762,6 +2889,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               </span>
             ) : null}
             {draftIndicator}
+            {rowMarks}
             {props.isPinned ? <PinIcon aria-label="Pinned" size={12} /> : null}
             {count > 0 ? (
               <span className="dc-channel-badge" aria-label={`${count} need you`}>
@@ -2828,6 +2956,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     return (
       <li
         data-thread-item={threadKey}
+        role={searchOption ? "presentation" : undefined}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
@@ -2844,16 +2973,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 {...prefetchIntent}
                 data-sidebar-thread-row
                 data-sidebar-pending={props.isPending || undefined}
-                role="button"
-                tabIndex={0}
+                {...rowPress}
                 aria-label={accessibility.label}
                 aria-current={accessibility.current}
                 data-testid="sidebar-row-slim"
                 aria-busy={isRegeneratingTitle || props.isPending || undefined}
-                className={cn(rowSurfaceClassName(false), "flex h-9 items-center gap-2.5 px-2.5")}
-                onClick={handleClick}
-                onDoubleClick={handleDoubleClick}
-                onKeyDown={handleKeyDown}
+                className={cn(
+                  rowSurfaceClassName(false),
+                  "flex items-center gap-2.5 px-2.5",
+                  searchExcerpt ? "min-h-9 py-1" : "h-9",
+                )}
                 onContextMenu={handleContextMenu}
               />
             }
@@ -2868,7 +2997,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             ) : null}
             {draftIndicator}
             {unreadDot}
-            {title}
+            {searchExcerpt ? (
+              <span className="flex min-w-0 flex-1 flex-col">
+                {title}
+                {searchExcerpt}
+              </span>
+            ) : (
+              title
+            )}
+            {rowMarks}
             {pinIndicator}
             {processStatusIcons}
             {isRegeneratingTitle ? (
@@ -2876,6 +3013,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 Regenerating title
               </span>
             ) : null}
+            {searchPrNumber}
             {/* The PR badge stays outside the hover-fading slot: it must
               remain visible AND clickable while the row is hovered. Only
               the time/jump label yields to the settle affordance. */}
@@ -2992,6 +3130,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 )}
               </span>
             )}
+            {agentLogo}
             {props.sweepAction !== null ? dragDestination : null}
             {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
           </TooltipTrigger>
@@ -3017,23 +3156,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         </span>
       ) : null}
       {rowDetails.agent && !agentColumn ? (
-        <SidebarProviderStack
+        <ChatAgentLogo
           thread={thread}
           providerEntryByInstanceId={props.providerEntryByInstanceId}
         />
       ) : null}
     </span>
   );
-  const agentMark =
-    agentColumn && rowDetails.agent ? (
-      <span aria-hidden data-row-agent className="pointer-events-none inline-flex shrink-0">
-        <SidebarProviderStack
-          thread={thread}
-          providerEntryByInstanceId={props.providerEntryByInstanceId}
-          column
-        />
-      </span>
-    ) : null;
+  const agentMark = agentColumn ? agentLogo : null;
   // The time under the title: after the state ("Failed · 5m"), or leading the line on a quiet
   // chat ("37m · branch"). A question already says what is needed, so it goes without.
   // A quiet chat says what its agent last said, as on the phone.
@@ -3043,29 +3173,31 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       : null;
   const idleDetailFollows =
     !stateBelow &&
-    ((leadsWithWorkflow && workflowLead !== null) ||
+    (searchExcerpt !== null ||
+      (leadsWithWorkflow && workflowLead !== null) ||
       Boolean(detailLine) ||
       Boolean(idleReply) ||
       Boolean(shownBranch) ||
       showsScratchMachine);
+  // Its own item of the line, so the gap is the same on both sides of every dot.
+  const lineDot = (
+    <span aria-hidden className="shrink-0">
+      ·
+    </span>
+  );
   const timeUnderTitle =
     timeBelow && !question ? (
-      <>
-        {stateBelow && !sortable?.isDragging ? (
-          <span aria-hidden className="shrink-0">
-            ·
-          </span>
-        ) : null}
+      <span className="flex shrink-0 items-center gap-1.5">
+        {stateBelow && !sortable?.isDragging ? lineDot : null}
         <span data-row-time className="shrink-0 tabular-nums">
           <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} spelled />
         </span>
-        {idleDetailFollows ? (
-          <span aria-hidden className="shrink-0">
-            ·
-          </span>
-        ) : null}
-      </>
+      </span>
     ) : null;
+  // A detail brings its own dot, so where neither fits no dot is left behind.
+  const idleDot = timeUnderTitle !== null && idleDetailFollows ? lineDot : null;
+  const detailDot = idleDot ?? (stateBelow && !progressAsStatus ? lineDot : null);
+  const detailClassName = "flex min-w-10 flex-1 items-center gap-1.5";
   // A painted row's picture carries no badge; with chat backgrounds on, the states that want
   // the owner keep their mark (see showsStatusMark).
   const statusMark = (icon: NonNullable<typeof topStatus>["icon"]) =>
@@ -3151,7 +3283,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         <TooltipPopup side="top">Dismiss Woke notification</TooltipPopup>
       </Tooltip>
     ) : placement.titleEnd === "time" && !timeBelow ? (
-      <span data-row-time className="font-medium text-muted-foreground/75">
+      <span data-row-time className="font-medium text-muted-foreground">
         <SidebarThreadTime timestamp={sidebarSessionActivityAt(thread)} />
       </span>
     ) : null;
@@ -3268,6 +3400,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   return (
     <li
       data-thread-item={threadKey}
+      role={searchOption ? "presentation" : undefined}
       {...sortableRootProps}
       {...(fileDropHandlers ?? {})}
       className={cn(
@@ -3284,17 +3417,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               {...prefetchIntent}
               data-sidebar-thread-row
               data-sidebar-pending={props.isPending || undefined}
-              role="button"
-              tabIndex={0}
+              {...rowPress}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid="sidebar-row-card"
               data-sidebar-row-card=""
               aria-busy={isRegeneratingTitle || props.isPending || undefined}
               className={cn(rowSurfaceClassName(true), "rounded-xl")}
-              onClick={handleClick}
-              onDoubleClick={handleDoubleClick}
-              onKeyDown={handleKeyDown}
               onContextMenu={handleContextMenu}
             />
           }
@@ -3335,6 +3464,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       </div>
                       <div className="clear-right float-right ms-1.5 flex h-4.75 items-center gap-1.5 text-secondary-label text-xs">
                         {processStatusIcons}
+                        {rowMarks}
                         {trailingIcons}
                       </div>
                       {title}
@@ -3361,89 +3491,109 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 <div
                   className={cn(
                     "flex min-w-0 items-center gap-1.5 text-xs",
-                    props.paint
-                      ? "mt-px h-4 text-muted-foreground/75"
-                      : "mt-0.5 text-secondary-label",
+                    props.paint ? "mt-px h-4 text-muted-foreground" : "mt-0.5 text-secondary-label",
                   )}
                 >
-                  {thread.source.comparison ? (
-                    <span className="shrink-0 text-muted-foreground">
-                      {thread.source.comparison.threadIds.length} models
-                    </span>
-                  ) : null}
-                  {progressAsStatus ? (
-                    <span className="sr-only" role="status">
-                      {topStatus.label}
-                    </span>
-                  ) : stateBelow && !question && !sortable?.isDragging ? (
-                    <span className="flex min-w-0 shrink-0 items-center tabular-nums">
-                      {stateLabel}
-                    </span>
-                  ) : null}
-                  {timeUnderTitle}
-                  {question && topStatus !== null ? (
-                    // The question says what is needed, so it stands in for "Needs you", in the
-                    // same amber, as on the phone.
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={<span />}
-                        className={cn(
-                          "flex min-w-0 flex-1 items-center gap-1",
-                          topStatus.className,
-                        )}
-                      >
-                        {statusMark(topStatus.icon)}
-                        <span role="status" className="min-w-0 truncate">
+                  {/* The state, time and detail share one line. What does not fit wraps to a
+                  second line this box cuts off, so nothing runs under the agent's logo. */}
+                  <span className="flex h-4 min-w-0 flex-1 flex-wrap content-start items-center gap-1.5 overflow-clip [overflow-clip-margin:4px]">
+                    {thread.source.comparison ? (
+                      <span className="shrink-0 text-muted-foreground">
+                        {thread.source.comparison.threadIds.length} models
+                      </span>
+                    ) : null}
+                    {progressAsStatus ? (
+                      <span className="sr-only" role="status">
+                        {topStatus.label}
+                      </span>
+                    ) : stateBelow && !question && !sortable?.isDragging ? (
+                      <span className="flex min-w-0 shrink-0 items-center tabular-nums">
+                        {stateLabel}
+                      </span>
+                    ) : null}
+                    {timeUnderTitle}
+                    {question && topStatus !== null ? (
+                      // The question says what is needed, so it stands in for "Needs you", in the
+                      // same amber, as on the phone.
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={<span />}
+                          className={cn(
+                            "flex min-w-0 flex-1 items-center gap-1",
+                            topStatus.className,
+                          )}
+                        >
+                          {statusMark(topStatus.icon)}
+                          <span role="status" className="min-w-0 truncate">
+                            {question}
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipPopup side="right" className="max-w-72 break-words">
                           {question}
+                        </TooltipPopup>
+                      </Tooltip>
+                    ) : searchExcerpt ? (
+                      // What matched the search, where a quiet chat says what its agent last said.
+                      <span className={detailClassName}>
+                        {detailDot}
+                        {searchExcerpt}
+                      </span>
+                    ) : leadsWithWorkflow && workflowLead !== null ? (
+                      <span className={detailClassName}>
+                        {idleDot}
+                        <WorkflowLeadLine summary={workflowLead} />
+                      </span>
+                    ) : progressAsStatus && background?.taskId === null ? (
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="min-w-0 truncate">{background.label}</span>
+                        {background.elapsed ? (
+                          <>
+                            {lineDot}
+                            <span className="shrink-0 tabular-nums">{background.elapsed}</span>
+                          </>
+                        ) : null}
+                      </span>
+                    ) : detailLine ? (
+                      <span className={detailClassName}>
+                        {detailDot}
+                        <span className="min-w-0 truncate">
+                          {stateBelow && stateLabel !== null && topStatus?.icon === "waiting"
+                            ? waitDetailAfterWaitingState(detailLine)
+                            : detailLine}
                         </span>
-                      </TooltipTrigger>
-                      <TooltipPopup side="right" className="max-w-72 break-words">
-                        {question}
-                      </TooltipPopup>
-                    </Tooltip>
-                  ) : leadsWithWorkflow && workflowLead !== null ? (
-                    <WorkflowLeadLine summary={workflowLead} />
-                  ) : progressAsStatus && background?.taskId === null ? (
-                    <span className="flex min-w-0 flex-1 items-center gap-1">
-                      <span className="min-w-0 truncate">{background.label}</span>
-                      {background.elapsed ? (
-                        <span className="shrink-0 tabular-nums">· {background.elapsed}</span>
-                      ) : null}
-                    </span>
-                  ) : detailLine ? (
-                    <span className="min-w-0 flex-1 truncate">
-                      {stateBelow && !progressAsStatus ? "· " : null}
-                      {stateBelow && stateLabel !== null && topStatus?.icon === "waiting"
-                        ? waitDetailAfterWaitingState(detailLine)
-                        : detailLine}
-                    </span>
-                  ) : idleReply ? (
-                    <span className="min-w-0 flex-1 truncate">{idleReply}</span>
-                  ) : shownBranch && !stateBelow ? (
-                    <>
-                      <ThreadWorktreeIndicator thread={checkoutThread} />
-                      <span className="flex min-w-0 flex-1 text-muted-foreground/40">
-                        <MiddleTruncate
-                          value={privateLabel("Branch", thread.id, shownBranch)}
-                          showTitle={false}
+                      </span>
+                    ) : idleReply ? (
+                      <span className={detailClassName}>
+                        {idleDot}
+                        <span className="min-w-0 truncate">{idleReply}</span>
+                      </span>
+                    ) : shownBranch && !stateBelow ? (
+                      <span className={detailClassName}>
+                        {idleDot}
+                        <ThreadWorktreeIndicator thread={checkoutThread} />
+                        <span className="flex min-w-0 flex-1 text-muted-foreground">
+                          <MiddleTruncate
+                            value={privateLabel("Branch", thread.id, shownBranch)}
+                            showTitle={false}
+                          />
+                        </span>
+                      </span>
+                    ) : showsScratchMachine && !stateBelow ? (
+                      <span className={detailClassName}>
+                        {idleDot}
+                        <EnvironmentMachineIcon
+                          aria-hidden
+                          kind={props.environmentMachine}
+                          className="size-3 shrink-0 text-muted-foreground/40"
                         />
+                        <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                          {props.scratchMachineLabel}
+                        </span>
                       </span>
-                    </>
-                  ) : showsScratchMachine && !stateBelow ? (
-                    <>
-                      <EnvironmentMachineIcon
-                        aria-hidden
-                        kind={props.environmentMachine}
-                        className="size-3 shrink-0 text-muted-foreground/40"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground/40">
-                        {props.scratchMachineLabel}
-                      </span>
-                    </>
-                  ) : (
-                    <span className="flex-1" />
-                  )}
+                    ) : null}
+                  </span>
                   {question ? null : processStatusIcons}
+                  {question ? null : searchPrNumber}
                   {question ? null : prBadge}
                   {!question && diff ? (
                     <span className="shrink-0 font-mono">
@@ -3455,6 +3605,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                       </span>
                     </span>
                   ) : null}
+                  {rowMarks}
                   {trailingIcons}
                 </div>
               )}
@@ -3477,238 +3628,6 @@ function latestRunDiff(
   void thread;
   return null;
 }
-
-const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
-  isSettled: boolean;
-  thread: SidebarThreadSummary;
-  prefetch: SidebarPrefetch;
-  threadPrefetch: SidebarThreadPrefetch;
-  project: EnvironmentProject | null;
-  projectDisplayName: string | null;
-  environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
-  providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
-  isHighlighted: boolean;
-  isRouteActive: boolean;
-  resultId: string;
-  resultIndex: number;
-  resultCount: number;
-  searchMatch: EnvironmentThreadSearchMatch | null;
-  searchQuery: string;
-  onHighlight: () => void;
-  onSelect: () => void;
-  onFileDropThreads: (threadRef: ScopedThreadRef, files: File[]) => void;
-}) {
-  const { thread } = props;
-  const privateLabel = usePrivacyLabel();
-  const privacy = usePrivacyMode();
-  const attentionStatus = resolveSidebarThreadStatus(thread);
-  const attentionLabel = sidebarThreadAttentionLabel(thread);
-  const attentionToneClassName =
-    attentionStatus === "input"
-      ? "text-attention-foreground"
-      : attentionStatus === "failed"
-        ? "text-error-foreground"
-        : "text-warning-foreground";
-  const accessibility = resolveSidebarRowAccessibility({
-    title: privateLabel("Chat", thread.id, thread.title),
-    statusLabel: attentionLabel,
-    projectDisplayName: props.projectDisplayName,
-    isActive: props.isRouteActive,
-  });
-  const threadRef = useMemo(
-    () => scopeThreadRef(thread.environmentId, thread.id),
-    [thread.environmentId, thread.id],
-  );
-  const localLastVisitedAt = useUiStateStore(
-    (state) => state.threadLastVisitedAtById[scopedThreadKey(threadRef)],
-  );
-  // A failure the user has already opened keeps its label without the color.
-  const nowMs = useNowMinuteMs();
-  const attentionAsks = sidebarThreadNeedsYou(thread, localLastVisitedAt, nowMs);
-  const prefetchIntent = useSidebarPrefetchIntent(
-    scopedThreadKey(threadRef),
-    props.prefetch,
-    props.threadPrefetch,
-    sidebarPrefetchRevision(thread),
-    props.isRouteActive,
-  );
-  const { leaseLiveStatus, rowRef } = useSidebarRowSubscriptionLease(
-    props.isHighlighted || props.isRouteActive,
-  );
-  // Same details tooltip as the regular rows: a search hit is still a thread,
-  // and the hover card is how you disambiguate identically-titled results.
-  const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
-  const gitStatus = useEnvironmentQuery(
-    leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null) && gitCwd !== null
-      ? vcsEnvironment.status({
-          environmentId: thread.environmentId,
-          input: { cwd: gitCwd, includeRemote: false },
-        })
-      : null,
-  );
-  const visibleGitStatus = useRetainedValue(
-    JSON.stringify([thread.environmentId, gitCwd]),
-    gitStatus.data,
-  );
-  const checkoutThread = withoutRemovedCheckout(thread, visibleGitStatus);
-  const branchMismatch = resolveLocalCheckoutBranchMismatch({
-    effectiveEnvMode: thread.worktreePath === null ? "local" : "worktree",
-    activeWorktreePath: thread.worktreePath,
-    activeThreadBranch: thread.branch,
-    currentGitBranch: visibleGitStatus?.refName ?? null,
-  });
-  const modelInstanceId = thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;
-  const providerEntry = props.providerEntryByInstanceId.get(modelInstanceId) ?? null;
-  const showInstanceBadge =
-    providerEntry !== null &&
-    shouldShowInstanceBadge(providerEntry, props.providerEntryByInstanceId.values());
-  const selectedModel = providerEntry?.models.find(
-    (model) => model.slug === thread.modelSelection.model,
-  );
-  const modelLabel = selectedModel
-    ? getTriggerDisplayModelLabel(selectedModel)
-    : thread.modelSelection.model;
-  const runningTerminalIds = useThreadRunningTerminalIds({
-    environmentId: thread.environmentId,
-    threadId: thread.id,
-  });
-  const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds);
-  const [isFileDragOver, setIsFileDragOver] = useState(false);
-  // Read here, not as `props.onFileDropThreads(...)` in the memo: the React Compiler takes that
-  // call to depend on all of `props`, cannot keep the memo, and skips this row.
-  const { onFileDropThreads } = props;
-  const fileDropHandlers = useMemo(
-    () =>
-      makeWorkspaceFileDropHandlers({
-        setDragActive: setIsFileDragOver,
-        addFiles: (files) => {
-          onFileDropThreads(threadRef, files);
-        },
-        addFolders: () => {},
-      }),
-    [onFileDropThreads, threadRef],
-  );
-  useEffect(() => {
-    if (!isFileDragOver) return;
-    const clearFileDrag = () => setIsFileDragOver(false);
-    window.addEventListener("dragend", clearFileDrag);
-    return () => window.removeEventListener("dragend", clearFileDrag);
-  }, [isFileDragOver]);
-  return (
-    <li role="presentation" className="list-none" {...fileDropHandlers}>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <button
-              ref={rowRef}
-              {...prefetchIntent}
-              id={props.resultId}
-              type="button"
-              role="option"
-              // aria-activedescendant options: focus stays on the search input,
-              // which owns all keyboard interaction for the listbox.
-              tabIndex={-1}
-              aria-selected={props.isHighlighted}
-              aria-posinset={props.resultIndex + 1}
-              aria-setsize={props.resultCount}
-              aria-current={accessibility.current}
-              aria-describedby={`${props.resultId}-pr`}
-              aria-label={accessibility.label}
-              onMouseMove={props.onHighlight}
-              // Focus stays in the search box, as for Enter. A focused result would lose focus as
-              // the results close, and its recovery scrolls the list away from the opened thread.
-              onPointerDown={(event) => {
-                prefetchIntent.onPointerDown(event);
-                event.preventDefault();
-              }}
-              onClick={props.onSelect}
-              className={cn(
-                "group/sidebar-row group/v2-row flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1 text-left text-sm outline-none",
-                props.isHighlighted || props.isRouteActive
-                  ? "bg-sidebar-row-active text-sidebar-foreground"
-                  : "text-sidebar-foreground hover:bg-sidebar-row-hover",
-                isFileDragOver && "ring-1 ring-inset ring-primary/70",
-                isFileDragOver && !props.isRouteActive && "bg-sidebar-row-hover",
-              )}
-            />
-          }
-        >
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="flex min-w-0 items-center gap-2.5">
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-foreground",
-                  thread.titleRegeneration != null && "opacity-55",
-                )}
-              >
-                {privacy || !props.searchQuery ? (
-                  privateLabel("Chat", thread.id, thread.title)
-                ) : (
-                  <HighlightedSearchText
-                    text={displayThreadTitle(thread.title)}
-                    query={props.searchQuery}
-                    correction={props.searchMatch?.titleCorrection}
-                  />
-                )}
-              </span>
-              <span id={`${props.resultId}-pr`} className="contents">
-                <ThreadSearchPullRequestNumber
-                  thread={thread}
-                  query={props.searchQuery}
-                  enabled={leaseLiveStatus}
-                  settled={props.isSettled}
-                />
-              </span>
-              <span className="w-8 shrink-0 text-right text-xs text-secondary-label tabular-nums">
-                {threadTimeLabel(thread, nowMs)}
-              </span>
-            </span>
-            {thread.source.comparison ? (
-              <span className="text-2xs text-muted-foreground">
-                {thread.source.comparison.threadIds.length} models
-              </span>
-            ) : null}
-            {attentionLabel ? (
-              <span
-                className={cn(
-                  "text-2xs",
-                  attentionAsks ? attentionToneClassName : "text-muted-foreground",
-                )}
-              >
-                {attentionLabel}
-              </span>
-            ) : null}
-            {props.searchMatch && !privacy ? (
-              <ThreadSearchMatchExcerpt
-                match={{
-                  ...props.searchMatch,
-                  query: props.searchQuery,
-                }}
-              />
-            ) : null}
-          </span>
-        </TooltipTrigger>
-        <SidebarThreadTooltip
-          thread={checkoutThread}
-          prefetch={props.prefetch}
-          project={props.project}
-          projectDisplayName={props.projectDisplayName}
-          environmentLabel={props.environmentLabel}
-          environmentMachine={props.environmentMachine}
-          providerEntry={providerEntry}
-          providerEntryByInstanceId={props.providerEntryByInstanceId}
-          showInstanceBadge={showInstanceBadge}
-          modelInstanceId={modelInstanceId}
-          modelLabel={modelLabel}
-          branchMismatch={branchMismatch}
-          terminalStatus={terminalStatus}
-          terminalProcessCount={runningTerminalIds.length}
-        />
-      </Tooltip>
-    </li>
-  );
-});
 
 async function runWithThreadKeyGuard<T>(
   inFlight: Set<string>,
@@ -3751,6 +3670,8 @@ function parseSidebarChatTabCatalog(
   >;
   return entries.flatMap(([environmentId, tabs]) => tabs.map((tab) => ({ environmentId, tab })));
 }
+
+const DiscordCollapsedCategoriesSchema = Schema.Array(Schema.String);
 
 /** Memoized: the layout around it re-renders on every navigation. */
 export default memo(function Sidebar() {
@@ -3803,9 +3724,9 @@ export default memo(function Sidebar() {
   const [collapsedDiscordCategories, setCollapsedDiscordCategories] = useLocalStorage<
     readonly string[],
     readonly string[]
-  >("t3code:discord:collapsed-categories:v1", ["settled"], Schema.Array(Schema.String));
+  >("t3code:discord:collapsed-categories:v1", ["settled"], DiscordCollapsedCategoriesSchema);
   const projects = useProjects();
-  const allThreads = useThreadShells();
+  const allThreads = useAttentionThreadShells();
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
   const threads = useMemo(
     () => groupComparisonThreads(withoutWorkflowRunChats(allThreads, hiddenWorkflowChats)),
@@ -4180,7 +4101,11 @@ export default memo(function Sidebar() {
   } | null>(null);
   const [chatTabDropTarget, setChatTabDropTarget] = useState<string | null>(null);
   const [renamingChatTab, setRenamingChatTab] = useState<string | null>(null);
-  const v2VisibleThreads = useMemo(() => filterSidebarV2VisibleThreads(threads, null), [threads]);
+  const [keepList] = useState(createSidebarListKeepers<EnvironmentThreadShell>);
+  const v2VisibleThreads = useMemo(
+    () => keepList.visible(filterSidebarV2VisibleThreads(threads, null)),
+    [keepList, threads],
+  );
   const chatTabCatalogSignature = useMemo(
     () => deriveSidebarChatTabCatalogSignature(serverConfigs),
     [serverConfigs],
@@ -4229,6 +4154,7 @@ export default memo(function Sidebar() {
   const terminalRoute = useParams({
     strict: false,
     select: (params) => ({ sessionId: params.sessionId, environmentId: params.environmentId }),
+    structuralSharing: true,
   });
   useEffect(() => {
     if (!terminalRouteActive) return;
@@ -4490,6 +4416,8 @@ export default memo(function Sidebar() {
     moveChatsToTab([routeThreadRef], tab.name);
   }, [chatTabViews, moveChatsToTab, routeTarget?.kind, routeThreadRef, selectedChatTab]);
 
+  // Only the working shelf follows which chats came back to the inbox.
+  const inboxThreads = workingShelfEnabled ? threads : null;
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -4517,7 +4445,7 @@ export default memo(function Sidebar() {
         ) &&
         (selectedMachineId === "all" || machineForThread(thread) === selectedMachineId),
     );
-    inboxReturns.observe(workingShelfEnabled ? threads : null);
+    inboxReturns.observe(inboxThreads);
     const pinned: EnvironmentThreadShell[] = [];
     const active: EnvironmentThreadShell[] = [];
     const working: EnvironmentThreadShell[] = [];
@@ -4584,7 +4512,7 @@ export default memo(function Sidebar() {
     // web and mobile from the same data.
     const sortedPinned = sortPinnedThreadsForSidebar(pinned);
     return {
-      pinnedThreads:
+      pinnedThreads: keepList.pinned(
         optimisticDrop?.section !== "pinned" || optimisticDrop.order === null
           ? sortedPinned
           : orderItemsByPreferredIds({
@@ -4592,18 +4520,21 @@ export default memo(function Sidebar() {
               preferredIds: optimisticDrop.order,
               getId: (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
             }),
+      ),
       draggableThreadKeys: draggable,
       activeReorderableThreadKeys: activeReorderable,
-      rawActiveThreads: active,
+      rawActiveThreads: keepList.active(active),
       // Newest send first; finishing and waking again do not move a row.
-      workingThreads: sortWorkingThreadsBySend(working),
+      workingThreads: keepList.working(sortWorkingThreadsBySend(working)),
       // Soonest wake first: "what comes back next" is the shelf's question.
-      snoozedThreads: snoozed.toSorted(
-        (left, right) =>
-          firstValidTimestampMs(left.snoozedUntil ?? null) -
-          firstValidTimestampMs(right.snoozedUntil ?? null),
+      snoozedThreads: keepList.snoozed(
+        snoozed.toSorted(
+          (left, right) =>
+            firstValidTimestampMs(left.snoozedUntil ?? null) -
+            firstValidTimestampMs(right.snoozedUntil ?? null),
+        ),
       ),
-      settledThreads: sortSettledThreads(settled),
+      settledThreads: keepList.settled(sortSettledThreads(settled)),
       snoozeNow: preciseNow,
     };
   }, [
@@ -4614,7 +4545,8 @@ export default memo(function Sidebar() {
     selectedChatTab,
     threadCapabilitiesByEnv,
     snoozeWakeTick,
-    threads,
+    inboxThreads,
+    keepList,
     v2VisibleThreads,
     workingShelfEnabled,
   ]);
@@ -4682,10 +4614,26 @@ export default memo(function Sidebar() {
   }, []);
   const archivedSearchThreads = useMemo(
     () =>
-      filterSidebarSearchArchives(threads, selectedChatTab, selectedMachineId, machineForThread),
-    [threads, selectedChatTab, selectedMachineId, machineForThread],
+      keepList.archived(
+        filterSidebarSearchArchives(threads, selectedChatTab, selectedMachineId, machineForThread),
+      ),
+    [keepList, threads, selectedChatTab, selectedMachineId, machineForThread],
   );
   const activeThreadsForSearch = isShowingThreadResults ? activeThreads : rawActiveThreads;
+  // The section each result's chat has on the All list, so a filter or search draws its row.
+  const resultSectionByKey = useMemo(() => {
+    const sections = new Map<string, SidebarSection>();
+    const add = (list: readonly EnvironmentThreadShell[], section: SidebarSection) => {
+      for (const thread of list)
+        sections.set(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), section);
+    };
+    add(pinnedThreads, "pinned");
+    add(activeThreadsForSearch, "active");
+    add(workingThreads, "working");
+    add(snoozedThreads, "snoozed");
+    add(settledThreads, "settled");
+    return sections;
+  }, [pinnedThreads, activeThreadsForSearch, workingThreads, snoozedThreads, settledThreads]);
   const searchableThreads = useMemo(() => {
     return [
       ...pinnedThreads,
@@ -4713,8 +4661,15 @@ export default memo(function Sidebar() {
   );
   const quickFilterResult = useMemo(
     () =>
-      filterSidebarThreads(searchableThreads, quickFilter, threadLastVisitedAtById, discordMode),
-    [searchableThreads, quickFilter, threadLastVisitedAtById, discordMode],
+      filterSidebarThreads(
+        searchableThreads,
+        quickFilter,
+        threadLastVisitedAtById,
+        discordMode,
+        // An old failure stops needing you as time passes, so this counts again every minute.
+        Date.parse(`${nowMinute}:00.000Z`),
+      ),
+    [searchableThreads, quickFilter, threadLastVisitedAtById, discordMode, nowMinute],
   );
   const threadSearchResults = useMemo(() => {
     if (!isSearchingThreads)
@@ -4959,8 +4914,14 @@ export default memo(function Sidebar() {
     const siblingShare = sessionBoxSiblingShare(listed.map((thread) => thread.title));
     const now = Date.parse(`${nowMinute}:00.000Z`);
     const byKey = new Map<string, SessionBoxPresentation>();
-    for (const thread of listed) {
+    // Filter and search results draw the same picture, including chats the list leaves out
+    // (archived, or past its last page); they don't change the listed chats' pictures.
+    const results = visibleThreadSearchResults.filter(
+      (thread): thread is EnvironmentThreadShell => "id" in thread,
+    );
+    for (const thread of [...listed, ...results]) {
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      if (byKey.has(key)) continue;
       const lastVisitedAt = resolveThreadLastVisitedAt(
         thread.lastVisitedAt,
         threadLastVisitedAtById[key],
@@ -4987,6 +4948,7 @@ export default memo(function Sidebar() {
     workingThreads,
     visibleSnoozedThreads,
     renderedSettledThreads,
+    visibleThreadSearchResults,
     threadFaces,
     threadLastVisitedAtById,
     presentationById,
@@ -5062,41 +5024,37 @@ export default memo(function Sidebar() {
   );
   const machineCounts = useMemo(
     () =>
-      machineAttentionCounts(
-        machineThreads.map((thread) => ({
-          ...thread,
-          environmentId: machineForThread(thread),
-          visitKey: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        })),
-        threadLastVisitedAtById,
-      ),
+      machineAttentionCounts(machineThreads, threadLastVisitedAtById, undefined, machineForThread),
     [machineThreads, machineForThread, threadLastVisitedAtById],
   );
-  const filterThreads = useMemo(
+  const threadMachineIds = useMemo(
     () =>
-      filterSidebarV2VisibleThreads(machineThreads, null).map((thread) => ({
-        environmentId: machineForThread(thread),
-      })),
-    [machineThreads, machineForThread],
+      keepList.machineIds([
+        ...new Set(filterSidebarV2VisibleThreads(machineThreads, null).map(machineForThread)),
+      ]),
+    [keepList, machineThreads, machineForThread],
   );
   const machines = useMemo(
     () =>
-      machineEnvironments.map((environment) => ({
-        id: environment.environmentId,
-        label: privateLabel("Computer", environment.environmentId, environment.label),
-        kind: environmentMachineById.get(environment.environmentId) ?? ("server" as const),
-        connected: environment.connection.phase === "connected",
-        connecting:
-          environment.connection.phase === "connecting" ||
-          environment.connection.phase === "reconnecting",
-        needsYou: machineCounts.get(environment.environmentId) ?? 0,
-        unread: machineThreads.some(
-          (thread) =>
-            machineForThread(thread) === environment.environmentId &&
-            threadIsUnread(thread, threadLastVisitedAtById),
-        ),
-      })),
+      keepList.machines(
+        machineEnvironments.map((environment) => ({
+          id: environment.environmentId,
+          label: privateLabel("Computer", environment.environmentId, environment.label),
+          kind: environmentMachineById.get(environment.environmentId) ?? ("server" as const),
+          connected: environment.connection.phase === "connected",
+          connecting:
+            environment.connection.phase === "connecting" ||
+            environment.connection.phase === "reconnecting",
+          needsYou: machineCounts.get(environment.environmentId) ?? 0,
+          unread: machineThreads.some(
+            (thread) =>
+              machineForThread(thread) === environment.environmentId &&
+              threadIsUnread(thread, threadLastVisitedAtById),
+          ),
+        })),
+      ),
     [
+      keepList,
       machineEnvironments,
       privateLabel,
       environmentMachineById,
@@ -5107,8 +5065,8 @@ export default memo(function Sidebar() {
     ],
   );
   const discordServerViews = useMemo(
-    () => discordServers(chatTabViews, threads, threadLastVisitedAtById),
-    [chatTabViews, threads, threadLastVisitedAtById],
+    () => (discordMode ? discordServers(chatTabViews, threads, threadLastVisitedAtById) : []),
+    [discordMode, chatTabViews, threads, threadLastVisitedAtById],
   );
   const selectedDiscordServer = chatTabViews.find((tab) => tab.key === selectedChatTab);
   const selectedMachine = machines.find((machine) => machine.id === selectedMachineId);
@@ -5122,9 +5080,7 @@ export default memo(function Sidebar() {
   const terminalConfig =
     terminalEnvironmentId === null ? undefined : serverConfigs.get(terminalEnvironmentId);
   const machineFilterIds = new Set(
-    showingTerminalSessions
-      ? machines.map((machine) => machine.id)
-      : filterThreads.map((thread) => thread.environmentId),
+    showingTerminalSessions ? machines.map((machine) => machine.id) : threadMachineIds,
   );
   const showMachineFilter = machineFilterVisible(
     [...machineFilterIds].map((environmentId) => ({ environmentId })),
@@ -5182,10 +5138,12 @@ export default memo(function Sidebar() {
   ]);
   const orderedThreadKeys = useMemo(
     () =>
-      orderedThreads.map((thread) =>
-        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      keepList.orderedKeys(
+        orderedThreads.map((thread) =>
+          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        ),
       ),
-    [orderedThreads],
+    [keepList, orderedThreads],
   );
   // Rows call back into the click handler without carrying the ordered list as
   // a prop — a fresh array identity per shell update would defeat every row's
@@ -5647,6 +5605,8 @@ export default memo(function Sidebar() {
     readonly contextDrag: boolean;
   } | null>(null);
   const isDraggingThread = dragState !== null;
+  // Only a drag reads every chat; the list changes several times a second without one.
+  const draggedOverThreads = isDraggingThread ? threads : EMPTY_THREADS;
   const isContextDrag = dragState?.contextDrag === true;
   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
@@ -5840,7 +5800,7 @@ export default memo(function Sidebar() {
   const dropOptions = useMemo(
     () => ({
       activeLeadingKeys: new Set(
-        (isDraggingThread ? threads : [])
+        draggedOverThreads
           .filter((thread) =>
             sidebarSessionNeedsYou(
               thread,
@@ -5853,10 +5813,20 @@ export default memo(function Sidebar() {
           .map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
       ),
     }),
-    [isDraggingThread, threads, nowMinute, threadLastVisitedAtById],
+    [draggedOverThreads, nowMinute, threadLastVisitedAtById],
   );
   useEffect(() => {
     if (optimisticDrop === null || !optimisticDrop.commandsComplete) return;
+    const clearOptimisticDrop = () => {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setOptimisticDrop((current) => (current === optimisticDrop ? null : current));
+      });
+      return () => {
+        cancelled = true;
+      };
+    };
     const canonicalByKey = new Map(
       threads.map((thread) => [
         scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
@@ -5865,8 +5835,7 @@ export default memo(function Sidebar() {
     );
     const thread = canonicalByKey.get(optimisticDrop.key);
     if (thread === undefined || thread.archivedAt !== null) {
-      setOptimisticDrop(null);
-      return;
+      return clearOptimisticDrop();
     }
     const canonicalSection = resolveSidebarThreadSection({
       snoozed: effectiveSnoozed(thread, { now: new Date().toISOString() }),
@@ -5877,8 +5846,7 @@ export default memo(function Sidebar() {
       canonicalSection !== optimisticDrop.sourceSection &&
       canonicalSection !== optimisticDrop.section
     ) {
-      setOptimisticDrop(null);
-      return;
+      return clearOptimisticDrop();
     }
     if (optimisticDrop.order === null) {
       // Settle also emits unpin/unsnooze events. Wait for the entire move
@@ -5888,7 +5856,7 @@ export default memo(function Sidebar() {
         thread.pinnedAt == null &&
         (!optimisticDrop.clearsSnooze || thread.snoozedUntil == null)
       ) {
-        setOptimisticDrop(null);
+        return clearOptimisticDrop();
       }
       return;
     }
@@ -5919,7 +5887,7 @@ export default memo(function Sidebar() {
       ([threadKey, orderKey]) => keyByThread.get(threadKey) === orderKey,
     );
     if (membershipChanged || foreignKeyLanded || allAssignmentsLanded) {
-      setOptimisticDrop(null);
+      return clearOptimisticDrop();
     }
   }, [activeKeys, optimisticDrop, pinnedKeys, threads]);
   const attemptPin = useCallback(
@@ -6045,10 +6013,10 @@ export default memo(function Sidebar() {
       items.push({ kind: "marker", marker: "settled-placeholder" });
       items.push(...rowsOf(renderedSettledThreads, "settled"));
     }
-    return items;
+    return keepList.items(items);
   }, [
+    keepList,
     activeThreads.length,
-    isDraggingThread,
     pinnedThreads,
     renderedSettledThreads,
     settledThreads.length,
@@ -6067,10 +6035,9 @@ export default memo(function Sidebar() {
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
   const listMotionPaused = dragState !== null;
-  // Every shell event rebuilds sidebarListItems, but rows only move when the
-  // rendered order or a row's section changes. Keying the motion pass on that
-  // keeps ordinary updates from forcing a layout read and animating rows
-  // whose position drifted for other reasons.
+  // Rows only move when the rendered order or a row's section changes. Keying
+  // the motion pass on that keeps other updates from forcing a layout read and
+  // animating rows whose position drifted for other reasons.
   const sidebarListOrderKey = useMemo(
     () =>
       sidebarListItems
@@ -6079,20 +6046,16 @@ export default memo(function Sidebar() {
     [sidebarListItems],
   );
   const sidebarListHasRows = sidebarListItems.length + visibleDraftSessionCount > 0;
+  const lastSidebarListMotionKeyRef = useRef<string | null>(null);
+  const sidebarListMotionKey = `${sidebarListOrderKey}\0${routeDraftIdForRows ?? ""}\0${visibleDraftSessionCount}`;
   useLayoutEffect(() => {
     // Drag release clears the baseline, so its commit cannot replay the
     // sortable preview; rows glide from their released positions instead.
     // Later thread actions can animate while writes settle.
     // Draft navigation can reveal a frozen row without changing the draft count.
-    void sidebarListOrderKey;
+    lastSidebarListMotionKeyRef.current = sidebarListMotionKey;
     listMotionRef.current?.update(!listMotionPaused && sidebarListHasRows);
-  }, [
-    listMotionPaused,
-    routeDraftIdForRows,
-    sidebarListHasRows,
-    sidebarListOrderKey,
-    visibleDraftSessionCount,
-  ]);
+  }, [listMotionPaused, sidebarListHasRows, sidebarListMotionKey]);
   const handleThreadDragOver = useCallback(
     (event: DragOverEvent) => {
       const target = event.over
@@ -6181,23 +6144,8 @@ export default memo(function Sidebar() {
   );
   // Hidden and filtered threads keep their keys. Reserve those slots without
   // including the rows in the visible drop order or writing to them.
-  const { pinnedKeysById, activeKeysById } = useMemo(
-    () => ({
-      pinnedKeysById: new Map(
-        threads.map((thread) => [
-          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-          thread.pinOrderKey ?? null,
-        ]),
-      ),
-      activeKeysById: new Map(
-        threads.map((thread) => [
-          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-          thread.activeOrderKey ?? null,
-        ]),
-      ),
-    }),
-    [threads],
-  );
+  const orderKeys = useMemo(() => sidebarOrderKeys(draggedOverThreads), [draggedOverThreads]);
+  const threadsRef = useCommittedRef(threads);
   const draggedThreadKey = dragState?.activeKey;
   const draggedFromSection = dragState?.activeSection;
   const dragActivationY = dragState?.activationY;
@@ -6226,10 +6174,10 @@ export default memo(function Sidebar() {
               true,
             target,
             pinnedOrder: pinnedKeys,
-            pinnedKeysById,
+            pinnedKeysById: orderKeys.pinned(),
             reorderableKeys: draggableThreadKeys,
             activeOrder: activeKeys,
-            activeKeysById,
+            activeKeysById: orderKeys.active(),
             activeReorderableKeys: activeReorderableThreadKeys,
             activeTimeOrdered: true,
           }).kind !== "none"
@@ -6241,9 +6189,8 @@ export default memo(function Sidebar() {
       },
     );
   }, [
-    activeKeysById,
+    orderKeys,
     dropOptions,
-    pinnedKeysById,
     serverConfigs,
     activeKeys,
     activeReorderableThreadKeys,
@@ -6254,7 +6201,6 @@ export default memo(function Sidebar() {
     pinnedKeys,
     sidebarListItems,
     threadByKey,
-    workingShelfEnabled,
   ]);
   const handleThreadDragEnd = useCallback(
     (event: DragEndEvent) => {
@@ -6271,6 +6217,7 @@ export default memo(function Sidebar() {
             );
       const activeThread = threadByKey.get(activeKey);
       if (activeSection === undefined || target === null || activeThread === undefined) return;
+      const orderKeys = sidebarOrderKeys(threadsRef.current);
       const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
       const plan = planSidebarThreadDrop({
         activeKey,
@@ -6282,10 +6229,10 @@ export default memo(function Sidebar() {
             .threadSettlement === true,
         target,
         pinnedOrder: pinnedKeys,
-        pinnedKeysById,
+        pinnedKeysById: orderKeys.pinned(),
         reorderableKeys: draggableThreadKeys,
         activeOrder: activeKeys,
-        activeKeysById,
+        activeKeysById: orderKeys.active(),
         activeReorderableKeys: activeReorderableThreadKeys,
         activeTimeOrdered: true,
       });
@@ -6323,7 +6270,7 @@ export default memo(function Sidebar() {
           plan.kind === "settle" ||
           (plan.kind === "move-active" && plan.unsnooze),
         order: plan.kind === "settle" ? null : plan.order,
-        keysAtDrop: target.section === "pinned" ? pinnedKeysById : activeKeysById,
+        keysAtDrop: target.section === "pinned" ? orderKeys.pinned() : orderKeys.active(),
         assignedKeys: new Map(assignments.map(({ id, orderKey }) => [id, orderKey])),
       };
       setOptimisticDrop(drop);
@@ -6418,9 +6365,8 @@ export default memo(function Sidebar() {
       })();
     },
     [
-      activeKeysById,
+      threadsRef,
       dropOptions,
-      pinnedKeysById,
       serverConfigs,
       activeKeys,
       activeReorderableThreadKeys,
@@ -6438,7 +6384,6 @@ export default memo(function Sidebar() {
       unpinThread,
       unsettleThread,
       unsnoozeThread,
-      workingShelfEnabled,
     ],
   );
   // One snooze per thread at a time — same double-dispatch guard as settle.
@@ -6749,7 +6694,7 @@ export default memo(function Sidebar() {
           api.dialogs.confirm(
             [
               `Delete ${count} chat${count === 1 ? "" : "s"}?`,
-              "This permanently clears conversation history for these chats.",
+              "Their conversations are deleted. This can’t be undone.",
             ].join("\n"),
             { variant: "destructive" },
           ),
@@ -6903,12 +6848,17 @@ export default memo(function Sidebar() {
           isSettled,
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed,
+          isMuted: thread.notificationsMuted === true,
+          canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
           supports: {
             settlement: supportsSettlement,
             autoSettleOptOut: supportsAutoSettleOptOut,
             snooze: supportsSnooze,
+            muting:
+              thread.lineage.relationshipToParent !== "subagent" &&
+              readEnvironmentSupportsNotificationMute(thread.environmentId),
             pinning: supportsPinning,
             titleRegeneration: supportsTitleRegeneration,
           },
@@ -6954,7 +6904,12 @@ export default memo(function Sidebar() {
         ];
         const clicked = await settlePromise(() =>
           api.contextMenu.show<
-            ThreadActionMenuId | ChatTabMenuId | LinkMenuItemId | "open-beside" | "change-look"
+            | ThreadActionMenuId
+            | ChatTabMenuId
+            | LinkMenuItemId
+            | ChatWindowMenuId
+            | "open-beside"
+            | "change-look"
           >(
             [
               ...(routeThreadRef &&
@@ -6963,6 +6918,7 @@ export default memo(function Sidebar() {
               scopedThreadKey(routeThreadRef) !== threadKey
                 ? [{ id: "open-beside" as const, label: "Open beside", icon: "columns-2" }]
                 : []),
+              ...chatWindowMenuItems(),
               ...(archiveAt === -1
                 ? [...menuItems, ...appearanceAndLinkItems]
                 : [
@@ -6975,6 +6931,7 @@ export default memo(function Sidebar() {
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        if (clicked.value === CHAT_WINDOW_MENU_ID) return runChatWindowMenuItem(threadRef);
         if (clicked.value === "change-look") {
           setLookDialogFor(threadRef);
           return;
@@ -7037,6 +6994,9 @@ export default memo(function Sidebar() {
           return;
         }
         switch (clicked.value) {
+          case "message-subagents":
+            openBroadcast(threadRef);
+            return;
           case "project-settings":
             if (threadProjectGroup)
               openProjectSettings(threadProjectGroup, {
@@ -7094,6 +7054,25 @@ export default memo(function Sidebar() {
                 stackedThreadToast({
                   type: "error",
                   title: "Failed to update auto-settle",
+                  description: error instanceof Error ? error.message : "An error occurred.",
+                }),
+              );
+            }
+            return;
+          }
+          case "mute-notifications":
+          case "unmute-notifications": {
+            const mute = clicked.value === "mute-notifications";
+            const result = await updateThreadMetadata({
+              environmentId: threadRef.environmentId,
+              input: { threadId: threadRef.threadId, notificationsMuted: mute },
+            });
+            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+              const error = squashAtomCommandFailure(result);
+              toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: mute ? "Failed to mute notifications" : "Failed to unmute notifications",
                   description: error instanceof Error ? error.message : "An error occurred.",
                 }),
               );
@@ -7180,8 +7159,8 @@ export default memo(function Sidebar() {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
                   [
-                    `Delete chat "${privateLabel("Chat", thread.id, thread.title)}"?`,
-                    "This permanently clears conversation history for this chat.",
+                    `Delete chat “${privateLabel("Chat", thread.id, thread.title)}”?`,
+                    "The whole conversation is deleted. This can’t be undone.",
                   ].join("\n"),
                   { variant: "destructive" },
                 ),
@@ -7218,9 +7197,7 @@ export default memo(function Sidebar() {
   );
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || isCommandPaletteOpen() || isModelPickerOpen()) {
-        return;
-      }
+      if (event.defaultPrevented || event.repeat || isCommandPaletteOpen()) return;
       const command = resolveShortcutCommand(event, keybindings, {
         platform: navigator.platform,
         matchCommand: (candidate) =>
@@ -7237,6 +7214,8 @@ export default memo(function Sidebar() {
           isDesktop: isElectron,
         }),
       });
+      // Looking for the picker searches the whole page, so not on every typed letter.
+      if ((command === null && !event.altKey) || isModelPickerOpen()) return;
       const navigateToThreadKey = (targetThreadKey: string | null) => {
         if (!targetThreadKey) return false;
         const targetThread =
@@ -7346,29 +7325,6 @@ export default memo(function Sidebar() {
     threadByKey,
   ]);
 
-  // Same predicate as v1: hints show only while the held modifiers exactly
-  // match a thread-jump binding. Adding Shift (screenshots) or Alt no
-  // longer matches ⌘1..9, so the overlay hides for chords like ⌘⇧4.
-  const shortcutModifiers = useShortcutModifierState();
-  const terminalFocused = useTerminalFocus();
-  const shouldShowJumpHintsNow = shouldShowThreadJumpHintsForModifiers(
-    shortcutModifiers,
-    keybindings,
-    {
-      platform: navigator.platform,
-      context: {
-        terminalFocus: terminalFocused,
-        terminalOpen: routeTerminalOpen,
-        modelPickerOpen: isModelPickerOpen(),
-        isWeb: !isElectron,
-        isDesktop: isElectron,
-      },
-    },
-  );
-  useEffect(() => {
-    updateThreadJumpHintsVisibility(shouldShowJumpHintsNow);
-  }, [shouldShowJumpHintsNow, updateThreadJumpHintsVisibility]);
-
   const preferredNewChatProject = projects.find(
     (project) => project.environmentId === preferredNewChatEnvironmentId && !project.isScratch,
   );
@@ -7425,8 +7381,154 @@ export default memo(function Sidebar() {
   // Until every environment's chat list has arrived, an empty list means
   // "not loaded yet", not "no chats".
   const shellsBootstrapped = useAllEnvironmentShellsBootstrapped();
+  // One row for every list: the All list, and the filter and search results (as options).
+  // An archived result is a compact row with no settle or snooze.
+  // Whatever changes while agents work comes in as `facts`, or every row would redraw with it.
+  const renderThreadRowInner: RenderThreadRow = (
+    thread,
+    section,
+    facts,
+    sortable,
+    box,
+    searchOption,
+  ) => {
+    const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    // Settled and snoozed are the ONLY things that collapse a
+    // row: every other thread is a full card. Density comes
+    // from users (or the auto rules) actually parking work,
+    // not from the sidebar second-guessing what still matters.
+    // Working rows stay cards so their live status shows.
+    const isCard = section === "active" || section === "pinned" || section === "working";
+    const rowVariant = discordMode ? "discord" : box ? "box" : isCard ? "card" : "slim";
+    const workFacts =
+      section === "pinned" || section === "active"
+        ? longRunningFactsForShell({
+            hasPendingApprovals: thread.hasPendingApprovals,
+            hasPendingUserInput: thread.hasPendingUserInput,
+            pendingSubagentRequest: thread.pendingSubagentRequest ?? null,
+            runtimeStatus: thread.runtime?.status ?? null,
+            workingStartedAt: resolveWorkingStartedAt(thread),
+            pendingBackgroundTasks: thread.pendingBackgroundTasks,
+            longRunningWork: thread.longRunningWork,
+            nextScheduledRunAt: thread.nextScheduledRunAt,
+            nowMs: Date.parse(`${nowMinute}:00.000Z`),
+          })
+        : null;
+    return (
+      <SidebarThreadRow
+        prefetch={prefetch}
+        threadPrefetch={threadPrefetch}
+        box={box}
+        paint={
+          box || !showsRowPictures ? undefined : sidebarThreadPainting(thread, facts.presentation)
+        }
+        aura={box ? undefined : rowAuraBase(thread, facts.presentation)}
+        // Fade between card and compact rows while the outer
+        // sortable wrapper keeps its identity during a drag.
+        key={`${threadKey}:${rowVariant}`}
+        thread={thread}
+        // Pinned and main-list chats say what they have out
+        // (monitors, subagents, a next run) under their title.
+        waitingStatus={workFacts !== null ? pinnedWaitingLine(workFacts) : null}
+        variant={rowVariant}
+        // Snoozed rows wake, settled rows un-settle, and cards settle.
+        variantAction={
+          section === "snoozed"
+            ? "unsnooze"
+            : section === "settled" || section === "archived"
+              ? "unsettle"
+              : "settle"
+        }
+        settlementSupported={
+          section !== "archived" &&
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadSettlement ===
+            true
+        }
+        snoozeSupported={
+          section !== "archived" &&
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadSnooze === true
+        }
+        pinningSupported={
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadPinning === true
+        }
+        isPinned={thread.pinnedAt != null}
+        isPending={pendingActions.has(threadKey)}
+        sortable={sortable}
+        dropVerb={
+          dragState?.activeKey === threadKey
+            ? resolveSidebarDropVerb(dragState.activeSection, dragTargetSection)
+            : null
+        }
+        dragOverPinned={dragState?.activeKey === threadKey && dragTargetSection === "pinned"}
+        sweepAction={actionSweep?.keys.has(threadKey) ? actionSweep.action : null}
+        snoozeWakeLabelText={facts.snoozeWakeLabelText}
+        wokeAt={facts.wokeAt}
+        isActive={routeThreadKey === threadKey}
+        isSplitSecondary={splitSecondaryThreadKey === threadKey}
+        readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
+        jumpLabel={searchOption ? null : facts.jumpLabel}
+        currentEnvironmentId={primaryEnvironmentId}
+        environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
+        environmentMachine={environmentMachineById.get(thread.environmentId) ?? "server"}
+        scratchMachineLabel={scratchMachineLabelFor(thread)}
+        project={projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null}
+        projectDisplayName={
+          projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
+        }
+        providerEntryByInstanceId={
+          providerEntriesByEnvironment.get(thread.environmentId) ?? EMPTY_PROVIDER_ENTRIES
+        }
+        timestampFormat={timestampFormat}
+        onThreadClick={handleThreadClick}
+        onThreadActivate={navigateToThread}
+        onStartRename={startThreadRename}
+        onRenameTitleChange={setRenamingTitle}
+        onCommitRename={commitThreadRename}
+        onCancelRename={cancelThreadRename}
+        isRenaming={renamingThreadKey === threadKey}
+        renamingTitle={renamingThreadKey === threadKey ? renamingTitle : ""}
+        onContextMenu={handleThreadContextMenu}
+        onSettle={attemptSettle}
+        onActionSweepStart={startActionSweep}
+        onUnsettle={attemptUnsettle}
+        onSnooze={attemptSnooze}
+        onUnsnooze={attemptUnsnooze}
+        onUnpin={attemptUnpin}
+        onAcknowledgeWoke={acknowledgeWoke}
+        onFileDropThreads={handleThreadFileDrop}
+        changeRequestSnapshot={changeRequestSnapshotByKey.get(threadKey) ?? null}
+        onChangeRequestSnapshot={setThreadChangeRequestSnapshot}
+        searchOption={searchOption}
+      />
+    );
+  };
+  const rowFacts = (
+    thread: EnvironmentThreadShell,
+    section: SidebarSection | "archived",
+  ): SidebarRowFacts => {
+    const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    return {
+      presentation: boxPresentations.get(threadKey),
+      jumpLabel: showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null,
+      // All sections: a woken thread can classify straight
+      // into the settled tail (PR merged while snoozed), and
+      // the wake signal must survive the trip. Still-snoozed
+      // rows resolve to null on their own.
+      wokeAt: threadWokeAt(thread, { now: snoozeNow }),
+      snoozeWakeLabelText:
+        section === "snoozed" && thread.snoozedUntil != null
+          ? snoozeWakeLabel(thread.snoozedUntil, {
+              now: new Date().toISOString(),
+            })
+          : null,
+    };
+  };
   return (
     <div className={discordMode ? "dc-shell" : "contents"} data-electron={isElectron}>
+      <ThreadJumpHintKeys
+        terminalOpen={routeTerminalOpen}
+        onShouldShowChange={updateThreadJumpHintsVisibility}
+      />
       {discordMode && chatListTabsEnabled ? (
         <DiscordServerRail
           servers={discordServerViews}
@@ -7626,13 +7728,13 @@ export default memo(function Sidebar() {
                         "inline-flex min-h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
                         !showingTerminalSessions && quickFilter === filter.id
                           ? "bg-sidebar-row-active text-sidebar-foreground"
-                          : "text-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                          : "text-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
                       )}
                     >
                       {filter.label}
                       {/* A zero count is noise on every screen; the label alone says "none". */}
                       {filter.count !== null && filter.count > 0 ? (
-                        <span className="tabular-nums opacity-60">{filter.count}</span>
+                        <span className="tabular-nums opacity-80">{filter.count}</span>
                       ) : null}
                     </button>
                   ))}
@@ -7688,7 +7790,7 @@ export default memo(function Sidebar() {
               <TerminalSessionList
                 key={terminalEnvironmentId}
                 environmentId={terminalEnvironmentId}
-                label={terminalMachine?.label ?? "Machine"}
+                label={terminalMachine?.label ?? "Computer"}
                 query={terminalQuery}
                 connected={terminalMachine?.connected ?? false}
                 connecting={terminalMachine?.connecting ?? false}
@@ -7776,52 +7878,30 @@ export default memo(function Sidebar() {
                         const threadKey = scopedThreadKey(
                           scopeThreadRef(thread.environmentId, thread.id),
                         );
-                        return (
-                          <SidebarSearchResultRow
-                            prefetch={prefetch}
-                            threadPrefetch={threadPrefetch}
-                            isSettled={settledThreadKeys.has(threadKey)}
-                            key={threadKey}
-                            thread={thread}
-                            project={
-                              projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ??
-                              null
-                            }
-                            projectDisplayName={
-                              projectDisplayNameByKey.get(
-                                `${thread.environmentId}:${thread.projectId}`,
-                              ) ?? null
-                            }
-                            environmentLabel={
-                              environmentLabelById.get(thread.environmentId) ?? null
-                            }
-                            environmentMachine={
-                              environmentMachineById.get(thread.environmentId) ?? "server"
-                            }
-                            providerEntryByInstanceId={
-                              providerEntriesByEnvironment.get(thread.environmentId) ??
-                              EMPTY_PROVIDER_ENTRIES
-                            }
-                            isHighlighted={activeSearchResultIndex === index}
-                            isRouteActive={routeThreadKey === threadKey}
-                            resultId={`sidebar-thread-search-result-${index}`}
-                            resultIndex={index}
-                            resultCount={threadSearchResults.length}
-                            searchMatch={
+                        const section = resultSectionByKey.get(threadKey) ?? "archived";
+                        return renderThreadRowInner(
+                          thread,
+                          section,
+                          rowFacts(thread, section),
+                          undefined,
+                          undefined,
+                          {
+                            id: `sidebar-thread-search-result-${index}`,
+                            index,
+                            count: threadSearchResults.length,
+                            highlighted: activeSearchResultIndex === index,
+                            query: threadSearchQuery,
+                            match:
                               threadSearchMatchByKey.get(
                                 threadSearchMatchKey({
                                   environmentId: thread.environmentId,
                                   threadId: thread.id,
                                 }),
-                              ) ?? null
-                            }
-                            searchQuery={threadSearchQuery}
-                            onHighlight={() =>
-                              setActiveSearchResultKey(threadSearchResultKeys[index] ?? null)
-                            }
-                            onSelect={() => selectThreadSearchResult(thread)}
-                            onFileDropThreads={handleThreadFileDrop}
-                          />
+                              ) ?? null,
+                            onHighlight: () =>
+                              setActiveSearchResultKey(threadSearchResultKeys[index] ?? null),
+                            onSelect: () => selectThreadSearchResult(thread),
+                          },
                         );
                       })();
                       return head === null
@@ -7832,7 +7912,7 @@ export default memo(function Sidebar() {
                               role="presentation"
                               data-sidebar-section-head=""
                               className={cn(
-                                "flex items-end px-2.5 pb-1.25 text-2xs font-semibold tracking-wide text-muted-foreground/60",
+                                "flex items-end px-2.5 pb-1.25 text-2xs font-semibold tracking-wide text-muted-foreground",
                                 head === "Chats" && index > 0 ? "h-8.5" : "h-7",
                               )}
                             >
@@ -7948,169 +8028,6 @@ export default memo(function Sidebar() {
                       )}
                     >
                       {(() => {
-                        const renderThreadRowInner = (
-                          thread: EnvironmentThreadShell,
-                          section: SidebarSection,
-                          sortable?: SortableThreadRowBag,
-                          box?: SessionBoxPresentation,
-                        ) => {
-                          const threadKey = scopedThreadKey(
-                            scopeThreadRef(thread.environmentId, thread.id),
-                          );
-                          // Settled and snoozed are the ONLY things that collapse a
-                          // row: every other thread is a full card. Density comes
-                          // from users (or the auto rules) actually parking work,
-                          // not from the sidebar second-guessing what still matters.
-                          // Working rows stay cards so their live status shows.
-                          const isCard =
-                            section === "active" || section === "pinned" || section === "working";
-                          const rowVariant = discordMode
-                            ? "discord"
-                            : box
-                              ? "box"
-                              : isCard
-                                ? "card"
-                                : "slim";
-                          const workFacts =
-                            section === "pinned" || section === "active"
-                              ? longRunningFactsForShell({
-                                  hasPendingApprovals: thread.hasPendingApprovals,
-                                  hasPendingUserInput: thread.hasPendingUserInput,
-                                  pendingSubagentRequest: thread.pendingSubagentRequest ?? null,
-                                  runtimeStatus: thread.runtime?.status ?? null,
-                                  workingStartedAt: resolveWorkingStartedAt(thread),
-                                  pendingBackgroundTasks: thread.pendingBackgroundTasks,
-                                  longRunningWork: thread.longRunningWork,
-                                  nextScheduledRunAt: thread.nextScheduledRunAt,
-                                  nowMs: Date.parse(`${nowMinute}:00.000Z`),
-                                })
-                              : null;
-                          return (
-                            <SidebarThreadRow
-                              prefetch={prefetch}
-                              threadPrefetch={threadPrefetch}
-                              box={box}
-                              paint={
-                                box || !showsRowPictures
-                                  ? undefined
-                                  : sidebarThreadPainting(thread, boxPresentations.get(threadKey))
-                              }
-                              aura={
-                                box
-                                  ? undefined
-                                  : rowAuraBase(thread, boxPresentations.get(threadKey))
-                              }
-                              // Fade between card and compact rows while the outer
-                              // sortable wrapper keeps its identity during a drag.
-                              key={`${threadKey}:${rowVariant}`}
-                              thread={thread}
-                              // Pinned and main-list chats say what they have out
-                              // (monitors, subagents, a next run) under their title.
-                              waitingStatus={
-                                workFacts !== null ? pinnedWaitingLine(workFacts) : null
-                              }
-                              variant={rowVariant}
-                              // Snoozed rows wake, settled rows un-settle, and cards settle.
-                              variantAction={
-                                section === "snoozed"
-                                  ? "unsnooze"
-                                  : section === "settled"
-                                    ? "unsettle"
-                                    : "settle"
-                              }
-                              settlementSupported={
-                                serverConfigs.get(thread.environmentId)?.environment.capabilities
-                                  .threadSettlement === true
-                              }
-                              snoozeSupported={
-                                serverConfigs.get(thread.environmentId)?.environment.capabilities
-                                  .threadSnooze === true
-                              }
-                              pinningSupported={
-                                serverConfigs.get(thread.environmentId)?.environment.capabilities
-                                  .threadPinning === true
-                              }
-                              isPinned={thread.pinnedAt != null}
-                              isPending={pendingActions.has(threadKey)}
-                              sortable={sortable}
-                              dropVerb={
-                                dragState?.activeKey === threadKey
-                                  ? resolveSidebarDropVerb(
-                                      dragState.activeSection,
-                                      dragTargetSection,
-                                    )
-                                  : null
-                              }
-                              dragOverPinned={
-                                dragState?.activeKey === threadKey && dragTargetSection === "pinned"
-                              }
-                              sweepAction={
-                                actionSweep?.keys.has(threadKey) ? actionSweep.action : null
-                              }
-                              snoozeWakeLabelText={
-                                section === "snoozed" && thread.snoozedUntil != null
-                                  ? snoozeWakeLabel(thread.snoozedUntil, {
-                                      now: new Date().toISOString(),
-                                    })
-                                  : null
-                              }
-                              // All sections: a woken thread can classify straight
-                              // into the settled tail (PR merged while snoozed), and
-                              // the wake signal must survive the trip. Still-snoozed
-                              // rows resolve to null on their own.
-                              wokeAt={threadWokeAt(thread, { now: snoozeNow })}
-                              isActive={routeThreadKey === threadKey}
-                              isSplitSecondary={splitSecondaryThreadKey === threadKey}
-                              readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
-                              jumpLabel={
-                                showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
-                              }
-                              currentEnvironmentId={primaryEnvironmentId}
-                              environmentLabel={
-                                environmentLabelById.get(thread.environmentId) ?? null
-                              }
-                              environmentMachine={
-                                environmentMachineById.get(thread.environmentId) ?? "server"
-                              }
-                              scratchMachineLabel={scratchMachineLabelFor(thread)}
-                              project={
-                                projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ??
-                                null
-                              }
-                              projectDisplayName={
-                                projectDisplayNameByKey.get(
-                                  `${thread.environmentId}:${thread.projectId}`,
-                                ) ?? null
-                              }
-                              providerEntryByInstanceId={
-                                providerEntriesByEnvironment.get(thread.environmentId) ??
-                                EMPTY_PROVIDER_ENTRIES
-                              }
-                              timestampFormat={timestampFormat}
-                              onThreadClick={handleThreadClick}
-                              onThreadActivate={navigateToThread}
-                              onStartRename={startThreadRename}
-                              onRenameTitleChange={setRenamingTitle}
-                              onCommitRename={commitThreadRename}
-                              onCancelRename={cancelThreadRename}
-                              isRenaming={renamingThreadKey === threadKey}
-                              renamingTitle={renamingThreadKey === threadKey ? renamingTitle : ""}
-                              onContextMenu={handleThreadContextMenu}
-                              onSettle={attemptSettle}
-                              onActionSweepStart={startActionSweep}
-                              onUnsettle={attemptUnsettle}
-                              onSnooze={attemptSnooze}
-                              onUnsnooze={attemptUnsnooze}
-                              onUnpin={attemptUnpin}
-                              onAcknowledgeWoke={acknowledgeWoke}
-                              onFileDropThreads={handleThreadFileDrop}
-                              changeRequestSnapshot={
-                                changeRequestSnapshotByKey.get(threadKey) ?? null
-                              }
-                              onChangeRequestSnapshot={setThreadChangeRequestSnapshot}
-                            />
-                          );
-                        };
                         const renderThreadRow = (
                           thread: EnvironmentThreadShell,
                           section: SidebarSection,
@@ -8123,17 +8040,17 @@ export default memo(function Sidebar() {
                               key={threadKey}
                               id={threadKey}
                               contextDrag={isContextDrag}
-                              environmentId={thread.environmentId}
+                              thread={thread}
+                              section={section}
+                              render={renderThreadRowInner}
+                              {...rowFacts(thread, section)}
                               disabled={
                                 renamingThreadKey === threadKey ||
                                 section === "working" ||
-                                !draggableThreadKeys.has(threadKey) ||
-                                optimisticDrop !== null ||
-                                pendingActions.size > 0
+                                !draggableThreadKeys.has(threadKey)
                               }
-                            >
-                              {(bag) => renderThreadRowInner(thread, section, bag)}
-                            </SortableThreadRow>
+                              paused={optimisticDrop !== null || pendingActions.size > 0}
+                            />
                           );
                         };
                         if (discordMode) {
@@ -8150,6 +8067,13 @@ export default memo(function Sidebar() {
                           for (const [category, entries] of discordGroups) {
                             const collapseKey = `${selectedChatTab}:${category}`;
                             const collapsed = collapsedDiscordCategories.includes(collapseKey);
+                            const groupStatus = collapsed
+                              ? resolveCollapsedGroupStatus(
+                                  entries,
+                                  threadLastVisitedAtById,
+                                  Date.parse(`${nowMinute}:00.000Z`),
+                                )
+                              : null;
                             items.push(
                               <li key={`dc-${category}`} className="dc-category">
                                 <button
@@ -8166,9 +8090,23 @@ export default memo(function Sidebar() {
                                   <ChevronRightIcon size={12} data-expanded={!collapsed} />
                                   <span>
                                     {machines.find((machine) => machine.id === category)?.label ??
-                                      "Machine"}
+                                      "Computer"}
                                   </span>
-                                  <small>{entries.length}</small>
+                                  {groupStatus ? (
+                                    <span
+                                      className={cn(
+                                        "ml-auto shrink-0 text-2xs font-medium normal-case tracking-normal",
+                                        groupStatus.className,
+                                      )}
+                                    >
+                                      {groupStatus.label}
+                                      <span className="sr-only">
+                                        {`, ${entries.length} ${entries.length === 1 ? "chat" : "chats"}`}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <small>{entries.length}</small>
+                                  )}
                                 </button>
                                 <button
                                   type="button"
@@ -8241,6 +8179,7 @@ export default memo(function Sidebar() {
                             renderThreadRowInner(
                               thread,
                               section,
+                              rowFacts(thread, section),
                               undefined,
                               sessionBoxes.byKey.get(
                                 scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
@@ -8249,7 +8188,7 @@ export default memo(function Sidebar() {
                           const heading = (key: string, label: string) => (
                             <li
                               key={key}
-                              className="col-span-full list-none px-1 pt-2 text-3xs font-semibold tracking-wide text-sidebar-muted-foreground uppercase first:pt-0"
+                              className="col-span-full list-none px-1 pt-2 text-2xs font-semibold text-sidebar-muted-foreground first:pt-0"
                             >
                               {label}
                             </li>

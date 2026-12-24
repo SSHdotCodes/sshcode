@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
+import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -11,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -26,6 +28,30 @@ const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefi
 // The next `remaining` workers report the database unavailable and stay alive, like a
 // reader whose read-only open failed.
 const unavailableWorkers = vi.hoisted(() => ({ remaining: 0 }));
+// The first `failures` checkpoints of the next workers fail as they do on a full disk.
+const fullDisk = vi.hoisted(() => ({ failures: 0 }));
+const fullDiskSource = (failures: number) => `
+const { StatementSync } = require("node:sqlite");
+const { get } = StatementSync.prototype;
+let failures = ${failures};
+StatementSync.prototype.get = function () {
+  if (this.sourceSQL === "PRAGMA wal_checkpoint(PASSIVE)" && failures-- > 0)
+    throw Object.assign(new Error("database or disk is full"), { errcode: 13 });
+  return get.call(this);
+};
+`;
+// When set, the next workers count here how often they flushed the database file themselves.
+const flushes = vi.hoisted(() => ({ counter: undefined as Int32Array | undefined }));
+const COUNT_FLUSHES_SOURCE = `{
+  const fs = require("node:fs");
+  const { fsyncSync } = fs;
+  const { flushes } = require("node:worker_threads").workerData;
+  fs.fsyncSync = (file) => {
+    fsyncSync(file);
+    Atomics.add(flushes, 0, 1);
+  };
+}
+`;
 const UNAVAILABLE_READER_SOURCE = `
 const { parentPort } = require("node:worker_threads");
 parentPort.postMessage({ type: "unavailable", message: "simulated open failure" });
@@ -45,7 +71,17 @@ vi.mock("node:worker_threads", async (importOriginal) => {
             ? [`throw new Error(${JSON.stringify(failingWorkers.message)});`, { eval: true }]
             : unavailableWorkers.remaining > 0 && unavailableWorkers.remaining-- > 0
               ? [UNAVAILABLE_READER_SOURCE, { eval: true }]
-              : args) as ConstructorParameters<typeof actual.Worker>),
+              : fullDisk.failures > 0
+                ? [fullDiskSource(fullDisk.failures) + String(args[0]), args[1]]
+                : flushes.counter !== undefined
+                  ? [
+                      COUNT_FLUSHES_SOURCE + String(args[0]),
+                      {
+                        ...args[1],
+                        workerData: { ...args[1]?.workerData, flushes: flushes.counter },
+                      },
+                    ]
+                  : args) as ConstructorParameters<typeof actual.Worker>),
       );
       startedWorkers.push(this);
     }
@@ -114,6 +150,41 @@ it.effect("rolls back a failed COMMIT before another writer can use the connecti
     assert.equal((yield* sql`SELECT * FROM commit_probe`).length, 0);
     yield* sql.withTransaction(sql`INSERT INTO commit_probe VALUES ('saved')`);
     assert.deepEqual([...(yield* sql`SELECT * FROM commit_probe`)], [{ name: "saved" }]);
+  }).pipe(Effect.scoped, Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("ends a transaction whose fiber died before its COMMIT or ROLLBACK", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE leftover_probe (name TEXT)`;
+    const run = NodeSqlite.StatementSync.prototype.run;
+    let failEnd = true;
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        vi.spyOn(NodeSqlite.StatementSync.prototype, "run").mockImplementation(function (
+          this: NodeSqlite.StatementSync,
+          ...params
+        ) {
+          if (failEnd && (this.sourceSQL === "COMMIT" || this.sourceSQL === "ROLLBACK")) {
+            if (this.sourceSQL === "ROLLBACK") failEnd = false;
+            throw new RangeError("Maximum call stack size exceeded");
+          }
+          return run.apply(this, params);
+        }),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    );
+    const failed = yield* sql
+      .withTransaction(sql`INSERT INTO leftover_probe VALUES ('lost')`)
+      .pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(failed));
+    assert.isFalse(failEnd);
+    yield* sql`INSERT INTO leftover_probe VALUES ('single')`;
+    yield* sql.withTransaction(sql`INSERT INTO leftover_probe VALUES ('saved')`);
+    assert.deepEqual(
+      [...(yield* sql`SELECT * FROM leftover_probe`)],
+      [{ name: "single" }, { name: "saved" }],
+    );
   }).pipe(Effect.scoped, Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -621,6 +692,61 @@ it.effect("serves waiting readers in FIFO order when the entire reader pool is b
     }).pipe(
       Effect.provide(SqliteClient.layer({ filename, readerWorker: true, readerPoolSize: 2 })),
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps background reads behind the others and out of most reader workers", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-pool-background-" });
+    const filename = path.join(directory, "state.sqlite");
+    return yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA journal_mode = WAL`;
+      yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
+      yield* sql`INSERT INTO entries VALUES ('kept')`;
+      const order: Array<string> = [];
+      const read = (name: string, inside: Effect.Effect<void> = Effect.void) =>
+        sql.withTransaction(
+          countEntries(sql).pipe(
+            Effect.andThen(Effect.sync(() => order.push(name))),
+            Effect.andThen(inside),
+          ),
+        );
+      const hold = (name: string, kind: typeof SqliteClient.readOnly) =>
+        Effect.gen(function* () {
+          const held = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const fiber = yield* Effect.forkChild(
+            read(
+              name,
+              Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            ).pipe(kind),
+          );
+          yield* Deferred.await(held);
+          return Deferred.succeed(release, undefined).pipe(Effect.andThen(Fiber.join(fiber)));
+        });
+
+      const endSweep = yield* hold("sweep", SqliteClient.backgroundRead);
+      const later = yield* Effect.forkChild(read("later sweep").pipe(SqliteClient.backgroundRead), {
+        startImmediately: true,
+      });
+      // The second sweep waits for the first; other reads still find a worker.
+      yield* read("chat").pipe(SqliteClient.readOnly);
+      const endFirst = yield* hold("first", SqliteClient.readOnly);
+      const endSecond = yield* hold("second", SqliteClient.readOnly);
+      const queued = yield* Effect.forkChild(read("queued chat").pipe(SqliteClient.readOnly), {
+        startImmediately: true,
+      });
+      // Every worker is busy. The freed one goes to the read that arrived after the sweep.
+      yield* endSweep;
+      yield* Fiber.join(queued);
+      yield* Fiber.join(later);
+      yield* endFirst;
+      yield* endSecond;
+      assert.deepEqual(order, ["sweep", "chat", "first", "second", "queued chat", "later sweep"]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, readerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1205,16 +1331,22 @@ const withCheckpointClient = <A, E>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 // Resolves once the worker has handled a request sent now, after every
-// statement so far. Earlier requests from the writer reply with null.
+// statement so far, with the WAL length it answers. Earlier requests from the writer reply with null.
 const checkpointWorkerReply = (worker: NodeWorkerThreads.Worker) =>
   Effect.promise(
     () =>
-      new Promise<void>((resolve) => {
-        const onReply = (reply: unknown) => {
-          if (reply !== "barrier") return;
+      new Promise<number>((resolve, reject) => {
+        const onExit = () => reject(new Error("Checkpoint worker exited before the barrier"));
+        if (worker.threadId === -1) return onExit();
+        const onReply = (reply: { readonly request: unknown; readonly log: number }) => {
+          if (reply.request !== "barrier") return;
           worker.off("message", onReply);
-          resolve();
+          worker.off("error", reject);
+          worker.off("exit", onExit);
+          resolve(reply.log);
         };
+        worker.once("error", reject);
+        worker.once("exit", onExit);
         worker.on("message", onReply);
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
         worker.postMessage("barrier");
@@ -1232,8 +1364,8 @@ it.effect("checkpoints the WAL on the worker instead of the writer", () =>
       const autocheckpoint = yield* sql<{
         readonly wal_autocheckpoint: number;
       }>`PRAGMA wal_autocheckpoint`;
-      // The writer leaves a WAL of this size to the worker.
-      assert.equal(autocheckpoint[0]?.wal_autocheckpoint, 10_000);
+      // Main-thread autocheckpoint is off while the checkpoint worker owns it.
+      assert.equal(autocheckpoint[0]?.wal_autocheckpoint, 0);
 
       // About 1200 frames, past the 1000 that start a checkpoint.
       yield* sql`CREATE TABLE pages(payload BLOB)`;
@@ -1257,6 +1389,195 @@ it.effect("checkpoints the WAL on the worker instead of the writer", () =>
     }),
   ),
 );
+
+/** Calls `asked` when the client has the writer's lock and asks to start the WAL over. */
+const onRestart = (worker: NodeWorkerThreads.Worker, asked: () => void) => {
+  const post = worker.postMessage.bind(worker);
+  worker.postMessage = ((message: unknown) => {
+    if (message === "restart") asked();
+    post(message);
+  }) as typeof worker.postMessage;
+};
+
+it.effect("keeps the WAL short while writes never pause", () =>
+  withCheckpointClient((sql, filename) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let restarts = 0;
+      onRestart(startedWorkers.at(-1)!, () => {
+        restarts += 1;
+      });
+      yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+      // Four writers without a pause, about 120 MB of frames.
+      yield* Effect.forEach(
+        [0, 1, 2, 3],
+        () =>
+          Effect.forEach(
+            Arr.range(1, 300),
+            () =>
+              sql.withTransaction(sql`
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25)
+                INSERT INTO pages(payload) SELECT randomblob(4000) FROM n
+              `),
+            { discard: true },
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+      const wal = yield* fs.stat(`${filename}-wal`);
+      // It starts over at about 32 MB, and grows until then by what a busy disk lets in.
+      assert.isAbove(restarts, 0);
+      assert.isBelow(Number(wal.size), 110 * 1024 * 1024);
+      const rows = yield* sql<{ readonly count: number }>`SELECT count(*) AS count FROM pages`;
+      assert.equal(rows[0]?.count, 30_000);
+    }),
+  ),
+);
+
+const addPages = (sql: SqlClient.SqlClient, count: number) => sql`
+  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+  INSERT INTO pages(payload) SELECT randomblob(4000) FROM n
+`;
+
+it.live("does not make writes wait for a reader that still needs the WAL", () =>
+  withCheckpointClient((sql, filename) =>
+    Effect.gen(function* () {
+      const worker = startedWorkers.at(-1)!;
+      let restarts = 0;
+      onRestart(worker, () => {
+        restarts += 1;
+      });
+      yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+      const reader = new NodeSqlite.DatabaseSync(filename, { readOnly: true });
+      yield* Effect.addFinalizer(() => Effect.sync(() => reader.close()));
+      reader.exec("BEGIN");
+      reader.prepare("SELECT count(*) FROM pages").get();
+      // Past the length that starts the WAL over, far from the one that forces it.
+      for (let batch = 0; batch < 9; batch += 1) yield* addPages(sql, 1_000);
+      yield* checkpointWorkerReply(worker);
+      yield* checkpointWorkerReply(worker);
+      assert.equal(restarts, 0);
+
+      reader.exec("COMMIT");
+      yield* addPages(sql, 1);
+      yield* checkpointWorkerReply(worker);
+      yield* checkpointWorkerReply(worker);
+      assert.isAbove(restarts, 0);
+      // Until the next write there is nothing left to start over.
+      assert.equal(yield* checkpointWorkerReply(worker), 0);
+    }).pipe(Effect.scoped),
+  ),
+);
+
+it.live("flushes the database before it takes the writer to start the WAL over", () =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => (flushes.counter = new Int32Array(new SharedArrayBuffer(4)))),
+    (counter) =>
+      withCheckpointClient((sql) =>
+        Effect.gen(function* () {
+          const worker = startedWorkers.at(-1)!;
+          const flushed: Array<number> = [];
+          onRestart(worker, () => {
+            flushed.push(Atomics.load(counter, 0));
+          });
+          yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+          for (let batch = 0; batch < 9; batch += 1) yield* addPages(sql, 1_000);
+          yield* checkpointWorkerReply(worker);
+          yield* checkpointWorkerReply(worker);
+          assert.isAbove(flushed[0] ?? 0, 0);
+        }),
+      ),
+    () =>
+      Effect.sync(() => {
+        flushes.counter = undefined;
+      }),
+  ),
+);
+
+it.live("starts the WAL over under single writes that return rows", () =>
+  withCheckpointClient((sql) =>
+    Effect.gen(function* () {
+      const worker = startedWorkers.at(-1)!;
+      let restarts = 0;
+      onRestart(worker, () => {
+        restarts += 1;
+      });
+      yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+      // Past the length that starts it over. How far it grows until then depends on the disk.
+      for (let i = 0; i < 60; i += 1) {
+        yield* sql`INSERT INTO pages(payload) VALUES (zeroblob(1048576)) RETURNING id`;
+        yield* Effect.yieldNow;
+      }
+      yield* checkpointWorkerReply(worker);
+      yield* checkpointWorkerReply(worker);
+      assert.isAbove(restarts, 0);
+    }),
+  ),
+);
+
+it.effect("lets writes continue when the worker stops during a WAL restart", () =>
+  withCheckpointClient((sql) =>
+    Effect.gen(function* () {
+      yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+      const worker = startedWorkers.at(-1)!;
+      const restart = { asked: false };
+      const post = worker.postMessage.bind(worker);
+      worker.postMessage = ((message: unknown) => {
+        if (message === "restart") {
+          restart.asked = true;
+          void worker.terminate();
+          return;
+        }
+        post(message);
+      }) as typeof worker.postMessage;
+      // How long the WAL gets depends on the disk, so the length is only claimed here.
+      worker.emit("message", { request: null, log: 100_000, busy: false });
+      assert.isTrue(restart.asked);
+      yield* sql`INSERT INTO pages(payload) VALUES (x'00')`;
+      const autocheckpoint = yield* sql<{
+        readonly wal_autocheckpoint: number;
+      }>`PRAGMA wal_autocheckpoint`;
+      assert.equal(autocheckpoint[0]?.wal_autocheckpoint, 1000);
+    }),
+  ),
+);
+
+it.effect("keeps checkpointing on the worker after a full disk refused one", () => {
+  const { warnings, layer: logs } = captureWarnings();
+  return Effect.acquireUseRelease(
+    Effect.sync(() => {
+      fullDisk.failures = 1;
+    }),
+    () =>
+      withCheckpointClient((sql) =>
+        Effect.gen(function* () {
+          const worker = startedWorkers.at(-1)!;
+          yield* sql`CREATE TABLE pages(payload BLOB)`;
+          yield* sql`
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+            INSERT INTO pages(payload) SELECT randomblob(4000) FROM n
+          `;
+          // One request is refused, the next one does the work.
+          yield* checkpointWorkerReply(worker);
+          yield* checkpointWorkerReply(worker);
+          const wal = yield* sql<{
+            readonly log: number;
+            readonly checkpointed: number;
+          }>`PRAGMA wal_checkpoint(NOOP)`;
+          assert.isAbove(wal[0]!.log, 1000);
+          assert.equal(wal[0]!.checkpointed, wal[0]!.log);
+          const autocheckpoint = yield* sql<{
+            readonly wal_autocheckpoint: number;
+          }>`PRAGMA wal_autocheckpoint`;
+          assert.equal(autocheckpoint[0]?.wal_autocheckpoint, 0);
+          assert.lengthOf(warnings, 0);
+        }),
+      ),
+    () =>
+      Effect.sync(() => {
+        fullDisk.failures = 0;
+      }),
+  ).pipe(Effect.provide(logs));
+});
 
 it.effect("hands checkpoints back to the writer when the worker stops", () =>
   withCheckpointClient((sql) =>
@@ -1353,4 +1674,151 @@ it.effect("records a slow statement on the main-thread connection", () =>
       "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT count(*) AS n FROM c",
     );
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+const asSqlError = (cause: unknown) => cause as SqlError.SqlError;
+const addName = (db: SqliteClient.DirectSql, name: string) =>
+  db.run("INSERT INTO names VALUES (?)", name).changes;
+const withNames = <A, E>(
+  use: (
+    sql: SqlClient.SqlClient,
+    names: Effect.Effect<ReadonlyArray<string>, SqlError.SqlError>,
+  ) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE names(name TEXT NOT NULL UNIQUE)`;
+    const names = Effect.map(sql<{ name: string }>`SELECT name FROM names ORDER BY rowid`, (rows) =>
+      rows.map((row) => row.name),
+    );
+    return yield* use(sql, names);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })));
+
+it.effect("direct statements belong to the transaction around them", () =>
+  withNames((sql, names) =>
+    Effect.gen(function* () {
+      const add = (name: string) =>
+        SqliteClient.direct(
+          sql,
+          (db) => {
+            addName(db, name);
+            return db.get<{ n: number }>("SELECT count(*) AS n FROM names")?.n;
+          },
+          asSqlError,
+        );
+      assert.equal(yield* sql.withTransaction(add("kept")), 1);
+      yield* sql
+        .withTransaction(
+          add("undone").pipe(
+            Effect.tap((count) => Effect.sync(() => assert.equal(count, 2))),
+            Effect.andThen(Effect.fail("undo")),
+          ),
+        )
+        .pipe(Effect.flip);
+      assert.deepEqual(yield* names, ["kept"]);
+    }),
+  ),
+);
+
+it.effect("direct statements outside a transaction wait for the one that is open", () =>
+  withNames((sql, names) =>
+    Effect.gen(function* () {
+      const open = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const owner = yield* sql
+        .withTransaction(
+          Deferred.succeed(open, undefined).pipe(
+            Effect.andThen(Deferred.await(finish)),
+            Effect.andThen(sql`INSERT INTO names VALUES ('first')`),
+            Effect.andThen(Effect.fail("undo")),
+          ),
+        )
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(open);
+      const adding = yield* SqliteClient.direct(
+        sql,
+        (db) => addName(db, "second"),
+        asSqlError,
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isUndefined(adding.pollUnsafe());
+      yield* Deferred.succeed(finish, undefined);
+      yield* Fiber.join(owner);
+      assert.equal(yield* Fiber.join(adding), 1);
+      // Not undone with the transaction it waited for.
+      assert.deepEqual(yield* names, ["second"]);
+    }),
+  ),
+);
+
+it.effect("a failed direct statement stops the work and fails with its SqlError", () =>
+  withNames((sql, names) =>
+    Effect.gen(function* () {
+      let reached = false;
+      const error = yield* sql
+        .withTransaction(
+          SqliteClient.direct(
+            sql,
+            (db) => {
+              addName(db, "twice");
+              addName(db, "twice");
+              reached = true;
+            },
+            asSqlError,
+          ),
+        )
+        .pipe(Effect.flip);
+      assert.isFalse(reached);
+      assert.isTrue(SqlError.isSqlError(error));
+      const missing = yield* SqliteClient.direct(
+        sql,
+        (db) => db.get("SELECT * FROM no_such_table"),
+        asSqlError,
+      ).pipe(Effect.flip);
+      assert.include(missing.message, "prepare");
+      assert.deepEqual(yield* names, []);
+    }),
+  ),
+);
+
+it.effect.each(["run", "get"] as const)(
+  "a direct write outside a transaction starts a checkpoint when one is due (%s)",
+  (method) =>
+    withCheckpointClient((sql) =>
+      Effect.gen(function* () {
+        const worker = startedWorkers.at(-1)!;
+        yield* sql`CREATE TABLE pages(payload BLOB)`;
+        yield* SqliteClient.direct(
+          sql,
+          (db) =>
+            void db[method](`
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+            INSERT INTO pages(payload) SELECT randomblob(4000) FROM n
+            ${method === "get" ? "RETURNING rowid" : ""}
+          `),
+          asSqlError,
+        );
+        yield* checkpointWorkerReply(worker);
+        const wal = yield* sql<{
+          readonly log: number;
+          readonly checkpointed: number;
+        }>`PRAGMA wal_checkpoint(NOOP)`;
+        assert.isAbove(wal[0]!.log, 1000);
+        assert.equal(wal[0]!.checkpointed, wal[0]!.log);
+      }),
+    ),
+);
+
+it.live("direct statements use the writer inside a read-only effect", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const filename = `${yield* fs.makeTempDirectoryScoped()}/direct.sqlite`;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE names(name TEXT NOT NULL UNIQUE)`;
+      const added = SqliteClient.direct(sql, (db) => addName(db, "one"), asSqlError);
+      assert.equal(yield* SqliteClient.readOnly(added), 1);
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, readerWorker: true, checkpointWorker: true })),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

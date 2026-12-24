@@ -16,6 +16,7 @@ import { Circle, CircleCheck } from "lucide";
 import { useRef, useState } from "react";
 
 import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
+import { useKeptText } from "~/hooks/useKeptText";
 import { cn } from "~/lib/utils";
 
 import { Button } from "../ui/button";
@@ -31,7 +32,7 @@ import { PullRequestActorLabel } from "./pullRequestPresentation";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { PullRequestMarkdownEditor } from "./PullRequestMarkdownEditor";
 import { PullRequestReactionBar } from "./PullRequestReactions";
-import type { PendingReviewComment } from "./pullRequestReviewStore";
+import { type PendingReviewComment, pullRequestReviewKey } from "./pullRequestReviewStore";
 
 const CARD_CLASS =
   "mx-3 my-2 rounded-xl border border-border/70 bg-background p-3 text-sm shadow-sm";
@@ -160,8 +161,10 @@ export function ReviewThreadCard({
 }) {
   // A resolved thread is finished work, so it opens collapsed and stays one line until asked for.
   const [expanded, setExpanded] = useState(!thread.isResolved);
-  const [replying, setReplying] = useState(false);
-  const [reply, setReply] = useState("");
+  const [reply, setReply] = useKeptText(
+    `pull-request-reply:${environmentId}:${pullRequestReviewKey(reference)}:${thread.id}`,
+  );
+  const [replying, setReplying] = useState(reply !== "");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const sendingRef = useRef(false);

@@ -354,7 +354,11 @@ export function UsagePage() {
           if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
             return refreshUsageLimits(
               environmentId,
-              () => refreshProviders({ environmentId, input: automatic ? {} : { fresh: true } }),
+              () =>
+                refreshProviders({
+                  environmentId,
+                  input: automatic ? { limitsOnly: true } : { fresh: true, limitsOnly: true },
+                }),
               automatic,
               afterPending,
             );
@@ -603,8 +607,8 @@ export function UsagePage() {
             {selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
-                  ? `Connect an environment to see ${showingLimits ? "limits" : "usage"}.`
-                  : `Select an environment to see ${showingLimits ? "limits" : "usage"}.`}
+                  ? `Connect a computer to see ${showingLimits ? "limits" : "usage"}.`
+                  : `Select a computer to see ${showingLimits ? "limits" : "usage"}.`}
               </p>
             ) : showingLimits ? (
               <div className="flex flex-col gap-8">
@@ -679,7 +683,7 @@ export function UsagePage() {
                               {" · partial, waiting for "}
                               {waitingEnvironments.length === 1
                                 ? waitingEnvironments[0]!.label
-                                : `${waitingEnvironments.length} environments`}
+                                : `${waitingEnvironments.length} computers`}
                             </span>
                           ) : null}
                           {metric === "cost" && " · API estimate"}
@@ -909,7 +913,7 @@ export function UsagePage() {
                 {merged.totalTokens > 0 ? (
                   <section
                     className={cn(
-                      "grid gap-x-12 gap-y-8 lg:grid-cols-2",
+                      "grid gap-x-12 gap-y-8 empty:hidden lg:grid-cols-2",
                       figureClass(loading.partial),
                     )}
                   >
@@ -1433,7 +1437,7 @@ function UsageCoverageNotice({
       ))}
       {duplicateSources.length > 0 ? (
         <span>
-          Counted once across environments sharing a transcript directory:{" "}
+          Counted once across computers sharing a transcript directory:{" "}
           {duplicateSources.join(", ")}
         </span>
       ) : null}
@@ -1467,10 +1471,10 @@ function UsageEnvironmentFilter({
 }) {
   const allSelected = selectedEnvironmentIds === null;
   const label = allSelected
-    ? "All environments"
+    ? "All computers"
     : selectedEnvironments.length === 1
       ? selectedEnvironments[0]!.label
-      : `${selectedEnvironments.length} environments`;
+      : `${selectedEnvironments.length} computers`;
   const hasIssue =
     selectedEnvironments.some((environment) => environment.error !== null) ||
     contractMismatches.length > 0;
@@ -1483,7 +1487,7 @@ function UsageEnvironmentFilter({
           {showUsageStatus && hasIssue ? (
             <CircleAlertIcon
               className="size-3.5 text-warning-foreground"
-              aria-label="Some environments could not report usage"
+              aria-label="Some computers could not report usage"
             />
           ) : (
             <ChevronDownIcon
@@ -1499,7 +1503,7 @@ function UsageEnvironmentFilter({
           closeOnClick={false}
           onCheckedChange={(checked) => onSelectionChange(checked ? null : new Set())}
         >
-          All environments
+          All computers
         </MenuCheckboxItem>
         <MenuSeparator />
         {environments.map((environment) => {
@@ -1554,11 +1558,11 @@ function UsageEnvironmentFilter({
           );
         })}
         {environments.length === 0 ? (
-          <p className="px-2 py-2 text-xs text-muted-foreground">No environments connected.</p>
+          <p className="px-2 py-2 text-xs text-muted-foreground">No computers connected.</p>
         ) : null}
         {showUsageStatus && isPartial ? (
           <p className="px-2 py-2 text-xs text-muted-foreground">
-            Totals are partial while selected environments scan.
+            Totals are partial while selected computers scan.
           </p>
         ) : null}
         {showUsageStatus ? (

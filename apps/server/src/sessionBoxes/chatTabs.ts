@@ -25,11 +25,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import { announceBoxChange } from "./boxNamerCache.ts";
+import { saveOnChange } from "./saveOnChange.ts";
 
 const TABS_FILE = "chat-tabs.json";
 /** Tabs offered to the title model, and titles shown for each. */
@@ -364,7 +364,18 @@ export function make() {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const file = path.join(config.stateDir, TABS_FILE);
-    const saved = yield* fs.readFileString(file).pipe(Effect.flatMap(decodeTabs), Effect.option);
+    // A missing file starts empty. An unreadable one is set aside, never overwritten.
+    const saved = yield* fs.readFileString(file).pipe(
+      Effect.flatMap(decodeTabs),
+      Effect.tapError((cause) =>
+        cause._tag === "PlatformError" && cause.reason._tag === "NotFound"
+          ? Effect.void
+          : Effect.logWarning("Could not read chat tabs; starting empty.", { cause }).pipe(
+              Effect.andThen(fs.rename(file, `${file}.unreadable`).pipe(Effect.ignore)),
+            ),
+      ),
+      Effect.option,
+    );
     if (saved._tag === "Some") {
       existingSorted = saved.value.existingSorted;
       looksPicked = saved.value.looksPicked === true;
@@ -376,36 +387,17 @@ export function make() {
       }
       pruneTabs();
     }
-    const save = Effect.gen(function* () {
-      const encoded = yield* encodeTabs({
+    const encode = Effect.suspend(() =>
+      encodeTabs({
         version: 1,
         existingSorted,
         ...(looksPicked ? { looksPicked } : {}),
         tabs: [...tabs.values()],
         chats: Object.fromEntries(chats),
         comparisons: [...comparisons.values()],
-      });
-      yield* fs.writeFileString(`${file}.tmp`, encoded, { mode: 0o600 });
-      yield* fs.rename(`${file}.tmp`, file);
-    }).pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Could not save chat tabs.", { cause })),
+      }),
     );
-    const saves = yield* Queue.sliding<void>(1);
-    // Saves coalesce; `dirty` lets shutdown write the last change instead of dropping it.
-    let dirty = false;
-    const flush = Effect.suspend(() => {
-      if (!dirty) return Effect.void;
-      dirty = false;
-      return save;
-    }).pipe(Effect.uninterruptible);
-    onChange = () => {
-      dirty = true;
-      Queue.offerUnsafe(saves, undefined);
-    };
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => (onChange = null)).pipe(Effect.andThen(flush)),
-    );
-    yield* Queue.take(saves).pipe(Effect.andThen(flush), Effect.forever, Effect.forkScoped);
+    onChange = yield* saveOnChange({ file, what: "chat tabs", encode });
   });
 
   return { store: { ...chatTabs, subscribe: subscribeChatTabs }, load };

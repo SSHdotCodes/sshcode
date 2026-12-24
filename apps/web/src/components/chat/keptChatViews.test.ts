@@ -3,6 +3,8 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  HEAVY_PAGE_ELEMENTS,
+  isMemoryShort,
   KEPT_CHAT_VIEWS,
   keepChatViews,
   keptChatViewCapacity,
@@ -65,14 +67,17 @@ describe("keepChatViews", () => {
 });
 
 describe("keptChatViewCapacity", () => {
-  it("keeps one hidden view once the heap passes a quarter of its limit", () => {
-    const limit = 4 * 1024 ** 3;
-    expect(keptChatViewCapacity({ usedJSHeapSize: 200 * 1024 ** 2, jsHeapSizeLimit: limit })).toBe(
-      KEPT_CHAT_VIEWS,
-    );
-    expect(keptChatViewCapacity({ usedJSHeapSize: 1.5 * 1024 ** 3, jsHeapSizeLimit: limit })).toBe(
-      1,
-    );
-    expect(keptChatViewCapacity(undefined)).toBe(KEPT_CHAT_VIEWS);
+  const limit = 4 * 1024 ** 3;
+
+  it("knows memory is short once the heap passes a quarter of its limit", () => {
+    expect(isMemoryShort({ usedJSHeapSize: 200 * 1024 ** 2, jsHeapSizeLimit: limit })).toBe(false);
+    expect(isMemoryShort({ usedJSHeapSize: 1.5 * 1024 ** 3, jsHeapSizeLimit: limit })).toBe(true);
+    expect(isMemoryShort(undefined)).toBe(false);
+  });
+
+  it("keeps one hidden view while memory is short or long answers make the page heavy", () => {
+    expect(keptChatViewCapacity(false, 5_000)).toBe(KEPT_CHAT_VIEWS);
+    expect(keptChatViewCapacity(true, 5_000)).toBe(1);
+    expect(keptChatViewCapacity(false, HEAVY_PAGE_ELEMENTS + 1)).toBe(1);
   });
 });

@@ -40,3 +40,22 @@ export function workflowComposerTask(text: string, record: WorkflowContextRecord
     reference.contextId === record.contextId ? "" : reference.source,
   ).trim();
 }
+
+/** `@` and `/workflow` suggestions: workflows whose name has every typed word, newest first. */
+export function matchComposerWorkflows(
+  workflows: ReadonlyArray<WorkflowDefinition>,
+  query: string,
+): WorkflowDefinition[] {
+  const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
+  return (
+    workflows
+      .filter((workflow) => words.every((word) => workflow.name.toLowerCase().includes(word)))
+      // `filter` returned a new array; Hermes has no `toSorted`.
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  );
+}
+
+export function composerWorkflowDescription(workflow: WorkflowDefinition) {
+  const agents = workflow.nodes.filter((node) => node.kind === "agent").length;
+  return `Workflow · ${agents} ${agents === 1 ? "agent" : "agents"}`;
+}

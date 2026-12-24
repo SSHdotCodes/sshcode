@@ -50,6 +50,9 @@ export function useAssistantCitationTarget({
       navigationRef.current.target.activationRef.current.cancelScroll?.();
     }
     if (!request) {
+      // Nothing to clear without a navigation, and clearing would redraw the chat for every
+      // streamed row.
+      if (navigationRef.current === null) return;
       navigationRef.current = null;
       setReady(null);
       setFinishedKey(null);

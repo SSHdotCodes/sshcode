@@ -490,14 +490,14 @@ describe("connection recovery notice", () => {
         phase: "blocked",
         lastFailure: new ConnectionBlockedError({
           reason: "unsupported",
-          detail: "Update T3 Code on Mac mini to connect.",
+          detail: "Update SSHCode on Mac mini to connect.",
         }),
       }),
     ).toEqual({
       kind: "failed",
       title: "Update needed to connect to Mac mini",
       action: null,
-      detail: "Update T3 Code on Mac mini to connect.",
+      detail: "Update SSHCode on Mac mini to connect.",
     });
   });
 

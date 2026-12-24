@@ -24,17 +24,23 @@ import {
 
 import { persistentProfilePort, presentAsChrome } from "./ServerBrowserContexts.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
+import {
+  MISSING_TEST_CHROMIUM_REASON,
+  resolveTestChromiumExecutable,
+} from "./testing/chromiumExecutable.ts";
 
 const tempDir = useTempDirs();
+const chromiumExecutable = resolveTestChromiumExecutable();
+const chromiumSkipReason = chromiumExecutable ? "" : MISSING_TEST_CHROMIUM_REASON;
 
-describe("server browser element refs", () => {
+describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipReason}`, () => {
   let browser: Browser;
   let context: BrowserContext;
   let page: Page;
   let cdp: CDPSession;
 
   beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, executablePath: chromiumExecutable! });
   });
   afterAll(async () => {
     await browser?.close();
@@ -663,6 +669,7 @@ describe("server browser element refs", () => {
     const userDataDir = tempDir("t3-desktop-tab-");
     const desktop = await chromium.launchPersistentContext(userDataDir, {
       headless: true,
+      executablePath: chromiumExecutable!,
       args: ["--remote-debugging-port=0"],
     });
     try {
@@ -749,6 +756,32 @@ describe("server browser element refs", () => {
     expect(await page.locator("#next").inputValue()).toBe("");
   });
 
+  it.each(["locator", "focus"])(
+    "clears a rich editor with a placeholder break by %s",
+    async (mode) => {
+      await page.setContent(
+        `<div contenteditable="true" oninput="if (!this.textContent) this.innerHTML='<p><br></p>'">draft</div>`,
+      );
+      const editor = page.locator("[contenteditable]");
+      await editor.focus();
+      await ServerBrowserPage.type(page, {
+        ...(mode === "locator" ? { locator: "[contenteditable]" } : {}),
+        clear: true,
+        text: "",
+      });
+      expect(await editor.textContent()).toBe("");
+      await ServerBrowserPage.type(page, { text: "new draft" });
+      expect(await editor.textContent()).toBe("new draft");
+    },
+  );
+
+  it("reports a literal newline left in a textarea after clearing", async () => {
+    await page.setContent(`<textarea oninput="this.value='\\n'">draft</textarea>`);
+    await expect(
+      ServerBrowserPage.type(page, { locator: "textarea", clear: true, text: "" }),
+    ).rejects.toThrow(/did not retain/);
+  });
+
   it("retains multiline contenteditable text while replacing and inserting", async () => {
     await page.setContent('<div contenteditable="true">old</div>');
     await ServerBrowserPage.type(page, {
@@ -795,6 +828,66 @@ describe("server browser element refs", () => {
     );
     await ServerBrowserPage.click(page, { selector: 'button[data-example=" >> aria-ref=e1"]' });
     expect(await page.locator("button").textContent()).toBe("saved");
+  });
+
+  it("reads a snapshot ref however it was copied", async () => {
+    await page.setContent("<button onclick=\"this.textContent += '!'\">Buy</button>");
+    const ref = locators((await takeSnapshot()).accessibilityTree)[0]!.replace("aria-ref=", "");
+    for (const locator of [ref, `[ref=${ref}]`, `ref=${ref}`, `aria-ref="${ref}"`])
+      await ServerBrowserPage.click(page, { locator });
+    expect(await page.textContent("button")).toBe("Buy!!!!");
+    // One from another snapshot is stale, not a broken selector.
+    await expect(ServerBrowserPage.click(page, { locator: "zz99-e3" })).rejects.toMatchObject({
+      detail: { staleRef: true },
+    });
+  });
+
+  it("presses keys by the names agents use and holds none down after a failure", async () => {
+    await page.setContent(
+      "<script>window.keys = []; onkeydown = (event) => keys.push((event.ctrlKey ? 'ctrl ' : '') + event.key)</script>",
+    );
+    await expect(
+      ServerBrowserPage.press(page, { key: "nokey", modifiers: ["Control"] }),
+    ).rejects.toThrow("Unknown key");
+    for (const key of ["a", " ", "esc", "enter", "+", "Ctrl+b", "Ctrl++"])
+      await ServerBrowserPage.press(page, { key });
+    expect(((await page.evaluate("window.keys")) as string[]).join(",")).toBe(
+      "ctrl Control,a, ,Escape,Enter,+,ctrl Control,ctrl b,ctrl Control,ctrl +",
+    );
+  });
+
+  it("refuses a point outside the view, where a click does nothing", async () => {
+    await expect(ServerBrowserPage.click(page, { x: 10, y: 99_999 })).rejects.toThrow(
+      /outside the \d+x\d+ view/,
+    );
+  });
+
+  it("says that an action did not run only when the page got no input", async () => {
+    await page.setContent(
+      '<button id="buy">Buy</button><button id="gone" hidden>Gone</button><select><option>S</option></select>',
+    );
+    const failure = (action: Promise<unknown>) =>
+      action.then(
+        () => expect.unreachable(),
+        (cause: unknown) => ServerBrowserPage.toOperationError(cause).detail,
+      );
+    const timeoutMs = 300;
+    const { click, drag, select, type } = ServerBrowserPage;
+    expect(await failure(click(page, { locator: "#none", timeoutMs }))).toEqual({
+      reason: "absent",
+      notRun: true,
+    });
+    expect(
+      await failure(type(page, { locator: "#gone", text: "x", clear: true, timeoutMs })),
+    ).toEqual({ reason: "hidden", notRun: true });
+    expect(await failure(select(page, { locator: "select", values: ["XL"], timeoutMs }))).toEqual({
+      unmet: 'no option "XL"',
+      notRun: true,
+    });
+    // Here the mouse already went down on the source.
+    expect(await failure(drag(page, { source: "#buy", target: "#gone", timeoutMs }))).toEqual({
+      reason: "hidden",
+    });
   });
 
   it("right-clicks, double-clicks, hovers, selects, and drags like a pointer user", async () => {
@@ -891,6 +984,39 @@ describe("server browser element refs", () => {
       ServerBrowserPage.evaluate(cdp, { expression: "for (;;) {}" }, 200),
     ).rejects.toMatchObject({ tag: "PreviewAutomationTimeoutError" });
     expect(await ServerBrowserPage.evaluate(cdp, { expression: "1 + 1" }, 2_000)).toBe(2);
+  });
+
+  it("runs scripts the way agents write them", async () => {
+    await page.setContent('<title>Shop</title><button id="buy">Buy</button>');
+    const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
+    // From the top level of a console: await, and the same name again in a later script.
+    expect(await run("const found = await Promise.resolve([1]); found")).toEqual([1]);
+    expect(await run("const found = [2]; found")).toEqual([2]);
+    expect(await run("found")).toEqual([2]);
+    // As a function body, or as a function other browser tools would call.
+    expect(await run("const { title } = document;\nreturn title")).toBe("Shop");
+    expect(await run("() => document.title")).toBe("Shop");
+    expect(await run("(async () => { return { title: document.title } });")).toEqual({
+      title: "Shop",
+    });
+    // A function or element the script only names is described, not called or shown as {}.
+    await run("window.pay = () => { window.paid = true }");
+    expect(await run("window.pay")).toBe("() => { window.paid = true }");
+    expect(await run("typeof window.paid")).toBe("undefined");
+    expect(await run("document.querySelector('button')")).toBe("button#buy");
+    expect(await run("NaN")).toBe("NaN");
+    expect(await run("undefined")).toBeNull();
+  });
+
+  it("never runs a script twice, and says what is wrong with it", async () => {
+    const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
+    await expect(run("window.runs = (window.runs ?? 0) + 1; eval('return 1')")).rejects.toThrow(
+      /Illegal return/,
+    );
+    expect(await run("window.runs")).toBe(1);
+    await expect(run("foo bar")).rejects.toThrow("SyntaxError: Unexpected identifier 'bar'");
+    await expect(run("Promise.reject(new Error('no'))")).rejects.toThrow("Error: no");
+    await expect(run("window")).rejects.toThrow("return only the fields you need");
   });
 });
 

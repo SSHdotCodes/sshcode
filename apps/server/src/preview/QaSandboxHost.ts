@@ -7,11 +7,13 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { AuthAccessWriteScope, AuthStandardClientScopes } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { LAUNCHER_SOCKET_PREFIX } from "../process/SpawnLauncher.ts";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 export const MARKER = "T3CODE_QA_SANDBOX";
@@ -45,17 +47,26 @@ export class QaSandboxHostError extends Schema.TaggedError<QaSandboxHostError>()
   {
     stage: Schema.String,
     cause: Schema.Defect(),
+    /** What ended on its own, in words the agent reads. Raw output stays in the log. */
+    stopped: Schema.optional(Schema.String),
   },
 ) {
   override get message() {
-    return `QA sandbox ${this.stage} failed.`;
+    return `QA sandbox ${this.stage} failed${this.stopped === undefined ? "" : `: ${this.stopped}`}.`;
   }
 }
 
-const attempt = <A>(stage: string, run: () => Promise<A>) =>
+class SandboxProcessStopped extends Error {}
+
+const attempt = <A>(stage: string, run: (stop: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({
     try: run,
-    catch: (cause) => new QaSandboxHostError({ stage, cause }),
+    catch: (cause) =>
+      new QaSandboxHostError({
+        stage,
+        cause,
+        ...(cause instanceof SandboxProcessStopped ? { stopped: cause.message } : {}),
+      }),
   });
 
 export class QaSandboxHost extends Context.Service<
@@ -127,6 +138,9 @@ import net from 'node:net';
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) {
   let options = Array.isArray(args[0]) ? args[0][0] : args[0];
+  // How the server reaches the launcher that starts its own git and agents.
+  if (typeof options?.path === 'string' && options.path.startsWith(${JSON.stringify(LAUNCHER_SOCKET_PREFIX)} + process.pid + '-'))
+    return connect.apply(this, args);
   const port = typeof options === 'object' ? Number(options.port) : Number(options);
   const host = typeof options === 'object' ? options.host : (typeof args[1] === 'string' ? args[1] : 'localhost');
   if (!['127.0.0.1', 'localhost', '::1', undefined].includes(host) || ![${serverPort}, ${webPort}].includes(port)) {
@@ -179,7 +193,6 @@ const environment = (files: SandboxFiles): NodeJS.ProcessEnv => ({
   ELECTRON_RUN_AS_NODE: "1",
   T3CODE_QA_FIXTURE: "1",
   T3CODE_SINGLE_ORIGIN_DEV: "1",
-  T3CODE_BUNDLED_DEV: "1",
   T3CODE_TELEMETRY_ENABLED: "false",
   T3CODE_PORT: String(files.serverPort),
   PORT: String(files.webPort),
@@ -200,6 +213,9 @@ export const layer = Layer.effect(
   QaSandboxHost,
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
+    const agentScope = yield* AgentScope;
+    /** Sandboxes whose dev server or web build ended, so nobody waits for one that is gone. */
+    const stopped = new Map<string, string>();
     return QaSandboxHost.of({
       prepare: (id, repositoryPath) =>
         attempt("prepare", async () => {
@@ -284,37 +300,49 @@ setInterval(async () => {
             ).pipe(Effect.ignore),
           ),
         ),
-      launch: (files) =>
-        attempt("launch", async () => {
+      launch: Effect.fn("QaSandboxHost.launch")(function* (files) {
+        const env = environment(files);
+        const processes = yield* Effect.forEach(
+          [
+            [
+              "its web build",
+              "apps/web",
+              NodePath.join(files.repositoryPath, "node_modules/.bin/vp"),
+              ["dev", "--strictPort"],
+            ],
+            [
+              "its server",
+              "apps/server",
+              process.execPath,
+              [
+                "src/bin.ts",
+                "--base-dir",
+                NodePath.join(files.directory, "base"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                String(files.serverPort),
+                "--no-browser",
+                "--dev-url",
+                `http://127.0.0.1:${files.webPort}`,
+              ],
+            ],
+            [null, "apps/server", process.execPath, [NodePath.join(files.directory, "watch.mjs")]],
+          ] as const,
+          // A dev server holds several GB and several cores; it belongs with the agents'
+          // work, not in the server's own share.
+          ([needed, cwd, command, args]) =>
+            agentScope
+              .wrap({ command, args, name: "qa-sandbox", env })
+              .pipe(Effect.map((launch) => ({ needed, cwd, ...launch }))),
+        );
+        return yield* attempt("launch", async () => {
           const log = await NodeFSP.open(files.logPath, "a", 0o600);
           try {
-            for (const [cwd, executable, args] of [
-              [
-                "apps/web",
-                NodePath.join(files.repositoryPath, "node_modules/.bin/vp"),
-                ["dev", "--strictPort"],
-              ],
-              [
-                "apps/server",
-                process.execPath,
-                [
-                  "src/bin.ts",
-                  "--base-dir",
-                  NodePath.join(files.directory, "base"),
-                  "--host",
-                  "127.0.0.1",
-                  "--port",
-                  String(files.serverPort),
-                  "--no-browser",
-                  "--dev-url",
-                  `http://127.0.0.1:${files.webPort}`,
-                ],
-              ],
-              ["apps/server", process.execPath, [NodePath.join(files.directory, "watch.mjs")]],
-            ] as const) {
-              const child = NodeChildProcess.spawn(executable, [...args], {
+            for (const { needed, cwd, command, args } of processes) {
+              const child = NodeChildProcess.spawn(command, [...args], {
                 cwd: NodePath.join(files.repositoryPath, cwd),
-                env: environment(files),
+                env,
                 detached: true,
                 stdio: ["ignore", log.fd, log.fd],
               });
@@ -323,15 +351,26 @@ setInterval(async () => {
                 child.once("error", reject);
               });
               child.unref();
+              if (needed !== null)
+                child.once("exit", (code, signal) => {
+                  if (!stopped.has(files.id))
+                    stopped.set(
+                      files.id,
+                      `${needed} stopped with ${code === null ? signal : `exit code ${code}`}`,
+                    );
+                });
             }
           } finally {
             await log.close();
           }
-        }),
+        });
+      }),
       ready: (files) =>
-        attempt("readiness", async () => {
+        attempt("readiness", async (stop) => {
           const deadline = Date.now() + 120_000;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && !stop.aborted) {
+            const ended = stopped.get(files.id);
+            if (ended !== undefined) throw new SandboxProcessStopped(ended);
             try {
               const [web, server] = await Promise.all([
                 fetch(`http://127.0.0.1:${files.webPort}/@vite/client`, {
@@ -370,7 +409,7 @@ setInterval(async () => {
               : []),
           ]);
           const credential = decodePairing(JSON.parse(result.stdout)).credential;
-          return `http://127.0.0.1:${files.serverPort}/#token=${encodeURIComponent(credential)}`;
+          return `http://127.0.0.1:${files.serverPort}/pair#token=${encodeURIComponent(credential)}`;
         }),
       seed: (files) =>
         attempt("seed", async () => {
@@ -411,6 +450,7 @@ setInterval(async () => {
               }
             },
           });
+          stopped.delete(files.id);
           await NodeFSP.rm(files.directory, { recursive: true, force: true });
           if (!keepLog) await NodeFSP.rm(files.logPath, { force: true });
         }),

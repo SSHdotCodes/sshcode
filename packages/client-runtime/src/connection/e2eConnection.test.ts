@@ -13,7 +13,10 @@ import {
   sessionGrantsScope,
   WS_METHODS,
 } from "@t3tools/contracts";
-import type { RelayEnvironmentConnectResponse } from "@t3tools/contracts/relay";
+import type {
+  RelayClientEnvironmentRecord,
+  RelayEnvironmentConnectResponse,
+} from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import type { E2eWireSocket } from "@t3tools/shared/e2e/client/socket";
 import type { EncryptedStream, RequestHead } from "@t3tools/shared/e2e/streams";
@@ -294,6 +297,11 @@ interface HarnessOptions {
   readonly messageCompression?: boolean;
   /** The relay environment list discovery already fetched: environment id → tunnel host. */
   readonly relayList?: ReadonlyArray<readonly [string, string]>;
+  /** What the relay answers each time the list is fetched, for the real discovery. */
+  readonly relayListing?: Effect.Effect<
+    ReadonlyArray<RelayClientEnvironmentRecord>,
+    ManagedRelay.ManagedRelayClientError
+  >;
   /** What `/.well-known/t3/environment` answers; the plain descriptor of an older server. */
   readonly descriptor?: object;
   /** What the plaintext socket's `ServerConfig` says of the environment. */
@@ -347,12 +355,12 @@ const harness = Effect.fn("E2eConnectionTest.harness")(function* (options: Harne
   const unexpected = () => Effect.die("unexpected relay call");
   const relay = ManagedRelay.ManagedRelayClient.of({
     relayUrl: "https://relay.example.test",
-    listEnvironments: unexpected,
+    listEnvironments: () => options.relayListing ?? unexpected(),
     listDevices: unexpected,
     createEnvironmentLinkChallenge: unexpected,
     linkEnvironment: unexpected,
     unlinkEnvironment: unexpected,
-    getEnvironmentStatus: unexpected,
+    getEnvironmentStatus: () => (options.relayListing ? Effect.never : unexpected()),
     connectEnvironment: () =>
       Ref.update(relayCalls, (n) => n + 1).pipe(
         Effect.as({
@@ -471,6 +479,17 @@ const harness = Effect.fn("E2eConnectionTest.harness")(function* (options: Harne
     layerE2e,
     options.relayList ? discoveryOf(yield* relayListState(options.relayList)) : Layer.empty,
   );
+  const layerDiscovery = RelayDiscovery.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(Connectivity.Connectivity, {
+          status: Effect.succeed("online" as const),
+          changes: Stream.never,
+        }),
+        Layer.succeed(ConnectionWakeups.ConnectionWakeups, { changes: Stream.never }),
+      ),
+    ),
+  );
   const layer = ConnectionDriver.layer.pipe(
     // Merged, so a test can ask the resolver itself.
     Layer.provideMerge(
@@ -479,6 +498,7 @@ const harness = Effect.fn("E2eConnectionTest.harness")(function* (options: Harne
         RpcSession.layer({ messageCompression: options.messageCompression ?? false }),
       ),
     ),
+    Layer.provideMerge(options.relayListing ? layerDiscovery : Layer.empty),
     Layer.provideMerge(RemoteEnvironmentAuthorization.layer),
     Layer.provideMerge(layerBase),
   );
@@ -517,6 +537,12 @@ const discoveryOf = (
     RelayDiscovery.RelayEnvironmentDiscovery.of({
       state,
       refresh: Effect.die("unexpected relay list refresh"),
+      address: (environmentId) =>
+        SubscriptionRef.get(state).pipe(
+          Effect.map(
+            ({ environments }) => environments.get(environmentId)?.environment.endpoint.httpBaseUrl,
+          ),
+        ),
     }),
   );
 
@@ -702,6 +728,69 @@ describe("E2E connection pipeline", () => {
         expect(seen).not.toContain(RELAY_CREDENTIAL);
         mac.close();
       }).pipe(Effect.scoped),
+  );
+
+  it.live("pinned on T3 Connect: a list that did not come, or is on its way, stops nothing", () =>
+    Effect.gen(function* () {
+      // Bug covered: a list that failed once at launch was never fetched again, and fetching it
+      // again forgot the address meanwhile. Either way the environment stayed unreachable.
+      const mac = fakeMac({ environmentId: ENVIRONMENT_ID });
+      const { trust } = memoryTrust();
+      yield* Effect.promise(() => mac.seedPin(trust));
+      let listings = 0;
+      const h = yield* harness({
+        e2e: platform(mac, trust),
+        relayListing: Effect.suspend(() => {
+          listings++;
+          if (listings === 1)
+            return Effect.fail(
+              new ManagedRelay.ManagedRelayRequestTimeoutError({
+                activity: "Relay environment listing",
+                timeoutMs: ManagedRelay.MANAGED_RELAY_REQUEST_TIMEOUT_MS,
+                traceId: null,
+              }),
+            );
+          if (listings > 2) return Effect.never;
+          return Effect.succeed([
+            {
+              environmentId: ENVIRONMENT_ID,
+              label: LABEL,
+              endpoint: {
+                httpBaseUrl: "https://studio.tunnel.example.test",
+                wsBaseUrl: "wss://studio.tunnel.example.test",
+                providerKind: "cloudflare_tunnel" as const,
+              },
+              linkedAt: "2026-11-01T00:00:00.000Z",
+            },
+          ]);
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const discovery = Option.getOrThrow(
+          yield* Effect.serviceOption(RelayDiscovery.RelayEnvironmentDiscovery),
+        );
+        const driver = yield* ConnectionDriver.ConnectionDriver;
+        const open = (index: number) =>
+          Effect.gen(function* () {
+            const fiber = yield* driver
+              .connect(entryOf([RELAY]), () => Effect.void)
+              .pipe(Effect.forkChild);
+            yield* Effect.raceFirst(answerConfig(mac, index), Fiber.join(fiber));
+            return yield* Fiber.join(fiber);
+          });
+        // At sign-in.
+        yield* discovery.refresh;
+        expect(Option.isSome((yield* SubscriptionRef.get(discovery.state)).error)).toBe(true);
+
+        expect((yield* open(0)).prepared.displayBaseUrl).toBe("https://studio.tunnel.example.test");
+        expect(listings).toBe(2);
+
+        // A network change fetches the list anew just as the connection is made again.
+        yield* discovery.refresh.pipe(Effect.forkChild({ startImmediately: true }));
+        expect((yield* open(1)).prepared.displayBaseUrl).toBe("https://studio.tunnel.example.test");
+      }).pipe(Effect.provide(h.layer));
+      mac.close();
+    }).pipe(Effect.scoped),
   );
 
   it.live("pinned on T3 Connect: a relay list naming another host only fails the handshake", () =>

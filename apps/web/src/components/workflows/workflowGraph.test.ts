@@ -13,13 +13,11 @@ import { describe, expect, it } from "vite-plus/test";
 import { exampleWorkflow } from "./workflowExamples";
 import {
   START_ONLY_ISSUES,
-  agentChatTarget,
   boxStatus,
   countLabel,
   deriveRootNodeId,
   diffWorkflows,
   duplicateNodes,
-  formatElapsed,
   isAgent,
   newAgentNode,
   newEdge,
@@ -154,46 +152,6 @@ describe("runBoxes", () => {
     expect(boxes.get(many.id)?.agents.map((entry) => entry.slot)).toEqual([0, 1]);
     expect(boxes.get(many.id)?.status).toBe("running");
     expect(boxes.get(snapshot.rootNodeId!)?.status).toBe("planned");
-  });
-});
-
-describe("agentChatTarget", () => {
-  const studio = (environmentId: string) => environmentId === "env-studio";
-  const local = { threadId: ThreadId.make("t-1") };
-
-  it("opens local agents in this environment", () => {
-    expect(agentChatTarget(local, "env-mac", studio)).toEqual({
-      kind: "app",
-      environmentId: "env-mac",
-      threadId: "t-1",
-    });
-  });
-
-  it("opens a remote agent in the app when its environment is connected", () => {
-    const agent = { ...local, threadLink: "https://studio.example/env-studio/t%3A2" };
-    expect(agentChatTarget(agent, "env-mac", studio)).toEqual({
-      kind: "app",
-      environmentId: "env-studio",
-      threadId: "t:2",
-    });
-  });
-
-  it("falls back to the web link, and never to a non-web one", () => {
-    const remote = { ...local, threadLink: "https://other.example/env-x/t-2" };
-    expect(agentChatTarget(remote, "env-mac", studio)).toEqual({
-      kind: "web",
-      url: "https://other.example/env-x/t-2",
-    });
-    const script = { ...local, threadLink: "javascript:alert(1)" };
-    expect(agentChatTarget(script, "env-mac", studio).kind).toBe("app");
-  });
-});
-
-describe("formatElapsed", () => {
-  it("reads like a stopwatch", () => {
-    expect(formatElapsed(42_000)).toBe("42s");
-    expect(formatElapsed(185_000)).toBe("3m 05s");
-    expect(formatElapsed(3_720_000)).toBe("1h 02m");
   });
 });
 

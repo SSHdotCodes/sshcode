@@ -236,6 +236,12 @@ it("leaves runs the provider account blocked out of the rankings", () => {
   ])
     expect(isAccountFailure({ ...modelFault, message })).toBe(true);
   expect(isAccountFailure({ ...modelFault, code: "429", message: "slow" })).toBe(true);
+  expect(
+    isAccountFailure({
+      ...modelFault,
+      message: "The model `gpt-9` does not exist or you do not have access to it.",
+    }),
+  ).toBe(true);
   expect(isAccountFailure({ ...modelFault, code: "http_403", message: "no" })).toBe(true);
   expect(isAccountFailure({ ...modelFault, code: "rate_limit_error", message: "slow" })).toBe(true);
   expect(isAccountFailure(modelFault)).toBe(false);

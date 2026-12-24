@@ -22,6 +22,7 @@ import {
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderRef,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -74,7 +75,10 @@ import {
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "@t3tools/provider-core/server/failure";
 import { openCodeProviderFailure } from "./failure.ts";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
@@ -477,6 +481,12 @@ const OPENCODE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 
 interface ActiveOpenCodeTurn {
   contextOverflow: OrchestrationV2ProviderFailure | null;
+  /** The API retry OpenCode is on, until the model answers or the turn ends. */
+  retry: {
+    readonly failure: OrchestrationV2ProviderFailure;
+    readonly retry: OrchestrationV2ProviderRetry;
+    readonly startedAt: DateTime.Utc;
+  } | null;
   readonly usage: OpenCodeTurnTokenUsageAccumulator;
   readonly isRoot: boolean;
   readonly threadId: ThreadId;
@@ -659,6 +669,7 @@ export interface OpenCodeAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: OpenCodeSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly outputLimits?: ReadonlyMap<string, number> | undefined;
   readonly nativeEventLogger?: ProviderEventLoggers.EventNdjsonLogger;
 }
 
@@ -1259,6 +1270,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
   const prepareChatEnvironment = yield* ProviderHost.chatEnvironment;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const messageIdClock = yield* Ref.make({ epochMillis: -1, counter: 0 });
+  const outputLimit = (slug: string) => {
+    const limit = options.outputLimits?.get(slug.trim());
+    return limit !== undefined && limit > OPENCODE_OUTPUT_TOKEN_MAX ? limit : undefined;
+  };
 
   // The user's skill switches ride along, or a turn would drop them. Subagents
   // get their root thread's.
@@ -1277,23 +1292,39 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
     instanceId: options.instanceId,
     driver: OPENCODE_PROVIDER,
     getCapabilities: () => Effect.succeed(OpenCodeProviderCapabilitiesV2),
-    planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+    // 1.x uses the launch ceiling verbatim for unknown models. A catalog
+    // refresh can also forget the old limit while its server is still live.
+    planSelectionTransition: ({ current, target }) =>
+      Effect.succeed(
+        !options.outputLimits ||
+          current.model === target.model ||
+          (options.outputLimits.has(target.model.trim()) &&
+            outputLimit(current.model) === outputLimit(target.model))
+          ? turnScopedSelectionTransition()
+          : { type: "restart_session" as const },
+      ),
     openSession: Effect.fn("OpenCodeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const scope = yield* Effect.scope;
         const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
+        const limit = outputLimit(input.modelSelection.model);
+        const environment = yield* prepareChatEnvironment({
+          instanceId: options.instanceId,
+          driver: OPENCODE_PROVIDER,
+          threadId: input.threadId,
+          model: input.modelSelection.model,
+          environment: options.environment,
+        });
+        const launchEnvironment =
+          limit === undefined || environment.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX !== undefined
+            ? environment
+            : { ...environment, OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: String(limit) };
         const connection = yield* runtime.connectToOpenCodeServer({
           binaryPath: options.settings.binaryPath,
           directory: cwd,
           serverUrl: options.settings.serverUrl,
-          environment: yield* prepareChatEnvironment({
-            instanceId: options.instanceId,
-            driver: OPENCODE_PROVIDER,
-            threadId: input.threadId,
-            model: input.modelSelection.model,
-            environment: options.environment,
-          }),
+          environment: launchEnvironment,
         });
         const client = runtime.createOpenCodeSdkClient({
           baseUrl: connection.url,
@@ -1418,7 +1449,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           (connection.external
             ? undefined
             : Number.parseInt(
-                options.environment.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX ?? "",
+                launchEnvironment.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX ?? "",
                 10,
               )) || OPENCODE_OUTPUT_TOKEN_MAX;
         const readCompactionConfig = Effect.fnUntraced(function* () {
@@ -2606,6 +2637,31 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           );
         });
 
+        const emitRetry = Effect.fnUntraced(function* (
+          state: OpenCodeThreadState,
+          turn: ActiveOpenCodeTurn,
+          status: "running" | "completed" | "interrupted" | "cancelled",
+        ) {
+          if (turn.retry === null) return;
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: OPENCODE_PROVIDER,
+            turnItem: makeProviderRetryTurnItem({
+              driver: OPENCODE_PROVIDER,
+              threadId: turn.threadId,
+              runId: turn.runId,
+              nodeId: turn.rootNodeId,
+              providerThreadId: state.providerThread.id,
+              providerTurnId: turn.providerTurnId,
+              itemOrdinal: itemOrdinal(turn, `terminal-failure:${turn.providerTurnId}`),
+              ...turn.retry,
+              status,
+              updatedAt: yield* DateTime.now,
+            }),
+          });
+          if (status !== "running") turn.retry = null;
+        });
+
         const finalizeTurn = Effect.fnUntraced(function* (
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
@@ -2685,6 +2741,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             anotherTurnIsActive ? "running" : status === "failed" ? "error" : "ready",
             status === "failed" ? lastError : null,
           );
+          const { retry } = turn;
+          if (status !== "failed") yield* emitRetry(state, turn, status);
           yield* emitProviderEvent(
             status === "failed"
               ? {
@@ -2694,6 +2752,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   providerTurnId: turn.providerTurnId,
                   runOrdinal: turn.runOrdinal,
                   failureItemOrdinal: itemOrdinal(turn, `terminal-failure:${turn.providerTurnId}`),
+                  ...(retry === null
+                    ? {}
+                    : { retry: retry.retry, retryStartedAt: retry.startedAt }),
                   status,
                   failure:
                     terminal?.failure ??
@@ -2857,6 +2918,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             interrupted: false,
             finalized: false,
             contextOverflow: null,
+            retry: null,
             planId: null,
             admissionGeneration: 0,
             admissionReconciliationGeneration: null,
@@ -3183,9 +3245,19 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               return;
             }
-            case "message.part.updated":
+            case "message.part.updated": {
+              const { part } = event.properties;
+              const state = threads.get(part.sessionID);
+              if (
+                state?.activeTurn?.retry &&
+                (part.type === "text" || part.type === "reasoning" || part.type === "tool") &&
+                part.messageID !== state.activeTurn.nativeUserMessageId
+              ) {
+                yield* emitRetry(state, state.activeTurn, "completed");
+              }
               yield* handlePartUpdated(event);
               return;
+            }
             case "message.part.delta":
               yield* handlePartDelta(event);
               return;
@@ -3258,6 +3330,25 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               if (event.properties.status.type === "busy") {
                 yield* updateProviderThread(state, { status: "active" });
+                return;
+              }
+              if (event.properties.status.type === "retry" && state.activeTurn !== null) {
+                const { attempt, message, next } = event.properties.status;
+                const now = yield* DateTime.now;
+                state.activeTurn.retry = {
+                  failure: makeProviderFailure({
+                    message,
+                    class: "provider_error",
+                    retryable: true,
+                  }),
+                  retry: {
+                    attempt: Math.max(1, attempt),
+                    maxAttempts: null,
+                    retryDelayMs: Math.max(0, next - DateTime.toEpochMillis(now)),
+                  },
+                  startedAt: state.activeTurn.retry?.startedAt ?? now,
+                };
+                yield* emitRetry(state, state.activeTurn, "running");
                 return;
               }
               if (event.properties.status.type === "idle" && state.activeTurn !== null) {
@@ -3635,7 +3726,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               subagentsEnabledFor,
               turn.appThread.lineage.relationshipToParent === "subagent",
             ),
-            buildRuntimeInstructions({ harness: "OpenCode", model: turn.modelSelection.model }),
+            buildRuntimeInstructions({
+              harness: "OpenCode",
+              model: turn.modelSelection.model,
+              machineInstructions: host.machineInstructions?.(
+                options.instanceId,
+                OPENCODE_PROVIDER,
+              ),
+            }),
           ]
             .filter(Boolean)
             .join("\n\n");
@@ -3828,10 +3926,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               (boundary.sessionId !== sessionId &&
                 openCodeForkContent(retained) !==
                   openCodeForkContent(boundary.messages.slice(0, boundary.index)))
-            )
+            ) {
+              // Nothing uses the fork yet; left behind it would be a stray copy of the history.
+              const params = { sessionID: fork.id };
+              yield* sdkCall("session.delete", params, (signal) =>
+                client.session.delete(params, { signal }),
+              ).pipe(Effect.ignore);
               return yield* protocolError(
                 "OpenCode did not preserve the requested fork or rewind boundary.",
               );
+            }
           }
           return fork;
         });
@@ -4360,7 +4464,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           driver: OPENCODE_PROVIDER,
           providerSessionId: input.providerSessionId,
           providerSession: sessionEntity,
-          events: Stream.fromEffectRepeat(Queue.take(events)),
+          events: Stream.fromQueue(events),
           getModelContextWindow: (selection, directory) =>
             selection.instanceId === options.instanceId && (directory == null || directory === cwd)
               ? contextWindowFor(selection.model)
@@ -4580,6 +4684,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 interrupted: false,
                 finalized: false,
                 contextOverflow: null,
+                retry: null,
                 planId: null,
                 admissionGeneration: state.nextAdmissionGeneration++,
                 admissionReconciliationGeneration: null,
@@ -5077,21 +5182,22 @@ export type OpenCodeAdapterV2DriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ProviderHost.ProviderHost;
 
-export const OpenCodeAdapterV2Driver: ProviderAdapterDriver<
-  OpenCodeSettings,
-  OpenCodeAdapterV2DriverEnv
-> = {
+export const OpenCodeAdapterV2Driver = {
   driverKind: OPENCODE_PROVIDER,
   configSchema: OpenCodeSettings,
   defaultConfig: (): OpenCodeSettings => DEFAULT_OPENCODE_SETTINGS,
   create: Effect.fn("OpenCodeAdapterV2Driver.create")(
-    function* (input: ProviderAdapterDriverCreateInput<OpenCodeSettings>) {
+    function* (
+      input: ProviderAdapterDriverCreateInput<OpenCodeSettings> &
+        Pick<OpenCodeAdapterV2Options, "outputLimits">,
+    ) {
       const hostEnvironment = yield* HostProcess.Environment;
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       return yield* makeOpenCodeAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
         environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        outputLimits: input.outputLimits,
         ...(providerEventLoggers.native === undefined
           ? {}
           : { nativeEventLogger: providerEventLoggers.native }),
@@ -5110,7 +5216,7 @@ export const OpenCodeAdapterV2Driver: ProviderAdapterDriver<
         ),
       ),
   ),
-};
+} satisfies ProviderAdapterDriver<OpenCodeSettings, OpenCodeAdapterV2DriverEnv>;
 
 const layer: Layer.Layer<ProviderAdapter.ProviderAdapterV2, never, OpenCodeAdapterV2DriverEnv> =
   Layer.effect(

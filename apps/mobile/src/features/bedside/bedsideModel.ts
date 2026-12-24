@@ -1,4 +1,8 @@
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import {
+  connectionWorkStatus,
+  type EnvironmentConnectionPhase,
+} from "@t3tools/client-runtime/connection";
+import { chatActivityMs, resolveChatStatus } from "@t3tools/client-runtime/state/chat-order";
 import {
   resolveThreadWaitingStartedAt,
   resolveThreadWorkingStartedAt,
@@ -6,15 +10,11 @@ import {
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
 
-import {
-  resolveThreadListV2ActivityAt,
-  resolveThreadListV2DisplayStatus,
-  resolveThreadListV2Status,
-} from "../threads/threadListV2";
 import { isHiddenWorkflowThread } from "../workflows/workflowVisibility";
 
 // The bedside screen: a black clock over Home while the phone charges, listing
-// the chats that need the user, are working, or just finished.
+// the chats that need the user, are working, or just finished. The Nitro app
+// loads this file too, so it may only import modules without native code.
 
 export const BEDSIDE_IDLE_MS = 60_000;
 export const BEDSIDE_UNPLUG_GRACE_MS = 3_000;
@@ -66,8 +66,8 @@ function classify(
   now: number,
   phase: EnvironmentConnectionPhase | undefined,
 ): { readonly state: BedsideState; readonly label: string; readonly sortAt: number } | null {
-  const status = resolveThreadListV2Status(thread);
-  const activityAt = timestamp(resolveThreadListV2ActivityAt(thread)) ?? 0;
+  const status = resolveChatStatus(thread);
+  const activityAt = chatActivityMs(thread);
   if (status === "approval" || status === "input") {
     return { state: "needsYou", label: "Needs you", sortAt: activityAt };
   }
@@ -82,7 +82,7 @@ function classify(
   }
   if (status === "working" || status === "waiting") {
     // Cached work in a disconnected environment is not live.
-    if (resolveThreadListV2DisplayStatus(status, phase) !== status) return null;
+    if (connectionWorkStatus(phase) !== null) return null;
     const startedAt = timestamp(
       status === "waiting"
         ? resolveThreadWaitingStartedAt(thread)

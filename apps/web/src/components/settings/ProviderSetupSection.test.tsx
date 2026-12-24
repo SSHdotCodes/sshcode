@@ -26,6 +26,7 @@ const setup = vi.hoisted(() => ({
   cancelInstall: vi.fn(),
   removeInstall: vi.fn(),
   confirm: vi.fn(),
+  openExternal: vi.fn(),
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -33,6 +34,7 @@ vi.mock("react", async (importOriginal) => {
   const { reactHookHarness } = await import("../../test/reactHookHarness");
   return {
     ...actual,
+    useEffect: reactHookHarness.useEffect,
     useRef: reactHookHarness.useRef,
     useState: reactHookHarness.useState,
   };
@@ -72,7 +74,10 @@ vi.mock("../../state/query", () => ({
 }));
 
 vi.mock("../../localApi", () => ({
-  ensureLocalApi: () => ({ dialogs: { confirm: setup.confirm } }),
+  ensureLocalApi: () => ({
+    dialogs: { confirm: setup.confirm },
+    shell: { openExternal: setup.openExternal },
+  }),
 }));
 
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
@@ -268,6 +273,75 @@ describe("Antigravity setup", () => {
       environmentId,
       input: { instanceId, operationId: "install-1" },
     });
+  });
+
+  it("opens each local agy step in turn without offering a manual redirect", async () => {
+    const steps = [
+      [
+        "Open Antigravity",
+        "http://127.0.0.1:5555/onboarding?login=true&acpOnboarding=1&useWebSocket=false",
+      ],
+      [
+        "Open Google",
+        "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A5556%2Fauth%2Fcallback",
+      ],
+    ] as const;
+    for (const [label, url] of steps) {
+      setup.auth = authState({
+        authorizationUrl: url,
+        interaction: {
+          type: "browser",
+          id: "flow-1",
+          url,
+          requiresConsent: false,
+          acceptsCallback: false,
+        },
+      });
+      const view = renderSetup();
+      expect(() => setCallback(view, "unused")).toThrow("Missing callback input.");
+      click(view, label);
+      await flushPromises();
+    }
+    expect(setup.openExternal.mock.calls).toEqual(steps.map(([, url]) => [url]));
+    expect(setup.completeAuth).not.toHaveBeenCalled();
+  });
+
+  it("opens Google's page by itself on the Mac after Open Antigravity", async () => {
+    const onboarding =
+      "http://127.0.0.1:5555/onboarding?login=true&acpOnboarding=1&useWebSocket=false";
+    const google =
+      "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A5556%2Fauth%2Fcallback";
+    const step = (url: string) =>
+      authState({
+        authorizationUrl: url,
+        interaction: {
+          type: "browser",
+          id: "flow-1",
+          url,
+          requiresConsent: false,
+          acceptsCallback: false,
+        },
+      });
+    vi.stubGlobal("window", { desktopBridge: {} });
+    try {
+      // Without Open Antigravity first, a Google link never opens by itself.
+      setup.auth = step(google);
+      renderSetup();
+      await flushPromises();
+      expect(setup.openExternal).not.toHaveBeenCalled();
+
+      hooks.reset();
+      setup.auth = step(onboarding);
+      click(renderSetup(), "Open Antigravity");
+      await flushPromises();
+      setup.auth = step(google);
+      renderSetup();
+      renderSetup();
+      await flushPromises();
+      expect(setup.openExternal.mock.calls).toEqual([[onboarding], [google]]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("waits for verified auth after submitting a callback to the selected environment", async () => {

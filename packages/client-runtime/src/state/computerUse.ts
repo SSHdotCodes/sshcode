@@ -242,7 +242,7 @@ export function computerUseChatStatus(
   return {
     kind: "ready",
     label: "Computer ready",
-    detail: "The driver and OS permissions are ready for agents on this environment.",
+    detail: "The driver and OS permissions are ready for agents on this computer.",
   };
 }
 

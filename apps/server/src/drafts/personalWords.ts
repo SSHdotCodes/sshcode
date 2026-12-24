@@ -2,7 +2,9 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type { ComposerPersonalWords } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 
 /**
  * Words the owner uses, so the composer's autocorrect never "fixes" them
@@ -23,9 +25,19 @@ const INLINE_CODE = /`[^`\n]*`/g;
 const LINK_OR_PATH = /\b(?:https?:\/\/|www\.)\S+|(?:~|\.{0,2})\/\S+|\S+@\S+\.\S+/g;
 const WORD = /[A-Za-z][A-Za-z']*/g;
 
-export function countPersonalWords(texts: Iterable<string>): ComposerPersonalWords["words"] {
+/** Counting this much text takes a few milliseconds. */
+const SLICE_CHARS = 64 * 1024;
+
+/** Lets other work in between slices: thousands of messages in one go froze every chat. */
+export const countPersonalWords = Effect.fnUntraced(function* (texts: Iterable<string>) {
   const counts = new Map<string, number>();
+  let sinceYield = 0;
   for (const text of texts) {
+    sinceYield += text.length;
+    if (sinceYield > SLICE_CHARS) {
+      sinceYield = text.length;
+      yield* Effect.yieldNow;
+    }
     const prose = text
       .replace(FENCED_CODE, " ")
       .replace(INLINE_CODE, " ")
@@ -36,15 +48,23 @@ export function countPersonalWords(texts: Iterable<string>): ComposerPersonalWor
       counts.set(word, (counts.get(word) ?? 0) + 1);
     }
   }
+  yield* Effect.yieldNow;
   return [...counts]
     .filter(([, count]) => count >= MIN_COUNT)
     .toSorted((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
     .slice(0, MAX_WORDS)
-    .map(([word, count]) => ({ word, count }));
-}
+    .map(([word, count]) => ({ word, count })) satisfies ComposerPersonalWords["words"];
+});
+
+type PersonalWordsReader = Effect.Effect<ComposerPersonalWords, SqlError>;
+
+/** One reader for the whole server: every window that connects asks for the same words. */
+const readers = new WeakMap<SqlClient.SqlClient, PersonalWordsReader>();
 
 export const makePersonalWordsReader = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const shared = readers.get(sql);
+  if (shared !== undefined) return shared;
   let cached: { readonly at: number; readonly value: ComposerPersonalWords } | null = null;
   const read = Effect.gen(function* () {
     // Newest first by row id: rows are appended as messages arrive, and this
@@ -57,25 +77,29 @@ export const makePersonalWordsReader = Effect.gen(function* () {
         AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile')
       ORDER BY rowid DESC
       LIMIT ${MAX_MESSAGES}
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeSqliteClient.backgroundRead);
     const replies = yield* sql<{ readonly text: string | null }>`
       SELECT substr(json_extract(payload_json, '$.text'), 1, ${AGENT_REPLY_CHARS}) AS text
       FROM orchestration_v2_projection_messages
       WHERE role = 'assistant'
       ORDER BY rowid DESC
       LIMIT ${MAX_AGENT_REPLIES}
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeSqliteClient.backgroundRead);
     const texts = (rows: ReadonlyArray<{ readonly text: string | null }>) =>
       rows.flatMap((row) => (typeof row.text === "string" ? [row.text] : []));
     return {
-      words: countPersonalWords([...texts(typed), ...texts(replies)]),
+      words: yield* countPersonalWords([...texts(typed), ...texts(replies)]),
     } satisfies ComposerPersonalWords;
   });
-  return Effect.gen(function* () {
+  // Windows that connect together, as after a restart, wait for one count.
+  const oneAtATime = yield* Semaphore.make(1);
+  const reader: PersonalWordsReader = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     if (cached && now - cached.at < CACHE_MS) return cached.value;
     const value = yield* read;
     cached = { at: now, value };
     return value;
-  });
+  }).pipe(oneAtATime.withPermit);
+  readers.set(sql, reader);
+  return reader;
 });

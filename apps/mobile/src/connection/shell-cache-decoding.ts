@@ -183,6 +183,7 @@ const THREAD_SHELL_KEYS = new Set([
   "snoozedAt",
   "limitRecovery",
   "pinnedAt",
+  "notificationsMuted",
   "autoSettleDisabledAt",
   "pinOrderKey",
   "activeOrderKey",
@@ -330,6 +331,7 @@ function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | n
       raw.historyOrigin !== "native" &&
       raw.historyOrigin !== "v1_import") ||
     (raw.accountTipDismissed !== undefined && raw.accountTipDismissed !== true) ||
+    (raw.notificationsMuted !== undefined && typeof raw.notificationsMuted !== "boolean") ||
     (raw.activityRunStatus !== undefined &&
       raw.activityRunStatus !== null &&
       (typeof raw.activityRunStatus !== "string" ||

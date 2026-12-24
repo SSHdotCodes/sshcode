@@ -88,6 +88,7 @@ export interface AgyUsageBucket {
 
 export type AgyUsageRead =
   | { readonly _tag: "Buckets"; readonly buckets: ReadonlyArray<AgyUsageBucket> }
+  | { readonly _tag: "SignInRequired" }
   | { readonly _tag: "Unsupported" }
   | { readonly _tag: "Failed" };
 
@@ -189,6 +190,13 @@ export function agyUsageToLimits(
   modelSlugs: ReadonlyArray<string> = [],
 ): ServerProviderUsageLimits {
   if (read._tag === "Unsupported") return unavailableGoogleLimits(checkedAt);
+  if (read._tag === "SignInRequired") {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "unsupported",
+      message: "Sign in to this Google account in provider settings to see usage limits.",
+    });
+  }
   const windows: ServerProviderUsageWindow[] = [];
   if (read._tag === "Buckets") {
     for (const group of GROUPS) {
@@ -303,6 +311,7 @@ export const makeAgyUsageProbe = Effect.fn("makeAgyUsageProbe")(function* (input
         if (
           last !== null &&
           last !== observed &&
+          last.read._tag !== "SignInRequired" &&
           (now < last.nextAt || !(yield* input.mayRunInBackground))
         ) {
           return { read: last.read, checkedAt: last.checkedAt };

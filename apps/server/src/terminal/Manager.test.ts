@@ -1270,6 +1270,54 @@ it.layer(
     }),
   );
 
+  it.effect("tells when a typed command is done, however short or long it ran", () =>
+    Effect.gen(function* () {
+      let running = false;
+      let checks = 0;
+      const { manager } = yield* createManager(5, {
+        subprocessInspector: () =>
+          Effect.sync(() => {
+            checks += 1;
+            return {
+              hasRunningSubprocess: running,
+              childCommand: running ? "vim" : null,
+              processIds: [],
+            };
+          }),
+        subprocessPollIntervalMs: 5,
+      });
+      const ended = yield* Queue.unbounded<string>();
+      yield* manager.subscribeCommandEnd!((cwd) => Queue.offer(ended, cwd));
+      const input = openInput();
+      yield* manager.open(input);
+      const type = (data: string) =>
+        manager.write({ threadId: input.threadId, terminalId: input.terminalId, data });
+      const afterFourChecks = Effect.suspend(() => {
+        const until = checks + 4;
+        return waitFor(
+          Effect.sync(() => checks >= until),
+          "2 seconds",
+        );
+      });
+
+      // Over before any activity check could see it.
+      yield* type("git checkout main\r");
+      expect(yield* Queue.take(ended)).toBe(input.cwd);
+
+      running = true;
+      yield* type("vim notes.md\r");
+      yield* afterFourChecks;
+      expect(yield* Queue.size(ended)).toBe(0);
+      running = false;
+      expect(yield* Queue.take(ended)).toBe(input.cwd);
+
+      // Words that were not sent are no command.
+      yield* type("rm -r");
+      yield* afterFourChecks;
+      expect(yield* Queue.size(ended)).toBe(0);
+    }),
+  );
+
   it.effect("does not invoke subprocess polling until a terminal session is running", () =>
     Effect.gen(function* () {
       let checks = 0;
@@ -1667,6 +1715,78 @@ it.layer(
       yield* TestClock.adjust("250 millis");
       yield* Fiber.join(close);
       expect((yield* manager.open(openInput())).history).toBe("first second third");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("adds only new output to a large history file, and heals after a failed write", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const writes = yield* Queue.unbounded<string>();
+      const output = yield* Queue.unbounded<string>();
+      let failNext = false;
+      const trackedFileSystem = FileSystem.FileSystem.of({
+        ...fs,
+        writeFileString: (path, contents, writeOptions) => {
+          if (!path.endsWith(".log")) return fs.writeFileString(path, contents, writeOptions);
+          // A full disk can leave part of the text behind.
+          const failing = failNext;
+          failNext = false;
+          return fs
+            .writeFileString(path, failing ? contents.slice(0, 7) : contents, writeOptions)
+            .pipe(
+              Effect.andThen(failing ? fs.readFile(`${path}.missing`) : Effect.void),
+              Effect.asVoid,
+              Effect.ensuring(Queue.offer(writes, contents)),
+            );
+        },
+      });
+      const { manager, ptyAdapter, logsDir } = yield* createManager(2_000, {
+        processKillGraceMs: 0,
+      }).pipe(Effect.provideService(FileSystem.FileSystem, trackedFileSystem));
+      yield* manager.open(openInput());
+      const unsubscribe = yield* manager.subscribe((event) =>
+        event.type === "output" ? Queue.offer(output, event.data).pipe(Effect.asVoid) : Effect.void,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+      const process = ptyAdapter.processes[0]!;
+      const line = (index: number) => `${String(index).padStart(6, "0")} ${"x".repeat(92)}\n`;
+      const all: Array<string> = [];
+      const save = Effect.fnUntraced(function* (count: number) {
+        const lines = Array.from({ length: count }, (_, index) => line(all.length + index));
+        all.push(...lines);
+        process.emitData(lines.join(""));
+        yield* Queue.take(output);
+        yield* TestClock.adjust("250 millis");
+        return (yield* Queue.take(writes)).length;
+      });
+      const logPath = yield* historyLogPath(logsDir);
+
+      yield* save(2_000);
+      let written = 0;
+      for (let round = 0; round < 40; round += 1) written += yield* save(1);
+      expect(written).toBe(40 * 100);
+      expect(yield* fs.readFileString(logPath)).toBe(all.join(""));
+
+      failNext = true;
+      yield* save(1);
+      yield* save(1);
+      expect(yield* fs.readFileString(logPath)).toBe(all.slice(-2_000).join(""));
+
+      // The file stays within twice the history however long the terminal runs.
+      let largest = 0;
+      for (let round = 0; round < 30; round += 1) {
+        yield* save(150);
+        largest = Math.max(largest, Number((yield* fs.stat(logPath)).size));
+      }
+      expect(largest).toBeGreaterThan(300_000);
+      expect(largest).toBeLessThanOrEqual(400_000);
+
+      const close = yield* manager.close({ threadId: "thread-1" }).pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("250 millis");
+      yield* Fiber.join(close);
+      expect(yield* fs.readFileString(logPath)).toBe(all.slice(-2_000).join(""));
+      expect((yield* manager.open(openInput())).history).toBe(all.slice(-2_000).join(""));
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -2672,6 +2792,22 @@ it.layer(
       expect(environment?.GROK_HOME).toBe(path.join(home, ".grok-work"));
       expect(environment?.CUSTOM_ACCOUNT).toBe("~/leave-this-value-alone");
     }),
+  );
+
+  it.effect("gives terminal shells a UTF-8 character locale when the server has none", () =>
+    Effect.gen(function* () {
+      // launchd and systemd start the background service with no LANG or LC_*.
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        env: { PATH: "/usr/bin:/bin", TEST_TERMINAL_KEEP: "keep-me" },
+      });
+      yield* manager.open(openInput());
+      const env = ptyAdapter.spawnInputs[0]?.env;
+      expect(env).toBeDefined();
+      if (!env) return;
+
+      const characterLocale = env.LC_ALL || env.LC_CTYPE || env.LANG;
+      expect(characterLocale).toMatch(/UTF-?8/i);
+    }).pipe(Effect.provide(layerWithHostPlatform("darwin"))),
   );
 
   it.effect("strips AppImage runtime env from terminal sessions", () =>

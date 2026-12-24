@@ -1,18 +1,21 @@
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
-import type { LimitAccount } from "@t3tools/shared/usageLimits";
+import { usedPercentLabel, type LimitAccount } from "@t3tools/shared/usageLimits";
 import {
   planActivity,
   planPace,
   planPaceLabel,
-  planPointsLabel,
+  planWorkScopes,
+  type PlanWorkScope,
 } from "@t3tools/client-runtime/state/usage-contributors";
+import { planWork } from "@t3tools/client-runtime/state/plan-work";
 import { ChevronRightIcon, GitForkIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useThreadShells } from "../../state/entities";
 import { planActivityAtom } from "../../state/usage";
+import { PlanWorkList } from "./PlanWork";
 
 type Props = {
   readonly query: string;
@@ -72,9 +75,13 @@ function ChatLink({
       params={{ environmentId: chat.environmentId, threadId: chat.threadId }}
       className="-mx-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-md px-1.5 py-1 text-foreground/90 hover:bg-accent focus-visible:bg-accent"
     >
-      <span className="flex min-w-0 flex-[1_1_9rem] items-center gap-1.5">
+      {/* The title sets this box's baseline, so the value beside it lines up with or without an icon. */}
+      <span className="flex min-w-0 flex-[1_1_9rem] items-baseline gap-1.5">
         {chat.subagent ? (
-          <GitForkIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Subagent" />
+          <GitForkIcon
+            className="size-3.5 shrink-0 self-center text-muted-foreground"
+            aria-label="Subagent"
+          />
         ) : null}
         <span className="line-clamp-2 min-w-0 break-words">{title}</span>
       </span>
@@ -88,19 +95,13 @@ function ChatLink({
 function ActivityRows({ query, account, now }: Props) {
   const privateLabel = usePrivacyLabel();
   const snapshot = useAtomValue(planActivityAtom(query));
-  const {
-    running,
-    points,
-    leaders,
-    other,
-    liveLabel,
-    volume,
-    breakdown,
-    period,
-    note,
-    explanation,
-  } = planActivity(snapshot, useThreadShells(), { account, now, privateLabel });
+  const { running, points, liveLabel, volume, breakdown, period, note, explanation } = planActivity(
+    snapshot,
+    useThreadShells(),
+    { account, now, privateLabel },
+  );
   const pace = planPace(account, now);
+  const scopes = planWorkScopes(account, now);
   return (
     <>
       <div>
@@ -134,41 +135,18 @@ function ActivityRows({ query, account, now }: Props) {
           </p>
         )}
       </div>
-      {points ? (
-        <div>
-          <h3 className="mb-1 font-medium text-foreground">This week’s biggest users</h3>
-          {points.withheld ? (
-            <p className="text-muted-foreground">{points.withheld}</p>
-          ) : (
-            <>
-              <ol>
-                {points.leaders.map((chat) => (
-                  <li key={`${chat.environmentId}:${chat.threadId}`}>
-                    <ChatLink chat={chat} value={planPointsLabel(chat.estimatedPoints)} />
-                  </li>
-                ))}
-              </ol>
-              {points.otherEstimatedPoints !== null ? (
-                <p className="flex flex-wrap justify-between gap-x-3 py-1 text-muted-foreground">
-                  <span>Everything else</span>
-                  <span className="tabular-nums">
-                    {planPointsLabel(points.otherEstimatedPoints)}
-                  </span>
-                </p>
-              ) : null}
-              <p className="mt-1 text-2xs text-muted-foreground">
-                Estimated from saved replies. Includes use outside SSHCode.
-              </p>
-            </>
-          )}
-        </div>
-      ) : null}
+      {scopes.map((scope) => (
+        <ScopeWork key={scope.key} scope={scope} account={account} now={now} />
+      ))}
       <details className="group/details text-muted-foreground">
         <summary className="flex w-fit cursor-pointer list-none items-center gap-1 py-1 hover:text-foreground focus-visible:text-foreground">
           <ChevronRightIcon className="size-3.5 group-open/details:rotate-90" aria-hidden /> Details
         </summary>
         <div className="mt-2 space-y-1.5 leading-relaxed">
-          {points && !points.withheld ? <p>{points.estimateNote}</p> : null}
+          <p>
+            The provider only reports the total. Chats split it by the price of their tokens, so use
+            outside SSHCode is spread across them.
+          </p>
           {pace.map((line) => (
             <p className="tabular-nums" key={line}>
               {line}
@@ -179,18 +157,33 @@ function ActivityRows({ query, account, now }: Props) {
             <span className="tabular-nums">{volume}</span>
           </div>
           {breakdown ? <p>{breakdown}</p> : null}
-          <ol>
-            {leaders.map((chat) => (
-              <li key={`${chat.environmentId}:${chat.threadId}`}>
-                <ChatLink chat={chat} value={`${chat.amount} tokens · ${chat.share}`} />
-              </li>
-            ))}
-          </ol>
-          {other ? <p>Other activity · {other} tokens</p> : null}
           {note ? <p className="whitespace-pre-line">{note}</p> : null}
           <p>{explanation}</p>
         </div>
       </details>
     </>
+  );
+}
+
+function ScopeWork({
+  scope,
+  account,
+  now,
+}: Pick<Props, "account" | "now"> & { readonly scope: PlanWorkScope }) {
+  const work = planWork(scope, useAtomValue(planActivityAtom(scope.key)), useThreadShells(), {
+    account,
+    now,
+  });
+  return (
+    <PlanWorkList
+      title={
+        scope.window === null
+          ? "What used it in the last 7 days"
+          : `What used ${scope.label ?? "it"} this week`
+      }
+      used={work.ofLimit && scope.window ? usedPercentLabel(scope.window) : null}
+      work={work}
+      now={now}
+    />
   );
 }

@@ -27,7 +27,7 @@ vi.mock("./chat/MermaidDiagram", () => ({
   // Real Mermaid needs layout APIs jsdom lacks; a rendered diagram is an SVG.
   MermaidDiagram: () => <svg aria-label="Diagram" />,
 }));
-vi.mock("../hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
+vi.mock("../hooks/useTheme", () => ({ useResolvedTheme: () => "dark" }));
 // Pinned here so these tests hold whichever way Website icons defaults.
 const websiteIcons = vi.hoisted(() => ({ enabled: true }));
 vi.mock("../hooks/useSettings", async (importOriginal) => {
@@ -95,6 +95,7 @@ import ChatMarkdown, {
   createHighlightCacheKey,
   canUseMarkdownFileShellActions,
   hasMarkdownFilePrimaryAction,
+  rehypeKeepTrailingPunctuation,
   shouldUseMarkdownFileBrowserPrimaryAction,
 } from "./ChatMarkdown";
 
@@ -2006,4 +2007,27 @@ it("defers streaming markdown re-parses during urgent commits and flushes settle
     await act(() => root.unmount());
     container.remove();
   }
+});
+
+it("keeps the punctuation after a file chip on the chip's line", () => {
+  const text = (value: string) => ({ type: "text", value });
+  const link = { type: "element", tagName: "a", children: [text("layout.ts")] };
+  const paragraph = {
+    type: "element",
+    tagName: "p",
+    children: [text("See "), link, text(", then "), { ...link }, text(" runs.")],
+  };
+  rehypeKeepTrailingPunctuation()({ type: "root", children: [paragraph] });
+  expect(paragraph.children).toEqual([
+    text("See "),
+    {
+      type: "element",
+      tagName: "span",
+      properties: { className: ["chat-markdown-tail"] },
+      children: [link, text(",")],
+    },
+    text(" then "),
+    link,
+    text(" runs."),
+  ]);
 });

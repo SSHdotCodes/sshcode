@@ -1,10 +1,12 @@
 import * as Schema from "effect/Schema";
 
+import { EnvironmentAuthorizationError } from "./auth.ts";
 import { NonNegativeInt, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
 import {
   ChatAttachmentId,
   IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES,
   IMAGE_ATTACHMENT_ORIGINAL_MIME_TYPES,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
@@ -126,15 +128,16 @@ const ImageAttachmentCreateUploadUrlInput = Schema.Struct({
   ),
 });
 
-const FileAttachmentCreateUploadUrlInput = Schema.Struct({
-  type: Schema.Literal("file"),
-  name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
-  mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
-  sizeBytes: NonNegativeInt.check(
-    Schema.isGreaterThanOrEqualTo(1),
-    Schema.isLessThanOrEqualTo(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
-  ),
-});
+const fileAttachmentCreateUploadUrlInput = (maxBytes: number) =>
+  Schema.Struct({
+    type: Schema.Literal("file"),
+    name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
+    mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
+    sizeBytes: NonNegativeInt.check(
+      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isLessThanOrEqualTo(maxBytes),
+    ),
+  });
 
 const OriginalAttachmentCreateUploadUrlInput = Schema.Struct({
   type: Schema.Literal("original"),
@@ -147,14 +150,15 @@ const OriginalAttachmentCreateUploadUrlInput = Schema.Struct({
   ),
 });
 
-/** What an agent can upload: originals come only from the app's composer. */
+/** What an agent can upload: originals and files past the usual cap come only from the app. */
 export const SentAttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
-  FileAttachmentCreateUploadUrlInput,
+  fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
 ]);
+/** The upload route refuses a file past the usual cap on a connection that cannot carry it. */
 export const AttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
-  FileAttachmentCreateUploadUrlInput,
+  fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
   OriginalAttachmentCreateUploadUrlInput,
 ]);
 export type AttachmentCreateUploadUrlInput = typeof AttachmentCreateUploadUrlInput.Type;
@@ -165,6 +169,13 @@ export const AttachmentCreateUploadUrlResult = Schema.Struct({
   expiresAt: Schema.Number,
 });
 export type AttachmentCreateUploadUrlResult = typeof AttachmentCreateUploadUrlResult.Type;
+
+/**
+ * Answers a GET on an upload URL: the bytes kept so far. A client whose upload broke off sends the
+ * rest with `?offset=`. Older servers answer 404, and the client starts from the first byte.
+ */
+export const AttachmentUploadStatus = Schema.Struct({ receivedBytes: NonNegativeInt });
+export type AttachmentUploadStatus = typeof AttachmentUploadStatus.Type;
 
 export const AttachmentDeleteInput = Schema.Struct({
   attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
@@ -369,3 +380,27 @@ export const AssetAccessError = Schema.Union([
   AssetSigningKeyLoadError,
 ]);
 export type AssetAccessError = typeof AssetAccessError.Type;
+
+export const ASSET_URL_BATCH_MAX = 64;
+
+/** Several `AssetCreateUrlInput` resources in one call, for a screen full of pictures. */
+export const AssetCreateUrlsInput = Schema.Struct({
+  resources: Schema.Array(AssetResource).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(ASSET_URL_BATCH_MAX),
+  ),
+});
+export type AssetCreateUrlsInput = typeof AssetCreateUrlsInput.Type;
+
+/** One answer per resource, in the order asked. One missing file does not fail the others. */
+export const AssetCreateUrlsResult = Schema.Struct({
+  answers: Schema.Array(
+    Schema.Union([
+      Schema.TaggedStruct("url", { url: AssetCreateUrlResult }),
+      Schema.TaggedStruct("error", {
+        error: Schema.Union([AssetAccessError, EnvironmentAuthorizationError]),
+      }),
+    ]),
+  ),
+});
+export type AssetCreateUrlsResult = typeof AssetCreateUrlsResult.Type;

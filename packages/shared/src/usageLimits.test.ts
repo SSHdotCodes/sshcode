@@ -3,8 +3,10 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerProviderUsageLimits,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { newSessionAccountKeys } from "./accountBalance.ts";
 import { poolForecast } from "./usageLimitForecast.ts";
@@ -35,6 +37,7 @@ import {
   olderReadingAt,
   paceOf,
   providersWithLimits,
+  limitPoolsByUse,
   recentUseBySource,
   remainingPercent,
   remainingPercentLabel,
@@ -91,11 +94,24 @@ describe("pace", () => {
     expect(paceOf(window, now)).toBe("under");
     expect(paceOf({ ...window, usedPercent: 62 }, now)).toBe("on");
     expect(paceOf({ ...window, usedPercent: 80 }, now)).toBe("ahead");
+    // A mid-period banked reset restarts the clock from restartedAt.
+    expect(
+      elapsedShare(
+        {
+          ...window,
+          resetsAt: "2026-09-03T16:00:00.000Z",
+          restartedAt: "2026-09-03T11:30:00.000Z",
+        },
+        now,
+      ),
+    ).toBeCloseTo(30 / 270);
   });
 
-  it("has no pace without a reset or a duration", () => {
+  it("has no pace without a reset, without a duration, or after the reset time passed", () => {
     expect(paceOf({ ...window, resetsAt: undefined }, now)).toBeNull();
     expect(paceOf({ ...window, windowDurationMins: undefined }, now)).toBeNull();
+    expect(elapsedShare({ ...window, resetsAt: "2026-09-03T12:00:00.000Z" }, now)).toBeNull();
+    expect(paceOf({ ...window, resetsAt: "2026-09-03T11:59:00.000Z" }, now)).toBeNull();
     expect(formatResetsIn({ ...window, resetsAt: undefined }, now)).toBeNull();
   });
 
@@ -2125,7 +2141,44 @@ describe("remainingPercent", () => {
     expect(pool.usedPercent).toBe(99.6);
     expect(pool.remainingPercent).toBeCloseTo(0.4);
     expect(remainingPercentLabel(pool)).toBe("<1%");
+    expect(usedPercentLabel(pool)).toBe("<1% left");
     expect(pool.limited).toBe(false);
+  });
+
+  it("treats limited: true below 100% as fully used in labels, restores, and pace", () => {
+    expect(usedPercentLabel({ usedPercent: 97, limited: true })).toBe("100% used");
+    expect(usedPercentLabel({ usedPercent: 0, limited: true })).toBe("100% used");
+    const presentations = new Map([
+      [
+        EnvironmentId.make("edge"),
+        {
+          entry: { target: { label: "Edge" } },
+          serverConfig: {
+            providers: [
+              provider({
+                usageLimits: {
+                  checkedAt: "2026-09-03T12:00:00.000Z",
+                  windows: [
+                    {
+                      ...window,
+                      usedPercent: 97,
+                      limited: true,
+                      resetsAt: "2026-09-09T12:00:00.000Z",
+                      windowDurationMins: 7 * 24 * 60,
+                    },
+                  ],
+                },
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    const pool = collectLimitPools(collectLimitAccounts(presentations), now)[0]!.windows[0]!;
+    expect(pool.usedPercent).toBe(100);
+    expect(pool.limited).toBe(true);
+    expect(pool.resets[0]?.restoresPercent).toBe(100);
+    expect(pool.pace).toBe("ahead");
   });
 
   it("inverts and clamps the reported usage", () => {
@@ -2440,6 +2493,18 @@ describe("plans ordered by recent use", () => {
     ]);
   });
 
+  it("orders the Limits page by each plan's own use, even between two of one provider", () => {
+    const use = recentUseBySource(presentations);
+    const pools = collectLimitPools(collectLimitAccounts(presentations), now, use);
+    expect(limitPoolsByUse(pools, use).map((pool) => pool.key)).toEqual([
+      "claudeAgent:mac:claudeAgent_work",
+      "codex",
+      "claudeAgent",
+      "grok",
+      "opencode",
+    ]);
+  });
+
   it("keeps the listed order without use", () => {
     expect(order()).toEqual([
       "grok",
@@ -2515,5 +2580,270 @@ describe("balance-only usage limits (ModelScope magicubes)", () => {
     expect(pools[0]?.label).toBe("Qwen Code · ModelScope");
     expect(pools[0]?.windows).toEqual([]);
     expect(pools[0]?.accounts[0]?.limits.balance?.available).toBe(2999.5);
+  });
+
+  it("keeps signed-out logins separate from live accounts, including unnamed ones", () => {
+    const notice = "Signed out. Sign in again.";
+    const input = new Map([
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          serverConfig: {
+            providers: [
+              provider({
+                instanceId: ProviderInstanceId.make("claude-live"),
+                auth: { status: "authenticated", email: "user@example.com" },
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:55:00.000Z",
+                  windows: [window],
+                },
+              }),
+            ],
+          },
+        },
+      ],
+      [
+        EnvironmentId.make("tower"),
+        {
+          entry: { target: { label: "Tower" } },
+          serverConfig: {
+            providers: [
+              provider({
+                instanceId: ProviderInstanceId.make("claude-live"),
+                auth: { status: "authenticated", email: "user@example.com" },
+                recentFailure: {
+                  kind: "authentication_error",
+                  message: notice,
+                  occurredAt: "2026-09-03T11:56:00.000Z",
+                },
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:50:00.000Z",
+                  windows: [],
+                },
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+    const accounts = collectLimitAccounts(input, { withNotices: true });
+    const liveClaude = accounts.find(
+      (account) => account.driver === "codex" && account.notice === undefined,
+    );
+    const signedOutClaude = accounts.find(
+      (account) => account.driver === "codex" && account.notice === notice,
+    );
+    expect(liveClaude?.environments.map((env) => env.label)).toEqual(["Mac"]);
+    expect(signedOutClaude?.environments.map((env) => env.label)).toEqual(["Tower"]);
+
+    const unnamedSignedOut = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("mac"),
+          {
+            entry: { target: { label: "Mac" } },
+            serverConfig: {
+              providers: [
+                provider({
+                  driver: ProviderDriverKind.make("opencode"),
+                  instanceId: ProviderInstanceId.make("devin"),
+                  auth: { status: "authenticated" },
+                  usageLimits: {
+                    checkedAt: "2026-09-03T11:55:00.000Z",
+                    windows: [window],
+                  },
+                }),
+              ],
+            },
+          },
+        ],
+        [
+          EnvironmentId.make("tower"),
+          {
+            entry: { target: { label: "Tower" } },
+            serverConfig: {
+              providers: [
+                provider({
+                  driver: ProviderDriverKind.make("opencode"),
+                  instanceId: ProviderInstanceId.make("devin"),
+                  auth: { status: "authenticated" },
+                  recentFailure: {
+                    kind: "authentication_error",
+                    message: notice,
+                    occurredAt: "2026-09-03T11:56:00.000Z",
+                  },
+                  usageLimits: {
+                    checkedAt: "2026-09-03T11:50:00.000Z",
+                    windows: [],
+                  },
+                }),
+              ],
+            },
+          },
+        ],
+      ]),
+      { withNotices: true },
+    );
+    expect(unnamedSignedOut).toHaveLength(2);
+    expect(
+      unnamedSignedOut.find((a) => a.notice === undefined)?.environments.map((e) => e.label),
+    ).toEqual(["Mac"]);
+    expect(
+      unnamedSignedOut.find((a) => a.notice === notice)?.environments.map((e) => e.label),
+    ).toEqual(["Tower"]);
+  });
+});
+
+describe("limits last heard from a computer that is away", () => {
+  const at = Date.parse("2026-09-03T12:00:00.000Z");
+  const minutesAgo = (minutes: number) =>
+    DateTime.formatIso(DateTime.makeUnsafe(at - minutes * 60_000));
+  const computer = (label: string, phase: string, usageLimits: ServerProviderUsageLimits) => ({
+    entry: { target: { label } },
+    connection: { phase },
+    serverConfig: {
+      providers: [
+        provider({ auth: { status: "authenticated", email: "me@example.com" }, usageLimits }),
+      ],
+    },
+  });
+  const reading = (minutes: number, usedPercent: number): ServerProviderUsageLimits => ({
+    checkedAt: minutesAgo(minutes),
+    windows: [{ ...window, usedPercent }],
+  });
+  const only = (presentation: ReturnType<typeof computer>) =>
+    collectLimitAccounts(new Map([[EnvironmentId.make("mac"), presentation]]), { now: at })[0]!;
+
+  it("shows them with the time they were read", () => {
+    expect(only(computer("Mac", "offline", reading(180, 80))).asOf).toBe(at - 180 * 60_000);
+    expect(only(computer("Mac", "connected", reading(180, 80))).asOf).toBeUndefined();
+    // A short drop does not grey out numbers read moments ago.
+    expect(only(computer("Mac", "reconnecting", reading(4, 80))).asOf).toBeUndefined();
+  });
+
+  it("lets a newer reading from a connected computer win, in either order", () => {
+    const mac = computer("Mac", "offline", reading(180, 80));
+    const tower = computer("Tower", "connected", {
+      ...reading(25, 10),
+      unavailable: { reason: "probeFailed" },
+    });
+    const pair = [
+      [EnvironmentId.make("mac"), mac],
+      [EnvironmentId.make("tower"), tower],
+    ] as const;
+    for (const order of [pair, pair.toReversed()]) {
+      const [account, ...others] = collectLimitAccounts(new Map(order), { now: at });
+      expect(others).toEqual([]);
+      expect(account!.limits.windows[0]!.usedPercent).toBe(10);
+      expect(account!.asOf).toBe(at - 25 * 60_000);
+    }
+  });
+
+  it("treats unauthenticated providers without recentFailure as signed out, not live bars", () => {
+    const signedOut = provider({
+      auth: { status: "unauthenticated", email: "me@example.com" },
+      usageLimits: reading(5, 40),
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          connection: { phase: "connected" },
+          serverConfig: { providers: [signedOut] },
+        },
+      ],
+    ]);
+    expect(collectLimitAccounts(presentations, { now: at })).toEqual([]);
+    const withNotice = collectLimitAccounts(presentations, { withNotices: true, now: at });
+    expect(withNotice).toHaveLength(1);
+    expect(withNotice[0]?.notice).toBe("Sign in again to read limits.");
+  });
+
+  it("keeps saved hub windows with asOf when the hub probe failed", () => {
+    const checkedAt = minutesAgo(45);
+    const presentations = new Map([
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: [
+              {
+                id: UsageLimitSourceId.make("hub"),
+                kind: "cliproxy" as const,
+                label: "Hub",
+                checkedAt: minutesAgo(1),
+                accounts: [
+                  {
+                    id: "acc-1",
+                    driver: ProviderDriverKind.make("codex"),
+                    usageLimits: {
+                      checkedAt,
+                      windows: [{ ...window, usedPercent: 60 }],
+                      unavailable: { reason: "probeFailed" as const },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    const [account] = collectLimitAccounts(presentations, { now: at });
+    expect(account?.notice).toBeUndefined();
+    expect(account?.asOf).toBe(Date.parse(checkedAt));
+    expect(account?.limits.windows[0]?.usedPercent).toBe(60);
+  });
+
+  it("preserves measured pace history across two live computers sharing one account", () => {
+    const mac = computer("Mac", "connected", {
+      checkedAt: minutesAgo(2),
+      windows: [
+        {
+          ...window,
+          usedPercent: 60,
+          recentPercentPerHour: 12,
+          dailyRise: [{ day: "2026-09-03", percent: 18 }],
+          restartedAt: "2026-09-03T10:00:00.000Z",
+        },
+      ],
+    });
+    const desk = computer("Desk", "connected", {
+      checkedAt: minutesAgo(1),
+      windows: [{ ...window, usedPercent: 62 }],
+    });
+    const [merged] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("mac"), mac],
+        [EnvironmentId.make("desk"), desk],
+      ]),
+      { now: at },
+    );
+    expect(merged?.limits.windows[0]).toMatchObject({
+      usedPercent: 62,
+      recentPercentPerHour: 12,
+      dailyRise: [{ day: "2026-09-03", percent: 18 }],
+      restartedAt: "2026-09-03T10:00:00.000Z",
+    });
+
+    // If the fresher computer observed usage rising, do not carry over the older computer's flat flag.
+    const flatMac = computer("Mac", "connected", {
+      checkedAt: minutesAgo(2),
+      windows: [{ ...window, usedPercent: 60, recentUsageFlat: true }],
+    });
+    const [risen] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("mac"), flatMac],
+        [EnvironmentId.make("desk"), desk],
+      ]),
+      { now: at },
+    );
+    expect(risen?.limits.windows[0]?.recentUsageFlat).toBeUndefined();
   });
 });

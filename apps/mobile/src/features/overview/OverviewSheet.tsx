@@ -31,6 +31,10 @@ import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import {
+  MOBILE_AGENTS_SETTINGS_EXTENSIONS,
+  useExtensionEnvironmentId,
+} from "../settings/agents/extensions";
+import {
   HarnessThemeScope,
   useAppearancePreferences,
 } from "../settings/appearance/AppearancePreferencesProvider";
@@ -112,6 +116,12 @@ function OverviewContent({
   );
   const { entries, working, error, failure, send } = overview;
   const { since, opened } = useOverviewLook();
+  const { environments } = useWorkspaceState();
+  const extensionEnvironmentId = useExtensionEnvironmentId(
+    environments
+      .filter((entry) => entry.connectionState === "connected")
+      .map((entry) => entry.environmentId),
+  );
   const hidden = usePrivacyMode();
   const [asking, setAsking] = useState(false);
   const showAsk = asking && !hidden;
@@ -141,7 +151,6 @@ function OverviewContent({
   const { current, earlier } = overviewAttention(attention.rows, now);
   const checks = digest.stuck.filter((row) => row.kind !== "failed");
   const stops = digest.stuck.filter((row) => row.kind === "failed");
-  const { environments } = useWorkspaceState();
   // One answer for every section, so a computer is named on all its rows or none.
   const namesComputers = overviewNamesComputers(
     environments
@@ -339,6 +348,13 @@ function OverviewContent({
                   namesComputers={namesComputers}
                 />
               </NeedsYouList>
+              {extensionEnvironmentId === undefined
+                ? null
+                : MOBILE_AGENTS_SETTINGS_EXTENSIONS.map((ext) =>
+                    ext.OverviewRow ? (
+                      <ext.OverviewRow key={ext.id} environmentId={extensionEnvironmentId} />
+                    ) : null,
+                  )}
             </>
           ) : (
             <>

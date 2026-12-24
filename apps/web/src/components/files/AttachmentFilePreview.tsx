@@ -129,7 +129,7 @@ export function AttachmentFilePreview(props: {
     void refresh()
       .then((url) => {
         if (cancelled) return;
-        if (!url) throw new Error("Reconnect to the environment and try again.");
+        if (!url) throw new Error("Reconnect to the computer and try again.");
         authorizedAt.current = Date.now();
         setRemoteUrl(url);
       })
@@ -158,7 +158,7 @@ export function AttachmentFilePreview(props: {
       if (!file && Date.now() - authorizedAt.current > STALE_URL_MS) {
         const target = await refresh();
         if (controller.signal.aborted) return;
-        if (!target) throw new Error("Reconnect to the environment and try again.");
+        if (!target) throw new Error("Reconnect to the computer and try again.");
         authorizedAt.current = Date.now();
         if (target !== url) {
           setRemoteUrl(target);
@@ -203,7 +203,7 @@ export function AttachmentFilePreview(props: {
           downloadBlob(props.file, props.name);
         } else {
           const target = await prepareDownload();
-          if (!target) throw new Error("Reconnect to the environment and try again.");
+          if (!target) throw new Error("Reconnect to the computer and try again.");
           const response = await environmentFetch(target);
           if (!response.ok) throw new Error("The file could not be loaded. Try again.");
           downloadBlob(await response.blob(), props.name);
@@ -254,7 +254,16 @@ export function AttachmentFilePreview(props: {
       threadRef={props.threadRef}
     />
   ) : kind === "audio" ? (
-    <AudioPreview src={url} name={props.name} onError={() => setError("Unable to load audio.")} />
+    <AudioPreview
+      src={url}
+      name={props.name}
+      revision={
+        props.asset
+          ? `${props.asset.environmentId}:${props.asset.attachmentId}:${revision}`
+          : `local:${localUrl}:${revision}`
+      }
+      onError={() => setError("Unable to load audio.")}
+    />
   ) : kind === "video" ? (
     <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
       <video

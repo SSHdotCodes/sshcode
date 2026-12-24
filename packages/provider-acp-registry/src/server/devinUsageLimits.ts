@@ -16,6 +16,7 @@ import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -54,8 +55,17 @@ const USER_STATUS_FILE_PATTERN = /^user_status\.[a-zA-Z0-9_-]+\.bin$/;
 const USER_STATUS_PLAN_STATUS_FIELD = 13;
 const PLAN_STATUS_DAILY_REMAINING_PERCENT_FIELD = 14;
 const PLAN_STATUS_WEEKLY_REMAINING_PERCENT_FIELD = 15;
+const PLAN_STATUS_USAGE_COUNTER_FIELD = 16;
 const PLAN_STATUS_DAILY_RESET_AT_UNIX_FIELD = 17;
 const PLAN_STATUS_WEEKLY_RESET_AT_UNIX_FIELD = 18;
+// Usage fields that move during normal turns while the plan and available models stay fixed.
+const PLAN_STATUS_VOLATILE_FIELDS = new Set([
+  PLAN_STATUS_DAILY_REMAINING_PERCENT_FIELD,
+  PLAN_STATUS_WEEKLY_REMAINING_PERCENT_FIELD,
+  PLAN_STATUS_USAGE_COUNTER_FIELD,
+  PLAN_STATUS_DAILY_RESET_AT_UNIX_FIELD,
+  PLAN_STATUS_WEEKLY_RESET_AT_UNIX_FIELD,
+]);
 
 const DevinUserStatusEnvelope = Schema.Struct({
   version: Schema.Finite,
@@ -69,7 +79,7 @@ const decodeUserStatusEnvelope = Schema.decodeUnknownOption(
 type ProtobufField =
   | { readonly fieldNumber: number; readonly wireType: 0; readonly value: bigint }
   | { readonly fieldNumber: number; readonly wireType: 2; readonly value: Uint8Array }
-  | { readonly fieldNumber: number; readonly wireType: 1 | 5 };
+  | { readonly fieldNumber: number; readonly wireType: 1 | 5; readonly value: Uint8Array };
 
 function readVarint(
   bytes: Uint8Array,
@@ -107,8 +117,8 @@ function readProtobufFields(bytes: Uint8Array): ReadonlyArray<ProtobufField> | u
       fields.push({ fieldNumber, wireType: 0, value: value.value });
     } else if (wireType === 1) {
       if (offset + 8 > bytes.length) return undefined;
+      fields.push({ fieldNumber, wireType: 1, value: bytes.subarray(offset, offset + 8) });
       offset += 8;
-      fields.push({ fieldNumber, wireType: 1 });
     } else if (wireType === 2) {
       const length = readVarint(bytes, offset);
       if (length === undefined || length.value > BigInt(bytes.length - length.next)) {
@@ -124,8 +134,8 @@ function readProtobufFields(bytes: Uint8Array): ReadonlyArray<ProtobufField> | u
       offset += byteLength;
     } else if (wireType === 5) {
       if (offset + 4 > bytes.length) return undefined;
+      fields.push({ fieldNumber, wireType: 5, value: bytes.subarray(offset, offset + 4) });
       offset += 4;
-      fields.push({ fieldNumber, wireType: 5 });
     } else {
       return undefined;
     }
@@ -237,10 +247,91 @@ export interface ParsedDevinUserStatusCache {
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
 }
 
-/** Parses one `user_status.<hash>.bin` JSON envelope written by Devin CLI/ACP. */
-export function parseDevinUserStatusCache(
+function writeVarint(out: number[], value: bigint): void {
+  let remaining = value < 0n ? BigInt.asUintN(64, value) : value;
+  while (remaining >= 0x80n) {
+    out.push(Number((remaining & 0x7fn) | 0x80n));
+    remaining >>= 7n;
+  }
+  out.push(Number(remaining));
+}
+
+function encodeProtobufFields(fields: ReadonlyArray<ProtobufField>): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const push = (chunk: Uint8Array) => {
+    chunks.push(chunk);
+    total += chunk.length;
+  };
+  for (const field of fields) {
+    const header: number[] = [];
+    writeVarint(header, (BigInt(field.fieldNumber) << 3n) | BigInt(field.wireType));
+    if (field.wireType === 0) {
+      writeVarint(header, field.value);
+      push(Uint8Array.from(header));
+    } else if (field.wireType === 2) {
+      writeVarint(header, BigInt(field.value.length));
+      push(Uint8Array.from(header));
+      push(field.value);
+    } else {
+      push(Uint8Array.from(header));
+      push(field.value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+/**
+ * Strips volatile quota counters and reset timestamps from a serialized
+ * `UserStatus` payload so plan, account, and model-catalog changes produce a
+ * different byte sequence while routine usage ticks stay identical.
+ */
+export function devinUserStatusPlanBytes(payloadBytes: Uint8Array): Uint8Array | undefined {
+  const topFields = readProtobufFields(payloadBytes);
+  if (topFields === undefined) return undefined;
+  const stableFields: ProtobufField[] = [];
+  for (const field of topFields) {
+    if (field.fieldNumber === USER_STATUS_PLAN_STATUS_FIELD && field.wireType === 2) {
+      const planFields = readProtobufFields(field.value);
+      if (planFields === undefined) return undefined;
+      const stablePlan = planFields.filter(
+        (planField) =>
+          !(planField.wireType === 0 && PLAN_STATUS_VOLATILE_FIELDS.has(planField.fieldNumber)),
+      );
+      stableFields.push({
+        fieldNumber: field.fieldNumber,
+        wireType: 2,
+        value: encodeProtobufFields(stablePlan),
+      });
+    } else {
+      stableFields.push(field);
+    }
+  }
+  return encodeProtobufFields(stableFields);
+}
+
+/** SHA-256 hex digest of a `UserStatus` payload's stable plan/account/catalog fields. */
+export const devinUserStatusPlanFingerprint = Effect.fn("devinUserStatusPlanFingerprint")(
+  function* (payloadBytes: Uint8Array) {
+    const stable = devinUserStatusPlanBytes(payloadBytes);
+    if (stable === undefined) return undefined;
+    const crypto = yield* Crypto.Crypto;
+    return yield* crypto.digest("SHA-256", stable).pipe(
+      Effect.map(Hex.encode),
+      Effect.orElseSucceed(() => undefined),
+    );
+  },
+);
+
+function parseDevinUserStatusEnvelope(
   contents: string,
-): ParsedDevinUserStatusCache | undefined {
+): { readonly fetchedAtSecs: number; readonly payloadBytes: Uint8Array } | undefined {
   const envelope = decodeUserStatusEnvelope(contents);
   if (Option.isNone(envelope)) return undefined;
   const { version, fetched_at_secs, payload } = envelope.value;
@@ -249,10 +340,19 @@ export function parseDevinUserStatusCache(
   }
   const payloadBytes = decodeBase64Strict(payload);
   if (payloadBytes === undefined) return undefined;
-  const decoded = decodeDevinUserStatusPayload(payloadBytes);
+  return { fetchedAtSecs: Math.floor(fetched_at_secs), payloadBytes };
+}
+
+/** Parses one `user_status.<hash>.bin` JSON envelope written by Devin CLI/ACP. */
+export function parseDevinUserStatusCache(
+  contents: string,
+): ParsedDevinUserStatusCache | undefined {
+  const parsed = parseDevinUserStatusEnvelope(contents);
+  if (parsed === undefined) return undefined;
+  const decoded = decodeDevinUserStatusPayload(parsed.payloadBytes);
   if (decoded === undefined) return undefined;
   return {
-    fetchedAtSecs: Math.floor(fetched_at_secs),
+    fetchedAtSecs: parsed.fetchedAtSecs,
     windows: decoded.windows,
   };
 }
@@ -268,6 +368,22 @@ export function devinUserStatusCacheToLimits(
   );
   return makeUsageLimits({ checkedAt, windows: parsed.windows });
 }
+
+/** `$XDG_DATA_HOME/devin/credentials.toml`, else `~/.local/share/devin/credentials.toml`. */
+export const resolveDevinCredentialsPath = Effect.fn("resolveDevinCredentialsPath")(function* (
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const home =
+    environment.HOME?.trim() ||
+    environment.USERPROFILE?.trim() ||
+    (yield* HostProcess.HomeDirectory);
+  const dataHome = environment.XDG_DATA_HOME?.trim();
+  const root = dataHome
+    ? path.join(expandHomePath(dataHome, home), "devin")
+    : path.join(home, ".local", "share", "devin");
+  return path.join(root, "credentials.toml");
+});
 
 /** `$XDG_CACHE_HOME/devin/cli`, else `~/.cache/devin/cli`, as the Devin CLI resolves it. */
 export const resolveDevinCacheDir = Effect.fn("resolveDevinCacheDir")(function* (
@@ -285,7 +401,7 @@ export const resolveDevinCacheDir = Effect.fn("resolveDevinCacheDir")(function* 
   return path.join(root, "cli");
 });
 
-const readLatestDevinUserStatusCache = Effect.fn("readLatestDevinUserStatusCache")(function* (
+const listDevinUserStatusCandidates = Effect.fn("listDevinUserStatusCandidates")(function* (
   cacheDir: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -294,7 +410,7 @@ const readLatestDevinUserStatusCache = Effect.fn("readLatestDevinUserStatusCache
     .readDirectory(cacheDir)
     .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
   const filenames = entries.filter((name) => USER_STATUS_FILE_PATTERN.test(name));
-  if (filenames.length === 0) return undefined;
+  if (filenames.length === 0) return [];
 
   const statted = yield* Effect.forEach(
     filenames,
@@ -314,10 +430,16 @@ const readLatestDevinUserStatusCache = Effect.fn("readLatestDevinUserStatusCache
     { concurrency: "unbounded" },
   );
 
-  const candidates = statted
+  return statted
     .toSorted((left, right) => right.mtimeMs - left.mtimeMs)
     .slice(0, MAX_CANDIDATE_CACHE_FILES);
+});
 
+const readLatestDevinUserStatusCache = Effect.fn("readLatestDevinUserStatusCache")(function* (
+  cacheDir: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const candidates = yield* listDevinUserStatusCandidates(cacheDir);
   let latest: ParsedDevinUserStatusCache | undefined;
   for (const candidate of candidates) {
     const raw = yield* fs
@@ -334,6 +456,32 @@ const readLatestDevinUserStatusCache = Effect.fn("readLatestDevinUserStatusCache
   }
   return latest;
 });
+
+/**
+ * Reads the stable plan/account/catalog fingerprint from the newest valid
+ * `user_status.<hash>.bin` cache file (even when the plan has no quota windows).
+ */
+export const readLatestDevinPlanFingerprint = Effect.fn("readLatestDevinPlanFingerprint")(
+  function* (cacheDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const candidates = yield* listDevinUserStatusCandidates(cacheDir);
+    let latest: { readonly fetchedAtSecs: number; readonly fingerprint: string } | undefined;
+    for (const candidate of candidates) {
+      const raw = yield* fs
+        .readFileString(candidate.filePath)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (raw === undefined) continue;
+      const envelope = parseDevinUserStatusEnvelope(raw);
+      if (envelope === undefined) continue;
+      if (latest !== undefined && envelope.fetchedAtSecs <= latest.fetchedAtSecs) continue;
+      const fingerprint = yield* devinUserStatusPlanFingerprint(envelope.payloadBytes);
+      if (fingerprint !== undefined) {
+        latest = { fetchedAtSecs: envelope.fetchedAtSecs, fingerprint };
+      }
+    }
+    return latest?.fingerprint;
+  },
+);
 
 const refreshDevinUserStatusCache = Effect.fn("refreshDevinUserStatusCache")(function* (input: {
   readonly settings: AcpRegistrySettings;
@@ -422,6 +570,8 @@ export interface DevinUsageLimitsProbeInput {
     readonly cacheDir: string;
     readonly beforeFetchedAtSecs: number;
   }) => Effect.Effect<ParsedDevinUserStatusCache | undefined>;
+  /** Called with the latest `UserStatus` plan/account/catalog fingerprint whenever the probe reads cacheDir. */
+  readonly onPlanFingerprint?: (fingerprint: string) => Effect.Effect<void>;
 }
 
 /**
@@ -474,6 +624,19 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
       : refresh.pipe(Effect.map(Option.some));
   };
 
+  const reportPlanFingerprint = (cacheDir: string) =>
+    input.onPlanFingerprint === undefined
+      ? Effect.void
+      : readLatestDevinPlanFingerprint(cacheDir).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(Crypto.Crypto, crypto),
+          Effect.flatMap((fingerprint) =>
+            fingerprint === undefined ? Effect.void : input.onPlanFingerprint!(fingerprint),
+          ),
+          Effect.ignore,
+        );
+
   const probeOnce = Effect.gen(function* () {
     const nowMs = yield* Clock.currentTimeMillis;
     const cacheDir = yield* resolveDevinCacheDir(input.environment).pipe(
@@ -487,6 +650,7 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
       existing !== undefined &&
       nowMs - existing.fetchedAtSecs * 1000 < DEVIN_USER_STATUS_FRESH_MS
     ) {
+      yield* reportPlanFingerprint(cacheDir);
       return {
         limits: devinUserStatusCacheToLimits(existing, nowMs),
         cacheable: true,
@@ -504,6 +668,7 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
     if (Option.isNone(outcome)) {
       return { limits: probeFailure(afterMs), cacheable: false };
     }
+    yield* reportPlanFingerprint(cacheDir);
     const refreshed = outcome.value;
     if (
       refreshed !== undefined &&
@@ -538,6 +703,7 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
             existing !== undefined &&
             nowMs - existing.fetchedAtSecs * 1000 < DEVIN_USER_STATUS_FRESH_MS
           ) {
+            yield* reportPlanFingerprint(cacheDir);
             const limits = devinUserStatusCacheToLimits(existing, nowMs);
             yield* Ref.set(lastAttemptRef, {
               at: nowMs,

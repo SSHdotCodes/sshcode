@@ -295,6 +295,7 @@ export function threadUsageRows(
     tokens.outputTokens;
   const rows: { label: string; value: string; fill: number | null; details: readonly string[] }[] =
     [];
+  const updatingNote = usage.refreshing === true ? ["Updating usage…"] : [];
   const total = sum(usage.allTime.tokens);
   if (total > 0) {
     const tokens = usage.allTime.tokens;
@@ -303,6 +304,7 @@ export function threadUsageRows(
       value: formatTokens(total),
       fill: null,
       details: [
+        ...updatingNote,
         `${formatCount(total)} tokens`,
         `Uncached input ${formatTokens(tokens.uncachedInputTokens + tokens.cacheCreationTokens)} · cached input ${formatTokens(tokens.cachedInputTokens)} · output ${formatTokens(tokens.outputTokens)}`,
         `Today ${formatTokens(sum(usage.today.tokens))}`,
@@ -317,6 +319,7 @@ export function threadUsageRows(
           : `${formatUsd(usage.allTime.costUsd)}${usage.allTime.unpricedTokens > 0 ? " +" : ""}`,
       fill: null,
       details: [
+        ...updatingNote,
         "At API prices; a subscription covers this",
         `Today ${formatUsd(usage.today.costUsd)}${usage.today.unpricedTokens > 0 ? " + unpriced usage" : ""}`,
         ...(usage.allTime.unpricedTokens > 0
@@ -334,6 +337,7 @@ export function threadUsageRows(
       value: formatPercent(share.percent / 100, 0),
       fill: share.percent,
       details: [
+        ...updatingNote,
         "Share of observed cost in this account’s weekly window, not the provider’s quota percentage.",
         "Unpriced usage is excluded from shares.",
         ...share.chats.map(
@@ -351,6 +355,7 @@ export function threadUsageRows(
       value: formatCount(compact.count),
       fill: null,
       details: [
+        ...updatingNote,
         `${formatCount(compact.count)} compactions · ${compact.unknownSizes === compact.count ? "input sizes unavailable" : `${compact.unknownSizes > 0 ? "at least " : ""}${formatTokens(compact.summarizedTokens)} tokens summarized`}`,
         ...(compact.last
           ? [
@@ -370,6 +375,7 @@ export function threadUsageRows(
       value: `${formatCount(usage.subagentRuns)} ${usage.subagentRuns === 1 ? "run" : "runs"} · ${formatTokens(subagentTokens)} tokens`,
       fill: null,
       details: [
+        ...updatingNote,
         ...usage.subagents.map(
           (model) =>
             `${model.model} ${formatCount(model.runs)} ${model.runs === 1 ? "run" : "runs"} · ${formatTokens(model.tokens)} tokens`,

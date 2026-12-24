@@ -2,6 +2,7 @@
 
 import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog";
 
+import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import {
   DIALOG_BACKDROP_CLASS,
@@ -40,17 +41,24 @@ function AlertDialogViewport({ className, ...props }: AlertDialogPrimitive.Viewp
 function AlertDialogPopup({
   className,
   bottomStickOnMobile = true,
+  aboveMedia = false,
   portalContainer,
   ...props
 }: AlertDialogPrimitive.Popup.Props & {
   bottomStickOnMobile?: boolean;
+  /** For a question that can be asked while the media viewer (its own higher layer) is open. */
+  aboveMedia?: boolean;
   portalContainer?: AlertDialogPrimitive.Portal.Props["container"];
 }) {
+  const viewHidden = useKeptViewHidden();
   return (
-    <AlertDialogPortal container={portalContainer}>
-      <AlertDialogBackdrop />
+    <AlertDialogPortal hidden={viewHidden} container={portalContainer}>
+      <AlertDialogBackdrop className={aboveMedia ? "z-[70]" : undefined} />
       <AlertDialogViewport
-        className={cn(bottomStickOnMobile && "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12")}
+        className={cn(
+          bottomStickOnMobile && "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12",
+          aboveMedia && "z-[70]",
+        )}
       >
         <AlertDialogPrimitive.Popup
           className={cn(

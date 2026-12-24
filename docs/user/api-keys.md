@@ -8,6 +8,12 @@ To rotate a key, open its row and choose **Replace key**. The replacement keeps 
 
 An agent can also request a private key card. Choose **This chat only** for a local key, or **All chats** for the shared one. When the card names a provider, such as OpenRouter, SSHCode sends the key only to that provider, and agents can use it right away under the name they asked for. Check that the provider matches the key you paste. The conversation shows a short receipt when you save. You can decline the card and keep working.
 
+If you already saved a key that fits, the card lists it under **Use a saved key**. One tap answers the card, so you don’t paste it again. **Use** approves the key for that chat, and SSHCode doesn’t copy it. **Copy** appears when an agent asks for a secret to use in its own commands or tools. SSHCode then gives that chat a private copy for up to 24 hours. Replacing or deleting the saved key doesn’t change a copy already given, so replace the key with its provider if you need to stop that copy too. Keys saved for one chat, Gemini Ultra, Modal pairs and keys set up for a proxy are never offered.
+
+If a saved key has no provider yet, the card asks you to confirm one, for example **Use SIDE_KEY with OpenRouter?** SSHCode then sends that key only to that provider.
+
+An agent that asks for the same secret twice in one chat gets your first answer. It shows a second card only when it says the value was wrong, or once the copy was used or deleted.
+
 **Provider credentials** lists sign-ins for linked provider instances. A provider credential does not grant a chat access to a saved API key by name. Use **API keys** to give agents access.
 
 ## Default keys for projects

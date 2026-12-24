@@ -21,7 +21,7 @@ import { CasualAssistantMessage, CasualWorkStatus } from "../discord/CasualAssis
 import { MessageWorkflowProvider } from "./MessageWorkflowProvider";
 import { useCasualVoiceActive, useUiMode } from "../discord/useUiMode";
 import { DiscordMessage, TimelineDividers } from "../discord/DiscordMessage";
-import { createTimelineDecorationsProjector } from "../discord/timelinePresentation";
+import { createTimelineDecorationsProjector, messageAuthor } from "../discord/timelinePresentation";
 import type { HarnessThemeView } from "@t3tools/shared/harnessThemes";
 import { useHarnessProseStyle } from "../settings/appearance/useHarnessProseStyle";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
@@ -93,8 +93,9 @@ import { encodeComposerContextFragment } from "@t3tools/shared/composerContextCl
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import {
   parseComposerContextHref,
-  collectComposerContextReferences,
+  chippedAttachmentIds,
   replaceComposerContextReferences,
+  sentContextReferenceLabel,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
 import { ComposerContextSheet } from "../../components/ComposerContextSheet";
@@ -105,7 +106,10 @@ import {
 } from "@t3tools/shared/codexArtifactTemplates";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { isMarkdownFileLinkLabel } from "@t3tools/shared/markdownLinks";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import {
+  formatAttachmentSize,
+  videoPreviewLoadsByItself,
+} from "@t3tools/client-runtime/state/attachments";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   classifyMarkdownImageSource,
@@ -803,9 +807,12 @@ function MessageAttachmentFile(props: {
     ? "PDF"
     : (attachment.name.match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toUpperCase() ?? "File");
   const sizeLabel = formatAttachmentSize(attachment.sizeBytes);
+  const httpBaseUrl = Option.isSome(preparedConnection)
+    ? preparedConnection.value.httpBaseUrl
+    : null;
   const thumbnailUrl = useMediaAssetUrl(
     props.environmentId,
-    videoType === null
+    videoType === null || !videoPreviewLoadsByItself(attachment.sizeBytes, httpBaseUrl)
       ? null
       : {
           _tag: "attachment",
@@ -814,9 +821,6 @@ function MessageAttachmentFile(props: {
           mimeType: videoType,
         },
   );
-  const httpBaseUrl = Option.isSome(preparedConnection)
-    ? preparedConnection.value.httpBaseUrl
-    : null;
   const openingRef = useRef<AbortController | null>(null);
   const [opening, setOpening] = useState(false);
 
@@ -1983,16 +1987,7 @@ function renderFeedEntry(
       const intentBadge = resolveUserMessageIntentBadge(
         message.agentWasWaiting ? undefined : message.inputIntent,
       );
-      const referenceIds = new Set(
-        collectComposerContextReferences(message.text).map((reference) => reference.contextId),
-      );
-      const inlineAttachmentIds = new Set(
-        message.context?.records.flatMap((record) =>
-          "attachmentId" in record && referenceIds.has(record.contextId)
-            ? [record.attachmentId]
-            : [],
-        ),
-      );
+      const inlineAttachmentIds = chippedAttachmentIds(message.text, message.context?.records);
       const visibleAttachments = attachments.filter(
         (attachment) => isImageAttachment(attachment) || !inlineAttachmentIds.has(attachment.id),
       );
@@ -2535,10 +2530,11 @@ function UserMessageContent(props: UserMessageContentProps) {
   const navigation = useNavigation();
   const { selectedThread } = useThreadSelection();
   const liveText = useLiveThreadLinkLabels(props.text, props.environmentId);
-  const text = replaceComposerContextReferences(liveText, (ref) => {
-    const available = props.context?.records.some((record) => record.contextId === ref.contextId);
-    return `[${ref.label}${available ? "" : " (unavailable)"}](t3-context://v1/${ref.kind}/${ref.contextId})`;
-  });
+  const text = replaceComposerContextReferences(
+    liveText,
+    (ref) =>
+      `[${sentContextReferenceLabel(ref, props.context?.records)}](t3-context://v1/${ref.kind}/${ref.contextId})`,
+  );
   const onLinkPress = (href: string) => {
     const reference = parseComposerContextHref(href);
     if (!reference) return props.linkHandlers.onLinkPress?.(href);
@@ -2850,19 +2846,11 @@ function DiscordFeedRow(props: {
     const message = props.entry.message;
     // A linked chat's message carries that chat's title and harness, not this chat's.
     const peer = message.role === "assistant" ? undefined : message.linkedPeer;
+    const author = messageAuthor(message, props.agentLabel, privateLabel);
     return (
       <DiscordMessage
-        author={
-          message.role === "assistant"
-            ? props.agentLabel
-            : peer
-              ? // Never the bare title: a chat renamed "You" must not read as the person.
-                `From “${privateLabel("Chat", message.senderThreadId ?? peer.linkId, peer.title)}”`
-              : message.senderThreadId
-                ? "Agent"
-                : "You"
-        }
-        assistant={message.role === "assistant" || Boolean(message.senderThreadId) || !!peer}
+        author={author.name}
+        assistant={author.assistant}
         driver={peer ? linkedPeerDriver(config, peer) : props.agentDriver}
         avatar={peer ? undefined : props.avatar}
         timestamp={props.entry.message.createdAt}
@@ -2898,7 +2886,9 @@ function threadFeedGetItemType(entry: PendingThreadFeedEntry) {
       : resolveUserMessagePresentation(entry.message).attribution === "agent"
         ? "message:agent"
         : `message:${entry.message.role}`
-    : entry.type === "work-toggle" && workGroupImageSources(entry.activities).length > 0
+    : entry.type === "work-toggle" &&
+        (workGroupImageSources(entry.activities).length > 0 ||
+          workGroupImageNotices(entry.activities).length > 0)
       ? "work-toggle:images"
       : entry.type;
 }
@@ -4184,9 +4174,10 @@ function ThreadFeedContent(props: ThreadFeedProps) {
   // Without foreground work (activeWorkStartedAt) an open run only waits on
   // background work, so its latest reply is finished too.
   const workingRunId = props.activeWorkStartedAt === null ? null : unsettledTurnId;
+  const runlessWork = props.activeWorkStartedAt !== null && unsettledTurnId === null;
   const finalAssistantMessageIds = useMemo(
-    () => threadFeedFinalAssistantMessageIds(feedSummary, workingRunId),
-    [feedSummary, workingRunId],
+    () => threadFeedFinalAssistantMessageIds(feedSummary, workingRunId, runlessWork),
+    [feedSummary, workingRunId, runlessWork],
   );
   useEffect(() => {
     const previous = previousLatestTurnRef.current;
@@ -4397,7 +4388,9 @@ function ThreadFeedContent(props: ThreadFeedProps) {
           return resolveThreadFeedFixedItemSize(entry.type);
         case "work-toggle":
           return resolveThreadFeedFixedItemSize(entry.type, {
-            inlineImages: workGroupImageSources(entry.activities).length > 0,
+            inlineImages:
+              workGroupImageSources(entry.activities).length > 0 ||
+              workGroupImageNotices(entry.activities).length > 0,
           });
         case "activity-group":
           if (

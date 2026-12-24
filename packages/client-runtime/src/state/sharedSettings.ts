@@ -19,9 +19,11 @@ import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
+import type { ProjectGroup } from "./projectGrouping.ts";
 
 /** Server keys that hold a user preference rather than machine config. */
 const SHARED_SERVER_SETTING_KEYS = [
+  "autoModelEnabled",
   "continueThreadsAfterServerUpdate",
   "chatListTabsEnabled",
   "sidebarAutoSettleAfterDays",
@@ -57,10 +59,15 @@ export function splitSharedServerPatch(patch: ServerSettingsPatch): {
   };
 }
 
+type SharedSettingsCapabilities = Pick<
+  ExecutionEnvironmentCapabilities,
+  "threadRestartContinuation" | "autoModelSwitch"
+>;
+
 /** Filter unsupported preferences; direct model writes retain the server's fallback behavior. */
 export function filterSharedServerPatch(
   patch: ServerSettingsPatch,
-  capabilities: Pick<ExecutionEnvironmentCapabilities, "threadRestartContinuation"> | undefined,
+  capabilities: SharedSettingsCapabilities | undefined,
   settings?: ServerSettings,
   sourceSettings = settings,
   targetIsSource = false,
@@ -82,6 +89,7 @@ export function filterSharedServerPatch(
   ) {
     patch = Struct.omit(patch, ["textGenerationModelSelection"]);
   }
+  if (capabilities?.autoModelSwitch !== true) patch = Struct.omit(patch, ["autoModelEnabled"]);
   return capabilities?.threadRestartContinuation === true
     ? patch
     : Struct.omit(patch, ["continueThreadsAfterServerUpdate"]);
@@ -90,7 +98,7 @@ export function filterSharedServerPatch(
 /** The shared subset supported by one environment. */
 export function pickSharedServerSettings(
   settings: ServerSettings,
-  capabilities?: Pick<ExecutionEnvironmentCapabilities, "threadRestartContinuation">,
+  capabilities?: SharedSettingsCapabilities,
 ): ServerSettingsPatch {
   return filterSharedServerPatch(
     Struct.pick(settings, SHARED_SERVER_SETTING_KEYS),
@@ -117,14 +125,67 @@ export function supportsSharedSettingsSync(environment: {
   );
 }
 
+interface SettingsEnvironmentConfigState {
+  readonly connection: { readonly phase: EnvironmentConnectionPhase };
+  readonly serverConfig: object | null;
+}
+
+/** Connecting, or connected with its server config still arriving. */
+export function isServerConfigPending(environment: SettingsEnvironmentConfigState): boolean {
+  return (
+    environment.connection.phase === "connecting" ||
+    (environment.connection.phase === "connected" && environment.serverConfig === null)
+  );
+}
+
+/** Settings should say Loading, not "connect an environment": none is ready, but one is on its way. */
+export function isSettingsConfigPending(
+  environments: Iterable<SettingsEnvironmentConfigState>,
+): boolean {
+  let pending = false;
+  for (const environment of environments) {
+    if (environment.connection.phase === "connected" && environment.serverConfig !== null) {
+      return false;
+    }
+    pending ||= isServerConfigPending(environment);
+  }
+  return pending;
+}
+
+/** Like `isSettingsConfigPending`, over the selected environments; a selected project waits only for its own. */
+export function isSettingsScopeConfigPending(
+  environments: Iterable<readonly [EnvironmentId, SettingsEnvironmentConfigState]>,
+  scope: {
+    readonly selectedIds: ReadonlySet<EnvironmentId> | null;
+    readonly selectedProjectKey: string | null;
+    readonly projectGroups: readonly ProjectGroup[];
+  },
+): boolean {
+  const members =
+    scope.selectedProjectKey === null
+      ? null
+      : (scope.projectGroups.find((group) => group.key === scope.selectedProjectKey)?.members ??
+        []);
+  const inScope: SettingsEnvironmentConfigState[] = [];
+  for (const [environmentId, environment] of environments) {
+    if (scope.selectedIds !== null && !scope.selectedIds.has(environmentId)) continue;
+    if (
+      members !== null &&
+      !members.some((member) => member.project.environmentId === environmentId)
+    ) {
+      continue;
+    }
+    inScope.push(environment);
+  }
+  return isSettingsConfigPending(inScope);
+}
+
 export interface SharedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly syncEligible: boolean;
   readonly settings: ServerSettings | null;
-  readonly capabilities?:
-    | Pick<ExecutionEnvironmentCapabilities, "threadRestartContinuation">
-    | undefined;
+  readonly capabilities?: SharedSettingsCapabilities | undefined;
 }
 
 /**
@@ -138,9 +199,7 @@ export interface SharedSettingsEnvironment {
 export function findSharedSettingsMismatches(input: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly primarySettings: ServerSettings | null;
-  readonly primaryCapabilities?:
-    | Pick<ExecutionEnvironmentCapabilities, "threadRestartContinuation">
-    | undefined;
+  readonly primaryCapabilities?: SharedSettingsCapabilities | undefined;
   readonly environments: ReadonlyArray<SharedSettingsEnvironment>;
 }): ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly label: string }> {
   if (input.primaryEnvironmentId === null || input.primarySettings === null) {
@@ -176,4 +235,38 @@ export function findSharedSettingsMismatches(input: {
       ? []
       : [{ environmentId: environment.environmentId, label: environment.label }];
   });
+}
+
+/**
+ * The Auto switch for one server: the owner's setting once the server holds it, otherwise this
+ * device's own saved choice (old servers never hold one), and on by default.
+ */
+export function resolveAutoModelEnabled(
+  settings: Pick<ServerSettings, "autoModelEnabled"> | null | undefined,
+  saved: boolean | undefined,
+): boolean {
+  return settings?.autoModelEnabled ?? saved ?? true;
+}
+
+/**
+ * Seeds a server's unset Auto switch from this owner device's explicit saved choice. The server
+ * applies it only while still unset, so the first device to connect wins and later ones read it.
+ */
+export function autoModelSwitchSeedPatch(
+  config:
+    | {
+        readonly settings: Pick<ServerSettings, "autoModelEnabled">;
+        readonly environment: {
+          readonly capabilities: Pick<ExecutionEnvironmentCapabilities, "autoModelSwitch">;
+        };
+      }
+    | null
+    | undefined,
+  saved: boolean | undefined,
+): ServerSettingsPatch | null {
+  return saved !== undefined &&
+    config?.environment.capabilities.autoModelSwitch === true &&
+    config.settings.autoModelEnabled === undefined
+    ? { migrateModelPreferences: { autoModelEnabled: saved } }
+    : null;
 }

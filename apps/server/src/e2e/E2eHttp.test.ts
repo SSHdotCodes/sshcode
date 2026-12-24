@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalFetch:off -- Real Node server and files; the test client is plain promises and fetch.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
@@ -8,6 +9,7 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { sendAttachmentBytes } from "@t3tools/client-runtime/state/attachments";
 import {
   EnvironmentHttpApi,
   EnvironmentId,
@@ -61,7 +63,11 @@ import * as AuthHttp from "../auth/http.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Config from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
-import { layerAssetRoute, layerAttachmentUploadRoute } from "../http.ts";
+import {
+  layerAssetRoute,
+  layerAttachmentUploadRoute,
+  layerAttachmentUploadStatusRoute,
+} from "../http.ts";
 import { ROUTE_ENTRIES } from "../http/routeRegistry.ts";
 import * as OrchestrationHttp from "../orchestration-v2/http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -354,6 +360,7 @@ const startServer = Effect.gen(function* () {
         e2eRoute,
         layerAssetRoute,
         layerAttachmentUploadRoute,
+        layerAttachmentUploadStatusRoute,
         typed,
         probeRoute(seen),
         decoys,
@@ -938,6 +945,64 @@ it.live(
     ),
 );
 
+it.live(
+  "bug: a large upload ended with the connection; now the client sends the rest over the next one",
+  () =>
+    withServer((server) =>
+      Effect.gen(function* () {
+        const file = Uint8Array.from(NodeCrypto.randomBytes(3 * 1024 * 1024 + 17));
+        const upload = yield* insideSession(
+          issueAttachmentUploadUrl({
+            type: "file",
+            name: "clip.mov",
+            mimeType: "video/quicktime",
+            sizeBytes: file.length,
+          }),
+        ).pipe(Effect.orDie, Effect.provide(Layer.succeedContext(server.services)));
+        let live: Awaited<ReturnType<typeof connect>> | undefined;
+        const offsets: number[] = [];
+        const drops = 5;
+        yield* sendAttachmentBytes({
+          sizeBytes: file.length,
+          received: async () => {
+            live ??= await connect(server);
+            return json(await live.request({ p: upload.relativeUrl })).receivedBytes;
+          },
+          send: async (offset) => {
+            live ??= await connect(server);
+            offsets.push(offset);
+            const p = `${upload.relativeUrl}?offset=${offset}`;
+            const rest = file.subarray(offset);
+            const h: Array<[string, string]> = [
+              ["content-type", "video/quicktime"],
+              ["content-length", String(rest.length)],
+            ];
+            if (offsets.length > drops) {
+              return (await live.request({ m: "POST", p, h }, { body: [rest] })).head!.s;
+            }
+            const stream = await live.session.openStream({ m: "POST", p, h, ws: false });
+            for (let at = 0; at < 400_000; at += 16 * 1024) {
+              await stream.writeBody(rest.subarray(at, at + 16 * 1024), false);
+            }
+            live.close();
+            live = undefined;
+            throw new Error("The encrypted connection closed during the request.");
+          },
+        }).pipe(Effect.orDie);
+        expect(offsets).toHaveLength(drops + 1);
+        // Every request starts where the server's copy ends, never at the beginning again.
+        expect(offsets.slice(1).every((offset, index) => offset > offsets[index]!)).toBe(true);
+        const stored = NodeFS.readdirSync(server.attachmentsDir);
+        expect(stored).toHaveLength(1);
+        expect(
+          NodeFS.readFileSync(NodePath.join(server.attachmentsDir, stored[0]!)).equals(file),
+        ).toBe(true);
+        live?.close();
+      }),
+    ),
+  60_000,
+);
+
 it.live("returns only allowed response headers; Location stays on the pseudo-origin", () =>
   withServer((server) =>
     Effect.promise(async () => {
@@ -989,7 +1054,14 @@ it.live(
           plainFetch(server, upload.relativeUrl, { method: "POST", body: page }),
         );
         expect(outsideUpload.status).toBe(404);
+        const outsideStatus = yield* Effect.promise(() => plainFetch(server, upload.relativeUrl));
+        expect(outsideStatus.status).toBe(404);
         const client = yield* Effect.promise(() => connect(server));
+        const receivedBytes = Effect.promise(async () => {
+          const status = await client.request({ m: "GET", p: upload.relativeUrl, h: [] });
+          return JSON.parse(new TextDecoder().decode(status.body)) as unknown;
+        });
+        expect(yield* receivedBytes).toEqual({ receivedBytes: 0 });
         const uploaded = yield* Effect.promise(() =>
           client.request(
             { m: "POST", p: upload.relativeUrl, h: [["content-type", "text/html"]] },
@@ -997,6 +1069,7 @@ it.live(
           ),
         );
         expect(uploaded.head?.s).toBeLessThan(300);
+        expect(yield* receivedBytes).toEqual({ receivedBytes: page.length });
 
         const asset = yield* insideSession(
           issueAssetUrl({

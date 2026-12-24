@@ -6,6 +6,7 @@
  * @module usageLimitForecast
  */
 import type { ServerProviderResetCredits, ServerProviderUsageWindow } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 import {
   formatDuration,
@@ -61,9 +62,26 @@ function windowLengthMs(window: ServerProviderUsageWindow, resetsAt: number): nu
   const mins = DEFAULT_WINDOW_MINS[window.kind];
   if (mins !== undefined) return mins * MINUTE;
   if (window.kind !== "monthly") return null;
-  const opened = new Date(resetsAt);
-  opened.setMonth(opened.getMonth() - 1);
-  return resetsAt - opened.getTime();
+  return (
+    resetsAt -
+    DateTime.toEpochMillis(DateTime.subtract(DateTime.makeUnsafe(resetsAt), { months: 1 }))
+  );
+}
+
+/** Effective start and span of a window, accounting for a mid-period banked reset. */
+function windowSpan(
+  window: ServerProviderUsageWindow,
+  resetsAt: number,
+): { readonly start: number; readonly length: number } | null {
+  const fullLength = windowLengthMs(window, resetsAt);
+  if (fullLength === null || fullLength <= 0) return null;
+  const openedAt = resetsAt - fullLength;
+  const restarted = window.restartedAt === undefined ? Number.NaN : Date.parse(window.restartedAt);
+  const start =
+    Number.isFinite(restarted) && restarted > openedAt && restarted < resetsAt
+      ? restarted
+      : openedAt;
+  return { start, length: resetsAt - start };
 }
 
 /**
@@ -95,8 +113,9 @@ export function limitForecast(
   const timed = window.members.flatMap(({ window: member }): ReadonlyArray<TimedMember> => {
     const resetsAt = resetMillis(member);
     if (resetsAt === null || resetsAt <= now) return [];
-    const length = windowLengthMs(member, resetsAt);
-    const elapsed = length === null ? null : Math.min(length, length - (resetsAt - now));
+    const span = windowSpan(member, resetsAt);
+    const length = span?.length ?? null;
+    const elapsed = span === null ? null : Math.max(0, Math.min(span.length, now - span.start));
     const limited = isUsageWindowLimited(member);
     const used = limited ? 100 : Math.max(0, Math.min(100, member.usedPercent));
     const average =
@@ -260,7 +279,7 @@ export function borrowedPoolForecast(
 ): LimitForecast | null {
   if (!isBorrowedModelsWindow(driver, window)) return null;
   const forecast = poolForecast([window], now);
-  return forecast && forecast.kind !== "lasts" ? forecast : null;
+  return forecast && forecast.kind !== "lasts" && forecast.kind !== "steady" ? forecast : null;
 }
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -277,7 +296,11 @@ function daysAhead(at: number, now: number): number {
 }
 
 function defaultClock(ms: number): string {
-  return new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return new Date(ms).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
 }
 
 function dayPart(ms: number): string | null {

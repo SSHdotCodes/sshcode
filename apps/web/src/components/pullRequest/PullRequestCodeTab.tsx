@@ -30,7 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
-import { useTheme } from "~/hooks/useTheme";
+import { useResolvedTheme } from "~/hooks/useTheme";
 import { areAllDiffFilesCollapsed } from "~/lib/diffCollapse";
 import { pullRequestFindingKey, type PullRequestFinding } from "./pullRequestDetail.logic";
 import { canEditPullRequestComment, canResolvePullRequestThread } from "./pullRequestEditing.logic";
@@ -56,6 +56,7 @@ import {
 } from "~/reviewCommentContext";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
+import { sendOnce } from "~/state/sendOnce";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { DiffPanelLoadingState } from "../DiffPanelShell";
@@ -237,7 +238,7 @@ function PullRequestCodeTab({
   /** A file another tab asked to show. A new nonce asks again for the same path. */
   revealRequest?: { readonly path: string; readonly nonce: number } | null;
 }) {
-  const { resolvedTheme } = useTheme();
+  const resolvedTheme = useResolvedTheme();
   const settings = useClientSettings();
   const [toggledFiles, setToggledFiles] = useState<ReadonlySet<string>>(() => new Set());
   // A change of any size can carry hundreds of commits, and a menu that long is a scroll rather
@@ -980,10 +981,12 @@ function PullRequestCodeTab({
         }}
         onReply={(body) =>
           runThreadCommand("Reply could not be posted", () =>
-            replyToThread({
-              environmentId,
-              input: { ...reference, threadId: thread.id, body },
-            }),
+            sendOnce([environmentId, reference, thread.id, body], (clientRequestId) =>
+              replyToThread({
+                environmentId,
+                input: { ...reference, clientRequestId, threadId: thread.id, body },
+              }),
+            ),
           )
         }
         // A conversation on a line is made of review comments, whatever the host filed them as.
@@ -1193,8 +1196,8 @@ function PullRequestCodeTab({
                   </TooltipTrigger>
                   <TooltipPopup side="bottom">
                     This host keeps no shared record of which files you have read, so these ticks
-                    are kept by this environment. They follow you between the apps connected to it,
-                    but the host's own web UI will not show them.
+                    are kept by this computer. They follow you between the apps connected to it, but
+                    the host's own web UI will not show them.
                   </TooltipPopup>
                 </Tooltip>
               ) : null}

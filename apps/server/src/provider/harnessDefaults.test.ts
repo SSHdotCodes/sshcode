@@ -14,31 +14,40 @@ import * as ServerConfig from "../config.ts";
 import * as HarnessDefaultsService from "../harnessDefaults/HarnessDefaultsService.ts";
 import { describe, expect, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
-import { nativeHarnessModelSelection } from "@t3tools/shared/projectSettings";
+import {
+  nativeHarnessModelSelection,
+  resolveNewChatModelSelection,
+} from "@t3tools/shared/projectSettings";
+import { getProviderOptionCurrentValue } from "@t3tools/shared/model";
 import { applyNativeModelDefaults } from "./nativeModelDefaults.ts";
 import { applyHarnessDefaults, resolveTurnModelSelection } from "./harnessDefaults.ts";
 
 const id = ProviderInstanceId.make("codex");
-const catalog: ServerProvider["models"] = ["catalog", "native", "app"].map((slug) => ({
-  slug,
-  name: slug,
-  isCustom: false,
+function codexModel(slug: string, levels: string[], currentValue: string) {
+  return {
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Effort",
+          type: "select" as const,
+          currentValue,
+          options: levels.map((id) => ({
+            id,
+            label: id,
+            ...(id === currentValue ? { isDefault: true } : {}),
+          })),
+        },
+      ],
+    },
+  };
+}
+const catalog = ["catalog", "native", "app"].map((slug) => ({
+  ...codexModel(slug, ["low", "high", "xhigh"], "low"),
   ...(slug === "catalog" ? { isDefault: true } : {}),
-  capabilities: {
-    optionDescriptors: [
-      {
-        id: "reasoningEffort",
-        label: "Effort",
-        type: "select",
-        currentValue: "low",
-        options: ["low", "high", "xhigh"].map((id) => ({
-          id,
-          label: id,
-          ...(id === "low" ? { isDefault: true } : {}),
-        })),
-      },
-    ],
-  },
 }));
 const provider: ServerProvider = {
   instanceId: id,
@@ -58,6 +67,155 @@ const provider: ServerProvider = {
 };
 
 describe("harness defaults projection", () => {
+  it("runs a model at the user's level on a plan that names it differently", () => {
+    const route = (driver: string, slug: string, levels = ["low", "medium", "high", "xhigh"]) => {
+      const { capabilities, ...model } = codexModel(slug, levels, "medium");
+      const [descriptor] = capabilities.optionDescriptors;
+      return {
+        ...provider,
+        instanceId: ProviderInstanceId.make(driver),
+        driver: ProviderDriverKind.make(driver),
+        models: [
+          {
+            ...model,
+            capabilities: { optionDescriptors: [{ ...descriptor!, id: "thought_level" }] },
+          },
+        ],
+      } satisfies ServerProvider;
+    };
+    const astra = {
+      ...provider,
+      models: [codexModel("gpt-6.3-astra", ["medium", "xhigh", "persistent"], "xhigh")],
+    };
+    const levelOf = (
+      raw: ServerProvider,
+      home: ServerProvider = astra,
+      defaults: Parameters<typeof applyHarnessDefaults>[1] = { harnesses: {} },
+    ) => {
+      const model = raw.models[0]!.slug;
+      const selection = { instanceId: raw.instanceId, model };
+      const sent = resolveTurnModelSelection(selection, [raw, home], defaults)?.options?.[0]?.value;
+      const shown = applyHarnessDefaults([raw, home], defaults)[0]!.models[0]!.capabilities
+        ?.optionDescriptors?.[0];
+      expect(shown && getProviderOptionCurrentValue(shown)).toBe(sent ?? "medium");
+      return sent;
+    };
+    // What Codex itself is set to, under Devin's and OpenRouter's names for the model.
+    expect(levelOf(route("acpRegistry", "gpt-6-3-astra-medium"))).toBe("xhigh");
+    expect(levelOf(route("opencode", "openrouter/openai/gpt-6.3-astra"))).toBe("xhigh");
+    // A level picked for the model comes first, and one set for this plan before that.
+    const picked = { "gpt-6.3-astra": { value: "high", pickedAt: 1 } };
+    const devin = route("acpRegistry", "gpt-6-3-astra-medium");
+    expect(levelOf(devin, astra, { harnesses: {}, modelEfforts: picked })).toBe("high");
+    expect(
+      levelOf(devin, astra, {
+        harnesses: { [devin.instanceId]: { options: { thought_level: "low" } } },
+        modelEfforts: picked,
+      }),
+    ).toBe("low");
+    // Another version, a level the plan lacks and a special mode leave the plan's own default.
+    expect(levelOf(route("acpRegistry", "gpt-6-2-astra-medium"))).toBeUndefined();
+    expect(
+      levelOf(route("acpRegistry", "gpt-6-3-astra-medium", ["low", "medium"])),
+    ).toBeUndefined();
+    const special = {
+      ...provider,
+      models: [codexModel("gpt-6.3-astra", ["persistent"], "persistent")],
+    };
+    expect(levelOf(devin, special)).toBeUndefined();
+  });
+
+  it("requires an explicit mode if the model offers no ranked effort", () => {
+    const instanceId = provider.instanceId;
+    const model = "modes-only";
+    const mode = { id: "reasoningEffort", value: "persistent" };
+    const providers = [{ ...provider, models: [codexModel(model, [mode.value], mode.value)] }];
+    const defaults = { harnesses: {} };
+    const selection = { instanceId, model };
+    expect(resolveTurnModelSelection(selection, providers, defaults)).toBeNull();
+    const explicit = { ...selection, options: [mode] };
+    const [projected] = applyHarnessDefaults(providers, defaults);
+    const descriptor = projected?.models[0]?.capabilities?.optionDescriptors?.[0];
+    expect(getProviderOptionCurrentValue(descriptor, selection, explicit)).toBeUndefined();
+    expect(resolveTurnModelSelection(explicit, providers, defaults)).toBe(explicit);
+    expect(
+      resolveTurnModelSelection(selection, providers, {
+        ...defaults,
+        modelEfforts: { [model]: { value: mode.value, pickedAt: 1 } },
+      }),
+    ).toEqual(explicit);
+  });
+
+  it("uses the same Astra level in the picker and at delivery, even with a cached special default", () => {
+    const model = "gpt-6.3-astra";
+    const speed = { id: "serviceTier", value: "priority" };
+    const effort = (value: string) => ({ id: "reasoningEffort", value });
+    const instanceId = ProviderInstanceId.make("codex_work");
+    const cached = codexModel(
+      model,
+      ["persistent", "low", "medium", "high", "xhigh"],
+      "persistent",
+    );
+    const raw: ServerProvider = {
+      ...provider,
+      instanceId,
+      models: [
+        {
+          ...cached,
+          isDefault: true,
+          capabilities: {
+            optionDescriptors: [
+              ...cached.capabilities.optionDescriptors,
+              {
+                type: "select",
+                label: "Speed",
+                id: speed.id,
+                options: [{ id: speed.value, label: "Fast" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const stale = { instanceId, model, options: [speed, effort("persistent")] };
+    for (const [personal, harness, expected, source] of [
+      [undefined, "xhigh", "xhigh", "harness"],
+      ["high", "xhigh", "high", "personal"],
+      ["persistent", "xhigh", "persistent", "personal"],
+      [null, "xhigh", "xhigh", "harness"],
+      ["retired", "xhigh", "xhigh", "harness"],
+      [undefined, "retired", "medium", "native"],
+      [undefined, undefined, "medium", "native"],
+    ] as const) {
+      const defaults = {
+        harnesses: harness ? { [instanceId]: { options: { reasoningEffort: harness } } } : {},
+        ...(personal === undefined
+          ? {}
+          : { modelEfforts: { [model]: { value: personal, pickedAt: 1 } } }),
+      };
+      const providers = applyHarnessDefaults([raw], defaults);
+      const descriptor = providers[0]!.models[0]!.capabilities!.optionDescriptors![0]!;
+      expect(descriptor).toMatchObject({
+        currentValue: expected,
+        effortSource: source,
+        nativeValue: "medium",
+      });
+      expect(providers[0]!.nativeModelDefaults?.options?.reasoningEffort).toBe("medium");
+      const draft = resolveNewChatModelSelection({
+        providers,
+        stickyActiveProvider: instanceId,
+        stickyModelSelectionByProvider: { [instanceId]: stale },
+      });
+      expect(draft).toEqual({ instanceId, model, options: [speed] });
+      expect(getProviderOptionCurrentValue(descriptor, draft, stale)).toBe(expected);
+      expect(resolveTurnModelSelection(draft!, [raw], defaults)?.options).toEqual([
+        speed,
+        effort(expected),
+      ]);
+      expect(resolveTurnModelSelection(stale, [raw], defaults)).toBe(stale);
+    }
+  });
+
   it("applies a personal model level to every account before harness defaults, preserving explicit levels and other options", () => {
     const model = "gemini-4-neon";
     const agy = ProviderDriverKind.make("antigravity");
@@ -101,7 +259,7 @@ describe("harness defaults projection", () => {
         nativeValue: "medium",
         effortSource: "personal",
       });
-      expect(resolveTurnModelSelection(selection, rows, defaults).options).toEqual([
+      expect(resolveTurnModelSelection(selection, rows, defaults)?.options).toEqual([
         otherOption,
         { id: "thought_level", value: "high" },
       ]);
@@ -111,7 +269,7 @@ describe("harness defaults projection", () => {
       };
       expect(resolveTurnModelSelection(explicit, rows, defaults)).toBe(explicit);
       expect(
-        resolveTurnModelSelection({ ...selection, model: "unsupported" }, rows, defaults).options,
+        resolveTurnModelSelection({ ...selection, model: "unsupported" }, rows, defaults)?.options,
       ).toEqual([otherOption]);
     }
     expect(projected[0]?.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
@@ -235,15 +393,17 @@ it.effect(
         expect(snapshots[0]?.[0]?.models.find((model) => model.isDefault)?.slug).toBe("app");
         expect((yield* registry.getProviders)[0]?.isHarnessDefault).toBe(true);
         const selection = { instanceId: id, model: "app" };
-        expect((yield* registry.resolveTurnModelSelection(selection)).options).toEqual([
+        expect((yield* registry.resolveTurnModelSelection(selection))?.options).toEqual([
           { id: "reasoningEffort", value: "xhigh" },
         ]);
         yield* defaults.update({ harnesses: { [id]: { options: { reasoningEffort: "low" } } } });
-        expect((yield* registry.resolveTurnModelSelection(selection)).options).toEqual([
+        expect((yield* registry.resolveTurnModelSelection(selection))?.options).toEqual([
           { id: "reasoningEffort", value: "low" },
         ]);
         yield* defaults.update({ harnesses: { [id]: null } });
-        expect(yield* registry.resolveTurnModelSelection(selection)).toEqual(selection);
+        expect((yield* registry.resolveTurnModelSelection(selection))?.options).toEqual([
+          { id: "reasoningEffort", value: "high" },
+        ]);
         expect(yield* Ref.get(refreshes)).toBe(0);
       }).pipe(
         Effect.provide(

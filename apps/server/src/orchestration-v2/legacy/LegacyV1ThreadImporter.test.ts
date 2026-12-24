@@ -6,6 +6,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -184,6 +185,135 @@ it.effect("propagates interruption from transcript reads and retry-marker writes
         SELECT thread_id FROM orchestration_v2_legacy_imports
         WHERE transcript_imported_at IS NOT NULL OR last_error IS NOT NULL
       `,
+      [],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+/** Holds the first `count` looks at the import row until that many are waiting there at once. */
+const lookTogether = Effect.fnUntraced(function* (count: number) {
+  const together = yield* Deferred.make<void>();
+  let looks = 0;
+  return {
+    looks: () => looks,
+    transformer: ((statement) => {
+      const [query] = statement.compile();
+      if (!query.includes("AS import_thread_id")) {
+        return Effect.succeed(statement);
+      }
+      looks += 1;
+      if (looks > count) return Effect.succeed(statement);
+      if (looks === count) Deferred.doneUnsafe(together, Effect.void);
+      return Effect.as(Deferred.await(together), statement);
+    }) satisfies Statement.Transformer,
+  };
+});
+
+it.effect("sixty looks at a chat that was never v1 do not wait for one another", () =>
+  Effect.gen(function* () {
+    const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+    const { looks, transformer } = yield* lookTogether(60);
+    const results = yield* Effect.all(
+      Array.from({ length: 60 }, () => importer.ensureTranscript(ThreadId.make("thread:lead"))),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+    assert.isTrue(results.every((result) => result.importedThreadCount === 0));
+    assert.equal(looks(), 60);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("two waits for the same pending chat import it once", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* seedPendingTranscripts;
+    const threadId = ThreadId.make("thread:first");
+    // Both see that the import is pending before either starts it.
+    const { transformer } = yield* lookTogether(2);
+    const results = yield* Effect.all(
+      [importer.ensureTranscript(threadId), importer.ensureTranscript(threadId)],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+    assert.deepStrictEqual(
+      results.map((result) => result.importedThreadCount).toSorted((left, right) => left - right),
+      [0, 1],
+    );
+    const imported = yield* projections.getThreadProjection(threadId);
+    assert.deepStrictEqual(
+      imported.messages.map((message) => message.text),
+      ["Old question", "Latest question"],
+    );
+    const events = yield* sql<{ readonly event_id: string }>`
+      SELECT event_id FROM orchestration_events WHERE stream_id = ${threadId}
+    `;
+    assert.equal(new Set(events.map((event) => event.event_id)).size, events.length);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a chat looked up before and after a late shell import still gets its transcript", () =>
+  Effect.gen(function* () {
+    const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+    const threadId = ThreadId.make("thread:first");
+    const nothing = { importedThreadCount: 0, importedMessageCount: 0 };
+    const { looks, transformer } = yield* lookTogether(1);
+    const ensure = () =>
+      importer
+        .ensureTranscript(threadId)
+        .pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+    // Not in V2 yet, so neither look may settle it.
+    assert.deepStrictEqual(yield* ensure(), nothing);
+    assert.deepStrictEqual(yield* ensure(), nothing);
+    assert.equal(looks(), 2);
+    yield* seedPendingTranscripts;
+    assert.equal((yield* ensure()).importedThreadCount, 1);
+    // Looked at twice: before taking the lock and under it.
+    assert.equal(looks(), 4);
+    assert.deepStrictEqual(yield* ensure(), nothing);
+    assert.equal(looks(), 4);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a chat created in V2 is looked up once, and not before it exists", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* seedPendingTranscripts;
+    const imported = (yield* projections.getThreadProjection(ThreadId.make("thread:first"))).thread;
+    const threadId = ThreadId.make("thread:born-in-v2");
+    const { looks, transformer } = yield* lookTogether(1);
+    const ensure = () =>
+      importer
+        .ensureTranscript(threadId)
+        .pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+    yield* ensure();
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:born-in-v2"),
+          type: "thread.created",
+          threadId,
+          providerInstanceId: imported.providerInstanceId,
+          occurredAt: imported.createdAt,
+          payload: {
+            ...imported,
+            id: threadId,
+            historyOrigin: "native",
+            lineage: { ...imported.lineage, rootThreadId: threadId },
+          },
+        },
+      ],
+    });
+    yield* ensure();
+    assert.equal(looks(), 2);
+    yield* Effect.all([ensure(), ensure()], { concurrency: "unbounded" });
+    assert.equal(looks(), 2);
+    // A later shell import leaves such a chat alone, which is why it can stay settled.
+    yield* importer.reconcileShells;
+    assert.deepStrictEqual(
+      yield* sql`SELECT thread_id FROM orchestration_v2_legacy_imports WHERE thread_id = ${threadId}`,
       [],
     );
   }).pipe(Effect.provide(layerTest)),

@@ -17,7 +17,16 @@ export async function writeFileAtomically(
   const { File: FileConstructor } = await import("expo-file-system");
   tempFileSequence += 1;
   const temp = new FileConstructor(file.parentDirectory, `${file.name}.${tempFileSequence}.tmp`);
-  temp.create({ intermediates: true, overwrite: true });
-  await temp.write(contents, options);
-  temp.moveSync(file, { overwrite: true });
+  try {
+    temp.create({ intermediates: true, overwrite: true });
+    await temp.write(contents, options);
+    temp.moveSync(file, { overwrite: true });
+  } catch (error) {
+    try {
+      if (temp.exists) temp.delete();
+    } catch {
+      // Best-effort cleanup; preserve the original failure.
+    }
+    throw error;
+  }
 }

@@ -152,15 +152,16 @@ function epoch(value: string | null | undefined): number | null {
   return Number.isNaN(time) ? null : time;
 }
 
+/** Counts only full units, like the chat list beside the Board: 1h 45m is "1h ago". */
 function relativeAge(time: number | null, now: number): string {
   if (time === null) return "";
-  const minutes = Math.max(0, Math.round((now - time) / 60_000));
+  const minutes = Math.max(0, Math.floor((now - time) / 60_000));
   if (minutes < 1) return "just now";
   if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.round(minutes / 60);
+  const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h ago`;
-  const days = Math.round(hours / 24);
-  return days < 30 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`;
+  const days = Math.floor(hours / 24);
+  return days < 30 ? `${days}d ago` : `${Math.floor(days / 30)}mo ago`;
 }
 
 // What a working chat is doing, in words anyone reads at a glance. The command line, file
@@ -178,7 +179,7 @@ const STEP_PHRASE: Record<SessionBoxActivity, string> = {
   installing: "Installing packages",
   git: "Working with Git",
   browsing: "Browsing the web",
-  remote: "Working on another machine",
+  remote: "Working on another computer",
   gpu: "Using the GPU",
   delegating: "Working with a subagent",
   waiting: "Waiting",

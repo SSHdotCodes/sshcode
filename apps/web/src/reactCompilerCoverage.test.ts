@@ -15,7 +15,19 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/chat/ProviderModelPicker.tsx", ["ProviderModelPicker"]],
   ["components/chat/ModelPickerContent.tsx", ["ModelPickerContent"]],
   ["components/chat/ChatHeader.tsx", ["ChatHeader"]],
-  ["components/chat/ChatComposer.tsx", ["ChatComposer"]],
+  [
+    "components/chat/ChatComposer.tsx",
+    [
+      "ComposerVideoThumbnail",
+      "SnapShotAttachmentFrame",
+      "useComposerRestingTransition",
+      "ComposerCommandMenuLayer",
+      "useRestingComposerControlsLayout",
+      "ComposerFooterModeControls",
+      "ComposerFooterPrimaryActions",
+      "ChatComposer",
+    ],
+  ],
   [
     "components/ChatMarkdown.tsx",
     [
@@ -28,11 +40,23 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ],
   [
     "components/chat/MessagesTimeline.tsx",
-    ["MessagesTimeline", "ConversationTimeline", "UserVideoAttachment"],
+    [
+      "MessagesTimeline",
+      "ConversationTimeline",
+      "UserVideoAttachment",
+      "useStableHandoffRuns",
+      "useStableRows",
+    ],
   ],
   [
     "components/Sidebar.tsx",
-    ["Sidebar", "SidebarDraftBlock", "SidebarThreadRow", "SidebarSearchResultRow"],
+    [
+      "Sidebar",
+      "SidebarDraftBlock",
+      "SidebarThreadRow",
+      "useQuietTurn",
+      "useSidebarPrefetchIntent",
+    ],
   ],
   ["components/chat/AgentCard.tsx", ["AgentCard"]],
   ["components/ui/input.tsx", ["Input"]],
@@ -40,7 +64,34 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/sidebar/SidebarBotsGroup.tsx", ["SidebarBotsGroup", "SidebarBotRow"]],
   ["components/bots/BotAvatar.tsx", ["BotAvatar"]],
   ["components/bots/BotChat.tsx", ["BotChatHeader", "BotInfoPanel"]],
+  // ChatView itself (~13k lines in one function) OOMs Babel's 4 GB V8 heap if its BuildHIR
+  // try/finally blockers are removed without splitting; keep all its inner hooks/components covered.
+  [
+    "components/ChatView.tsx",
+    [
+      "useDraftHeroLayoutTransition",
+      "useLocalDispatchState",
+      "PersistentThreadTerminalDrawer",
+      "PersistentThreadTerminalPanel",
+      "PreviewSessionSync",
+      "OpenTerminalThreadsFilter",
+      "MountedTerminalThreadsReconciler",
+    ],
+  ],
 ];
+
+/**
+ * Values inside a compiled component that must be kept between renders. The compiler gives up on
+ * a value without a word when a hook call sits between the first thing it is made of and its
+ * use; these would then be made anew, and everything they show redrawn, for each key typed.
+ */
+const MUST_KEEP: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "components/chat/ChatComposer.tsx": [
+    "composerControls",
+    "modelReasoningColumn",
+    "pickerModelDisabledReason",
+  ],
+};
 
 type CompilerEvent = {
   readonly kind: string;
@@ -64,11 +115,12 @@ it.each(MUST_COMPILE)(
     const path = NodeURL.fileURLToPath(new URL(file, import.meta.url));
     const compiled = new Set<string>();
     const skipped: string[] = [];
-    babel.transformSync(NodeFS.readFileSync(path, "utf8"), {
+    const kept = MUST_KEEP[file] ?? [];
+    const output = babel.transformSync(NodeFS.readFileSync(path, "utf8"), {
       filename: path,
       babelrc: false,
       configFile: false,
-      code: false,
+      code: kept.length > 0,
       parserOpts: { plugins: ["typescript", "jsx"] },
       plugins: [
         [
@@ -93,6 +145,10 @@ it.each(MUST_COMPILE)(
       missing: [],
       skipped: [],
     });
+    // A kept value is read back from the compiler's cache variable.
+    expect(
+      kept.filter((name) => !new RegExp(`const ${name} = t\\d+;`).test(output?.code ?? "")),
+    ).toEqual([]);
   },
   120_000,
 );

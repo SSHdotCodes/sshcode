@@ -58,6 +58,14 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, spawn: spawn as typeof actual.spawn };
 });
 
+// Launches and backup copies share a temp volume. Only disk-pressure cases override these probes.
+const ampleSpace = async () => 64 * 1024 ** 3;
+const makeLauncher = (...[root, state, options]: ConstructorParameters<typeof Launcher>) =>
+  new Launcher(root, state, {
+    readStartFreeBytes: options?.readStartFreeBytes ?? ampleSpace,
+    backupSpaceProbe: { readFreeBytes: ampleSpace, ...options?.backupSpaceProbe },
+  });
+
 const writeSparseFile = (filePath: string, size: number) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -186,7 +194,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
       );
       const run = () =>
         Effect.gen(function* () {
-          const launcher = new Launcher(
+          const launcher = makeLauncher(
             root,
             yield* Effect.promise(() => readServiceState(statePath)),
           );
@@ -237,7 +245,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
         ),
         (spy) => Effect.sync(() => spy.mockRestore()),
       );
-      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       let completed = false;
       const running = launcher.run().finally(() => {
         completed = true;
@@ -286,7 +294,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
           }),
       );
       const spawnedBefore = spawnedChildren.length;
-      const launcher = new Launcher(
+      const launcher = makeLauncher(
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
@@ -345,7 +353,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
         }),
       );
 
-      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
       const stopping = launcher.stop("SIGTERM");
       // An explicit stop leaves the marker that tells a child shutting down
@@ -396,7 +404,7 @@ if (context.update?.status === "pending") {
         }),
       );
 
-      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       yield* Effect.promise(() =>
         launcher.run().then(
           () => Promise.reject(new Error("launcher unexpectedly completed")),
@@ -473,7 +481,7 @@ setInterval(() => {}, 1_000);
             slowRm.wait = undefined;
           }),
       );
-      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
@@ -537,7 +545,7 @@ if (context.update?.status === "pending") {
         }),
       );
 
-      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       yield* Effect.promise(() =>
         launcher.run().then(
           () => Promise.reject(new Error("launcher unexpectedly completed")),
@@ -607,7 +615,7 @@ setInterval(() => {}, 1_000);
         // Effect schedules on setImmediate, so faking only timeouts leaves it running.
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
-        const launcher = new Launcher(
+        const launcher = makeLauncher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
         );
@@ -663,14 +671,16 @@ setInterval(() => {}, 1_000);
         }
         yield* fs.writeFileString(databaseFile, original);
         if (kind !== "file") yield* fs.symlink(linkTarget, databasePath);
+        // SQLite keeps the log beside the file a symlink resolves to, not beside the link.
+        yield* fs.writeFileString(`${databaseFile}-wal`, "wal before migration");
         const encodedDatabasePath = JSON.stringify(databasePath);
         const childSource = `
 import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
   writeFileSync(context.update.dbPath, "database after migration");
-  writeFileSync(context.update.dbPath + "-wal", "trial wal");
-  writeFileSync(context.update.dbPath + "-shm", "trial shm");
+  writeFileSync(realpathSync(context.update.dbPath) + "-wal", "trial wal");
+  writeFileSync(realpathSync(context.update.dbPath) + "-shm", "trial shm");
   ${kind === "dangling symlink" ? "unlinkSync(realpathSync(context.update.dbPath));" : ""}
   process.exit(1);
 } else if (context.update === undefined) {
@@ -695,7 +705,7 @@ if (context.update?.status === "pending") {
           }),
         );
 
-        const launcher = new Launcher(
+        const launcher = makeLauncher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
         );
@@ -712,8 +722,15 @@ if (context.update?.status === "pending") {
         assert.equal(yield* fs.readFileString(databaseFile), original);
         if (kind !== "file") assert.equal(yield* fs.readLink(databasePath), linkTarget);
         assert.isFalse(yield* fs.exists(path.join(root, "original.sqlite")));
-        assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
-        assert.isFalse(yield* fs.exists(`${databasePath}-shm`));
+        assert.equal(yield* fs.readFileString(`${databaseFile}-wal`), "wal before migration");
+        if (kind !== "file") {
+          assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
+          assert.isFalse(yield* fs.exists(`${databasePath}-shm`));
+        }
+        assert.notEqual(
+          yield* fs.readFileString(`${databaseFile}-shm`).pipe(Effect.orElseSucceed(() => "")),
+          "trial shm",
+        );
         const updateId = state.update?.id;
         assert.isDefined(updateId);
         assert.isFalse(yield* fs.exists(path.join(root, "runtime", "db-backup", updateId)));
@@ -767,7 +784,7 @@ if (context.update?.status === "pending") {
         }),
       );
 
-      const launcher = new Launcher(
+      const launcher = makeLauncher(
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         { backupSpaceProbe },
@@ -848,7 +865,7 @@ setInterval(() => {}, 1_000);
           activeVersion: "1.0.0",
         }),
       );
-      const launcher = new Launcher(
+      const launcher = makeLauncher(
         root,
         yield* Effect.promise(() => readServiceState(statePath)),
         {
@@ -1021,7 +1038,7 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
           },
         } as const;
         yield* Effect.promise(() => writeServiceState(statePath, pending));
-        const launcher = new Launcher(root, pending, {
+        const launcher = makeLauncher(root, pending, {
           backupSpaceProbe: { canClone: async () => false },
         });
         yield* Effect.promise(() =>
@@ -1081,7 +1098,7 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
         return true;
       });
       yield* Effect.addFinalizer(() => Effect.sync(() => writeSpy.mockRestore()));
-      const launcher = new Launcher(root, pending, {
+      const launcher = makeLauncher(root, pending, {
         backupSpaceProbe: { canClone: async () => false },
       });
       yield* Effect.promise(() => launcher.run().catch(() => undefined));

@@ -331,6 +331,7 @@ export function start(configuration: PreviewStreamConfiguration) {
         },
         onUnauthorized: () => post({ type: "unauthorized" }),
         onGone: () => post({ type: "gone" }),
+        onPopup: (popupTabId) => post({ type: "popup", tabId: popupTabId }),
         onHostSetup: (setup) => post({ type: "hostSetup", ...setup }),
       },
       openSocket,
@@ -493,12 +494,13 @@ export function start(configuration: PreviewStreamConfiguration) {
       send(mouseInput(event, point, "down", button));
       return;
     }
-    touch = { start: event, last: event, panning: false };
     const point = pagePoint(event.clientX, event.clientY, false);
     if (!point) {
+      touch = null;
       probe = null;
       return;
     }
+    touch = { start: event, last: event, panning: false };
     const cached = probeCache;
     const reuse =
       cached !== null &&

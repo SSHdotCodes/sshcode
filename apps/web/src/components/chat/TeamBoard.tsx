@@ -35,7 +35,7 @@ import {
   type TeamBoardRow,
   teamBoardRows,
 } from "@t3tools/client-runtime/state/team-board";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-display";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -71,6 +71,7 @@ import {
   useState,
 } from "react";
 
+import { useKeptText } from "~/hooks/useKeptText";
 import { cn, randomUUID } from "~/lib/utils";
 import {
   showTeamBoardPill,
@@ -1037,7 +1038,7 @@ function TeamBoardComposer(props: {
   readonly onClearReply: () => void;
   readonly drivers: Drivers;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKeptText(`team-board:${scopedThreadKey(props.threadRef)}`);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const post = useAtomCommand(teamBoardEnvironment.post, {
@@ -1111,7 +1112,7 @@ function TeamBoardComposer(props: {
             setError(null);
           }}
           onKeyDown={onKeyDown}
-          className="field-sizing-content max-h-28 min-h-8 min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring disabled:opacity-60"
+          className="field-sizing-content max-h-28 min-h-8 min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring disabled:opacity-60"
         />
         <Button
           size="icon-sm"

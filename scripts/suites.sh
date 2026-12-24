@@ -9,6 +9,8 @@ ROOT=${SSHCODE_ROOT:-${0:A:h:h}}
 # macOS's default temp folder (/var/folders/…) is a symlink; a few server tests compare real
 # paths and fail there (monitors and plain terminals start with it).
 [ -d /private/tmp ] && export TMPDIR=/private/tmp
+# The release check keeps its own worker counts when an agent starts it.
+unset T3CODE_THREAD_ID
 cd "$ROOT" || exit 1
 if (( $# )); then PKGS=("$@"); else PKGS=(packages/*(/) apps/web apps/mobile apps/desktop apps/server); fi
 : > $LOG; failed=0

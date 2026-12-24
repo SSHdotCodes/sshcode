@@ -6,6 +6,9 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { DiffCommentAnnotation } from "./DiffCommentAnnotation";
 
+const confirm = vi.hoisted(() => vi.fn<() => Promise<boolean> | undefined>(() => undefined));
+vi.mock("../../confirmDialog", () => ({ requestConfirmDialog: confirm }));
+
 it("keeps Escape and send shortcuts in the IME until composition ends", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");
@@ -63,4 +66,83 @@ it("keeps Escape and send shortcuts in the IME until composition ends", async ()
     container.remove();
     vi.unstubAllGlobals();
   }
+});
+
+it("says what the shortcut does, which is what the button beside it does", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const hint = async (submitLabel?: string) => {
+    await act(() =>
+      root.render(
+        <DiffCommentAnnotation
+          kind="draft"
+          rangeLabel="3"
+          text=""
+          onCancel={vi.fn()}
+          onComment={vi.fn()}
+          focusOnMount={false}
+          {...(submitLabel ? { submitLabel } : {})}
+        />,
+      ),
+    );
+    return [...container.querySelectorAll("span")].find((span) =>
+      span.textContent?.includes("Enter to"),
+    )?.textContent;
+  };
+
+  expect(await hint()).toBe("⌘/Ctrl Enter to comment");
+  expect(await hint("Add to review")).toBe("⌘/Ctrl Enter to add to review");
+  await act(() => root.unmount());
+  vi.unstubAllGlobals();
+});
+
+it("asks before Escape throws away a typed comment", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const onCancel = vi.fn();
+  // The dialog listens here; the press that opens it must not also close it.
+  const onDocumentKey = vi.fn();
+  document.addEventListener("keydown", onDocumentKey);
+  const escape = async (text: string) => {
+    await act(async () => {
+      root.render(
+        <DiffCommentAnnotation
+          kind="draft"
+          rangeLabel="3"
+          text={text}
+          onTextChange={() => undefined}
+          onCancel={onCancel}
+          onComment={vi.fn()}
+          focusOnMount={false}
+        />,
+      );
+    });
+    await act(async () => {
+      container
+        .querySelector("textarea")!
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  };
+
+  confirm.mockReturnValueOnce(Promise.resolve(false));
+  await escape("A long thought");
+  expect(confirm).toHaveBeenLastCalledWith("Discard your comment?", { variant: "destructive" });
+  expect(onCancel).not.toHaveBeenCalled();
+  expect(onDocumentKey).not.toHaveBeenCalled();
+
+  confirm.mockReturnValueOnce(Promise.resolve(true));
+  await escape("A long thought");
+  expect(onCancel).toHaveBeenCalledOnce();
+
+  confirm.mockClear();
+  await escape("  ");
+  expect(confirm).not.toHaveBeenCalled();
+  expect(onCancel).toHaveBeenCalledTimes(2);
+  await act(() => root.unmount());
+  document.removeEventListener("keydown", onDocumentKey);
+  container.remove();
+  vi.unstubAllGlobals();
 });

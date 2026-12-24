@@ -59,7 +59,11 @@ function Host({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
-function Main({ className, ...props }: ComponentProps<"div">) {
+/**
+ * The message box itself. While a question or approval takes a narrow window's box over, nothing
+ * is left in it: `joins` then draws it as the middle of the cards above and below.
+ */
+function Main({ className, joins = false, ...props }: ComponentProps<"div"> & { joins?: boolean }) {
   return (
     <div
       data-chat-composer-main-surface="true"
@@ -74,6 +78,8 @@ function Main({ className, ...props }: ComponentProps<"div">) {
         "group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-composer dark:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-none",
         "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)",
         "group-has-data-[composer-banner-surface=attached]/composer-surface:**:data-[chat-composer-mobile-collapsed=true]:min-h-[calc(1rem+1px)]",
+        joins &&
+          "mx-(--chat-composer-drawer-inset) rounded-none [box-shadow:none]! after:border-y-0! after:[box-shadow:none]!",
         className,
       )}
       {...props}

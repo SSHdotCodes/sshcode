@@ -145,8 +145,17 @@ export function isLettersOnlyFix(original: string, replacement: string): boolean
   if (!/^[A-Za-z']+$/.test(replacement)) return false;
   const originalCase = casePattern(original);
   if (originalCase === "other" || casePattern(replacement) !== originalCase) return false;
-  const apostrophes = (word: string) => word.replace(/[A-Za-z]/g, "");
-  if (apostrophes(original) !== apostrophes(replacement)) return false;
+  // Apostrophes may not appear, vanish or move. Letters may still be added
+  // or dropped before them ("goverment's") or after them ("they'r"), so an
+  // apostrophe stays put when it keeps its place from the start or the end.
+  if (!/^[A-Za-z']+$/.test(original)) return false;
+  const apostrophes = (word: string, fromEnd: boolean) =>
+    [...word]
+      .flatMap((char, index) => (char === "'" ? [fromEnd ? word.length - index : index] : []))
+      .join(",");
+  const samePlace = (fromEnd: boolean) =>
+    apostrophes(original, fromEnd) === apostrophes(replacement, fromEnd);
+  if (!samePlace(false) && !samePlace(true)) return false;
   return letterSkeleton(original).length > 0;
 }
 

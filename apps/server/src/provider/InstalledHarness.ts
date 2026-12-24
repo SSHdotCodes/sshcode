@@ -16,7 +16,9 @@ import type {
 import { npmTrustScript } from "@t3tools/provider-core/server/HarnessNpmTrust";
 import { verifyMacHarnessIdentity } from "./MacHarnessIdentity.ts";
 import { execFailure, stageMacSteering } from "./MacSteeringTrust.ts";
+import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
 import { verifyStartup } from "./HarnessHandshake.ts";
+import { hermesLauncher, refreshHermesLauncher } from "./hermesLauncher.ts";
 import { macArtifact, macNpmStage } from "./MacHarnessArtifact.ts";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { object } from "./NativePreferences.ts";
@@ -70,6 +72,8 @@ export interface InstalledHarness {
   architecture?: string;
 }
 
+const remoteRoot = (home: string) => NodePath.join(home, ".local/share/sshcode");
+
 /** Only a known, managed path can become an updater. Neither the agent id,
  * display name nor an arbitrary local command confers ownership. */
 export function identifyInstalledHarness(
@@ -83,7 +87,7 @@ export function identifyInstalledHarness(
   const configured = driver === "acpRegistry" ? c.commandPath : c.binaryPath;
   if (typeof configured !== "string" || !configured.trim()) return;
   const command = configured.trim().replace(/^~\//, home + "/");
-  const root = NodePath.join(home, ".local/share/rtx-pro-apps/sshcode");
+  const root = remoteRoot(home);
   const tools: readonly HarnessTool[] =
     driver === "acpRegistry"
       ? ["devin", "kimiCode", "vibePython", "hermes", minimax, "@qwen-code/qwen-code"]
@@ -368,6 +372,21 @@ function slotRoot(target: InstalledHarness) {
     ? NodePath.join(target.home, ".t3/tools/.releases")
     : NodePath.join(target.root, "providers/.releases");
 }
+/** An earlier SSHCode's launcher gets today's text, so an installed Hermes needs no new release. */
+function refreshHermes(target: InstalledHarness) {
+  const root =
+    target.machine === "Mac" ? slotRoot(target) : NodePath.join(target.root, "providers");
+  return refreshHermesLauncher(target.command, root).catch(() => false);
+}
+/** Runs once when the server starts. */
+export function refreshInstalledHermes(machine: Machine, home: string) {
+  const root = remoteRoot(home);
+  const command =
+    machine === "Mac"
+      ? NodePath.join(home, mac.hermes)
+      : NodePath.join(root, "providers", native.hermes);
+  return refreshHermes({ machine, home, root, tool: "hermes", command });
+}
 async function selectedSlot(target: InstalledHarness) {
   const link = launcher(target);
   if (!(await NodeFSP.lstat(link)).isSymbolicLink()) return;
@@ -576,19 +595,6 @@ async function stageMac(
     run(target, program, args, signal, { ...isolated, ...env }, false, folder);
   const local = (...parts: string[]) => NodePath.join(folder, ...parts);
   const bin = "/opt/homebrew/bin/node";
-  const script = async (file: string, args: string) => {
-    if (!file.startsWith(folder + "/") || /["$\x60\\\n]/.test(file))
-      throw new Error("Invalid path");
-    // A relative shell shim cannot use dirname "$0" through a symlink.
-    const out = local("launch");
-    const normalize = tool === "kimiCode" ? 'if [ "$1" = acp ]; then shift; fi\n' : "";
-    await NodeFSP.writeFile(
-      out,
-      "#!/bin/sh\n" + normalize + 'exec "' + file + '" ' + args + ' "$@"\n',
-      { flag: "wx", mode: 0o700 },
-    );
-    return out;
-  };
   if (Object.hasOwn(npm, tool) || tool === "opencode") {
     const name = npmName(tool)!;
     const exe = tool === "opencode" ? "opencode" : npm[tool as keyof typeof npm];
@@ -718,7 +724,11 @@ async function stageMac(
     );
     const stamp = await readVersionRecord(local("home/.hermes/hermes-agent/install-stamp.json"));
     if (stamp.commit !== commit) throw new Error("Unexpected checkout.");
-    return { file: await script(local("home/.hermes/hermes-agent/.hermes/bin/hermes"), "") };
+    // Hermes's own command cannot be linked to: it needs this release's packages and tools.
+    const file = local("launch");
+    const program = local("home/.hermes/hermes-agent/.hermes/bin/hermes");
+    await NodeFSP.writeFile(file, hermesLauncher(program), { flag: "wx", mode: 0o700 });
+    return { file };
   }
   if (target.architecture !== "arm64" && target.architecture !== "x64")
     throw new Error("Unsupported Mac architecture.");
@@ -792,6 +802,8 @@ export function protectedInstall(target: InstalledHarness): ProviderInstallation
         : NodePath.join(root, NodePath.relative(root, file).split("/")[0]!);
       if (active && (await installedVersion(target, signal)) !== expected)
         throw new Error("Interrupted install.");
+      // Undo can bring back a release from before today's launcher.
+      if (active && target.tool === "hermes") await refreshHermes(target);
       await verifyToolVersion(target, active ? target.command : file, expected, signal, folder);
     },
   };

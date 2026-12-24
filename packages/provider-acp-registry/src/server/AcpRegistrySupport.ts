@@ -60,7 +60,14 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import { pairedNpmAgent, verifiedNpmStage } from "./verifiedNpmStage.ts";
+import { withAnthropicClaudeOutputLimit } from "@t3tools/provider-core/server/instanceEnvironment";
+import { npmNativeAddonScript } from "@t3tools/provider-core/server/HarnessNativeAddon";
+import {
+  npmRuntimes,
+  onlyDropsArguments,
+  pairedNpmAgent,
+  verifiedNpmStage,
+} from "./verifiedNpmStage.ts";
 import type {
   ProviderMaintenanceCapabilities,
   ProviderSourceCheck,
@@ -87,6 +94,7 @@ const REGISTRY_SEARCH_MAX_AGE_MS = 5 * 60 * 1_000;
 const ARCHIVE_REQUEST_TIMEOUT = "20 minutes";
 const PACKAGE_INSTALL_TIMEOUT = "20 minutes";
 const PACKAGE_QUERY_TIMEOUT = "30 seconds";
+const NATIVE_ADDON_TIMEOUT = "2 minutes";
 
 const BoundedAgentId = Schema.String.check(
   Schema.isMaxLength(128),
@@ -661,6 +669,7 @@ export interface AcpRegistryCatalogOptions {
 const INSTALL_LOCK_RETRY_COUNT = 300;
 const INSTALL_LOCK_RETRY_DELAY = "100 millis";
 const INSTALL_LOCK_STALE_MS = 5 * 60 * 1_000;
+const INSTALL_LOCK_REFRESH = "1 minute";
 const PREPARED_BINARY_RESERVATION_MS = 30 * 1_000;
 
 function isAlreadyExists(error: PlatformError.PlatformError): boolean {
@@ -803,11 +812,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     !hostEnvironment.T3CODE_QA_SANDBOX &&
     path.isAbsolute(homeDirectory) &&
     hostPaths.stateDir ===
-      path.join(homeDirectory, ".local", "share", "rtx-pro-apps", "sshcode", "data", "userdata")
-      ? path.join(
-          homeDirectory,
-          ".local/share/rtx-pro-apps/sshcode/providers/node_modules/.bin/qwen",
-        )
+      path.join(homeDirectory, ".local", "share", "sshcode", "data", "userdata")
+      ? path.join(homeDirectory, ".local/share/sshcode/providers/node_modules/.bin/qwen")
       : undefined;
   /**
    * Qwen Code's npm launcher runs a build its own updater recorded for the
@@ -1585,6 +1591,42 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     },
   );
 
+  /**
+   * Fetches the database part an installed release lacks because it was staged before the stage
+   * did so. Such a release starts, then fails every chat, and as the newest one it is never
+   * replaced. When the fetch fails the agent still starts and says itself what is missing.
+   */
+  const completePairedRuntime = Effect.fn("AcpRegistryCatalog.completePairedRuntime")(
+    function* (receipt: AcpRegistryPackageInstallReceipt, environment: NodeJS.ProcessEnv) {
+      const { name } = parseNpxPackageSpec(receipt.packageSpec);
+      const runtime = npmRuntimes[name];
+      if (runtime === undefined || receipt.packageRoot === undefined) return;
+      const modules = path.join(receipt.packageRoot, ...name.split("/").map(() => ".."));
+      const addon = path.join(modules, "better-sqlite3");
+      if (
+        !(yield* fileSystem.exists(path.join(addon, "package.json"))) ||
+        (yield* fileSystem.exists(path.join(addon, "build/Release/better_sqlite3.node")))
+      )
+        return;
+      const node = resolveExecutable("node", platform, environment);
+      if (node === undefined) return;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-native-addon-" });
+      yield* runCommand(
+        node,
+        ["--input-type=module", "-e", npmNativeAddonScript, modules, runtime.name],
+        {
+          cwd,
+          env: { HOME: cwd, PATH: environment.PATH, TMPDIR: cwd },
+          timeout: NATIVE_ADDON_TIMEOUT,
+        },
+      );
+    },
+    Effect.scoped,
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not fetch the database part of an installed ACP agent", { cause }),
+    ),
+  );
+
   const ensureGlobalPackage = Effect.fn("AcpRegistryCatalog.ensureGlobalPackage")(function* (
     agent: AcpRegistryAgent,
     distribution: "npx" | "uvx",
@@ -1600,7 +1642,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       });
     }
     const receipt = yield* readPackageReceipt(agent, distribution, packageSpec, managerPath);
-    if (Option.isSome(receipt) && distribution === "npx") return receipt.value;
+    if (Option.isSome(receipt) && distribution === "npx") {
+      yield* completePairedRuntime(receipt.value, environment);
+      return receipt.value;
+    }
 
     const packageRoot = packageInstallRoot(agent, distribution);
     yield* fileSystem.makeDirectory(packageRoot, { recursive: true }).pipe(
@@ -1715,7 +1760,21 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           isAlreadyExists(error) ? Effect.succeed(false) : Effect.fail(error),
         ),
       );
-      if (acquired) return;
+      if (acquired) {
+        // A download holds the lock far past its stale age. Keep it fresh so another
+        // process never takes a live install's lock and replaces its tree.
+        yield* Effect.sleep(INSTALL_LOCK_REFRESH).pipe(
+          Effect.andThen(Clock.currentTimeMillis),
+          Effect.flatMap((now) =>
+            // @effect-diagnostics-next-line globalDate:off -- utimes takes JS Date values.
+            fileSystem.utimes(lockPath, new Date(now), new Date(now)),
+          ),
+          Effect.ignore,
+          Effect.forever,
+          Effect.forkScoped,
+        );
+        return;
+      }
       const now = yield* Clock.currentTimeMillis;
       const lockInfo = yield* fileSystem.stat(lockPath).pipe(Effect.option);
       const mtime = Option.flatMap(lockInfo, (info) => info.mtime);
@@ -2352,10 +2411,17 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ...effectiveEnvironment,
             ...distribution.env,
           };
+          // The official ACP wrapper forwards its environment to the Claude Agent SDK.
+          const claudeEnvironment =
+            !commandOverride &&
+            agent.id === "claude-acp" &&
+            agent.repository === "https://github.com/agentclientprotocol/claude-agent-acp"
+              ? withAnthropicClaudeOutputLimit(baseSpawnEnvironment)
+              : baseSpawnEnvironment;
           const commandEnvironment =
             commandBinDirectory === undefined
-              ? baseSpawnEnvironment
-              : withPreferredPath(baseSpawnEnvironment, commandBinDirectory, platform);
+              ? claudeEnvironment
+              : withPreferredPath(claudeEnvironment, commandBinDirectory, platform);
           // Only SSHCode's own Qwen releases: never a custom or standalone command.
           const managedQwen =
             agent.id === "qwen-code" &&
@@ -2505,7 +2571,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
                 selected.packageName !== pinned.name + "@" + next.version ||
                 prior.distribution.npx?.package !== pinned.name + "@" + prior.version ||
                 next.repository !== prior.repository ||
-                !Equal.equals(
+                !onlyDropsArguments(
                   next.distribution.npx?.args ?? [],
                   prior.distribution.npx?.args ?? [],
                 ) ||

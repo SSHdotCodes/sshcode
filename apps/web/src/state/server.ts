@@ -1,3 +1,4 @@
+import { pendingSettingsAtom, withPendingSettings } from "./pendingSettings";
 import { syncedChatListTabsEnabled } from "@t3tools/client-runtime/state/chat-tabs";
 import { createSubagentRankingsAtoms } from "@t3tools/client-runtime/state/subagent-rankings";
 import { createModelRankingsEditorState } from "@t3tools/client-runtime/model-rankings";
@@ -118,9 +119,16 @@ export const primaryServerLegacyThreadMigrationAtom = Atom.make(
   },
 ).pipe(Atom.withLabel("web-primary-server-legacy-thread-migration"));
 
-export const primaryServerSettingsAtom = Atom.make(
-  (get): ServerSettings => get(primaryServerConfigAtom)?.settings ?? DEFAULT_SERVER_SETTINGS,
-).pipe(Atom.withLabel("web-primary-server-settings"));
+/** The primary server's settings with this window's unconfirmed edits, for controls to show. */
+export const primaryServerSettingsAtom = Atom.make((get): ServerSettings => {
+  const config = get(primaryServerConfigAtom);
+  return config === null
+    ? DEFAULT_SERVER_SETTINGS
+    : withPendingSettings(
+        config.settings,
+        get(pendingSettingsAtom(config.environment.environmentId)),
+      );
+}).pipe(Atom.withLabel("web-primary-server-settings"));
 
 export const primaryServerProvidersAtom = Atom.make(
   (get): ReadonlyArray<ServerProvider> =>

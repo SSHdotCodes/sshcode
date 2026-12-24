@@ -1,6 +1,6 @@
 import {
   createAutocorrectEngine,
-  parseAutocorrectDictionary,
+  prepareAutocorrectDictionary,
   type AutocorrectBackendStatus,
   type AutocorrectEngine,
   type AutocorrectFix,
@@ -8,6 +8,7 @@ import {
   type AutocorrectScorer,
 } from "@t3tools/shared/autocorrect";
 
+import { runWhileIdle } from "../lib/idleWork.ts";
 import {
   AUTOCORRECT_DICTIONARY_PATH,
   AUTOCORRECT_MODEL_CONFIG,
@@ -26,6 +27,11 @@ export interface AutocorrectLoaderDeps {
   readonly fetchDictionary?: () => Promise<string>;
   readonly createWorker?: () => Worker | null;
   readonly origin?: string;
+  /**
+   * Stop the model's worker after this long without a word to check. The next word starts it
+   * again and waits for its answer, about a second. Left out, the model stays loaded.
+   */
+  readonly restAfterMs?: number;
 }
 
 export interface WebAutocorrectEngine extends AutocorrectEngine {
@@ -296,31 +302,71 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
   let readyScorer: AutocorrectScorer | null = null;
   let readyStatus: AutocorrectBackendStatus | null = null;
   let workerStarted = false;
+  let model: Promise<AutocorrectScorer> | null = null;
+  let stopModel = (): void => {};
+  let checking = 0;
+  let restTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const restLater = (): void => {
+    if (deps.restAfterMs === undefined) return;
+    clearTimeout(restTimer);
+    restTimer = setTimeout(() => {
+      if (checking > 0) return;
+      stopModel();
+      model = null;
+    }, deps.restAfterMs);
+  };
+
+  /** What the engine asks, whether or not the model is loaded right now. */
+  const scorer: AutocorrectScorer = {
+    logProbs: async (texts, signal) => {
+      checking += 1;
+      try {
+        model ??= startModel();
+        return await (await model).logProbs(texts, signal);
+      } finally {
+        checking -= 1;
+        restLater();
+      }
+    },
+  };
+
+  const startModel = (): Promise<AutocorrectScorer> =>
+    new Promise((resolve, reject) => {
+      const worker = createWorker();
+      if (!worker) return reject(new Error("Autocorrect worker is not available"));
+      stopModel = () => worker.terminate();
+
+      const client = new WorkerScorerClient(worker, {
+        onReady: (loaded, status) => {
+          resolve(loaded);
+          restLater();
+          // Coming back from a rest changes nothing for the engine.
+          if (readyScorer) return;
+          readyScorer = scorer;
+          readyStatus = status;
+          if (liveEngine) {
+            liveEngine.upgrade(scorer, status);
+          }
+        },
+        onFailure: (status) => {
+          reject(new Error(status.error));
+          readyScorer = null;
+          readyStatus = status;
+          if (liveEngine) {
+            liveEngine.downgradeToDictionaryOnly(status);
+          }
+        },
+      });
+      client.init(resolveOrigin(deps.origin));
+    });
 
   const ensureWorkerStarted = (): void => {
     if (workerStarted) return;
     workerStarted = true;
-
-    const worker = createWorker();
-    if (!worker) return;
-
-    const client = new WorkerScorerClient(worker, {
-      onReady: (scorer, status) => {
-        readyScorer = scorer;
-        readyStatus = status;
-        if (liveEngine) {
-          liveEngine.upgrade(scorer, status);
-        }
-      },
-      onFailure: (status) => {
-        readyScorer = null;
-        readyStatus = status;
-        if (liveEngine) {
-          liveEngine.downgradeToDictionaryOnly(status);
-        }
-      },
-    });
-    client.init(resolveOrigin(deps.origin));
+    model = startModel();
+    // The engine hears of a failure through its status and goes on without the model.
+    model.catch(() => {});
   };
 
   const getAutocorrectEngine = (): Promise<WebAutocorrectEngine> => {
@@ -328,8 +374,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
 
     if (!enginePromise) {
       enginePromise = fetchDictionary()
-        .then((text) => parseAutocorrectDictionary(text))
-        .catch(() => new Map<string, number>())
+        .then((text) => runWhileIdle(prepareAutocorrectDictionary(text)))
         .then((dictionary) => {
           const engine = new LiveUpgradingAutocorrectEngine(dictionary);
           liveEngine = engine;
@@ -339,6 +384,10 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
             engine.downgradeToDictionaryOnly(readyStatus);
           }
           return engine;
+        })
+        .catch((error) => {
+          enginePromise = null;
+          throw error;
         });
     }
 
@@ -346,7 +395,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
   };
 
   const prefetchAutocorrect = (): void => {
-    void getAutocorrectEngine();
+    void getAutocorrectEngine().catch(() => {});
   };
 
   return { getAutocorrectEngine, prefetchAutocorrect };

@@ -80,6 +80,10 @@ export function primaryUsageWindow(
   now: number,
 ): ServerProviderUsageWindow | null {
   const rank = (window: ServerProviderUsageWindow) => {
+    const resetsAt = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
+    if (Number.isFinite(resetsAt) && resetsAt <= now) {
+      return [2, remainingPercent(window)] as const;
+    }
     const forecast = usageWindowForecast(window, now);
     return forecast?.kind === "runsOut"
       ? ([0, forecast.at] as const)

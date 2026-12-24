@@ -12,6 +12,7 @@ import {
   buildFileLinkParentSuffixByPath,
   splitFilePathPosition,
   fileLinkLabel,
+  storedAttachmentName,
 } from "./fileLinks.ts";
 import {
   isMarkdownFileLinkLabel,
@@ -160,9 +161,16 @@ function markdownThreadFindText(
         const labelText = (node: TextTree): string =>
           node.value ?? (node.children ?? []).map(labelText).join("");
         const label = labelText(node);
-        if (node.tagName === "a" && candidate && !isMarkdownFileLinkLabel(label, candidate))
+        const file = splitFilePathPosition(target);
+        const calledBy = node.tagName === "a" ? label : undefined;
+        if (
+          calledBy !== undefined &&
+          candidate &&
+          !isMarkdownFileLinkLabel(label, candidate) &&
+          storedAttachmentName(file.path) === undefined
+        )
           text += `${label} `;
-        text += fileLinkLabel(splitFilePathPosition(target), parentSuffixes);
+        text += fileLinkLabel(file, parentSuffixes, calledBy);
         return;
       }
     }

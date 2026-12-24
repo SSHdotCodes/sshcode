@@ -12,10 +12,17 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+
+import * as ServerConfig from "../config.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
-const layerTest = ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer));
+const layerTest = ContextHandoffService.layer.pipe(
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-context-handoff-" })),
+  Layer.provide(IdAllocator.layer),
+  Layer.provide(NodeServices.layer),
+);
 
 function importedItem(
   input:
@@ -68,6 +75,50 @@ function importedItem(
 }
 
 it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
+  it.effect("tells the next provider where pasted text is saved", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const item = importedItem({
+        role: "user",
+        id: "paste",
+        text: "Why?",
+        ordinal: 1,
+      }) as Extract<OrchestrationV2TurnItem, { type: "user_message" }>;
+      const handoff = yield* service.prepareProviderHandoff({
+        threadId: ThreadId.make("thread:legacy-context"),
+        targetRunId: RunId.make("run:next"),
+        transferId: null,
+        fromProviderThreadIds: [],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:next"),
+        fromProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        strategy: "full_thread_summary",
+        items: [
+          {
+            ...item,
+            attachments: [
+              {
+                type: "file",
+                id: "thread-legacy-context-00000000-0000-4000-8000-000000000001",
+                name: "pasted-text.txt",
+                mimeType: "text/plain",
+                sizeBytes: 12,
+                source: { _tag: "pasted-text" },
+              },
+            ],
+          },
+        ],
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+
+      const saved = `${attachmentsDir}/thread-legacy-context-00000000-0000-4000-8000-000000000001.txt`;
+      assert.include(handoff.summaryText, saved);
+      assert.include(JSON.stringify(handoff.history?.messages), saved);
+    }),
+  );
+
   it.effect("prepares imported history for the first native v2 turn", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

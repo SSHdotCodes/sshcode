@@ -95,7 +95,13 @@ beforeEach(async () => {
     root.render(
       <RegistryContext.Provider value={registry}>
         <Popover open>
-          <SideChatPanel session={session} kind="btw" cwd="/repo" onStart={() => {}} />
+          <SideChatPanel
+            threadKey="env:thread"
+            session={session}
+            kind="btw"
+            cwd="/repo"
+            onStart={() => {}}
+          />
         </Popover>
       </RegistryContext.Provider>,
     ),
@@ -181,7 +187,13 @@ it("lets the user start another question after the side answer fails", () => {
     root.render(
       <RegistryContext.Provider value={registry}>
         <Popover open>
-          <SideChatPanel session={session} kind="btw" cwd="/repo" onStart={start} />
+          <SideChatPanel
+            threadKey="env:thread"
+            session={session}
+            kind="btw"
+            cwd="/repo"
+            onStart={start}
+          />
         </Popover>
       </RegistryContext.Provider>,
     ),
@@ -207,6 +219,7 @@ it("sends a question about selected text with its quote, then drops the quote", 
       <RegistryContext.Provider value={registry}>
         <Popover open>
           <SideChatPanel
+            threadKey="env:thread"
             session={session}
             kind="btw"
             cwd="/repo"
@@ -228,4 +241,30 @@ it("sends a question about selected text with its quote, then drops the quote", 
   expect(clearQuote).not.toHaveBeenCalled();
   await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
   expect(clearQuote).toHaveBeenCalledTimes(1);
+});
+
+it("takes the keyboard back for the next question once the answer arrives", async () => {
+  draft("follow up");
+  act(enter);
+  // Browsers drop focus to the page when a box turns off; jsdom only does when it goes away.
+  const focused = document.createElement("textarea");
+  document.body.append(focused);
+  focused.focus();
+  focused.remove();
+  expect(document.activeElement).toBe(document.body);
+  acknowledge(0);
+  await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
+  expect(document.activeElement).toBe(input());
+});
+
+it("leaves the keyboard where the person moved it while the answer ran", async () => {
+  const composer = document.createElement("textarea");
+  document.body.append(composer);
+  draft("follow up");
+  act(enter);
+  composer.focus();
+  acknowledge(0);
+  await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
+  expect(document.activeElement).toBe(composer);
+  composer.remove();
 });

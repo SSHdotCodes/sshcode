@@ -225,7 +225,7 @@ it.live("keeps every sign-in door shut while outside agents are off", () =>
 
       const page = yield* approvalPage(handler, { client_id: "x" });
       expect(page.status).toBe(400);
-      expect(page.message).toContain("Settings → Connections → Outside agents");
+      expect(page.message).toContain("Settings › Connections › Outside agents");
     }),
   ),
 );

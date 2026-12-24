@@ -49,6 +49,11 @@ import {
   DesktopTelemetryControlMessage,
   type DesktopTelemetryControlMessage as DesktopTelemetryControlMessageValue,
 } from "@t3tools/contracts";
+import {
+  DESKTOP_BACKEND_CHALLENGE_HEADER,
+  DESKTOP_BACKEND_PROOF_HEADER,
+  isValidDesktopBackendProof,
+} from "@t3tools/shared/desktopBootstrapToken";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
 
 import * as DesktopObservability from "../app/DesktopObservability.ts";
@@ -58,6 +63,9 @@ import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
 
 const INITIAL_RESTART_DELAY = Duration.millis(500);
 const MAX_RESTART_DELAY = Duration.seconds(10);
+// A server that answers and dies again within this time has not recovered: it keeps its place in
+// the backoff, and still counts as failing to start.
+const HEALTHY_RUN = Duration.minutes(1);
 // After this many consecutive fatal preflight failures, stop the silent
 // restart loop and surface the reason via onPreflightFailed. Transient
 // failures may instead provide their own larger retryLimit when they should
@@ -69,8 +77,13 @@ const DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT = Duration.seconds(1);
 // Same as the service launcher. A killed backend leaves its agents running,
 // and a busy one needs a few seconds to stop every provider session.
 const DEFAULT_BACKEND_TERMINATE_GRACE = Duration.seconds(5);
+/**
+ * How long leaving the app waits for a server to stop. Longer than the grace, so a server that
+ * ignores SIGTERM has been killed by then instead of living on without the app.
+ */
+export const BACKEND_STOP_TIMEOUT = Duration.seconds(7);
 const DEFAULT_BACKEND_OUTPUT_DRAIN_TIMEOUT = Duration.seconds(5);
-const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
+export const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 
@@ -383,16 +396,44 @@ const closeRun = (
   );
 };
 
+function randomChallengeNonce(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export const waitForHttpReady = (
-  options: BackendProcessContext & { readonly timeout: Duration.Duration },
+  options: BackendProcessContext & {
+    readonly timeout: Duration.Duration;
+    readonly bootstrapSecret?: string | undefined;
+  },
 ): Effect.Effect<void, BackendReadinessTimeoutError, HttpClient.HttpClient> => {
   const readinessUrl = new URL(BACKEND_READINESS_PATH, options.httpBaseUrl);
+  const bootstrapSecret = options.bootstrapSecret;
   return waitForHttpReadyShared({
     baseUrl: options.httpBaseUrl.href,
     path: BACKEND_READINESS_PATH,
     timeoutMs: Duration.toMillis(options.timeout),
     intervalMs: Duration.toMillis(DEFAULT_BACKEND_READINESS_INTERVAL),
     probeTimeoutMs: Duration.toMillis(DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT),
+    ...(bootstrapSecret !== undefined
+      ? {
+          prepareProbe: () =>
+            Effect.sync(() => {
+              const challenge = randomChallengeNonce();
+              return {
+                headers: { [DESKTOP_BACKEND_CHALLENGE_HEADER]: challenge },
+                verifyResponse: (response) => {
+                  const proof = response.headers[DESKTOP_BACKEND_PROOF_HEADER];
+                  return (
+                    typeof proof === "string" &&
+                    isValidDesktopBackendProof(bootstrapSecret, challenge, proof)
+                  );
+                },
+              };
+            }),
+        }
+      : {}),
     makeError: ({ cause }) =>
       new BackendReadinessTimeoutError({
         executablePath: options.executablePath,
@@ -628,6 +669,7 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
       cwd: options.cwd,
       httpBaseUrl: options.httpBaseUrl,
       timeout: options.readinessTimeout ?? DEFAULT_BACKEND_READINESS_TIMEOUT,
+      bootstrapSecret: options.bootstrap.desktopBootstrapSecret,
     }).pipe(
       Effect.flatMap(() => options.onReady?.() ?? Effect.void),
       Effect.as(true),
@@ -768,9 +810,8 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           Effect.option,
         );
         if (Option.isNone(config)) {
-          if (current.desiredRunning) {
-            yield* scheduleRestart("failed to generate desktop backend configuration");
-          }
+          yield* Ref.update(state, (latest) => ({ ...latest, desiredRunning: true }));
+          yield* scheduleRestart("failed to generate desktop backend configuration");
           return;
         }
         const entryExists = yield* fileSystem
@@ -989,26 +1030,44 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               exitObserved: true,
             })),
           onReady: Effect.fn("desktop.backendInstance.onReady")(function* () {
-            const isCurrentRun = yield* Ref.modify(state, (latest) => {
-              const activeRun = Option.getOrUndefined(latest.active);
-              if (activeRun?.id !== runId) {
-                return [false, latest] as const;
-              }
+            // Hold mutex across spec.onReady so stop/finalizeRun cannot run onShutdown before it fires.
+            const becameReady = yield* mutex.withPermits(1)(
+              Effect.gen(function* () {
+                const isCurrentRun = yield* Ref.modify(state, (latest) => {
+                  const activeRun = Option.getOrUndefined(latest.active);
+                  if (
+                    activeRun?.id !== runId ||
+                    !latest.desiredRunning ||
+                    activeRun.stopRequested ||
+                    activeRun.exitObserved
+                  ) {
+                    return [false, latest] as const;
+                  }
 
-              return [
-                true,
-                {
-                  ...latest,
-                  restartAttempt: 0,
-                  ready: true,
-                },
-              ] as const;
-            });
-            if (!isCurrentRun) {
+                  return [
+                    true,
+                    {
+                      ...latest,
+                      ready: true,
+                    },
+                  ] as const;
+                });
+                if (!isCurrentRun) {
+                  return false;
+                }
+
+                yield* spec.onReady?.(config.value.httpBaseUrl) ?? Effect.void;
+                return true;
+              }),
+            );
+            if (!becameReady) {
               return;
             }
 
-            yield* spec.onReady?.(config.value.httpBaseUrl) ?? Effect.void;
+            yield* Effect.sleep(HEALTHY_RUN).pipe(
+              Effect.andThen(Ref.update(state, (latest) => ({ ...latest, restartAttempt: 0 }))),
+              Effect.forkIn(runScope),
+            );
             yield* notifyTopologyChange;
             if (
               config.value.runningDistro !== undefined &&
@@ -1134,6 +1193,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               ready: false,
               active,
               restartFiber: Option.none<Fiber.Fiber<void, never>>(),
+              restartAttempt: 0,
             },
           ] as const;
         });

@@ -1,6 +1,7 @@
 import { Debouncer } from "@tanstack/react-pacer";
 import type { PullRequestMergeMethod } from "@t3tools/contracts";
 import { create } from "zustand";
+import { isChatWindow } from "./chatWindow/chatWindowRole";
 import { normalizeProjectPathForComparison } from "./lib/projectPaths";
 
 export const PERSISTED_STATE_KEY = "t3code:ui-state:v1";
@@ -212,7 +213,8 @@ function sanitizePersistedThreadChangedFilesExpanded(
 }
 
 export function persistState(state: UiState): void {
-  if (typeof window === "undefined") {
+  // A chat window has none of the lists this is about, and would save an old copy of them.
+  if (typeof window === "undefined" || isChatWindow()) {
     return;
   }
   try {
@@ -267,6 +269,18 @@ export function markThreadVisited(state: UiState, threadId: string, visitedAt: s
       ...state.threadLastVisitedAtById,
       [threadId]: visitedAt,
     },
+  };
+}
+
+export function clearThreadVisited(state: UiState, threadId: string): UiState {
+  if (!(threadId in state.threadLastVisitedAtById)) {
+    return state;
+  }
+  const next = { ...state.threadLastVisitedAtById };
+  delete next[threadId];
+  return {
+    ...state,
+    threadLastVisitedAtById: next,
   };
 }
 
@@ -425,6 +439,7 @@ export function reorderProjects(
 
 interface UiStateStore extends UiState {
   markThreadVisited: (threadId: string, visitedAt: string) => void;
+  clearThreadVisited: (threadId: string) => void;
   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
   setThreadChangedFilesExpanded: (threadId: string, turnId: string, expanded: boolean) => void;
   setDefaultAdvertisedEndpointKey: (key: string | null) => void;
@@ -442,6 +457,7 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
   ...readPersistedState(),
   markThreadVisited: (threadId, visitedAt) =>
     set((state) => markThreadVisited(state, threadId, visitedAt)),
+  clearThreadVisited: (threadId) => set((state) => clearThreadVisited(state, threadId)),
   markThreadUnread: (threadId, latestTurnCompletedAt) =>
     set((state) => markThreadUnread(state, threadId, latestTurnCompletedAt)),
   setThreadChangedFilesExpanded: (threadId, turnId, expanded) =>

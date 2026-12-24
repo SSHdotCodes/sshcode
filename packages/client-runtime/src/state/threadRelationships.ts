@@ -4,8 +4,9 @@ import {
   type ScopedThreadRef,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
 export type ThreadRelationshipKind = "parent" | "fork" | "subagent" | "transfer";
@@ -68,9 +69,69 @@ function edgeKey(edge: ThreadRelationshipEdge): string {
   return `${edge.sourceThreadId}\u001f${edge.targetThreadId}\u001f${edge.kind}`;
 }
 
+/** The parts of a chat its relationship graph is drawn from. */
+export type ThreadRelationshipProjection = Pick<
+  OrchestrationV2ThreadProjection,
+  "subagents" | "contextTransfers"
+> & { readonly thread: Pick<OrchestrationV2ThreadProjection["thread"], "id"> };
+
+export const relationshipParentId = (
+  thread: Pick<OrchestrationV2ThreadShell, "forkedFrom" | "lineage">,
+): ThreadId | null =>
+  thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : thread.lineage.parentThreadId;
+
+/** Chats this chat's own records name, whichever list or computer they are on. */
+export function recordedRelatedThreadIds(
+  projection: Pick<OrchestrationV2ThreadProjection, "subagents" | "contextTransfers"> | null,
+  parentThreadId: ThreadId | null,
+): ReadonlySet<ThreadId> {
+  const ids = new Set<ThreadId>(parentThreadId === null ? [] : [parentThreadId]);
+  for (const subagent of projection?.subagents ?? []) {
+    if (subagent.childThreadId !== null) ids.add(subagent.childThreadId);
+    // A workflow's members work for it, not for this chat, yet its row opens their chats.
+    for (const agent of subagent.workflow?.agents ?? []) {
+      if (agent.childThreadId != null) ids.add(ThreadId.make(agent.childThreadId));
+    }
+  }
+  for (const transfer of projection?.contextTransfers ?? []) {
+    ids.add(transfer.sourceThreadId);
+    ids.add(transfer.targetThreadId);
+  }
+  return ids;
+}
+
+/**
+ * The rows a graph drawn `around` one chat reads: the chat, its parent, its children and the
+ * `recorded` ones. The full list holds thousands of others, and they change all the time.
+ */
+export function threadsRelatedTo<Row>(
+  rows: ReadonlyArray<Row>,
+  around: ThreadId,
+  recorded: ReadonlySet<ThreadId>,
+  shellOf: (row: Row) => Pick<OrchestrationV2ThreadShell, "id" | "forkedFrom" | "lineage">,
+): ReadonlyArray<Row> {
+  const parents = new Set<ThreadId>();
+  for (const row of rows) {
+    const shell = shellOf(row);
+    const parentThreadId = shell.id === around ? relationshipParentId(shell) : null;
+    if (parentThreadId !== null) parents.add(parentThreadId);
+  }
+  return rows.filter((row) => {
+    const shell = shellOf(row);
+    return (
+      shell.id === around ||
+      relationshipParentId(shell) === around ||
+      parents.has(shell.id) ||
+      recorded.has(shell.id)
+    );
+  });
+}
+
 export function deriveThreadRelationshipGraph(input: {
   readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
-  readonly projection: OrchestrationV2ThreadProjection | null;
+  readonly projection: ThreadRelationshipProjection | null;
+  /** Keep only the edges of this chat, for a view of its neighbours among thousands of chats. */
+  readonly around?: ThreadId;
 }): ThreadRelationshipGraph {
   const threadsById = new Map<ThreadId, OrchestrationV2ThreadShell>();
   for (const thread of input.threads) {
@@ -106,11 +167,15 @@ export function deriveThreadRelationshipGraph(input: {
   };
 
   for (const thread of threads) {
-    const parentThreadId =
-      thread.forkedFrom?.type === "run"
-        ? thread.forkedFrom.threadId
-        : thread.lineage.parentThreadId;
+    const parentThreadId = relationshipParentId(thread);
     if (parentThreadId === null) continue;
+    if (
+      input.around !== undefined &&
+      thread.id !== input.around &&
+      parentThreadId !== input.around
+    ) {
+      continue;
+    }
     if (thread.lineage.parentEnvironmentId !== undefined) {
       remoteNode(parentThreadId, thread.lineage.parentEnvironmentId);
     }
@@ -251,7 +316,10 @@ export function isParentThreadRelationship(
   return edge.kind !== "transfer" && edge.targetThreadId === currentThreadId;
 }
 
-/** An incoming parent row shows its own activity, not the child's edge status. */
+/**
+ * An incoming parent row shows its own activity, not the child's edge status.
+ * Work that will wake it (its subagents, timers) reads as waiting, as on its chat row.
+ */
 export function threadRelationshipRowStatus(
   graph: ThreadRelationshipGraph,
   row: Pick<ThreadRelationshipWalkRow, "threadId" | "edge">,
@@ -260,6 +328,13 @@ export function threadRelationshipRowStatus(
     return row.edge.status;
   }
   const thread = graph.nodes.get(row.threadId)?.thread;
+  if (
+    thread != null &&
+    thread.status !== "failed" &&
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
+  ) {
+    return "waiting";
+  }
   return thread?.activityRunStatus ?? thread?.status ?? null;
 }
 
@@ -298,16 +373,22 @@ export function orderWebThreadLineageRows(input: {
     return 2;
   };
 
-  return [...input.rows].sort((left, right) => {
-    const rankDelta = pinRank(left) - pinRank(right);
-    if (rankDelta !== 0) return rankDelta;
-    const leftCreatedAt = threadCreatedAtMillis(input.graph.nodes.get(left.threadId));
-    const rightCreatedAt = threadCreatedAtMillis(input.graph.nodes.get(right.threadId));
-    if (leftCreatedAt !== rightCreatedAt) {
-      if (leftCreatedAt === null) return 1;
-      if (rightCreatedAt === null) return -1;
-      return rightCreatedAt - leftCreatedAt;
-    }
-    return left.threadId < right.threadId ? -1 : left.threadId > right.threadId ? 1 : 0;
-  });
+  // A lead chat has thousands of rows, so each one's keys are read once, not per comparison.
+  return input.rows
+    .map((row) => ({
+      row,
+      rank: pinRank(row),
+      createdAt: threadCreatedAtMillis(input.graph.nodes.get(row.threadId)),
+    }))
+    .sort((left, right) => {
+      if (left.rank !== right.rank) return left.rank - right.rank;
+      if (left.createdAt !== right.createdAt) {
+        if (left.createdAt === null) return 1;
+        if (right.createdAt === null) return -1;
+        return right.createdAt - left.createdAt;
+      }
+      const [leftId, rightId] = [left.row.threadId, right.row.threadId];
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+    })
+    .map(({ row }) => row);
 }

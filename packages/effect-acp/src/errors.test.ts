@@ -11,6 +11,12 @@ const decodeNestedNumberPayload = Schema.decodeUnknownEffect(
   Schema.Struct({ profile: Schema.Struct({ token: Schema.Number }) }),
 );
 const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSchemaIssueSummaryPayload = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    update: Schema.Struct({ used: Schema.Number, size: Schema.Number }),
+    env: Schema.Record(Schema.String, Schema.Number),
+  }),
+);
 
 describe("effect-acp errors", () => {
   it.effect("retains RPC method and cause without deriving the message from the cause", () => {
@@ -167,14 +173,10 @@ describe("effect-acp errors", () => {
   it.effect("summarizes schema issues by path without payload values", () =>
     Effect.gen(function* () {
       const secret = "acp-summary-secret";
-      const cause = yield* Schema.decodeUnknownEffect(
-        Schema.Struct({
-          update: Schema.Struct({ used: Schema.Number, size: Schema.Number }),
-          env: Schema.Record(Schema.String, Schema.Number),
-        }),
-      )({ update: { size: secret }, env: { [`${secret} key`]: secret } }, { errors: "all" }).pipe(
-        Effect.flip,
-      );
+      const cause = yield* decodeSchemaIssueSummaryPayload(
+        { update: { size: secret }, env: { [`${secret} key`]: secret } },
+        { errors: "all" },
+      ).pipe(Effect.flip);
       const error = AcpError.AcpProtocolParseError.fromSchemaError(
         "decode-notification-payload",
         "session/update",

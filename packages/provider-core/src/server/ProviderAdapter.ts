@@ -40,8 +40,9 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
@@ -50,6 +51,11 @@ import type {
   ProviderSelectionTransitionInput,
   ProviderSelectionTransitionPlan,
 } from "./selectionTransition.ts";
+
+/** `DateTime.now` in one step instead of three, for what adapters do on every streamed update. */
+export const utcNow = Effect.clockWith((clock) =>
+  Effect.succeed(DateTime.makeUnsafe(clock.currentTimeMillisUnsafe())),
+);
 
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
@@ -288,7 +294,7 @@ export class ProviderCompactionUnsupportedError extends Schema.TaggedError<Provi
   },
 ) {
   override get message(): string {
-    return "This provider does not support /compact. Start a new thread to continue with a fresh context.";
+    return "This provider does not support /compact. Start a new chat to continue with a fresh context.";
   }
 }
 
@@ -558,6 +564,8 @@ export interface ProviderAdapterV2TurnInput {
    * application context; others never receive any.
    */
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /** Called right before the prompt can first reach the provider. See `reportsPromptOffer`. */
+  readonly onPromptOffer?: () => void;
 }
 
 export interface ProviderAdapterV2SteerInput {
@@ -815,6 +823,12 @@ export interface ProviderAdapterV2SessionRuntime {
    * server, so its thread keeps showing Waiting.
    */
   readonly backgroundTasksEndWithProcess?: true;
+  /**
+   * Whether a network change may now end an idle session before its timeout, or unload the idle
+   * thread of a shared one. Set it only if that closes the connection to the model, the agent can
+   * resume the conversation, and SSHCode sees the background work it started.
+   */
+  readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
   /** Confirm a tracked job's own process or CLI-owned schedule. Host liveness alone is insufficient. */
   readonly hasLiveBackgroundProcess?: Effect.Effect<boolean>;
   /** Idle diagnostics only. Keep job names and command text out of logs. */
@@ -860,6 +874,11 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly startTurn: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /**
+   * `startTurn` calls `onPromptOffer`, so a start that ended without the call sent nothing and the
+   * native session is still as it was. Without this, an ended start counts as uncertain.
+   */
+  readonly reportsPromptOffer?: true;
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

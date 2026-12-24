@@ -16,6 +16,8 @@ import * as Redacted from "effect/Redacted";
 import { StoredKey, active, validateConnection } from "../secrets/ApiKeyLedger.ts";
 import { vaultServiceName } from "../secrets/ApiKeyVault.ts";
 import { launchBoundCommand } from "../secrets/BoundCommand.ts";
+import { installedStateDir } from "@t3tools/shared/browserPeer";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 
 const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(StoredKey)));
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -65,7 +67,7 @@ const activeStreamGroups = new Set<number>();
 const killActiveStreamGroups = () => {
   for (const pgid of activeStreamGroups) {
     try {
-      process.kill(-pgid, "SIGKILL");
+      signalProcessGroup(pgid, "SIGKILL");
     } catch {
       // Group already exited.
     }
@@ -94,11 +96,7 @@ export async function runConnectedTool(input: ToolRequest, platform: string) {
     throw new Error();
   const command = [await NodeFSP.realpath(input.command[0]!), ...input.command.slice(1)];
   const mac = platform === "darwin";
-  const root = NodePath.join(
-    NodeOS.userInfo().homedir,
-    mac ? ".t3" : ".local/share/rtx-pro-apps/sshcode/data",
-    "userdata",
-  );
+  const root = installedStateDir(NodeOS.userInfo().homedir);
   const service = vaultServiceName(root);
   const read = async () => {
     const file = await NodeFSP.open(
@@ -166,19 +164,24 @@ export async function launchTool(
         env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" },
       },
     );
-    const untrack = stream && child.pid !== undefined ? trackStreamGroup(child.pid) : undefined;
+    // A spawn that failed can report pid 0 on macOS, and kill(-0) would signal
+    // this server's own process group. Only a real child's group is ours.
+    const group = stream && child.pid !== undefined && child.pid > 1 ? child.pid : undefined;
+    const untrack = group === undefined ? undefined : trackStreamGroup(group);
     const privatePipe = child.stdio[3];
     let forceKill: ReturnType<typeof NodeTimers.setTimeout> | undefined;
     const signalTree = (sig: NodeJS.Signals) => {
-      if (stream && child.pid !== undefined) {
+      if (group !== undefined) {
         try {
-          process.kill(-child.pid, sig);
+          signalProcessGroup(group, sig);
           return;
         } catch {
           // Process group may already be gone; fall back to direct child signal.
         }
       }
-      child.kill(sig);
+      // Before a failed spawn reports its error, the handle's pid is 0 and
+      // child.kill would signal this server's own group too.
+      if (child.pid !== undefined && child.pid > 1) child.kill(sig);
     };
     const interrupt = () => signalTree("SIGINT");
     const terminate = () => {
@@ -200,25 +203,7 @@ export async function launchTool(
       }
       signalTree("SIGKILL");
     };
-    if (shutdownSignal) {
-      if (shutdownSignal.aborted) forceShutdown();
-      else shutdownSignal.addEventListener("abort", forceShutdown, { once: true });
-    }
-    if (stream) {
-      stream.once("close", terminate);
-      if (!child.stdin || !child.stdout || stream.destroyed) {
-        terminate();
-        reject(new Error());
-        return;
-      }
-      child.stdin.on("error", () => stream.destroy());
-      child.stdout.on("error", () => stream.destroy());
-      stream.pipe(child.stdin);
-      child.stdout.pipe(stream);
-    } else {
-      process.on("SIGINT", interrupt);
-      process.on("SIGTERM", terminate);
-    }
+    // Before any early return, so a refused launch still untracks its group.
     const cleanup = () => {
       if (forceKill !== undefined) {
         NodeTimers.clearTimeout(forceKill);
@@ -239,6 +224,25 @@ export async function launchTool(
       cleanup();
       resolve(code ?? (signal === "SIGINT" ? 130 : 143));
     });
+    if (shutdownSignal) {
+      if (shutdownSignal.aborted) forceShutdown();
+      else shutdownSignal.addEventListener("abort", forceShutdown, { once: true });
+    }
+    if (stream) {
+      stream.once("close", terminate);
+      if (!child.stdin || !child.stdout || stream.destroyed) {
+        terminate();
+        reject(new Error());
+        return;
+      }
+      child.stdin.on("error", () => stream.destroy());
+      child.stdout.on("error", () => stream.destroy());
+      stream.pipe(child.stdin);
+      child.stdout.pipe(stream);
+    } else {
+      process.on("SIGINT", interrupt);
+      process.on("SIGTERM", terminate);
+    }
     if (!privatePipe || !("end" in privatePipe)) {
       signalTree("SIGKILL");
       reject(new Error());

@@ -308,8 +308,17 @@ export const writesThreads = <P, A, E, R>(
         const target = yield* caller.threads
           .getThreadShell(threadId)
           .pipe(Effect.mapError(unavailable));
-        yield* refuseOutsideLinkedTree(caller.threads, caller.caller, threadId, target);
-        if (target !== null && target.deletedAt === null) {
+        const attached = yield* refuseOutsideLinkedTree(
+          caller.threads,
+          caller.caller,
+          threadId,
+          target,
+          options?.linkedPeerSend === true
+            ? { threads: caller.threads, scope: caller.scope }
+            : undefined,
+        );
+        // The send itself checks a chat only the owner's attachment reaches, and never says why not.
+        if (attached === undefined && target !== null && target.deletedAt === null) {
           yield* assertTargetWithinLimits(caller.limits, target);
         }
       }

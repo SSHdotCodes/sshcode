@@ -16,6 +16,7 @@ import {
   DEVIN_USAGE_PROBE_FAILED_MESSAGE,
   decodeDevinUserStatusPayload,
   devinUserStatusCacheToLimits,
+  devinUserStatusPlanFingerprint,
   makeDevinUsageLimitsProbe,
   parseDevinUserStatusCache,
 } from "./devinUsageLimits.ts";
@@ -643,5 +644,94 @@ describe("makeDevinUsageLimitsProbe", () => {
           ["Weekly", 20],
         ]);
       }).pipe(Effect.provide(ProbeTestLayer)),
+  );
+
+  it.effect(
+    "plan fingerprint stays identical across routine quota ticks and changes when plan or catalog fields change",
+    () =>
+      Effect.gen(function* () {
+        const beforeTick = makeDevinUserStatusPayload({
+          dailyRemainingPercent: 100,
+          weeklyRemainingPercent: 100,
+          dailyResetAtUnix: 1795248000,
+          weeklyResetAtUnix: 1795334400,
+        });
+        const afterTick = makeDevinUserStatusPayload({
+          dailyRemainingPercent: 72,
+          weeklyRemainingPercent: 85,
+          dailyResetAtUnix: 1795334400,
+          weeklyResetAtUnix: 1795939200,
+        });
+        const withoutPlan = makeDevinUserStatusPayload({
+          dailyRemainingPercent: 72,
+          weeklyRemainingPercent: 85,
+          includePlanInfo: false,
+        });
+        const withExtraCatalog = Uint8Array.from([
+          ...beforeTick,
+          ...encodeBytesField(33, Buffer.from("renewed-catalog", "utf8")),
+        ]);
+
+        const fpBefore = yield* devinUserStatusPlanFingerprint(beforeTick);
+        const fpAfter = yield* devinUserStatusPlanFingerprint(afterTick);
+        const fpWithoutPlan = yield* devinUserStatusPlanFingerprint(withoutPlan);
+        const fpCatalog = yield* devinUserStatusPlanFingerprint(withExtraCatalog);
+
+        expect(fpBefore).toBeDefined();
+        expect(fpAfter).toBe(fpBefore);
+        expect(fpWithoutPlan).not.toBe(fpBefore);
+        expect(fpCatalog).not.toBe(fpBefore);
+      }).pipe(Effect.provide(ProbeTestLayer)),
+  );
+
+  it.effect("reports onPlanFingerprint when reading a fresh or refreshed cache", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cacheRoot = yield* fs.makeTempDirectoryScoped({ prefix: "devin-plan-fp-" });
+      const cliCacheDir = path.join(cacheRoot, "devin", "cli");
+      yield* fs.makeDirectory(cliCacheDir, { recursive: true });
+      const nowSecs = 1795232100;
+      yield* TestClock.setTime(nowSecs * 1000);
+
+      const seen: string[] = [];
+      const planA = makeDevinUserStatusPayload({
+        dailyRemainingPercent: 90,
+        weeklyRemainingPercent: 95,
+        includePlanInfo: false,
+      });
+      const planB = makeDevinUserStatusPayload({
+        dailyRemainingPercent: 100,
+        weeklyRemainingPercent: 100,
+        includePlanInfo: true,
+      });
+      yield* fs.writeFileString(
+        path.join(cliCacheDir, "user_status.planA.bin"),
+        makeDevinCacheEnvelope({ fetchedAtSecs: nowSecs - 5, payload: planA }),
+      );
+
+      const probe = yield* makeDevinUsageLimitsProbe({
+        settings: devinSettings,
+        cwd: cacheRoot,
+        environment: { XDG_CACHE_HOME: cacheRoot },
+        onPlanFingerprint: (fp) => Effect.sync(() => seen.push(fp)),
+        refreshCache: () =>
+          Effect.gen(function* () {
+            const currentSecs = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+            const raw = makeDevinCacheEnvelope({ fetchedAtSecs: currentSecs, payload: planB });
+            yield* fs
+              .writeFileString(path.join(cliCacheDir, "user_status.planB.bin"), raw)
+              .pipe(Effect.orDie);
+            return parseDevinUserStatusCache(raw);
+          }),
+      }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, stubCatalog()));
+
+      yield* probe.probe;
+      yield* TestClock.adjust("2 minutes");
+      yield* probe.probe;
+
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).not.toBe(seen[1]);
+    }).pipe(Effect.provide(ProbeTestLayer)),
   );
 });

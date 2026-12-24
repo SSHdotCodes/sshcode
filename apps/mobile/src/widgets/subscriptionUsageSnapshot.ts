@@ -7,7 +7,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 
 export interface SubscriptionUsageSnapshot {
-  url?: string;
+  url?: string | undefined;
   checkedAt: number;
   providers: Array<{
     name: string;
@@ -175,7 +175,8 @@ function subscriptionUsageProps(
 /** Deduplicate accounts before pooling, and only publish display data to the OS. */
 export function buildSubscriptionUsageSnapshot(
   presentations: LimitPresentations,
-  url: string,
+  /** Left out where the widget knows its own link. */
+  url: string | undefined,
   maxWindowsPerProvider = 6,
 ): SubscriptionUsageSnapshot {
   // Freshness is evaluated at publication/render time, not on unrelated config emissions.

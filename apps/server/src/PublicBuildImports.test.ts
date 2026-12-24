@@ -60,3 +60,36 @@ it("the public build ships none of the removed paths and nothing imports them", 
   }
   assert.deepEqual(violations, []);
 });
+
+it("the public build wires the default model-routing extension and ships no private extension dirs or packages", () => {
+  const manifest = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(REPO_ROOT, "apps/server/package.json"), "utf8"),
+  ) as {
+    readonly imports?: Readonly<Record<string, string>>;
+  };
+  assert.strictEqual(
+    manifest.imports?.["#model-routing-extension"],
+    "./src/modelRouting/noopExtension.ts",
+  );
+  for (const dir of [
+    "apps/web/src/components/settings/private",
+    "apps/mobile/src/features/settings/agents/extensions/private",
+  ]) {
+    assert.strictEqual(NodeFS.existsSync(NodePath.join(REPO_ROOT, dir)), false, `unexpected ${dir}`);
+  }
+  const packagesDir = NodePath.join(REPO_ROOT, "packages");
+  const privatePackages: string[] = [];
+  for (const entry of NodeFS.readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgPath = NodePath.join(packagesDir, entry.name, "package.json");
+    if (!NodeFS.existsSync(pkgPath)) continue;
+    const pkg = JSON.parse(NodeFS.readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+    if (
+      "sshcodePrivateExport" in pkg ||
+      NodeFS.existsSync(NodePath.join(packagesDir, entry.name, "runtime-externals.json"))
+    ) {
+      privatePackages.push(entry.name);
+    }
+  }
+  assert.deepEqual(privatePackages, []);
+});
